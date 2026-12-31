@@ -79,8 +79,10 @@ struct Conn {
     /// The answer is no longer wanted; read it only to reuse the connection.
     discard: bool = false
     watching_write: bool = false
-    /// A TLS 1.3 handshake failed on it because the server is older.
+    /// Why the first address failed.
     last_error: str = ""
+    /// This handshake runs on [[Compat]].
+    old_tls: bool = false
     ws: WsReader
 }
 
@@ -104,9 +106,9 @@ pub struct Loop {
     priv next_id: u64
     /// Loaded at the first `https` connection.
     priv roots: Option<std.sync.Shared<tls.TrustStore>>
+    /// Hosts found to speak nothing newer than TLS 1.2.
+    priv old_tls: Set<str>
     priv proxy: Proxy
-    /// Reused for decoded bodies.
-    priv body_buf: Vec<u8>
 }
 
 priv const DNS_TOKEN: u64 = 0xffff_0000_0000_0000
@@ -120,7 +122,7 @@ pub fn Loop.open(move options: Options) -> Loop needs { Io } fails { std.sys.IoE
     let log = Log.new(options.log_entries, options.log_body)
     Loop {
         contexts: [Context.new()], log, options, poller, socks: [], conns: [], txs: [], events: [], ready: [],
-        dns: Resolver.new(seed[0].to_u16() * 256 + seed[1].to_u16()), dns_watched: false, next_id: 1, roots: .None, proxy, body_buf: [],
+        dns: Resolver.new(seed[0].to_u16() * 256 + seed[1].to_u16()), dns_watched: false, next_id: 1, roots: .None, old_tls: Set.new(), proxy,
     }
 }
 
@@ -483,7 +485,7 @@ fn Loop.connected(mut l: Loop, c: u64) needs { Io } {
 
 fn Loop.secured(mut l: Loop, c: u64) needs { Io } {
     if !l.conns[c].secure { l.conns[c].state = .Active; l.send_request(c); return }
-    if l.roots is .None {
+    if l.roots is .None && !l.options.ignore_tls_errors {
         match move l.load_roots() { .Ok(r) => { let old = std.mem.replace(mut l.roots, .Some(r)); match move old { .Some(x) => std.sync.Shared.release(move x), .None => {} } }, .Err(why) => { l.conn_failed(c, .Tls, why); return } }
     }
     let host = l.conns[c].host.clone()
@@ -492,7 +494,14 @@ fn Loop.secured(mut l: Loop, c: u64) needs { Io } {
         return
     }
     let seed: [u8; 32] = [0; 32]
-    let .Some(random) = (try std.sys.Random.bytes(32)).ok() else { l.conn_failed(c, .Tls, "no random numbers"); return }
+    let .Some(random) = (try std.sys.Random.bytes(96)).ok() else { l.conn_failed(c, .Tls, "no random numbers"); return }
+    l.conns[c].old_tls = l.options.ignore_tls_errors || l.old_tls.contains("$host:${l.conns[c].port}")
+    if l.conns[c].old_tls {
+        sec_put(mut l.socks[c].sec, .Old { c: Compat.new(name, l.options.ignore_tls_errors, random) })
+        l.conns[c].state = .Shaking
+        l.on_tls(c)
+        return
+    }
     for i in 0u64..32 { seed[i] = random[i] }
     let .Some(roots) = l.share_roots() else { return }
     let client = tls.Client.from_shared(name, move roots, ["http/1.1"], [])
@@ -598,12 +607,27 @@ fn Loop.on_tls(mut l: Loop, c: u64) needs { Io } {
         match try sec_step(mut l.socks[c].sec, mut l.conns[c].raw, mut l.conns[c].rx, mut l.conns[c].out) {
             .Err(e) => {
                 l.flush(c)
-                if l.conns[c].gen == gen { l.conn_failed(c, .Tls, e.text) }
+                if l.conns[c].gen != gen { return }
+                if e.too_old && l.conns[c].state is .Shaking && !l.conns[c].old_tls {
+                    // The server knows no TLS 1.3. Dial again and offer 1.2, now and from here on.
+                    let _ = l.old_tls.insert("${l.conns[c].host}:${l.conns[c].port}")
+                    l.drop_sock(c)
+                    l.conns[c].raw.clear()
+                    l.conns[c].out.clear()
+                    l.conns[c].out_at = 0
+                    l.dial(c)
+                    return
+                }
+                l.conn_failed(c, .Tls, e.text)
                 return
             }
             .Ok(.NeedMore) => break
             .Ok(.Data) => {}
-            .Ok(.Ready) => { l.conns[c].state = .Active; l.send_request(c); if l.conns[c].gen != gen { return } }
+            .Ok(.Ready) => {
+                if sec_check(l.socks[c].sec, l.roots, std.sys.Clock.wall()) is .Some(why) { l.conn_failed(c, .Tls, why); return }
+                l.conns[c].state = .Active; l.send_request(c)
+                if l.conns[c].gen != gen { return }
+            }
             .Ok(.Closed) => { l.on_plain(c); if l.conns[c].gen == gen { l.on_eof(c, "") }; return }
         }
     }

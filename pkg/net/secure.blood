@@ -1,4 +1,4 @@
-/// The TLS state of one connection, over the official `tls` package.
+/// The TLS state of one connection: the official `tls` package, or [[Compat]] where that refuses.
 namespace net
 
 /// Linear, because it holds keys that must be wiped: end it with [[sec_drop]].
@@ -6,6 +6,7 @@ pub enum Sec {
     Plain
     Shaking { hs: tls.TlsHandshake }
     Up { session: tls.Session }
+    Old { c: Compat }
 }
 
 @derive(Copy, Eq, Show)
@@ -39,6 +40,7 @@ pub fn sec_drop(move sec: Sec) {
         .Plain => {}
         .Shaking { hs } => { let _ = hs.abort() }
         .Up { session } => session.abort()
+        .Old { .. } => {}
     }
 }
 
@@ -56,6 +58,12 @@ priv fn sec_step(mut sec: Sec, mut raw: std.bytes.Bytes, mut plain: std.bytes.By
                 }
                 .Err(e) => fail sec_fail(e)
             }
+        }
+        .Old { c } => {
+            let k = move c
+            let got = try k.step(mut raw, mut plain, mut tx)
+            sec_put(mut sec, .Old { c: k })
+            match got { .Ok(n) => n, .Err(e) => fail e }
         }
         .Up { session } => {
             let s = move session
@@ -77,11 +85,23 @@ priv fn sec_write(mut sec: Sec, text: [u8], mut tx: std.bytes.Bytes) {
     match move cur {
         .Plain => tx.push_bytes(text)
         .Shaking { hs } => sec_put(mut sec, .Shaking { hs })
+        .Old { c } => { let k = move c; k.write(text, mut tx); sec_put(mut sec, .Old { c: k }) }
         .Up { session } => {
             let s = move session
             tx.reserve(tls.sealed_len(text.len()))
             let _ = s.seal(text, mut tx)
             sec_put(mut sec, .Up { session: s })
         }
+    }
+}
+
+/// The certificate check [[Compat]] leaves to its caller; the official client has done its own.
+priv fn sec_check(sec: Sec, roots: Option<std.sync.Shared<tls.TrustStore>>, now: std.time.Timestamp) -> Option<str> {
+    match sec {
+        .Old { c } => match roots {
+            .Some(r) => r.with { store => match try c.check(store, now) { .Ok(_) => .None, .Err(e) => .Some(e.text) } }
+            .None => if c.ignore { .None } else { .Some("net::ERR_CERT_AUTHORITY_INVALID") }
+        }
+        _ => .None
     }
 }

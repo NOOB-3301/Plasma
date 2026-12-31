@@ -1,0 +1,63 @@
+namespace net
+
+/// What a TLS 1.2 server (ECDSA P-256, extended master secret) sent to a client whose random bytes
+/// were 3, 10, 17, ..., so the whole handshake repeats byte for byte.
+priv const SERVER_12: str = "16030300700200006c0303553c75d6055feb78a4bfac777758140d8fa46c0c1938262cdac2e9b24b2369bb208bba20cfa3c05525cd3038e2d6e1ecb64f2158de6178d7349cbe1c4eba3e5bf4c02b000024ff0100010000000000000b0004030001020010000b000908687474702f312e310017000016030301bb0b0001b70001b40001b1308201ad30820153a00302010202145ad22045a9eabbeb8f4d359c7d5960d1f9d2376f300a06082a8648ce3d040302300d310b300906035504030c024341301e170d3236313233313036343933315a170d3237303132303036343933315a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d030107034200044dbb9e69b893c63065d5adbcf1c48e2ed9c8435c435d333852a59b0f6cbe0a9108378224d4242b52f6308c0b0d52e139ab90f063dcf83256fa6dadd3b316241fa3818930818630140603551d11040d300b82096c6f63616c686f7374300c0603551d130101ff04023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e04160414cac33df478789df691796c685b5038cd7f770653301f0603551d23041830168014fd9dc89990ae48c302561a4eafc099396c2df7a6300a06082a8648ce3d0403020348003045022063edc2e38812429bd1fee77ca5e19cf0ff5cba951767131895066403676f6388022100d3f32636a9f752227c9168cbf5786022d68b2e783864c1786cd5ae4b259a836016030300740c00007003001d20d8cc5bcb2ab60b117ae8e4fb0cddd7aff74a37ed606032aa2a9a27781e286361040300483046022100c98ccb8f966440e14b7672ec5b995a9ff6ae98799101437fc709e33add1b1fbc022100c685dca1d136553386047dcb6b39f6514abb2744327daf4df98e4d9ae19cbc7816030300040e0000001403030001011603030028bb94e7e0b5c5c6a01a5602dbe50af4d44e98fb1c22dada215f75a3fb3677d076c53abd2c350dd14417030300adbb94e7e0b5c5c6a1f6802fa05505ef42a0521af3b0879fdbab0c6866dc19a9d6286806bf4fd089c9349faf1b00ed56e69b95a54ad021aa72c089cee837958736d9601700184562c4fc644c2a9eff8a8348e4508affa7aff5062982e800be88032653ed979dcfee850b206a3f7bf37418b77709a4cecd486d8cf82561a22bb13b0d62689d90cff964646b4fc501a922392f30ad4b22003a1b43952a7164fbde2720ee97b0c8d81ab9a48d2b828c150303001abb94e7e0b5c5c6a23a60d0bcf66dd9cd028a5b6eca39da6267cc"
+
+priv const CA_12: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBfzCCASWgAwIBAgIUW7PjWbR9oLgHstC3rUuFLKXUzacwCgYIKoZIzj0EAwIw
+    DTELMAkGA1UEAwwCQ0EwHhcNMjYxMjMxMDY0OTMxWhcNMjcwMTMwMDY0OTMxWjAN
+    MQswCQYDVQQDDAJDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIxInXEOxtMS
+    r5wGR1ja/fhJ8OYA+HDmQ2ngTJhGLdtUvYuJQ1RbmNO1aChrZrpp29OfO92xQCwJ
+    RFrTIYKImlGjYzBhMB0GA1UdDgQWBBT9nciZkK5IwwJWGk6vwJk5bC33pjAfBgNV
+    HSMEGDAWgBT9nciZkK5IwwJWGk6vwJk5bC33pjAPBgNVHRMBAf8EBTADAQH/MA4G
+    A1UdDwEB/wQEAwICBDAKBggqhkjOPQQDAgNIADBFAiEA7alJiPdjSEnvV/241tup
+    I5BQRw9m+SzgPa1xycELZvACIEoGCxUzkLfilM6djIVdTtscZE2GPEezRIGQQFFV
+    uezL
+    -----END CERTIFICATE-----
+    """
+
+fn play(name: str, ignore: bool, cut: u64) -> (Compat, Vec<str>, str) {
+    let random: Vec<u8> = []
+    for i in 0u64..96 { random.push((i * 7 + 3).to_u8()) }
+    let c = Compat.new(.Dns { name: name.clone() }, ignore, random)
+    let sent: Vec<u8> = []
+    for i in 0..SERVER_12.len() / 2 { sent.push((hex_val(SERVER_12.byte(2 * i)) ?? 0) * 16 + (hex_val(SERVER_12.byte(2 * i + 1)) ?? 0)) }
+    let raw = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let news: Vec<str> = []
+    let i: u64 = 0
+    while i <= sent.len() {
+        loop {
+            match try c.step(mut raw, mut plain, mut tx) {
+                .Ok(.NeedMore) => break
+                .Ok(.Data) => {}
+                .Ok(n) => { news.push("$n"); if n is .Closed { break } }
+                .Err(e) => { news.push(e.text); return (c, news, std.text.from_utf8_lossy(plain)) }
+            }
+        }
+        if i == sent.len() { break }
+        let e = std.num.min(i + cut, sent.len())
+        raw.push_bytes(sent.view_of()[i..e])
+        i = e
+    }
+    (c, news, std.text.from_utf8_lossy(plain))
+}
+
+test "tls 1.2: a recorded session, split anywhere" {
+    let now = std.time.Timestamp { ns: 1798699772_000_000_000 }
+    let roots = tls.TrustStore.from_pem(CA_12)?
+    for cut in [1u64, 7, 100000] {
+        let (c, news, text) = play("localhost", false, cut)
+        assert news.len() >= 1 && news[0] == "SecNews.Ready"
+        assert text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("secure TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")
+        assert (try c.check(roots, now)).is_ok() && (try c.check(tls.TrustStore.new(), now)).is_err()
+        assert (try c.check(roots, std.time.Timestamp { ns: 1_000_000_000 })).is_err()
+    }
+    // The name is only judged at the end, by `check`.
+    let (other, _, _) = play("other.test", false, 100000)
+    let why = match try other.check(roots, now) { .Ok(_) => "", .Err(e) => e.text }
+    assert why.contains("ERR_CERT_COMMON_NAME_INVALID")
+}

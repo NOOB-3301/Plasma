@@ -1,0 +1,510 @@
+/// A second TLS client for the two cases the `tls` package refuses on purpose: servers that only
+/// speak TLS 1.2, and test servers whose certificate the user said to ignore.
+///
+/// It offers ECDHE with AEAD ciphers only. Under TLS 1.2 it checks the key exchange signature and
+/// leaves the chain to [[Compat.check]]. Under TLS 1.3, offered only when certificates are ignored,
+/// it authenticates nothing but the handshake's own integrity.
+namespace net
+
+/// One direction of record protection.
+struct Seal { gcm: Vec<std.crypto.AesGcmKey>, key: [u8; 32], iv: [u8; 12], seq: u64, v13: bool }
+
+/// `0x1301`-style code to hash, key length and whether it is AES.
+fn suite_of(code: u16) -> Option<(tls.HashAlg, u64, bool)> {
+    match code {
+        0x1301 | 0xc02b | 0xc02f => .Some((.Sha256, 16, true))
+        0x1302 | 0xc02c | 0xc030 => .Some((.Sha384, 32, true))
+        0x1303 | 0xcca9 | 0xcca8 => .Some((.Sha256, 32, false))
+        _ => .None
+    }
+}
+
+fn Seal.new(key: [u8], iv: [u8], aes: bool, v13: bool) -> Seal {
+    let s = Seal { gcm: [], key: [0; 32], iv: [0; 12], seq: 0, v13 }
+    for i in 0..key.len() { s.key[i] = key[i] }
+    for i in 0..iv.len() { s.iv[i] = iv[i] }
+    if aes { if (try std.crypto.AesGcmKey.new(key)).ok() is .Some(k) { s.gcm.push(k) } }
+    s
+}
+
+/// The nonce of the next record. TLS 1.2 with AES sends its last eight bytes along (`wire`).
+fn Seal.nonce(s: Seal, wire: [u8]) -> [u8; 12] {
+    let n = s.iv
+    if !s.v13 && !s.gcm.is_empty() { for i in 0u64..8 { n[4 + i] = wire[i] } }
+    else { for i in 0u64..8 { n[4 + i] = n[4 + i] ^ (s.seq >> (56 - i * 8)).to_u8() } }
+    n
+}
+
+fn Seal.seal(mut s: Seal, kind: u8, text: [u8], mut out: std.bytes.Bytes) {
+    let wire = std.bytes.Bytes.new()
+    wire.push_u64_be(s.seq)
+    let nonce = s.nonce(wire)
+    let explicit = !s.v13 && !s.gcm.is_empty()
+    let inner = std.bytes.Bytes.with_capacity(text.len() + 1)
+    inner.push_bytes(text)
+    if s.v13 { inner.push_byte(kind) }
+    let len = inner.len() + 16 + (if explicit { 8 } else { 0 })
+    let aad = std.bytes.Bytes.new()
+    if s.v13 { aad.push_byte(23); aad.push_u16_be(0x0303); aad.push_u16_be(len.to_u16()) }
+    else { aad.push_bytes(wire); aad.push_byte(kind); aad.push_u16_be(0x0303); aad.push_u16_be(text.len().to_u16()) }
+    out.push_byte(if s.v13 { 23 } else { kind })
+    out.push_u16_be(0x0303)
+    out.push_u16_be(len.to_u16())
+    if explicit { out.push_bytes(wire) }
+    if s.gcm.is_empty() { let _ = try std.crypto.chacha20_poly1305_seal(s.key, nonce, aad, inner, mut out) }
+    else { let _ = try s.gcm[0].seal(nonce, aad, inner, mut out) }
+    s.seq += 1
+}
+
+/// Opens one record body into `out` and returns its content type.
+fn Seal.open(mut s: Seal, kind: u8, body: [u8], mut out: std.bytes.Bytes) -> Option<u8> {
+    let explicit = !s.v13 && !s.gcm.is_empty()
+    let skip: u64 = if explicit { 8 } else { 0 }
+    if body.len() < skip + 16 { return .None }
+    let nonce = s.nonce(body)
+    let aad = std.bytes.Bytes.new()
+    if s.v13 { aad.push_byte(kind); aad.push_u16_be(0x0303); aad.push_u16_be(body.len().to_u16()) }
+    else { aad.push_u64_be(s.seq); aad.push_byte(kind); aad.push_u16_be(0x0303); aad.push_u16_be((body.len() - skip - 16).to_u16()) }
+    let start = out.len()
+    let ok = if s.gcm.is_empty() { (try std.crypto.chacha20_poly1305_open(s.key, nonce, aad, body[skip..], mut out)).is_ok() }
+        else { (try s.gcm[0].open(nonce, aad, body[skip..], mut out)).is_ok() }
+    if !ok { return .None }
+    s.seq += 1
+    if !s.v13 { return .Some(kind) }
+    let end = out.len()
+    while end > start && out.view_of()[end - 1] == 0 { end -= 1 }
+    if end == start { return .None }
+    let real = out.view_of()[end - 1]
+    out.truncate(end - 1)
+    .Some(real)
+}
+
+@derive(Copy, Eq, Show)
+enum Wait { ServerHello, Encrypted13, Cert12, Done12, Finished12, Up, Dead }
+
+pub struct Compat {
+    name: tls.ServerName
+    /// Certificate errors are to be ignored.
+    ignore: bool
+    wait: Wait = .ServerHello
+    started: bool = false
+    random: [u8; 32]
+    x_key: [u8; 32]
+    p_key: [u8; 32]
+    server_random: Vec<u8> = []
+    suite: u16 = 0
+    hash: tls.HashAlg = .Sha256
+    /// Every handshake message so far, for the transcript hash.
+    transcript: std.bytes.Bytes
+    /// Handshake bytes not yet a whole message.
+    inbox: std.bytes.Bytes
+    chain: Vec<u8> = []
+    certs: Vec<std.bytes.Span> = []
+    ems: bool = false
+    peer_point: Vec<u8> = []
+    group: u16 = 0
+    asked_cert: bool = false
+    master: Vec<u8> = []
+    c_secret: Vec<u8> = []
+    s_secret: Vec<u8> = []
+    reader: Vec<Seal> = []
+    writer: Vec<Seal> = []
+    /// Taken into use at the server's ChangeCipherSpec.
+    next_reader: Vec<Seal> = []
+}
+
+/// `random` is 96 fresh random bytes.
+pub fn Compat.new(move name: tls.ServerName, ignore: bool, random: [u8]) -> Compat {
+    let c = Compat { name, ignore, random: [0; 32], x_key: [0; 32], p_key: [0; 32], transcript: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new() }
+    for i in 0u64..32 { c.random[i] = random[i]; c.x_key[i] = random[32 + i]; c.p_key[i] = random[64 + i] }
+    // Below the group order, whatever the random bytes were.
+    c.p_key[0] = c.p_key[0] & 0x7f
+    c.p_key[31] = c.p_key[31] | 1
+    c
+}
+
+fn digest(alg: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(alg.len(), 0)
+    tls.hash_into(alg, data, mut out)
+    out
+}
+
+fn hmac(alg: tls.HashAlg, key: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(alg.len(), 0)
+    tls.hmac_into(alg, key, data, mut out)
+    out
+}
+
+/// The TLS 1.2 pseudorandom function (RFC 5246 §5).
+fn prf12(alg: tls.HashAlg, secret: [u8], label: str, seed: [u8], len: u64) -> Vec<u8> {
+    let full = std.bytes.of_str(label)
+    full.push_bytes(seed)
+    let out: Vec<u8> = []
+    let a = hmac(alg, secret, full)
+    while out.len() < len {
+        let block = a.clone()
+        block.push_bytes(full)
+        out.push_bytes(hmac(alg, secret, block))
+        a = hmac(alg, secret, a)
+    }
+    out.truncate(len)
+    out
+}
+
+fn expand13(alg: tls.HashAlg, secret: [u8], label: str, context: [u8], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    tls.hkdf_expand_label(alg, secret, label, context, mut out)
+    out
+}
+
+fn extract13(alg: tls.HashAlg, salt: [u8], ikm: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(alg.len(), 0)
+    tls.hkdf_extract(alg, salt, ikm, mut out)
+    out
+}
+
+/// Appends `body` behind its 16-bit length.
+fn put16(mut out: std.bytes.Bytes, body: [u8]) { out.push_u16_be(body.len().to_u16()); out.push_bytes(body) }
+
+fn put_ext(mut out: std.bytes.Bytes, id: u16, body: [u8]) { out.push_u16_be(id); put16(mut out, body) }
+
+fn message(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, (body.len() >> 16).to_u8(), (body.len() >> 8).to_u8(), body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+fn plain_record(kind: u8, body: [u8], mut tx: std.bytes.Bytes) { tx.push_byte(kind); tx.push_u16_be(0x0303); put16(mut tx, body) }
+
+priv const EXT_FIXED: [u8; 59] = [
+    // supported_groups: x25519, P-256
+    0, 10, 0, 6, 0, 4, 0, 29, 0, 23,
+    // ec_point_formats: uncompressed
+    0, 11, 0, 2, 1, 0,
+    // signature_algorithms: ECDSA, Ed25519, RSA-PSS, RSA PKCS#1
+    0, 13, 0, 20, 0, 18, 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1,
+    // ALPN: http/1.1
+    0, 16, 0, 11, 0, 9, 8, 104, 116, 116, 112, 47, 49, 46, 49,
+    // extended_master_secret
+    0, 23, 0, 0,
+]
+
+fn Compat.hello(mut c: Compat, mut tx: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0x0303)
+    b.push_bytes(c.random)
+    b.push_byte(32)
+    // A session id only to look like a resumption, which middleboxes let through.
+    b.push_bytes(digest(.Sha256, c.random))
+    let suites = std.bytes.Bytes.new()
+    if c.ignore { for s in [0x1301u16, 0x1303, 0x1302] { suites.push_u16_be(s) } }
+    for s in [0xc02bu16, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0x00ff] { suites.push_u16_be(s) }
+    put16(mut b, suites)
+    b.push_u16_be(0x0100)
+    let e = std.bytes.Bytes.new()
+    if c.name is .Dns { name } {
+        let n = std.bytes.Bytes.new()
+        n.push_u16_be((name.len() + 3).to_u16())
+        n.push_byte(0)
+        put16(mut n, name)
+        put_ext(mut e, 0, n)
+    }
+    e.push_bytes(EXT_FIXED)
+    if c.ignore {
+        put_ext(mut e, 43, b"\x04\x03\x04\x03\x03")
+        let ks = std.bytes.Bytes.new()
+        ks.push_u16_be(29)
+        put16(mut ks, std.crypto.x25519_public(c.x_key))
+        ks.push_u16_be(23)
+        let point = std.bytes.Bytes.new()
+        tls.p256_public(c.p_key, mut point)
+        put16(mut ks, point)
+        let all = std.bytes.Bytes.new()
+        put16(mut all, ks)
+        put_ext(mut e, 51, all)
+    }
+    put16(mut b, e)
+    let m = message(1, b)
+    c.transcript.push_bytes(m)
+    plain_record(22, m, mut tx)
+}
+
+fn bad(why: str) -> SecFail { SecFail { text: "net::ERR_SSL_PROTOCOL_ERROR: $why" } }
+
+/// The ECDHE secret with the server's point.
+fn Compat.shared(c: Compat) -> Vec<u8> fails { SecFail } {
+    if c.group == 29 {
+        if c.peer_point.len() != 32 { fail bad("the server's key share is malformed") }
+        let p: [u8; 32] = [0; 32]
+        for i in 0u64..32 { p[i] = c.peer_point[i] }
+        let .Some(s) = (try std.crypto.x25519_shared(c.x_key, p)).ok() else { fail bad("the server's key share is not usable") }
+        return std.slice.to_vec(s)
+    }
+    if c.group != 23 { fail bad("the server chose a key group that was not offered") }
+    match move (try tls.p256_shared(c.p_key, c.peer_point)) {
+        .Ok(s) => { let v = std.slice.to_vec(s.expose()); s.wipe(); v }
+        .Err(_) => fail bad("the server's key share is not usable")
+    }
+}
+
+/// Works on what arrived, like [[sec_step]].
+pub fn Compat.step(mut c: Compat, mut raw: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> SecNews fails { SecFail } {
+    if !c.started { c.started = true; c.hello(mut tx) }
+    if c.wait is .Dead { return .Closed }
+    let v = raw.view_of()
+    if v.len() < 5 { return .NeedMore }
+    let kind = v[0]
+    let len = be16_at(v, 3).to_u64()
+    if kind < 20 || kind > 23 || len > 16640 { fail bad("the server does not speak TLS here") }
+    if v.len() < 5 + len { return .NeedMore }
+    let body: Vec<u8> = v[5..5 + len].to_vec()
+    raw.consume(5 + len)
+    let what = kind
+    let data = std.bytes.Bytes.new()
+    if kind == 20 {
+        // In TLS 1.3 this record means nothing; in 1.2 the server's cipher starts here.
+        if !c.next_reader.is_empty() { c.reader = std.mem.take(mut c.next_reader) }
+        return .Data
+    }
+    if c.reader.is_empty() { data.push_bytes(body) } else {
+        let .Some(k) = c.reader[0].open(kind, body, mut data) else { fail bad("a record does not decrypt") }
+        what = k
+    }
+    match what {
+        21 => {
+            if data.len() < 2 { fail bad("a malformed alert") }
+            let code = data.view_of()[1]
+            c.wait = .Dead
+            if code == 0 { return .Closed }
+            fail SecFail { text: "net::ERR_SSL_PROTOCOL_ERROR: the server refused the TLS handshake (alert $code)" }
+        }
+        23 => {
+            if !(c.wait is .Up) { fail bad("data before the handshake ended") }
+            plain.push_bytes(data)
+            .Data
+        }
+        22 => {
+            c.inbox.push_bytes(data)
+            let ready = false
+            while c.inbox.len() >= 4 {
+                let i = c.inbox.view_of()
+                let n = i[1].to_u64() * 65536 + i[2].to_u64() * 256 + i[3].to_u64()
+                if n > 262_144 { fail bad("a handshake message is too large") }
+                if i.len() < n + 4 { break }
+                let m: Vec<u8> = i[0..n + 4].to_vec()
+                c.inbox.consume(n + 4)
+                if c.on_message(m, mut tx)? { ready = true }
+            }
+            if ready { .Ready } else { .Data }
+        }
+        _ => fail bad("an unknown record type")
+    }
+}
+
+/// `true` when the handshake is complete.
+fn Compat.on_message(mut c: Compat, m: [u8], mut tx: std.bytes.Bytes) -> bool fails { SecFail } {
+    let kind = m[0]
+    let b = m[4..]
+    if c.wait is .Up {
+        if kind == 24 && b.len() == 1 && c.reader[0].v13 {
+            c.s_secret = expand13(c.hash, c.s_secret, "traffic upd", [], c.hash.len())
+            c.reader = [c.keys13(c.s_secret)]
+            if b[0] == 1 {
+                c.writer[0].seal(22, message(24, [0]), mut tx)
+                c.c_secret = expand13(c.hash, c.c_secret, "traffic upd", [], c.hash.len())
+                c.writer = [c.keys13(c.c_secret)]
+            }
+        }
+        // Session tickets are of no use here; renegotiation is not offered.
+        return false
+    }
+    match (c.wait, kind) {
+        (.ServerHello, 2) => { c.transcript.push_bytes(m); c.on_server_hello(b)?; false }
+        (.Encrypted13, 8) | (.Encrypted13, 25) => { c.transcript.push_bytes(m); false }
+        (.Encrypted13, 13) => { c.transcript.push_bytes(m); c.asked_cert = true; false }
+        (.Encrypted13, 11) => { c.transcript.push_bytes(m); false }
+        (.Encrypted13, 15) => {
+            if !c.ignore { fail bad("TLS 1.3 was not offered") }
+            c.transcript.push_bytes(m)
+            false
+        }
+        (.Encrypted13, 20) => { c.finish13(m, mut tx)?; true }
+        (.Cert12, 11) => { c.transcript.push_bytes(m); c.on_certificate12(b)?; false }
+        (.Done12, 22) => { c.transcript.push_bytes(m); false }
+        (.Done12, 12) => { c.transcript.push_bytes(m); c.on_key_exchange(b)?; false }
+        (.Done12, 13) => { c.transcript.push_bytes(m); c.asked_cert = true; false }
+        (.Done12, 14) => { c.transcript.push_bytes(m); c.answer12(mut tx)?; false }
+        (.Finished12, 4) => { c.transcript.push_bytes(m); false }
+        (.Finished12, 20) => {
+            let want = prf12(c.hash, c.master, "server finished", digest(c.hash, c.transcript), 12)
+            if c.reader.is_empty() || !std.crypto.ct_eq(want, b) { fail bad("the server's Finished is wrong") }
+            c.wait = .Up
+            true
+        }
+        _ => fail bad("handshake message $kind is out of order")
+    }
+}
+
+fn Compat.on_server_hello(mut c: Compat, b: [u8]) fails { SecFail } {
+    if b.len() < 38 { fail bad("the ServerHello is cut short") }
+    let version = be16_at(b, 0)
+    c.server_random = b[2..34].to_vec()
+    let at = 35 + b[34].to_u64()
+    if b.len() < at + 3 { fail bad("the ServerHello is cut short") }
+    c.suite = be16_at(b, at)
+    at += 3
+    let v13 = false
+    if b.len() >= at + 2 {
+        at += 2
+        while at + 4 <= b.len() {
+            let id = be16_at(b, at)
+            let n = be16_at(b, at + 2).to_u64()
+            at += 4
+            if at + n > b.len() { fail bad("the ServerHello is cut short") }
+            if id == 43 && n == 2 { v13 = be16_at(b, at) == 0x0304 }
+            if id == 23 { c.ems = true }
+            if id == 51 {
+                // Two bytes mean "try again with this group"; both our groups were already sent.
+                if n < 4 { fail bad("the server wants a key group this client does not have") }
+                c.group = be16_at(b, at)
+                c.peer_point = b[at + 4..at + n].to_vec()
+            }
+            at += n
+        }
+    }
+    if version != 0x0303 { fail SecFail { text: "net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH: the server only speaks TLS older than 1.2" } }
+    let .Some(s) = suite_of(c.suite) else { fail SecFail { text: "net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH: the server chose a cipher that was not offered" } }
+    if v13 != (c.suite < 0x1400) || (v13 && !c.ignore) { fail bad("the server's version and cipher do not match") }
+    c.hash = s.0
+    if !v13 { c.wait = .Cert12; return }
+    // RFC 8446 §7.1.
+    let zeros: Vec<u8> = Vec.filled(c.hash.len(), 0)
+    let empty = digest(c.hash, [])
+    let early = extract13(c.hash, zeros, zeros)
+    let handshake = extract13(c.hash, expand13(c.hash, early, "derived", empty, c.hash.len()), c.shared()?)
+    let sofar = digest(c.hash, c.transcript)
+    c.c_secret = expand13(c.hash, handshake, "c hs traffic", sofar, c.hash.len())
+    c.s_secret = expand13(c.hash, handshake, "s hs traffic", sofar, c.hash.len())
+    c.master = extract13(c.hash, expand13(c.hash, handshake, "derived", empty, c.hash.len()), zeros)
+    c.reader = [c.keys13(c.s_secret)]
+    c.wait = .Encrypted13
+}
+
+fn Compat.keys13(c: Compat, secret: [u8]) -> Seal {
+    let (_, n, aes) = suite_of(c.suite) ?? (c.hash, 16, true)
+    Seal.new(expand13(c.hash, secret, "key", [], n), expand13(c.hash, secret, "iv", [], 12), aes, true)
+}
+
+fn Compat.finish13(mut c: Compat, m: [u8], mut tx: std.bytes.Bytes) fails { SecFail } {
+    let want = hmac(c.hash, expand13(c.hash, c.s_secret, "finished", [], c.hash.len()), digest(c.hash, c.transcript))
+    if !std.crypto.ct_eq(want, m[4..]) { fail bad("the server's Finished is wrong") }
+    c.transcript.push_bytes(m)
+    let sofar = digest(c.hash, c.transcript)
+    plain_record(20, [1], mut tx)
+    let w = c.keys13(c.c_secret)
+    if c.asked_cert {
+        let none = message(11, [0, 0, 0, 0])
+        c.transcript.push_bytes(none)
+        w.seal(22, none, mut tx)
+    }
+    let done = message(20, hmac(c.hash, expand13(c.hash, c.c_secret, "finished", [], c.hash.len()), digest(c.hash, c.transcript)))
+    w.seal(22, done, mut tx)
+    c.c_secret = expand13(c.hash, c.master, "c ap traffic", sofar, c.hash.len())
+    c.s_secret = expand13(c.hash, c.master, "s ap traffic", sofar, c.hash.len())
+    c.reader = [c.keys13(c.s_secret)]
+    c.writer = [c.keys13(c.c_secret)]
+    c.wait = .Up
+}
+
+fn Compat.on_certificate12(mut c: Compat, b: [u8]) fails { SecFail } {
+    if b.len() < 3 { fail bad("the certificate message is cut short") }
+    c.chain = b[3..].to_vec()
+    let at: u64 = 0
+    while at + 3 <= c.chain.len() {
+        let n = c.chain[at].to_u64() * 65536 + c.chain[at + 1].to_u64() * 256 + c.chain[at + 2].to_u64()
+        at += 3
+        if at + n > c.chain.len() { fail bad("the certificate message is cut short") }
+        c.certs.push(std.bytes.Span { off: at.to_u32(), len: n.to_u32() })
+        at += n
+    }
+    if c.certs.is_empty() { fail bad("the server sent no certificate") }
+    c.wait = .Done12
+}
+
+fn sig_alg12(code: u16) -> Option<tls.SigAlg> {
+    match code {
+        0x0401 => .Some(.RsaPkcs1 { hash: .Sha256 })
+        0x0501 => .Some(.RsaPkcs1 { hash: .Sha384 })
+        0x0601 => .Some(.RsaPkcs1 { hash: .Sha512 })
+        _ => match tls.SigScheme.from_code(code) { .Some(s) => .Some(s.alg()), .None => .None }
+    }
+}
+
+/// The server's ECDHE point, signed by its certificate's key.
+fn Compat.on_key_exchange(mut c: Compat, b: [u8]) fails { SecFail } {
+    if b.len() < 5 || b[0] != 3 { fail bad("the server's key exchange is not a named curve") }
+    let point = 4 + b[3].to_u64()
+    if b.len() < point + 4 { fail bad("the server's key exchange is cut short") }
+    c.group = be16_at(b, 1)
+    c.peer_point = b[4..point].to_vec()
+    let n = be16_at(b, point + 2).to_u64()
+    if b.len() != point + 4 + n { fail bad("the server's key exchange is cut short") }
+    let signed = std.slice.to_vec(c.random)
+    signed.push_bytes(c.server_random)
+    signed.push_bytes(b[0..point])
+    let der: Vec<u8> = c.chain.view_of()[c.certs[0].off.to_u64()..c.certs[0].off.to_u64() + c.certs[0].len.to_u64()].to_vec()
+    let ok = false
+    if (try tls.Cert.parse(der)).ok() is .Some(cert) {
+        if sig_alg12(be16_at(b, point)) is .Some(alg) { ok = (try tls.verify_signature(alg, cert.key, der, signed, b[point + 4..])).is_ok() }
+    }
+    if !ok && !c.ignore { fail SecFail { text: "net::ERR_CERT_INVALID: the server's key exchange is not signed by its certificate" } }
+}
+
+fn Compat.answer12(mut c: Compat, mut tx: std.bytes.Bytes) fails { SecFail } {
+    if c.peer_point.is_empty() { fail bad("the server sent no key exchange") }
+    if c.asked_cert { let none = message(11, [0, 0, 0]); c.transcript.push_bytes(none); plain_record(22, none, mut tx) }
+    let secret = c.shared()?
+    let mine = std.bytes.Bytes.new()
+    if c.group == 29 { mine.push_byte(32); mine.push_bytes(std.crypto.x25519_public(c.x_key)) } else { mine.push_byte(65); tls.p256_public(c.p_key, mut mine) }
+    let cke = message(16, mine)
+    c.transcript.push_bytes(cke)
+    plain_record(22, cke, mut tx)
+    let both = std.slice.to_vec(c.random)
+    both.push_bytes(c.server_random)
+    c.master = if c.ems { prf12(c.hash, secret, "extended master secret", digest(c.hash, c.transcript), 48) } else { prf12(c.hash, secret, "master secret", both, 48) }
+    let (_, n, aes) = suite_of(c.suite) ?? (c.hash, 16, true)
+    let ivs: u64 = if aes { 4 } else { 12 }
+    let other = c.server_random.clone()
+    other.push_bytes(c.random)
+    let block = prf12(c.hash, c.master, "key expansion", other, 2 * (n + ivs))
+    let k = block.view_of()
+    let w = Seal.new(k[0..n], k[2 * n..2 * n + ivs], aes, false)
+    c.next_reader = [Seal.new(k[n..2 * n], k[2 * n + ivs..2 * (n + ivs)], aes, false)]
+    plain_record(20, [1], mut tx)
+    let done = message(20, prf12(c.hash, c.master, "client finished", digest(c.hash, c.transcript), 12))
+    c.transcript.push_bytes(done)
+    w.seal(22, done, mut tx)
+    c.writer = [w]
+    c.wait = .Finished12
+}
+
+/// Whether the server's certificate chain is good, once the handshake is ready. Always passes when
+/// certificates are ignored.
+pub fn Compat.check(c: Compat, roots: tls.TrustStore, now: std.time.Timestamp) fails { SecFail } {
+    if c.ignore { return }
+    match try tls.verify_server_chain(roots, c.chain, c.certs, c.name, now) {
+        .Ok(_) => {}
+        .Err(e) => fail sec_fail(.Cert { fault: e.fault, depth: e.depth })
+    }
+}
+
+/// Encrypts application data onto `tx`.
+pub fn Compat.write(mut c: Compat, text: [u8], mut tx: std.bytes.Bytes) {
+    if !(c.wait is .Up) { return }
+    let at: u64 = 0
+    while at < text.len() {
+        let n = std.num.min(text.len() - at, 16384)
+        c.writer[0].seal(23, text[at..at + n], mut tx)
+        at += n
+    }
+}
