@@ -10,6 +10,11 @@ struct Entry {
     pseudo: Pseudo
     simple: bool = false       // the bucket already says it all
     on: bool = true            // its conditions hold, container ones aside
+    plain: bool = false        // `simple`, `on` and with nothing else to ask: whoever is in the bucket matches
+    // Copies from the rule, so that a hit needs no look at it. See `Styles.refresh`.
+    hi: u32 = 0
+    block: u32 = 0
+    order: u64 = 0
     slotted: bool = false      // `::slotted()`: about children of the host
     scope: u32 = 0             // the ShadowRoot of its sheet
     host: u32 = 0
@@ -56,6 +61,9 @@ struct Index {
     by_id: Vec<u32> = []
     by_tag: Vec<u32> = []
     by_attr: Vec<u32> = []
+    /// Entries that ask nothing telling of the element but want a parent with this class: `.space-y-4 > *`.
+    by_parent: Vec<u32> = []
+    parents: bool = false
     any: u32 = 0
     attr_rules: bool = false
     of_rule: Vec<(u32, u32)> = []  // by rule: its entries, first and count
@@ -113,11 +121,54 @@ priv fn end_of(s: Selectors, i: u32) -> u32 {
     s.parts.len().to_u32()
 }
 
+/// All keys of a compound like `:is(ul, ol)`, when every choice has one. Empty otherwise.
+priv fn keys_at(s: Selectors, from: u32) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i = from
+    let end = end_of(s, from)
+    while i < end {
+        match s.parts[i] {
+            .Comb(_) => break
+            .Is(k) | .Where(k) | .Amp(k) => {
+                out.clear()
+                for x in s.subs[k].sels {
+                    let q = key_at(s.subs[k], x.from)
+                    if q is .Any | .Attr(_) { return [] }
+                    out.push(q)
+                }
+                return out
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    out
+}
+
+/// The class that the parent of the subject must have, if the selector says so.
+priv fn parent_class(s: Selectors, k: u64) -> Option<u32> {
+    let x = s.sels[k]
+    let i = x.from
+    while i < x.to {
+        match s.parts[i] {
+            // Siblings share the parent.
+            .Comb(.Child) => {
+                if key_at(s, i + 1) is .Class(a) { return .Some(a) }
+                return .None
+            }
+            .Comb(.Desc) => return .None
+            .Is(q) | .Where(q) | .Amp(q) => { if s.subs[q].sels.len() == 1 { if parent_class(s.subs[q], 0) is .Some(a) { return .Some(a) } } }
+            _ => ()
+        }
+        i += 1
+    }
+    .None
+}
+
 /// Puts a rule's selectors in.
 fn Index.add(mut ix: Index, rule: u32, s: Selectors, scope: u32, mut doc: dom.Doc) {
     while ix.of_rule.len() <= rule { ix.of_rule.push((0, 0)) }
     let first = ix.entries.len().to_u32()
-    ix.of_rule[rule] = (first, s.sels.len().to_u32())
     for k in 0..s.sels.len() {
         let x = s.sels[k]
         let id = ix.entries.len().to_u32()
@@ -137,17 +188,31 @@ fn Index.add(mut ix: Index, rule: u32, s: Selectors, scope: u32, mut doc: dom.Do
             }
         }
         e.need = [bits.a, bits.b]
-        match key {
-            .Id(a) => { e.next = set_head(mut ix.by_id, a, id) }
-            .Class(a) => { e.next = set_head(mut ix.by_class, a, id) }
-            .Tag(a, _) => { e.next = set_head(mut ix.by_tag, a, id) }
-            .Attr(a) => { e.next = set_head(mut ix.by_attr, a, id); ix.attr_rules = true }
-            .Any => { e.next = ix.any; ix.any = id }
-        }
         for i in x.from..x.to { if s.parts[i] is .Slotted(_) { e.slotted = true } }
-        ix.entries.push(move e)
+        let more: Vec<Key> = if key is .Any { keys_at(s, x.from) } else { [] }
         ix.learn(s, k, id, 0, mut doc)
+        if more.len() > 0 {
+            for q in more { ix.chain_up(q, Entry { ..e }) }
+        } else if key is .Any && scope == 0 && parent_class(s, k) is .Some(a) {
+            let at_ = ix.entries.len().to_u32()
+            e.next = set_head(mut ix.by_parent, a, at_)
+            ix.entries.push(move e)
+            ix.parents = true
+        } else { ix.chain_up(key, move e) }
     }
+    ix.of_rule[rule] = (first, ix.entries.len().to_u32() - first)
+}
+
+priv fn Index.chain_up(mut ix: Index, key: Key, move e: Entry) {
+    let id = ix.entries.len().to_u32()
+    match key {
+        .Id(a) => { e.next = set_head(mut ix.by_id, a, id) }
+        .Class(a) => { e.next = set_head(mut ix.by_class, a, id) }
+        .Tag(a, _) => { e.next = set_head(mut ix.by_tag, a, id) }
+        .Attr(a) => { e.next = set_head(mut ix.by_attr, a, id); ix.attr_rules = true }
+        .Any => { e.next = ix.any; ix.any = id }
+    }
+    ix.entries.push(move e)
 }
 
 priv fn Index.dep(mut ix: Index, f: Feature, atom: u32, d: Dep) {
@@ -158,7 +223,10 @@ priv fn Index.dep(mut ix: Index, f: Feature, atom: u32, d: Dep) {
         ix.dep_lists.push([])
         ix.deps.insert(k, i)
     }
-    if !ix.dep_lists[i].contains(d) { ix.dep_lists[i].push(d) }
+    // Entries are learned one after the other, so an equal one is near the end.
+    let n = ix.dep_lists[i].len()
+    for j in (if n > 4 { n - 4 } else { 0 })..n { if ix.dep_lists[i][j] == d { return } }
+    ix.dep_lists[i].push(d)
 }
 /// Who cares about a feature.
 fn Index.deps_of(ix: Index, f: Feature, atom: u32) -> view Vec<Dep> { ix.dep_lists[ix.deps.get_cloned(feature_key(f, atom)) ?? 0] }
@@ -212,7 +280,11 @@ priv fn Index.learn(mut ix: Index, s: Selectors, k: u64, entry: u32, scope: u8, 
         }
     }
 }
-priv fn Index.place(mut ix: Index, d: Dep) { if !ix.places.contains(d) { ix.places.push(d) } }
+priv fn Index.place(mut ix: Index, d: Dep) {
+    let n = ix.places.len()
+    for j in (if n > 4 { n - 4 } else { 0 })..n { if ix.places[j] == d { return } }
+    ix.places.push(d)
+}
 
 /// Takes a rule out. Its entries stay in their chains but never match.
 fn Index.drop(mut ix: Index, rule: u32) {

@@ -77,6 +77,7 @@ pub struct Styles {
     priv ix: Index = Index {}
     frames: Frames = Frames {}
     priv frames_version: u64 = 0
+    priv entries_version: u64 = 0
     priv inhs: Vec<Inherited> = [Inherited {}]
     priv inh_ids: Map<u64, u32> = Map.new()
     matched: Vec<Matched> = [Matched { list: [], flags: 0 }]
@@ -204,7 +205,7 @@ pub fn Styles.update(mut s: Styles, mut doc: dom.Doc, env: Env) {
     }
     if s.rules.settle(env) {
         s.redo = true
-        for e in mut s.ix.entries { if e.rule != 0 { e.on = s.rules.is_on(e.rule) } }
+        s.entries_version = 0
     }
     s.take_rules(mut doc)
     if s.rules.version != s.frames_version { s.read_frames(mut doc) }
@@ -259,11 +260,9 @@ priv fn Styles.take_rules(mut s: Styles, mut doc: dom.Doc) {
             if s.rules.list[r].gone { continue }
             if r < s.ix.of_rule.len() && s.ix.of_rule[r].1 != 0 { continue }
             let sheet = s.rules.list[r].sheet
-            let k = s.ix.entries.len()
             if s.rules.list[r].sel is .Some(b) { s.ix.add(r, b.view(), s.rules.sheets[sheet].scope, mut doc) }
-            let on = s.rules.is_on(r)
-            if !on { for i in k..s.ix.entries.len() { s.ix.entries[i].on = false } }
         }
+        s.refresh()
         if !s.redo && s.started_once {
             let n = s.ix.entries.len() - from
             if n > 64 { s.redo = true }
@@ -287,10 +286,25 @@ priv fn Styles.take_rules(mut s: Styles, mut doc: dom.Doc) {
         for r in 1..s.rules.list.len() {
             let k = r.to_u32()
             if s.rules.list[r].gone || !s.rules.sheets[s.rules.list[r].sheet].used { continue }
-            let from = s.ix.entries.len()
             if s.rules.list[r].sel is .Some(b) && s.rules.list[r].kind is .Style | .Nested { s.ix.add(k, b.view(), s.rules.sheets[s.rules.list[r].sheet].scope, mut doc) }
-            if !s.rules.is_on(k) { for i in from..s.ix.entries.len() { s.ix.entries[i].on = false } }
         }
+        s.entries_version = 0
+    }
+    if s.entries_version != s.rules.version { s.refresh() }
+}
+
+/// Copies what matching needs from the rules into the index.
+priv fn Styles.refresh(mut s: Styles) {
+    s.entries_version = s.rules.version
+    for e in mut s.ix.entries {
+        if e.rule == 0 { continue }
+        let r: view Rule = s.rules.list[e.rule]
+        let sh: view Sheet = s.rules.sheets[r.sheet]
+        e.on = s.rules.is_on(e.rule)
+        e.hi = if sh.origin is .UserAgent { 0 } else { s.rules.layers[r.layer].rank }
+        e.order = (sh.rank.to_u64() << 32) | r.order.to_u64()
+        e.block = r.block
+        e.plain = e.simple && e.on && e.scope == 0 && r.scope == 0 && s.rules.conds[r.cond].near == 0
     }
 }
 
@@ -552,6 +566,13 @@ fn Styles.collect(mut s: Styles, mut doc: dom.Doc, n: u32, bloom: Bloom, want: P
     s.scan(doc, n, scope, bloom, want, head(s.ix.by_tag, tag))
     if doc.elems[e].id != 0 { s.scan(doc, n, scope, bloom, want, head(s.ix.by_id, doc.elems[e].id)) }
     for i in 0..doc.elems[e].classes.len() { s.scan(doc, n, scope, bloom, want, head(s.ix.by_class, doc.elems[e].classes[i])) }
+    if s.ix.parents {
+        let p = doc.nodes[n].parent
+        if p != 0 && doc.is_element(p) {
+            let q = doc.nodes[p].data
+            for i in 0..doc.elems[q].classes.len() { s.scan(doc, n, scope, bloom, want, head(s.ix.by_parent, doc.elems[q].classes[i])) }
+        }
+    }
     if s.ix.attr_rules { for i in 0..doc.elems[e].attrs.len() { s.scan(doc, n, scope, bloom, want, head(s.ix.by_attr, doc.elems[e].attrs[i].name)) } }
     if want is .None && (doc.elems[e].attrs.len() > 0 || tag == dom.names.TD || tag == dom.names.TH) {
         let b = s.hint_block(mut doc, n)
@@ -561,37 +582,34 @@ fn Styles.collect(mut s: Styles, mut doc: dom.Doc, n: u32, bloom: Bloom, want: P
 
 priv fn Styles.scan(mut s: Styles, doc: dom.Doc, n: u32, scope: u32, bloom: Bloom, want: Pseudo, first: u32) {
     let i = first
+    let all = want is .None
     while i != 0 {
         let e: view Entry = s.ix.entries[i]
         i = e.next
         if e.rule == 0 || !e.on { continue }
-        match e.pseudo {
-            .None | .Before | .After => { if !(want is .None) && e.pseudo != want { continue } }
-            _ => { if e.pseudo != want { continue } }
-        }
-        let outer = false
-        if e.scope != scope || e.slotted {
-            if e.scope == 0 {
+        let slot: u8 = if e.pseudo == want { 0 } else if !all { continue } else { match e.pseudo { .Before => 1, .After => 2, _ => continue } }
+        let hi = e.hi
+        if !e.plain || scope != 0 {
+            if e.need[0] & ~bloom.a != 0 || e.need[1] & ~bloom.b != 0 { if e.scope == 0 { continue } }
+            let outer = false
+            if e.scope != scope || e.slotted {
                 // The user agent's rules hold everywhere.
-                if !(s.rules.sheets[s.rules.list[e.rule].sheet].origin is .UserAgent) { continue }
-            } else if e.host == n || (e.slotted && e.host == doc.nodes[n].parent) { outer = true }
-            else { continue }
-        }
-        let r: view Rule = s.rules.list[e.rule]
-        if !e.simple || outer {
-            if !outer && (e.need[0] & ~bloom.a != 0 || e.need[1] & ~bloom.b != 0) { continue }
+                if e.scope == 0 { if e.hi != 0 { continue } }
+                else if e.host == n || (e.slotted && e.host == doc.nodes[n].parent) { outer = true }
+                else { continue }
+            }
+            let r: view Rule = s.rules.list[e.rule]
             if r.sel is .Some(b) {
                 let q: view Selectors = b.view()
                 let x = q.sels[e.sel]
                 if r.scope != 0 { if !in_scope(doc, s.rules, r.scope, q, x, n) { continue } }
-                else if !match_from(doc, q, x.from, x.to, n, Where { host: e.host }) { continue }
+                else if !e.simple || outer { if !match_from(doc, q, x.from, x.to, n, Where { host: e.host }) { continue } }
             }
-        } else if r.scope != 0 { if r.sel is .Some(b) && !in_scope(doc, s.rules, r.scope, b.view(), b.view().sels[e.sel], n) { continue } }
-        if s.rules.conds[r.cond].near != 0 && !s.containers_hold(doc, r.cond, n) { continue }
-        let sh: view Sheet = s.rules.sheets[r.sheet]
-        let hi: u32 = if sh.origin is .UserAgent { 0 } else if outer { 1 } else { s.rules.layers[r.layer].rank }
-        let h = Hit { hi: hi, spec: e.spec, order: (sh.rank.to_u64() << 32) | r.order.to_u64(), block: r.block }
-        if !(want is .None) { s.hits.push(h) } else { match e.pseudo { .Before => s.hits_before.push(h), .After => s.hits_after.push(h), _ => s.hits.push(h) } }
+            if s.rules.conds[r.cond].near != 0 && !s.containers_hold(doc, r.cond, n) { continue }
+            if outer { hi = 1 }
+        }
+        let h = Hit { hi: hi, spec: e.spec, order: e.order, block: e.block }
+        match slot { 0 => s.hits.push(h), 1 => s.hits_before.push(h), _ => s.hits_after.push(h) }
     }
 }
 
@@ -633,7 +651,11 @@ fn Styles.settle_hits(mut s: Styles, mut doc: dom.Doc, which: u8) -> u32 {
             }
             hits[j] = x
         }
+        let last: u32 = 0
         for h in hits {
+            // A rule found under two keys counts once.
+            if h.block == last { continue }
+            last = h.block
             if !s.rules.blocks[h.block].parsed { s.rules.ready(h.block, mut doc.atoms) }
             flags = flags | s.rules.blocks[h.block].flags
             s.key.push((h.hi.to_u64() << 32) | h.block.to_u64())
@@ -792,11 +814,22 @@ priv fn Styles.new_rem(mut s: Styles, id: u32) {
     }
 }
 
+/// Does a matched rule set `content`? Without that there is no box.
+priv fn Styles.any_content(mut s: Styles, mut doc: dom.Doc, after: bool) -> bool {
+    let n = if after { s.hits_after.len() } else { s.hits_before.len() }
+    for i in 0..n {
+        let b = if after { s.hits_after[i].block } else { s.hits_before[i].block }
+        if !s.rules.blocks[b].parsed { s.rules.ready(b, mut doc.atoms) }
+        if s.rules.blocks[b].flags & B_CONTENT != 0 { return true }
+    }
+    false
+}
+
 /// Matches `::before` and `::after`, remembering only those that may make a box.
 priv fn Styles.match_pseudo(mut s: Styles, mut doc: dom.Doc, n: u32) {
-    let b = if s.hits_before.len() > 0 { s.settle_hits(mut doc, 1) } else { 0u32 }
+    let b = if s.hits_before.len() > 0 && s.any_content(mut doc, false) { s.settle_hits(mut doc, 1) } else { 0u32 }
     if b != 0 && s.matched[b].flags & B_CONTENT != 0 { s.before_match.insert(n, b) } else if s.before_match.len() > 0 { let _ = s.before_match.remove(n) }
-    let a = if s.hits_after.len() > 0 { s.settle_hits(mut doc, 2) } else { 0u32 }
+    let a = if s.hits_after.len() > 0 && s.any_content(mut doc, true) { s.settle_hits(mut doc, 2) } else { 0u32 }
     if a != 0 && s.matched[a].flags & B_CONTENT != 0 { s.after_match.insert(n, a) } else if s.after_match.len() > 0 { let _ = s.after_match.remove(n) }
 }
 

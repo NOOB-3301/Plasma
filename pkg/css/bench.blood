@@ -1,0 +1,130 @@
+/// Speed of styling, on a page made like a Tailwind app.
+namespace css
+
+priv fn big_page(rows: u64) -> dom.Doc {
+    let d = dom.Doc.new()
+    let html = child(mut d, d.root, "html", "")
+    let _ = child(mut d, html, "head", "")
+    let body = child(mut d, html, "body", "bg-white text-gray-900 antialiased")
+    let main = child(mut d, body, "main", "mx-auto max-w-7xl px-4 sm:px-6 lg:px-8")
+    let list = child(mut d, main, "ul", "divide-y divide-gray-200 space-y-4")
+    for i in 0..rows {
+        let li = child(mut d, list, "li", if i % 2 == 0 { "group flex items-center justify-between py-4 hover:bg-gray-50" } else { "group flex items-center justify-between py-4 bg-gray-50 hover:bg-gray-100" })
+        let left = child(mut d, li, "div", "flex min-w-0 gap-x-4")
+        let _ = child(mut d, left, "img", "h-12 w-12 flex-none rounded-full bg-gray-50")
+        let txt = child(mut d, left, "div", "min-w-0 flex-auto")
+        let _ = child(mut d, txt, "p", "text-sm font-semibold leading-6 text-gray-900")
+        let _ = child(mut d, txt, "p", "mt-1 truncate text-xs leading-5 text-gray-500")
+        let right = child(mut d, li, "div", "hidden shrink-0 sm:flex sm:flex-col sm:items-end")
+        let _ = child(mut d, right, "p", "text-sm leading-6 text-gray-900")
+        let _ = child(mut d, right, "button", if i % 3 == 0 { "rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm" } else { "rounded-md bg-white px-3 py-2 text-sm font-semibold text-gray-900 shadow-sm ring-1" })
+        let _ = child(mut d, right, "span", "group-hover:visible invisible text-xs text-gray-500")
+    }
+    d
+}
+priv fn child(mut d: dom.Doc, p: u32, tag: str, class: str) -> u32 {
+    let a = d.atoms.intern(tag)
+    let n = d.new_element(a, .Html)
+    if class.len() > 0 { d.set_attr(n, dom.names.CLASS, class.clone()) }
+    d.append(p, n)
+    n
+}
+
+/// Utility classes in the manner of Tailwind 3, with `extra` unused ones.
+priv fn utility_sheet(extra: u64) -> str {
+    let s = """
+        *, ::before, ::after { box-sizing: border-box; border-width: 0; border-style: solid; border-color: #e5e7eb }
+        *, ::before, ::after { --tw-border-spacing-x: 0; --tw-border-spacing-y: 0; --tw-translate-x: 0; --tw-translate-y: 0; --tw-rotate: 0; --tw-skew-x: 0; --tw-skew-y: 0; --tw-scale-x: 1; --tw-scale-y: 1; --tw-ring-offset-width: 0px; --tw-ring-offset-color: #fff; --tw-ring-color: rgb(59 130 246 / 0.5); --tw-ring-offset-shadow: 0 0 #0000; --tw-ring-shadow: 0 0 #0000; --tw-shadow: 0 0 #0000; --tw-shadow-colored: 0 0 #0000 }
+        html { line-height: 1.5; font-family: ui-sans-serif, system-ui, sans-serif } body { margin: 0; line-height: inherit }
+        h1, h2, h3, h4, h5, h6, p, ul, ol { margin: 0; padding: 0 } ol, ul { list-style: none } button { font-family: inherit; font-size: 100%; line-height: inherit; color: inherit; margin: 0; padding: 0; background-color: transparent; background-image: none }
+        img, svg { display: block; vertical-align: middle } img { max-width: 100%; height: auto }
+        .invisible { visibility: hidden } .mx-auto { margin-left: auto; margin-right: auto } .mt-1 { margin-top: 0.25rem } .flex { display: flex } .hidden { display: none } .h-12 { height: 3rem } .w-12 { width: 3rem } .min-w-0 { min-width: 0px } .max-w-7xl { max-width: 80rem }
+        .flex-auto { flex: 1 1 auto } .flex-none { flex: none } .shrink-0 { flex-shrink: 0 } .items-center { align-items: center } .justify-between { justify-content: space-between } .gap-x-4 { column-gap: 1rem }
+        .space-y-4 > :not([hidden]) ~ :not([hidden]) { --tw-space-y-reverse: 0; margin-top: calc(1rem * calc(1 - var(--tw-space-y-reverse))); margin-bottom: calc(1rem * var(--tw-space-y-reverse)) }
+        .divide-y > :not([hidden]) ~ :not([hidden]) { --tw-divide-y-reverse: 0; border-top-width: calc(1px * calc(1 - var(--tw-divide-y-reverse))); border-bottom-width: calc(1px * var(--tw-divide-y-reverse)) }
+        .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap } .rounded-full { border-radius: 9999px } .rounded-md { border-radius: 0.375rem }
+        .bg-gray-50 { --tw-bg-opacity: 1; background-color: rgb(249 250 251 / var(--tw-bg-opacity)) } .bg-indigo-600 { --tw-bg-opacity: 1; background-color: rgb(79 70 229 / var(--tw-bg-opacity)) } .bg-white { --tw-bg-opacity: 1; background-color: rgb(255 255 255 / var(--tw-bg-opacity)) }
+        .px-3 { padding-left: 0.75rem; padding-right: 0.75rem } .px-4 { padding-left: 1rem; padding-right: 1rem } .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem } .py-4 { padding-top: 1rem; padding-bottom: 1rem }
+        .text-sm { font-size: 0.875rem; line-height: 1.25rem } .text-xs { font-size: 0.75rem; line-height: 1rem } .font-semibold { font-weight: 600 } .leading-5 { line-height: 1.25rem } .leading-6 { line-height: 1.5rem }
+        .text-gray-500 { --tw-text-opacity: 1; color: rgb(107 114 128 / var(--tw-text-opacity)) } .text-gray-900 { --tw-text-opacity: 1; color: rgb(17 24 39 / var(--tw-text-opacity)) } .text-white { --tw-text-opacity: 1; color: rgb(255 255 255 / var(--tw-text-opacity)) }
+        .shadow-sm { --tw-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05); box-shadow: var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow) }
+        .ring-1 { --tw-ring-shadow: 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color); box-shadow: var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000) }
+        .hover\\:bg-gray-50:hover { --tw-bg-opacity: 1; background-color: rgb(249 250 251 / var(--tw-bg-opacity)) } .group:hover .group-hover\\:visible { visibility: visible }
+        @media (min-width: 640px) { .sm\\:flex { display: flex } .sm\\:flex-col { flex-direction: column } .sm\\:items-end { align-items: flex-end } .sm\\:px-6 { padding-left: 1.5rem; padding-right: 1.5rem } } @media (min-width: 1024px) { .lg\\:px-8 { padding-left: 2rem; padding-right: 2rem } }
+        """
+    for i in 0..extra { s.push(".u-$i { padding-top: ${i}px; margin: calc($i * 0.25rem) } .g:hover .v-$i > a { color: rgb(1 2 3) }\n") }
+    s
+}
+
+pub fn bench_first_style(mut b: std.perf.Bencher) -> u64 {
+    let d = big_page(500)
+    let text = utility_sheet(1000)
+    let n: u64 = 0
+    while b.step() {
+        let s = Styles.new()
+        let id = s.add_sheet(mut d, text.clone(), 0, "", "")
+        s.use_sheets(mut d, [id])
+        s.update(mut d, Env {})
+        n += s.changes.len()
+    }
+    n
+}
+
+/// Styling alone: the sheet is parsed and indexed before.
+pub fn bench_restyle_all(mut b: std.perf.Bencher) -> u64 {
+    let d = big_page(500)
+    let s = Styles.new()
+    let id = s.add_sheet(mut d, utility_sheet(1000), 0, "", "")
+    s.use_sheets(mut d, [id])
+    s.update(mut d, Env {})
+    let n: u64 = 0
+    while b.step() {
+        d.mark_style(d.html(), true)
+        s.update(mut d, Env {})
+        n += s.changes.len()
+    }
+    n
+}
+
+pub fn bench_one_class(mut b: std.perf.Bencher) -> u64 {
+    let d = big_page(500)
+    let s = Styles.new()
+    let id = s.add_sheet(mut d, utility_sheet(1000), 0, "", "")
+    s.use_sheets(mut d, [id])
+    s.update(mut d, Env {})
+    let c = d.atoms.intern("group")
+    let n = d.first_elem(d.html())
+    while !d.has_class(n, c) { n = d.next_elem_in(n, d.root) }
+    let on = false
+    let sum: u64 = 0
+    while b.step() {
+        on = !on
+        d.set_attr(n, dom.names.CLASS, if on { "group flex items-center py-4 bg-indigo-600" } else { "group flex items-center py-4" })
+        s.update(mut d, Env {})
+        sum += s.changes.len()
+    }
+    sum
+}
+
+pub fn bench_parse_sheet(mut b: std.perf.Bencher) -> u64 {
+    let text = utility_sheet(3000)
+    let n: u64 = 0
+    while b.step() {
+        let r = Rules.new()
+        let a = dom.Atoms.new()
+        let id = r.add_sheet(text.clone(), Sheet {}, "", mut a)
+        n += r.sheets[id].rules.len()
+    }
+    n
+}
+
+pub fn bench_new(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let d = dom.Doc.new()
+        let s = Styles.new()
+        s.use_sheets(mut d, [])
+        n += s.rules.list.len()
+    }
+    n
+}
