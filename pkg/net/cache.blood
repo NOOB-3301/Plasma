@@ -1,0 +1,137 @@
+/// The HTTP cache of one browser context (RFC 9111, private cache), in memory only.
+namespace net
+
+pub struct CacheEntry {
+    url: str
+    status: u16
+    status_text: str
+    headers: Headers
+    body: Vec<u8>
+    /// The request headers `Vary` names, as they were.
+    vary: Vec<(str, str)>
+    stored_ms: i64
+    /// Age the response already had on arrival.
+    age_ms: i64
+    fresh_ms: i64
+    /// Must be checked with the server every time (`no-cache`).
+    always_check: bool
+    used: u64
+}
+
+pub struct Cache { entries: Vec<CacheEntry>, bytes: u64, max_bytes: u64, clock: u64, index: Map<str, u64> }
+
+pub fn Cache.new(max_bytes: u64) -> Cache { Cache { entries: [], bytes: 0, max_bytes, clock: 0, index: Map.new() } }
+
+@derive(Copy, Eq, Show)
+pub enum CacheHit { Miss, Fresh { at: u64 }, Stale { at: u64 } }
+
+/// The value of one `Cache-Control` directive: `.Some("")` when it is there without a value.
+pub fn cache_directive(h: Headers, name: str) -> Option<str> {
+    let .Some(cc) = h.get("cache-control") else { return .None }
+    for part in cc.split(",") {
+        let eq: u64 = part.find("=") ?? part.len()
+        if !std.text.eq_ignore_ascii_case(part[0..eq].trim(), name) { continue }
+        let v: str = if eq < part.len() { part[eq + 1..].trim().replace("\"", "") } else { "" }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn seconds(s: Option<str>) -> Option<i64> {
+    let .Some(t) = s else { return .None }
+    let .Some(n) = (try std.num.parse_u64(t)).ok() else { return .None }
+    .Some(std.num.min(n, 4_000_000_000).to_i64() * 1000)
+}
+
+/// How long a response stays fresh, in milliseconds. Without an explicit lifetime, a tenth of the
+/// time since `Last-Modified`, as browsers do.
+pub fn freshness_ms(status: u16, h: Headers, now_ms: i64) -> i64 {
+    if seconds(cache_directive(h, "max-age")) is .Some(ms) { return ms }
+    let date = http_date(h.get_or("date", "")) ?? now_ms
+    if h.get("expires") is .Some(e) {
+        let .Some(t) = http_date(e) else { return 0 }
+        return std.num.max(t - date, 0)
+    }
+    if status != 200 && status != 203 && status != 301 && status != 308 && status != 404 && status != 410 { return 0 }
+    if h.get("last-modified") is .Some(m) { if http_date(m) is .Some(t) { return std.num.max((date - t) / 10, 0) } }
+    if status == 301 || status == 308 { return 31_536_000_000 }
+    0
+}
+
+/// Whether a response to `method` may be kept at all.
+pub fn is_cacheable(method: str, status: u16, h: Headers) -> bool {
+    if method != "GET" || status == 206 || status < 200 || status == 304 { return false }
+    if cache_directive(h, "no-store") is .Some(_) || h.get_or("vary", "").trim() == "*" { return false }
+    let explicit = cache_directive(h, "max-age") is .Some(_) || h.has("expires")
+    match status { 200 | 203 | 204 | 300 | 301 | 308 | 404 | 410 => {}, _ => if !explicit { return false } }
+    explicit || h.has("etag") || h.has("last-modified") || status == 301 || status == 308
+}
+
+pub fn Cache.lookup(mut c: Cache, url: str, request: Headers, now_ms: i64) -> CacheHit {
+    let .Some(at) = c.index.lookup(url) else { return .Miss }
+    for (k, v) in c.entries[at].vary { if request.get_or(k, "") != v { return .Miss } }
+    c.clock += 1
+    c.entries[at].used = c.clock
+    let age = now_ms - c.entries[at].stored_ms + c.entries[at].age_ms
+    if !c.entries[at].always_check && age < c.entries[at].fresh_ms { .Fresh { at } } else { .Stale { at } }
+}
+
+/// Adds the validators that turn the next answer into a possible 304.
+pub fn Cache.add_validators(c: Cache, at: u64, mut request: Headers) {
+    if c.entries[at].headers.get("etag") is .Some(t) { request.set("If-None-Match", t) }
+    if c.entries[at].headers.get("last-modified") is .Some(t) { request.set("If-Modified-Since", t) }
+}
+
+pub fn Cache.store(mut c: Cache, url: str, request: Headers, status: u16, status_text: str, headers: Headers, move body: Vec<u8>, now_ms: i64) {
+    c.drop_url(url)
+    let size = body.len() + 512
+    if size > c.max_bytes / 4 { return }
+    let vary: Vec<(str, str)> = []
+    for name in headers.get_or("vary", "").split(",") {
+        let n = std.text.ascii_lower_str(name.trim())
+        // Always the same here, so not worth keeping apart.
+        if n.is_empty() || n == "accept-encoding" || n == "user-agent" { continue }
+        let v = request.get_or(n, "")
+        vary.push((n, v))
+    }
+    while c.bytes + size > c.max_bytes && !c.entries.is_empty() {
+        let oldest: u64 = 0
+        for i in 0..c.entries.len() { if c.entries[i].used < c.entries[oldest].used { oldest = i } }
+        let gone = c.entries[oldest].url.clone()
+        c.drop_url(gone)
+    }
+    c.clock += 1
+    let fresh_ms = freshness_ms(status, headers, now_ms)
+    let age_ms = seconds(headers.get("age")) ?? 0
+    c.index.insert(url.clone(), c.entries.len())
+    c.bytes += size
+    c.entries.push(CacheEntry {
+        url: url.clone(), status, status_text: status_text.clone(), headers: headers.clone(), body, vary, stored_ms: now_ms,
+        age_ms, fresh_ms, always_check: cache_directive(headers, "no-cache") is .Some(_), used: c.clock,
+    })
+}
+
+/// A 304 came: takes over its headers and restarts the clock.
+pub fn Cache.refresh(mut c: Cache, at: u64, headers: Headers, now_ms: i64) {
+    for (k, _) in headers.list {
+        let n = std.text.ascii_lower_str(k)
+        if n == "content-length" || n == "content-encoding" || n == "transfer-encoding" || n == "set-cookie" { continue }
+        c.entries[at].headers.set(k, headers.get_or(k, ""))
+    }
+    c.entries[at].stored_ms = now_ms
+    c.entries[at].age_ms = seconds(headers.get("age")) ?? 0
+    c.entries[at].fresh_ms = freshness_ms(c.entries[at].status, c.entries[at].headers, now_ms)
+    c.entries[at].always_check = cache_directive(c.entries[at].headers, "no-cache") is .Some(_)
+}
+
+/// Forgets one URL: after a successful POST, PUT or DELETE to it.
+pub fn Cache.drop_url(mut c: Cache, url: str) {
+    let .Some(at) = c.index.lookup(url) else { return }
+    c.bytes -= c.entries[at].body.len() + 512
+    let _ = c.index.remove(url)
+    let last = c.entries.len() - 1
+    if at != last { let moved = c.entries[last].url.clone(); c.index.insert(moved, at) }
+    let _ = try c.entries.swap_remove(at)
+}
+
+pub fn Cache.clear(mut c: Cache) { c.entries.clear(); c.index = Map.new(); c.bytes = 0 }

@@ -1,0 +1,440 @@
+/// Header lists, the headers a browser adds on its own, MIME types and `data:` URLs.
+namespace net
+
+/// Sites sniff it, so it keeps Chrome's shape and still names the program.
+pub const USER_AGENT_MAC: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Plasma/0.1 Chrome/141.0.0.0 Safari/537.36"
+pub const USER_AGENT_LINUX: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Plasma/0.1 Chrome/141.0.0.0 Safari/537.36"
+
+pub fn user_agent() -> str { if std.os.target() is .MacOs { USER_AGENT_MAC } else { USER_AGENT_LINUX } }
+
+/// Header fields in the order and case they were written; every lookup ignores case.
+@derive(Eq, Show)
+pub struct Headers { list: Vec<(str, str)> }
+
+pub fn Headers.new() -> Headers { Headers { list: [] } }
+pub fn Headers.len(h: Headers) -> u64 { h.list.len() }
+
+/// All values of `name` joined with `, `, as `Headers.get()` gives them.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (k, v) in h.list {
+        if !std.text.eq_ignore_ascii_case(k, name) { continue }
+        out = match out { .Some(have) => .Some("$have, $v"), .None => .Some(v.clone()) }
+    }
+    out
+}
+
+pub fn Headers.get_or(h: Headers, name: str, other: str) -> str { h.get(name) ?? other.clone() }
+
+/// Each value of `name` apart (`Set-Cookie` must not be joined).
+pub fn Headers.all(h: Headers, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in h.list { if std.text.eq_ignore_ascii_case(k, name) { out.push(v.clone()) } }
+    out
+}
+
+pub fn Headers.has(h: Headers, name: str) -> bool {
+    for (k, _) in h.list { if std.text.eq_ignore_ascii_case(k, name) { return true } }
+    false
+}
+
+pub fn Headers.append(mut h: Headers, name: str, value: str) { h.list.push((name.clone(), value.clone())) }
+
+/// Replaces every value of `name`, in the place of the first.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let keep: Vec<(str, str)> = []
+    let done = false
+    for (k, v) in h.list {
+        if !std.text.eq_ignore_ascii_case(k, name) { keep.push((k.clone(), v.clone())); continue }
+        if !done { keep.push((name.clone(), value.clone())) }
+        done = true
+    }
+    if !done { keep.push((name.clone(), value.clone())) }
+    h.list = keep
+}
+
+pub fn Headers.set_default(mut h: Headers, name: str, value: str) { if !h.has(name) { h.append(name, value) } }
+
+pub fn Headers.remove(mut h: Headers, name: str) {
+    h.list.retain { x => !std.text.eq_ignore_ascii_case(x.0, name) }
+}
+
+/// RFC 9110 `token`: methods and header names.
+pub fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let l = c | 32
+        if (l >= 'a' && l <= 'z' && c < 0x80) || (c >= '0' && c <= '9') { continue }
+        let ok: bool = match c {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// No NUL, CR or LF: what a header value may hold.
+pub fn is_header_value(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if c == 0 || c == '\r' || c == '\n' { return false } }
+    true
+}
+
+/// Request headers a page may not set (`XMLHttpRequest`, `fetch`). Setting one is ignored.
+pub fn is_forbidden_request_header(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    if n.starts_with("sec-") || n.starts_with("proxy-") { return true }
+    match n {
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method"
+            | "access-control-request-private-network" | "connection" | "content-length" | "cookie" | "cookie2" | "date"
+            | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer"
+            | "transfer-encoding" | "upgrade" | "via" => true
+        _ => false
+    }
+}
+
+/// Uppercases the six methods the fetch standard normalizes and leaves the rest (`patch`) alone.
+pub fn normalize_method(m: str) -> str {
+    let up = std.text.ascii_upper_str(m)
+    match up { "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" => up, _ => m.clone() }
+}
+
+/// A parsed `Content-Type`.
+@derive(Eq, Show)
+pub struct Mime {
+    /// Lowercase `type/subtype`.
+    essence: str
+    /// Names lowercase, values as written.
+    params: Vec<(str, str)>
+}
+
+pub fn Mime.param(m: Mime, name: str) -> Option<str> {
+    for (k, v) in m.params { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Mime.text(m: Mime) -> str {
+    let out = m.essence.clone()
+    for (k, v) in m.params {
+        out.push(";$k=")
+        if is_token(v) { out.push(v) } else { out.push("\"${v.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    }
+    out
+}
+
+pub fn Mime.is_html(m: Mime) -> bool { m.essence == "text/html" || m.essence == "application/xhtml+xml" }
+pub fn Mime.is_json(m: Mime) -> bool { m.essence == "application/json" || m.essence == "text/json" || m.essence.ends_with("+json") }
+pub fn Mime.is_script(m: Mime) -> bool {
+    match m.essence {
+        "text/javascript" | "application/javascript" | "application/ecmascript" | "application/x-javascript"
+            | "text/ecmascript" | "text/jscript" | "text/livescript" | "text/x-javascript" => true
+        _ => false
+    }
+}
+
+/// Parses one MIME type (WHATWG). `.None` when it has no valid `type/subtype`.
+pub fn mime_parse(s: str) -> Option<Mime> {
+    let parts: str = s.trim()
+    let semi: u64 = parts.find(";") ?? parts.len()
+    let essence = std.text.ascii_lower_str(parts[0..semi].trim())
+    let slash: u64 = essence.find("/") ?? 0
+    if slash == 0 || !is_token(essence[0..slash].clone()) || !is_token(essence[slash + 1..].clone()) { return .None }
+    let out = Mime { essence, params: [] }
+    let i = semi
+    while i < parts.len() {
+        i += 1
+        let start = i
+        while i < parts.len() && parts.byte(i) != ';' && parts.byte(i) != '=' { i += 1 }
+        let name = std.text.ascii_lower_str(parts[start..i].trim())
+        if i >= parts.len() || parts.byte(i) == ';' { continue }
+        i += 1
+        let value = std.bytes.Bytes.new()
+        if i < parts.len() && parts.byte(i) == '"' {
+            i += 1
+            while i < parts.len() && parts.byte(i) != '"' {
+                if parts.byte(i) == '\\' && i + 1 < parts.len() { i += 1 }
+                value.push_byte(parts.byte(i))
+                i += 1
+            }
+            while i < parts.len() && parts.byte(i) != ';' { i += 1 }
+        } else {
+            while i < parts.len() && parts.byte(i) != ';' { value.push_byte(parts.byte(i)); i += 1 }
+            if value.is_empty() { continue }
+        }
+        let text: str = (value.to_str() ?? "").trim()
+        if is_token(name) && out.param(name) is .None { out.params.push((name, text)) }
+    }
+    .Some(out)
+}
+
+/// The type to treat a response as: its `Content-Type`, else a look at the first bytes. HTML is
+/// only guessed for untyped responses, never against a server that said `text/plain`.
+pub fn mime_of(headers: Headers, first: [u8]) -> Mime {
+    if headers.get("content-type") is .Some(t) {
+        // Several `Content-Type` headers: the last valid one counts.
+        let last: Option<Mime> = .None
+        for piece in t.split(",") { if mime_parse(piece) is .Some(m) { last = .Some(m) } }
+        if last is .Some(m) {
+            if m.essence != "unknown/unknown" && m.essence != "application/unknown" && m.essence != "*/*" { return m }
+        }
+    }
+    Mime { essence: mime_sniff(first), params: [] }
+}
+
+priv const HTML_STARTS: [str; 17] = [
+    "<!doctype html", "<html", "<head", "<script", "<iframe", "<h1", "<div", "<font", "<table", "<a", "<style",
+    "<title", "<b", "<body", "<br", "<p", "<!--",
+]
+
+/// Best guess for bytes nobody named: HTML, images, fonts, plain text or `application/octet-stream`.
+pub fn mime_sniff(bytes: [u8]) -> str {
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == ' ' || (bytes[i] >= 9 && bytes[i] <= 13 && bytes[i] != 11)) { i += 1 }
+    for tag in HTML_STARTS {
+        if i + tag.len() >= bytes.len() { continue }
+        let same = true
+        for k in 0..tag.len() {
+            let c = bytes[i + k]
+            let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if low != tag.byte(k) { same = false; break }
+        }
+        let after = bytes[i + tag.len()]
+        if same && (tag == "<!--" || after == ' ' || after == '>') { return "text/html" }
+    }
+    let known = std.mime.sniff(bytes)
+    if known != "application/octet-stream" { return known }
+    for k in 0..std.num.min(bytes.len(), 1445) {
+        let c = bytes[k]
+        if c <= 8 || c == 11 || (c >= 14 && c <= 26) || (c >= 28 && c <= 31) { return "application/octet-stream" }
+    }
+    "text/plain"
+}
+
+/// The charset label for a text response, lowercase: a byte order mark wins, then `Content-Type`,
+/// else `utf-8`.
+pub fn charset_of(headers: Headers, first: [u8]) -> str {
+    if first.len() >= 3 && first[0] == 0xef && first[1] == 0xbb && first[2] == 0xbf { return "utf-8" }
+    if first.len() >= 2 && first[0] == 0xfe && first[1] == 0xff { return "utf-16be" }
+    if first.len() >= 2 && first[0] == 0xff && first[1] == 0xfe { return "utf-16le" }
+    if headers.get("content-type") is .Some(t) {
+        if mime_parse(t) is .Some(m) {
+            if m.param("charset") is .Some(c) { return std.text.ascii_lower_str(c) }
+        }
+    }
+    "utf-8"
+}
+
+/// Windows-1252 for 0x80..0x9f; the rest of the page is Latin-1.
+priv const CP1252: [u16; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xc0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Text of a response body. Knows UTF-8, UTF-16 and the Latin-1 family, and drops a byte order mark.
+/// `.None` names an encoding this browser does not have; report it, don't guess.
+pub fn decode_text(bytes: [u8], charset: str) -> Option<str> {
+    match charset {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "unicode-1-1-utf-8" => {
+            let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+            .Some(std.text.from_utf8_lossy(bytes[from..]))
+        }
+        "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "iso_8859-1" => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+            for i in 0..bytes.len() {
+                let c = bytes[i]
+                push_scalar(mut out, if c >= 0x80 && c < 0xa0 { CP1252[(c - 0x80).to_u64()].to_u32() } else { c.to_u32() })
+            }
+            .Some(out.to_str() ?? "")
+        }
+        "utf-16le" | "utf-16" | "utf-16be" => {
+            let be = charset == "utf-16be"
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            let high: u32 = 0
+            let i: u64 = 0
+            while i + 1 < bytes.len() {
+                let a = bytes[i].to_u32()
+                let b = bytes[i + 1].to_u32()
+                let u: u32 = if be { a * 256 + b } else { b * 256 + a }
+                i += 2
+                if u == 0xfeff && i == 2 { continue }
+                if high != 0 {
+                    let h = high
+                    high = 0
+                    if u >= 0xdc00 && u < 0xe000 { push_scalar(mut out, 0x10000 + ((h - 0xd800) << 10) + (u - 0xdc00)); continue }
+                    push_scalar(mut out, 0xfffd)
+                }
+                if u >= 0xd800 && u < 0xdc00 { high = u }
+                else if u >= 0xdc00 && u < 0xe000 { push_scalar(mut out, 0xfffd) }
+                else { push_scalar(mut out, u) }
+            }
+            if high != 0 || i < bytes.len() { push_scalar(mut out, 0xfffd) }
+            .Some(out.to_str() ?? "")
+        }
+        _ => .None
+    }
+}
+
+pub struct DataUrl { mime: str, bytes: Vec<u8> }
+
+/// The content of a `data:` URL, `.None` when it has no comma or bad base64.
+pub fn data_url(url: str) -> Option<DataUrl> {
+    let bare: u64 = url.find("#") ?? url.len()
+    if !std.text.ascii_lower_str(url[0..std.num.min(bare, 5)].clone()).starts_with("data:") { return .None }
+    let comma: u64 = url.find(",") ?? bare
+    if comma >= bare { return .None }
+    let head: str = url[5..comma].trim()
+    let bytes = percent_decode(url[comma + 1..bare])
+    let low = std.text.ascii_lower_str(head)
+    if low.ends_with("base64") {
+        let cut: str = head[0..head.len() - 6].trim()
+        if cut.ends_with(";") {
+            head = cut[0..cut.len() - 1].clone()
+            let .Some(raw) = base64_decode(bytes) else { return .None }
+            bytes = raw
+        }
+    }
+    if head.starts_with(";") { head = "text/plain$head" }
+    let mime = match mime_parse(head) { .Some(m) => m.text(), .None => "text/plain;charset=US-ASCII" }
+    .Some(DataUrl { mime, bytes })
+}
+
+/// `atob`: standard alphabet, whitespace skipped, padding optional.
+pub fn base64_decode(s: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() * 3 / 4 + 3)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let n: u64 = 0
+    let pad: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { continue }
+        if c == '=' { pad += 1; continue }
+        if pad > 0 { return .None }
+        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 }
+            else if c >= '0' && c <= '9' { c - '0' + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { return .None }
+        acc = ((acc & 0xffffff) << 6) | v.to_u32()
+        bits += 6
+        n += 1
+        if bits >= 8 { bits -= 8; out.push(((acc >> bits) & 255).to_u8()) }
+    }
+    if n % 4 == 1 || pad > 2 || (pad > 0 && (n + pad) % 4 != 0) { return .None }
+    .Some(out)
+}
+
+/// A multipart field: text, or a file when `filename` is set.
+pub struct Part { name: str, filename: Option<str> = .None, mime: str = "", bytes: Vec<u8> }
+
+priv fn part_name(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "%0D%0A").replace("\"", "%22")
+}
+
+/// Encodes `multipart/form-data` as browsers do; send it with
+/// `Content-Type: multipart/form-data; boundary=<boundary>`.
+pub fn multipart_encode(parts: [Part], boundary: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${part_name(p.name)}\"")
+        if p.filename is .Some(f) {
+            out.push_str("; filename=\"${part_name(f)}\"\r\nContent-Type: ")
+            out.push_str(if p.mime.is_empty() { "application/octet-stream" } else { p.mime.clone() })
+        }
+        out.push_str("\r\n\r\n")
+        out.push_bytes(p.bytes)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The value of `Referer` for a request from `page` to `to`; `""` sends none.
+pub fn referrer_for(policy: ReferrerPolicy, page: str, to: std.url.Url) -> str {
+    let .Some(from) = url_parse(page) else { return "" }
+    if from.scheme != "http" && from.scheme != "https" { return "" }
+    let _ = url_set(mut from, .Username, "")
+    let _ = url_set(mut from, .Password, "")
+    let full = without_fragment(from)
+    let origin = "${from.origin()}/"
+    let same = same_origin(from, to)
+    let downgrade = is_trustworthy(from) && !is_trustworthy(to)
+    match policy {
+        .NoReferrer => ""
+        .UnsafeUrl => full
+        .Origin => origin
+        .SameOrigin => if same { full } else { "" }
+        .NoReferrerWhenDowngrade => if downgrade { "" } else { full }
+        .StrictOrigin => if downgrade { "" } else { origin }
+        .OriginWhenCrossOrigin => if same { full } else { origin }
+        .StrictOriginWhenCrossOrigin => if same { full } else if downgrade { "" } else { origin }
+    }
+}
+
+/// Reads a `Referrer-Policy` header or attribute; the last known word counts.
+pub fn referrer_policy_parse(s: str) -> Option<ReferrerPolicy> {
+    let out: Option<ReferrerPolicy> = .None
+    for w in std.text.ascii_lower_str(s).split(",") {
+        let p: Option<ReferrerPolicy> = match w.trim() {
+            "no-referrer" => .Some(.NoReferrer)
+            "no-referrer-when-downgrade" => .Some(.NoReferrerWhenDowngrade)
+            "same-origin" => .Some(.SameOrigin)
+            "origin" => .Some(.Origin)
+            "strict-origin" => .Some(.StrictOrigin)
+            "origin-when-cross-origin" => .Some(.OriginWhenCrossOrigin)
+            "strict-origin-when-cross-origin" => .Some(.StrictOriginWhenCrossOrigin)
+            "unsafe-url" => .Some(.UnsafeUrl)
+            _ => .None
+        }
+        if p is .Some(_) { out = p }
+    }
+    out
+}
+
+/// `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Sec-Fetch-User`, client hints,
+/// `Accept` and friends, in Chrome's order. Headers the page set itself win.
+pub fn add_browser_headers(mut h: Headers, r: Request, to: std.url.Url, site_chain: str, ua: str, language: str) {
+    let secure = is_trustworthy(to)
+    if secure {
+        h.set_default("sec-ch-ua", "\"Chromium\";v=\"141\", \"Plasma\";v=\"0\", \"Not?A_Brand\";v=\"8\"")
+        h.set_default("sec-ch-ua-mobile", "?0")
+        h.set_default("sec-ch-ua-platform", if std.os.target() is .MacOs { "\"macOS\"" } else { "\"Linux\"" })
+    }
+    if r.dest is .Document { h.set_default("Upgrade-Insecure-Requests", "1") }
+    h.set_default("User-Agent", ua)
+    h.set_default("Accept", match r.dest {
+        .Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        .Style => "text/css,*/*;q=0.1"
+        .Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        .EventSource => "text/event-stream"
+        _ => "*/*"
+    })
+    if secure {
+        h.set("Sec-Fetch-Site", site_chain)
+        h.set("Sec-Fetch-Mode", match r.mode {
+            .Navigate => "navigate", .NoCors => "no-cors", .Cors => "cors", .SameOrigin => "same-origin"
+        })
+        if r.dest is .Document { h.set("Sec-Fetch-User", "?1") }
+        h.set("Sec-Fetch-Dest", match r.dest {
+            .Document => "document", .Script => "script", .Style => "style", .Image => "image", .Font => "font"
+            .Manifest => "manifest", _ => "empty"
+        })
+    }
+    // Brotli can't be decoded piece by piece here, so streams that must show up early don't offer it.
+    let streaming = h.get_or("accept", "").contains("text/event-stream")
+    h.set("Accept-Encoding", if h.has("range") { "identity" } else if streaming { "gzip, deflate, zstd" } else { "gzip, deflate, br, zstd" })
+    h.set_default("Accept-Language", language)
+}

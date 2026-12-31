@@ -1,0 +1,210 @@
+/// Mocked replies: a table of rules looked at before the network, and the request log.
+namespace net
+
+/// What a matching rule does with the request.
+pub enum Action {
+    /// Answers without touching the network. Cross-origin checks are skipped, as test tools expect.
+    Fulfill { status: u16, headers: Headers, body: Vec<u8>, delay_ms: u64 }
+    /// Fails the request as if the connection broke.
+    Abort { kind: FailKind }
+    /// Sends it with these changes; `.None` leaves a part alone. The page sees the old URL.
+    Continue { url: Option<str>, method: Option<str>, headers: Option<Headers>, body: Option<Vec<u8>> }
+    /// Reports `Event.Asked` and waits for an answer.
+    Ask
+}
+
+pub struct Rule {
+    id: u64
+    /// A glob over the whole URL: `*` stays inside a path segment, `**` does not, `{a,b}` picks,
+    /// `?` is a plain question mark. A pattern that starts with `/` is matched against path and query.
+    pattern: str
+    /// `""` matches every method.
+    method: str = ""
+    /// How many more requests it applies to; `0` is no limit.
+    times: u64 = 0
+    action: Action
+}
+
+/// Whether `url` matches the glob. See [[Rule.pattern]].
+pub fn glob_match(pattern: str, url: str) -> bool {
+    if pattern.starts_with("/") {
+        let .Some(u) = url_parse(url) else { return false }
+        let target = request_target(u)
+        // A pattern without a query matches any query.
+        if !pattern.contains("?") { if u.query is .Some(_) { let bare = u.path.clone(); return glob_any(pattern, bare) } }
+        return glob_any(pattern, target)
+    }
+    glob_any(pattern, url)
+}
+
+/// Expands the first `{a,b}` and matches each choice.
+priv fn glob_any(pattern: str, text: str) -> bool {
+    let .Some(open) = (try pattern.find("{")).ok() else { return glob_run(pattern, text) }
+    let .Some(close) = (try pattern.find_from("}", open)).ok() else { return glob_run(pattern, text) }
+    let choices: str = pattern[open + 1..close].clone()
+    let before: str = pattern[0..open].clone()
+    let after: str = pattern[close + 1..].clone()
+    for c in choices.split(",") { if glob_any("$before$c$after", text) { return true } }
+    false
+}
+
+priv fn glob_run(p: [u8], t: [u8]) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    // Where to resume after the last `*` and the last `**`; the deeper one is tried first.
+    let one: Option<(u64, u64)> = .None
+    let two: Option<(u64, u64)> = .None
+    loop {
+        if i < p.len() && p[i] == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                i += 2
+                while i < p.len() && p[i] == '*' { i += 1 }
+                // `**/` also matches nothing.
+                if i < p.len() && p[i] == '/' && (k == 0 || t[k - 1] == '/') { if glob_run(p[i + 1..], t[k..]) { return true } }
+                two = .Some((i, k))
+                one = .None
+            } else {
+                i += 1
+                one = .Some((i, k))
+            }
+            continue
+        }
+        if i < p.len() && k < t.len() {
+            let c = if p[i] == '\\' && i + 1 < p.len() { p[i + 1] } else { p[i] }
+            if c == t[k] { i += if p[i] == '\\' && i + 1 < p.len() { 2 } else { 1 }; k += 1; continue }
+        } else if i == p.len() && k == t.len() {
+            return true
+        }
+        if one is .Some((pi, ti)) {
+            if ti < t.len() && t[ti] != '/' { one = .Some((pi, ti + 1)); i = pi; k = ti + 1; continue }
+            one = .None
+        }
+        if two is .Some((pi, ti)) {
+            if ti < t.len() { two = .Some((pi, ti + 1)); i = pi; k = ti + 1; continue }
+        }
+        return false
+    }
+}
+
+/// Rules of one context; the newest match wins.
+pub struct Rules { list: Vec<Rule>, next: u64 }
+pub fn Rules.new() -> Rules { Rules { list: [], next: 1 } }
+
+pub fn Rules.add(mut r: Rules, pattern: str, method: str, times: u64, move action: Action) -> u64 {
+    let id = r.next
+    r.next += 1
+    r.list.push(Rule { id, pattern: pattern.clone(), method: std.text.ascii_upper_str(method), times, action })
+    id
+}
+
+pub fn Rules.remove(mut r: Rules, id: u64) { r.list.retain { x => x.id != id } }
+pub fn Rules.clear(mut r: Rules) { r.list.clear() }
+
+/// The action for a request, counting it against `times`.
+pub fn Rules.take(mut r: Rules, method: str, url: str) -> Option<Action> {
+    let i = r.list.len()
+    while i > 0 {
+        i -= 1
+        if !r.list[i].method.is_empty() && r.list[i].method != std.text.ascii_upper_str(method) { continue }
+        if !glob_match(r.list[i].pattern, url) { continue }
+        let a = r.list[i].action.clone()
+        if r.list[i].times == 1 { let _ = r.list.try_remove(i) } else if r.list[i].times > 1 { r.list[i].times -= 1 }
+        return .Some(a)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogState { Pending, Streaming, Done, Failed, Aborted, Redirected }
+
+@derive(Copy, Eq, Show)
+pub enum LogSource { Network, Cache, Revalidated, Rule, Data }
+
+/// One request as the log keeps it. A redirect gets an entry per hop, sharing `id`.
+pub struct LogEntry {
+    /// Counts up forever, so a reader can ask for "everything since".
+    seq: u64
+    id: u64
+    method: str
+    url: str
+    dest: Dest
+    initiator: str
+    state: LogState = .Pending
+    source: LogSource = .Network
+    status: u16 = 0
+    mime: str = ""
+    /// Why it failed.
+    error: str = ""
+    preflight: bool = false
+    /// `Clock.now()` at the start, in ms; the others are ms after it.
+    start_ms: u64 = 0
+    head_ms: u64 = 0
+    end_ms: u64 = 0
+    /// Bytes on the wire, headers included, and the decoded body.
+    sent: u64 = 0
+    received: u64 = 0
+    size: u64 = 0
+    request_headers: Headers
+    response_headers: Headers
+    request_body: Vec<u8> = []
+    response_body: Vec<u8> = []
+    /// The bodies here were cut at the limit, or left out because nobody asked for that kind.
+    cut: bool = false
+}
+
+pub struct Log {
+    entries: Vec<LogEntry>
+    /// Entries before this many were dropped.
+    first: u64
+    max_entries: u64
+    /// Longest body kept for documents, fetches and XHR; `0` keeps none. Other kinds keep none.
+    max_body: u64
+    body_bytes: u64
+}
+
+priv const LOG_TOTAL_BODIES: u64 = 16_777_216
+
+pub fn Log.new(max_entries: u64, max_body: u64) -> Log {
+    Log { entries: [], first: 0, max_entries, max_body, body_bytes: 0 }
+}
+
+/// The sequence number the next entry gets.
+pub fn Log.next_seq(l: Log) -> u64 { l.first + l.entries.len() }
+
+pub fn Log.at(l: Log, seq: u64) -> Option<view LogEntry> {
+    if seq < l.first { return .None }
+    l.entries.get_view(seq - l.first)
+}
+
+priv fn keeps_body(d: Dest) -> bool { d is .Fetch | .Xhr | .Document }
+
+priv fn log_open(mut l: Log, move e: LogEntry) -> u64 {
+    if l.entries.len() >= l.max_entries && !l.entries.is_empty() {
+        // Drop an eighth at a time so the shift is rare.
+        let n = l.max_entries / 8 + 1
+        for i in 0..std.num.min(n, l.entries.len()) { l.body_bytes -= std.num.min(l.body_bytes, l.entries[i].response_body.len()) }
+        let keep: Vec<LogEntry> = []
+        let i: u64 = 0
+        for x in move std.mem.take(mut l.entries) { if i >= n { keep.push(x) }; i += 1 }
+        l.entries = keep
+        l.first += n
+    }
+    let seq = l.next_seq()
+    e.seq = seq
+    l.entries.push(e)
+    seq
+}
+
+/// Adds decoded body bytes to an entry, within the limits.
+priv fn log_body(mut l: Log, seq: u64, bytes: [u8]) {
+    if seq < l.first { return }
+    let i = seq - l.first
+    l.entries[i].size += bytes.len()
+    if bytes.is_empty() { return }
+    let have = l.entries[i].response_body.len()
+    if !keeps_body(l.entries[i].dest) || l.body_bytes > LOG_TOTAL_BODIES || have >= l.max_body { l.entries[i].cut = true; return }
+    let n = std.num.min(bytes.len(), l.max_body - have)
+    if n < bytes.len() { l.entries[i].cut = true }
+    l.entries[i].response_body.push_bytes(bytes[0..n])
+    l.body_bytes += n
+}

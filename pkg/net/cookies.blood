@@ -1,0 +1,375 @@
+/// The cookie jar of one browser context (RFC 6265bis, with Chrome's defaults).
+///
+/// Times are wall-clock milliseconds since 1970, passed in so tests can choose them.
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum SameSite { Strict, Lax, None }
+
+@derive(Eq, Show)
+pub struct Cookie {
+    name: str
+    value: str
+    /// Lowercase host, no leading dot; `host_only` says whether subdomains get it too.
+    domain: str
+    host_only: bool
+    path: str = "/"
+    /// `.None` lasts as long as the context.
+    expires_ms: Option<i64> = .None
+    http_only: bool = false
+    secure: bool = false
+    /// `.None` when the server named none: treated as Lax, except for a POST in the first two minutes.
+    same_site: Option<SameSite> = .None
+    created_ms: i64 = 0
+}
+
+/// Which cookies a request may carry.
+@derive(Copy, Eq, Show)
+pub enum CookieUse {
+    /// Same-site request, or the address bar.
+    SameSite
+    /// Cross-site top-level navigation with a safe method: Lax cookies go too.
+    CrossSiteNavigation
+    /// Cross-site top-level navigation with POST: only fresh cookies without `SameSite`.
+    CrossSitePost
+    /// Any other cross-site request: `SameSite=None` only.
+    CrossSite
+    /// `document.cookie`: everything but `HttpOnly`.
+    Script
+}
+
+pub struct CookieJar { list: Vec<Cookie> }
+
+pub fn CookieJar.new() -> CookieJar { CookieJar { list: [] } }
+
+priv const MAX_PER_DOMAIN: u64 = 180
+priv const FRESH_MS: i64 = 120_000
+
+priv fn host_key(host: str) -> str { std.text.ascii_lower_str(host) }
+
+priv fn is_ip(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    if host.is_empty() { return false }
+    let last = host.byte(host.len() - 1)
+    last >= '0' && last <= '9'
+}
+
+/// RFC 6265 §5.1.3.
+priv fn domain_match(host: str, domain: str) -> bool {
+    host == domain || (!is_ip(host) && host.len() > domain.len() && host.ends_with(domain) && host.byte(host.len() - domain.len() - 1) == '.')
+}
+
+priv fn path_match(path: str, want: str) -> bool {
+    path == want || (path.starts_with(want) && (want.ends_with("/") || path.byte(want.len()) == '/'))
+}
+
+priv fn default_path(path: str) -> str {
+    if !path.starts_with("/") { return "/" }
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i } }
+    if cut == 0 { "/" } else { path[0..cut].clone() }
+}
+
+priv fn digits(s: str, max: u64) -> Option<i64> {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < s.len() && i < max && s.byte(i) >= '0' && s.byte(i) <= '9' { n = n * 10 + (s.byte(i) - '0').to_i64(); i += 1 }
+    if i == 0 || (i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9') { .None } else { .Some(n) }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date, `m` from 1.
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The forgiving date parser of RFC 6265 §5.1.1, for `Expires` and the HTTP cache. Milliseconds.
+pub fn http_date(s: str) -> Option<i64> {
+    let time: Option<i64> = .None
+    let day: Option<i64> = .None
+    let month: Option<i64> = .None
+    let year: Option<i64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() {
+            let c = s.byte(i)
+            let l = c | 32
+            if !((l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || c == ':' || c >= 0x80) { break }
+            i += 1
+        }
+        if i == start { i += 1; continue }
+        let tok: str = s[start..i].clone()
+        if time is .None && tok.contains(":") {
+            let f = tok.split(":")
+            if f.len() == 3 {
+                if digits(f[0], 2) is .Some(h) { if digits(f[1], 2) is .Some(m) { if digits(f[2], 2) is .Some(sec) {
+                    if h > 23 || m > 59 || sec > 59 { return .None }
+                    time = .Some(h * 3600 + m * 60 + sec)
+                    continue
+                } } }
+            }
+        }
+        if day is .None { if digits(tok, 2) is .Some(d) { day = .Some(d); continue } }
+        if month is .None && tok.len() >= 3 {
+            let at: u64 = "janfebmaraprmayjunjulaugsepoctnovdec".find(std.text.ascii_lower_str(tok[0..std.num.min(3, tok.floor_char_boundary(3))].clone())) ?? 1
+            if at % 3 == 0 && tok.floor_char_boundary(3) == 3 { month = .Some((at / 3).to_i64() + 1); continue }
+        }
+        if year is .None { if digits(tok, 4) is .Some(y) {
+            year = .Some(if y >= 70 && y <= 99 { y + 1900 } else if y <= 69 { y + 2000 } else { y })
+        } }
+    }
+    let .Some(t) = time else { return .None }
+    let .Some(d) = day else { return .None }
+    let .Some(m) = month else { return .None }
+    let .Some(y) = year else { return .None }
+    if d < 1 || d > 31 || y < 1601 { return .None }
+    .Some((days_from_civil(y, m, d) * 86400 + t) * 1000)
+}
+
+/// Applies one `Set-Cookie` value (or, with `from_http` false, an assignment to `document.cookie`).
+/// `cross_site` is true when the response answers a cross-site subresource request.
+/// Returns why the cookie was refused, for the console.
+pub fn CookieJar.set_from_header(mut jar: CookieJar, u: std.url.Url, header: str, now_ms: i64, cross_site: bool = false, from_http: bool = true) -> Result<(), str> {
+    for i in 0..header.len() {
+        let c = header.byte(i)
+        if (c < 0x20 && c != '\t') || c == 0x7f { return .Err("it holds a control character") }
+    }
+    let semi: u64 = header.find(";") ?? header.len()
+    let pair: str = header[0..semi].clone()
+    let eq: Option<u64> = (try pair.find("=")).ok()
+    let name: str = match eq { .Some(e) => pair[0..e].trim(), .None => "" }
+    let value: str = match eq { .Some(e) => pair[e + 1..].trim(), .None => pair.trim() }
+    if name.is_empty() && value.is_empty() { return .Err("it is empty") }
+    if name.len() + value.len() > 4096 { return .Err("name and value exceed 4096 bytes") }
+    let host = host_key(u.host)
+    let c = Cookie { name, value, domain: host.clone(), host_only: true, path: default_path(u.path), created_ms: now_ms }
+    let max_age: Option<i64> = .None
+    let had_path = false
+    if semi < header.len() {
+        let rest: str = header[semi + 1..].clone()
+        for attr in rest.split(";") {
+            let cut: u64 = attr.find("=") ?? attr.len()
+            let key = std.text.ascii_lower_str(attr[0..cut].trim())
+            let val: str = if cut < attr.len() { attr[cut + 1..].trim() } else { "" }
+            if val.len() > 1024 { continue }
+            match key {
+                "expires" => if http_date(val) is .Some(t) { c.expires_ms = .Some(t) }
+                "max-age" => {
+                    let neg = val.starts_with("-")
+                    let body: str = if neg { val[1..].clone() } else { val }
+                    let ok = !body.is_empty()
+                    let secs: i64 = 0
+                    for i in 0..body.len() {
+                        let d = body.byte(i)
+                        if d < '0' || d > '9' { ok = false; break }
+                        if secs < 1_000_000_000 { secs = secs * 10 + (d - '0').to_i64() }
+                    }
+                    if ok { max_age = .Some(if neg { 0 } else { secs }) }
+                }
+                "domain" => {
+                    let d = host_key(if val.starts_with(".") { val[1..].clone() } else { val })
+                    if d.is_empty() { c.domain = host.clone(); c.host_only = true; continue }
+                    let puny = match url_parse("http://$d/") { .Some(p) => p.host.clone(), .None => d }
+                    if puny == host { c.domain = puny; c.host_only = is_public_suffix(host) || is_ip(host); continue }
+                    if is_public_suffix(puny) { return .Err("Domain=$puny is a public suffix") }
+                    if !domain_match(host, puny) { return .Err("Domain=$puny does not cover $host") }
+                    c.domain = puny
+                    c.host_only = false
+                }
+                "path" => {
+                    had_path = val.starts_with("/")
+                    c.path = if had_path { val } else { default_path(u.path) }
+                }
+                "secure" => c.secure = true
+                "httponly" => c.http_only = true
+                "samesite" => {
+                    let low = std.text.ascii_lower_str(val)
+                    c.same_site = match low { "strict" => .Some(.Strict), "lax" => .Some(.Lax), "none" => .Some(.None), _ => .None }
+                }
+                _ => {}
+            }
+        }
+    }
+    if max_age is .Some(s) { c.expires_ms = .Some(if s <= 0 { 0 } else { now_ms + s * 1000 }) }
+    // Nothing outlives 400 days.
+    if c.expires_ms is .Some(t) { c.expires_ms = .Some(std.num.min(t, now_ms + 34_560_000_000)) }
+    let secure_origin = is_trustworthy(u)
+    if c.secure && !secure_origin { return .Err("Secure needs https") }
+    if c.http_only && !from_http { return .Err("scripts cannot set HttpOnly") }
+    if c.same_site is .Some(.None) && !c.secure { return .Err("SameSite=None needs Secure") }
+    if cross_site && !(c.same_site is .Some(.None)) { return .Err("a cross-site response can only set SameSite=None cookies") }
+    let low = std.text.ascii_lower_str(c.name)
+    if low.starts_with("__secure-") && !c.secure { return .Err("the __Secure- prefix needs Secure") }
+    if low.starts_with("__host-") && !(c.secure && c.host_only && had_path && c.path == "/") {
+        return .Err("the __Host- prefix needs Secure, Path=/ and no Domain")
+    }
+    if c.name.is_empty() {
+        let v = std.text.ascii_lower_str(c.value)
+        if v.starts_with("__secure-") || v.starts_with("__host-") { return .Err("a nameless cookie may not imitate a prefix") }
+    }
+    if !c.secure && !secure_origin {
+        for old in jar.list {
+            if old.secure && old.name == c.name && (domain_match(old.domain, c.domain) || domain_match(c.domain, old.domain)) && path_match(c.path, old.path) {
+                return .Err("it would shadow a Secure cookie")
+            }
+        }
+    }
+    if !from_http {
+        for old in jar.list { if same_key(old, c) && old.http_only { return .Err("scripts cannot replace an HttpOnly cookie") } }
+    }
+    jar.put(move c, now_ms)
+    .Ok(())
+}
+
+priv fn same_key(a: Cookie, b: Cookie) -> bool {
+    a.name == b.name && a.domain == b.domain && a.host_only == b.host_only && a.path == b.path
+}
+
+/// Stores a cookie as given, replacing the one with the same name, domain and path. An expiry in
+/// the past only removes. Tests use this to plant cookies.
+pub fn CookieJar.put(mut jar: CookieJar, move c: Cookie, now_ms: i64) {
+    let gone = match c.expires_ms { .Some(t) => t <= now_ms, .None => false }
+    let i: u64 = 0
+    while i < jar.list.len() {
+        if same_key(jar.list[i], c) {
+            c.created_ms = jar.list[i].created_ms
+            if gone { let _ = jar.list.try_remove(i) } else { jar.list[i] = c }
+            return
+        }
+        i += 1
+    }
+    if gone { return }
+    let same: u64 = 0
+    let oldest: u64 = 0
+    for k in 0..jar.list.len() {
+        if jar.list[k].domain != c.domain { continue }
+        if same == 0 { oldest = k }
+        same += 1
+    }
+    if same >= MAX_PER_DOMAIN { let _ = jar.list.try_remove(oldest) }
+    jar.list.push(c)
+}
+
+priv fn allowed(c: Cookie, use_: CookieUse, now_ms: i64) -> bool {
+    match use_ {
+        .SameSite => true
+        .Script => !c.http_only
+        .CrossSiteNavigation => !(c.same_site is .Some(.Strict))
+        .CrossSitePost => c.same_site is .Some(.None) || (c.same_site is .None && now_ms - c.created_ms < FRESH_MS)
+        .CrossSite => c.same_site is .Some(.None)
+    }
+}
+
+/// The cookies for one request to `u`, longest path first, then oldest first.
+pub fn CookieJar.cookies_for(jar: CookieJar, u: std.url.Url, use_: CookieUse, now_ms: i64) -> Vec<Cookie> {
+    let host = host_key(u.host)
+    let secure = is_trustworthy(u)
+    let path: str = if u.path.is_empty() { "/" } else { u.path.clone() }
+    let out: Vec<Cookie> = []
+    for c in jar.list {
+        if if c.host_only { host != c.domain } else { !domain_match(host, c.domain) } { continue }
+        if !path_match(path, c.path) || (c.secure && !secure) { continue }
+        if c.expires_ms is .Some(t) { if t <= now_ms { continue } }
+        if allowed(c, use_, now_ms) { out.push(c.clone()) }
+    }
+    out.sort_by { a, b =>
+        if a.path.len() != b.path.len() { b.path.len().cmp(a.path.len()) } else { a.created_ms.cmp(b.created_ms) }
+    }
+    out
+}
+
+/// The `Cookie` header (or `document.cookie`); `""` when nothing applies.
+pub fn CookieJar.header_for(jar: CookieJar, u: std.url.Url, use_: CookieUse, now_ms: i64) -> str {
+    let out = ""
+    for c in jar.cookies_for(u, use_, now_ms) {
+        if !out.is_empty() { out.push("; ") }
+        if !c.name.is_empty() { out.push(c.name); out.push("=") }
+        out.push(c.value)
+    }
+    out
+}
+
+pub fn CookieJar.clear(mut jar: CookieJar) { jar.list.clear() }
+
+/// Removes cookies by name, domain and path; `""` matches anything. Returns how many went.
+pub fn CookieJar.remove(mut jar: CookieJar, name: str, domain: str, path: str) -> u64 {
+    let before = jar.list.len()
+    let bare: str = if domain.starts_with(".") { domain[1..].clone() } else { domain.clone() }
+    jar.list.retain { c =>
+        !((name.is_empty() || c.name == name) && (bare.is_empty() || c.domain == bare) && (path.is_empty() || c.path == path))
+    }
+    before - jar.list.len()
+}
+
+/// The `cookies` array of Playwright's `storageState`.
+pub fn CookieJar.to_json(jar: CookieJar) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..jar.list.len() {
+        let c = jar.list[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":${std.json.encode(c.name)},\"value\":${std.json.encode(c.value)}")
+        let d: str = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+        out.push_str(",\"domain\":${std.json.encode(d)},\"path\":${std.json.encode(c.path)},\"expires\":")
+        match c.expires_ms {
+            .None => out.push_str("-1")
+            .Some(t) => {
+                out.push_i64(t / 1000)
+                let ms = t % 1000
+                if ms != 0 { out.push_str(if ms < 10 { ".00$ms" } else if ms < 100 { ".0$ms" } else { ".$ms" }) }
+            }
+        }
+        let site = match c.same_site { .Some(.Strict) => "Strict", .Some(.None) => "None", _ => "Lax" }
+        out.push_str(",\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"sameSite\":\"$site\"}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Adds the cookies of a `storageState` file (the whole object or just its `cookies` array).
+/// A cookie may name `url` instead of `domain` and `path`. Returns how many were added.
+pub fn CookieJar.add_json(mut jar: CookieJar, text: str, now_ms: i64) -> u64 fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    let list: view std.json.Value = v.get_view("cookies") ?? v
+    let n: u64 = 0
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { break }
+        let name = json_str(o, "name")
+        let domain = host_key(json_str(o, "domain"))
+        let path = json_str(o, "path")
+        let secure = json_bool(o, "secure")
+        if domain.is_empty() {
+            if url_parse(json_str(o, "url")) is .Some(u) {
+                domain = u.host.clone()
+                path = default_path(u.path)
+                secure = secure || u.scheme == "https"
+            }
+        }
+        if domain.is_empty() { continue }
+        let host_only = !domain.starts_with(".")
+        if !host_only { domain = domain[1..].clone() }
+        let exp: Option<i64> = .None
+        if o.get_view("expires") is .Some(e) { if e.as_f64() is .Some(f) { if f >= 0.0 { exp = .Some((f * 1000.0).to_i64()) } } }
+        let site: Option<SameSite> = match json_str(o, "sameSite") { "Strict" => .Some(.Strict), "None" => .Some(.None), "Lax" => .Some(.Lax), _ => .None }
+        jar.put(Cookie {
+            name, value: json_str(o, "value"), domain, host_only, path: if path.is_empty() { "/" } else { path }, expires_ms: exp,
+            http_only: json_bool(o, "httpOnly"), secure, same_site: site, created_ms: now_ms,
+        }, now_ms)
+        n += 1
+    }
+    n
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}

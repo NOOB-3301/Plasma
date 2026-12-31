@@ -1,0 +1,65 @@
+namespace net
+
+test "rules: globs" {
+    let u = "https://a.com/api/users/7?full=1"
+    assert glob_match("**/api/users/*?full=1", u) && glob_match("**/api/**", u) && glob_match("https://a.com/api/users/7?full=1", u)
+    assert !glob_match("**/api/*", u) && !glob_match("*/api/**", u) && glob_match("**/{orders,users}/**", u) && !glob_match("**/{a,b}/**", u)
+    assert glob_match("/api/users/*", u) && glob_match("/api/users/7?full=1", u) && !glob_match("/api/users/7?full=2", u) && !glob_match("/api", u)
+    assert glob_match("**/*.{png,jpg}", "http://x/y/z.jpg") && !glob_match("**/*.{png,jpg}", "http://x/y/z.jpgx") && glob_match("**", u)
+    assert glob_match("**/*x*y", "http://h/aaxbxcy")
+}
+
+test "rules: the newest match wins and times run out" {
+    let r = Rules.new()
+    let _ = r.add("**/x", "", 0, .Abort { kind: .Aborted })
+    let _ = r.add("**/x", "post", 1, .Ask)
+    assert r.take("GET", "http://a/x") is .Some(.Abort { .. })
+    assert r.take("POST", "http://a/x") is .Some(.Ask)
+    assert r.take("POST", "http://a/x") is .Some(.Abort { .. })
+    assert r.take("GET", "http://a/y") is .None
+}
+
+test "cors: what needs asking, and the answers" {
+    let h = Headers.new()
+    h.append("Content-Type", "text/plain;charset=UTF-8")
+    assert !needs_preflight("POST", h, false) && needs_preflight("PUT", h, false)
+    h.set("Content-Type", "application/json")
+    h.append("X-B", "1")
+    assert cors_unsafe_headers(h) == ["content-type", "x-b"]
+    let a = Headers.new()
+    assert cors_check(a, "http://x", false).is_err()
+    a.append("Access-Control-Allow-Origin", "*")
+    assert cors_check(a, "http://x", false).is_ok() && cors_check(a, "http://x", true).is_err()
+    a.append("Access-Control-Allow-Headers", "X-B, Content-Type")
+    assert preflight_check(204, a, "http://x", "GET", ["content-type", "x-b"], false).is_ok()
+    assert preflight_check(204, a, "http://x", "PUT", [], false).is_err() && preflight_check(404, a, "http://x", "GET", [], false).is_err()
+    a.append("X-Secret", "1")
+    a.append("Content-Type", "a/b")
+    let f = cors_filter(a, false)
+    assert f.has("content-type") && !f.has("x-secret")
+}
+
+test "cache: freshness, revalidation and Vary" {
+    let c = Cache.new(100_000)
+    let req = Headers.new()
+    let h = Headers.new()
+    h.append("Cache-Control", "public, max-age=10")
+    h.append("ETag", "\"v1\"")
+    h.append("Vary", "Accept-Encoding, X-Lang")
+    assert is_cacheable("GET", 200, h) && !is_cacheable("POST", 200, h)
+    c.store("http://a/", req, 200, "OK", h, b"hi", 1000)
+    assert c.lookup("http://a/", req, 5000) is .Fresh { .. } && c.lookup("http://a/", req, 12000) is .Stale { .. }
+    c.add_validators(0, mut req)
+    assert req.get("if-none-match") == .Some("\"v1\"")
+    let n = Headers.new()
+    n.append("Cache-Control", "max-age=100")
+    c.refresh(0, n, 12000)
+    assert c.lookup("http://a/", req, 50000) is .Fresh { .. }
+    req.append("X-Lang", "bn")
+    assert c.lookup("http://a/", req, 50000) is .Miss
+    c.drop_url("http://a/")
+    assert c.bytes == 0 && c.entries.is_empty()
+    let big: Vec<u8> = Vec.filled(20_000, 1)
+    for i in 0..9 { c.store("http://a/$i", req, 200, "OK", h, big.clone(), 0) }
+    assert c.bytes <= 100_000 && c.lookup("http://a/8", req, 1) is .Fresh { .. } && c.lookup("http://a/0", req, 1) is .Miss
+}

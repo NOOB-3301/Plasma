@@ -1,0 +1,57 @@
+namespace net
+
+test "mime: parameters, quotes and nonsense" {
+    let .Some(m) = mime_parse(" Text/HTML ; Charset=\"UTF-8\" ;x; b=1;b=2") else { assert false; return }
+    assert m.essence == "text/html" && m.is_html() && m.param("charset") == .Some("UTF-8") && m.param("b") == .Some("1")
+    assert mime_parse("nonsense") is .None && mime_parse("a/") is .None
+    assert mime_sniff("  <!DOCTYPE html><p>") == "text/html" && mime_sniff("hello <p>") == "text/plain"
+    assert mime_sniff(b"\x89PNG\r\n\x1a\n0000") == "image/png"
+    assert mime_sniff(b"\x01\x02\x03") == "application/octet-stream"
+}
+
+test "headers: case, joining and replacing" {
+    let h = Headers.new()
+    h.append("X-A", "1")
+    h.append("x-a", "2")
+    h.append("B", "3")
+    assert h.get("X-a") == .Some("1, 2") && h.all("x-A").len() == 2
+    h.set("X-A", "9")
+    assert h.get("x-a") == .Some("9") && h.len() == 2
+    h.remove("b")
+    assert !h.has("B")
+    assert is_forbidden_request_header("Cookie") && is_forbidden_request_header("sec-x") && !is_forbidden_request_header("X-Sec")
+    assert normalize_method("post") == "POST" && normalize_method("patch") == "patch"
+}
+
+test "data urls" {
+    let .Some(a) = data_url("data:text/html;charset=utf-8,%3Ch1%3EHi#x") else { assert false; return }
+    assert a.mime == "text/html;charset=utf-8" && std.text.from_utf8_lossy(a.bytes) == "<h1>Hi"
+    let .Some(b) = data_url("data:;base64,SGVs bG8=") else { assert false; return }
+    assert b.mime == "text/plain;charset=US-ASCII" && std.text.from_utf8_lossy(b.bytes) == "Hello"
+    let .Some(c) = data_url("DATA:,x") else { assert false; return }
+    assert c.mime == "text/plain;charset=US-ASCII"
+    assert data_url("data:nope") is .None && data_url("data:;base64,a") is .None
+}
+
+test "text decoding" {
+    assert decode_text(b"\xef\xbb\xbfhi", "utf-8") == .Some("hi")
+    assert decode_text(b"caf\xe9 \x80", "iso-8859-1") == .Some("café €")
+    assert decode_text(b"\xff\xfeh\x00=\xd8\x00\xde", "utf-16le") == .Some("h😀")
+    assert decode_text(b"x", "shift_jis") is .None
+}
+
+test "referrer follows the default policy" {
+    let page = "https://user:pw@a.com/deep/page?q=1#frag"
+    let .Some(same) = url_parse("https://a.com/x") else { assert false; return }
+    let .Some(other) = url_parse("https://b.com/") else { assert false; return }
+    let .Some(plain) = url_parse("http://b.com/") else { assert false; return }
+    let p: ReferrerPolicy = .StrictOriginWhenCrossOrigin
+    assert referrer_for(p, page, same) == "https://a.com/deep/page?q=1"
+    assert referrer_for(p, page, other) == "https://a.com/" && referrer_for(p, page, plain) == ""
+    assert referrer_policy_parse("foo, no-referrer, bar") == .Some(.NoReferrer)
+}
+
+test "multipart body" {
+    let body = multipart_encode([Part { name: "a\"b", bytes: b"1" }, Part { name: "f", filename: .Some("x.txt"), mime: "text/plain", bytes: b"hey" }], "BB")
+    assert std.text.from_utf8_lossy(body) == "--BB\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\n1\r\n--BB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nhey\r\n--BB--\r\n"
+}

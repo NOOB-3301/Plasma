@@ -1,0 +1,101 @@
+/// What goes into the network loop and what comes out of it.
+namespace net
+
+/// Every host service the loop touches. `std.sys.Host` provides all of them.
+pub layer Io = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+    std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+/// Who a request is for: decides `Accept`, `Sec-Fetch-Dest` and the type shown in the log.
+@derive(Copy, Eq, Show)
+pub enum Dest { Document, Script, Style, Image, Font, Fetch, Xhr, EventSource, WebSocket, Ping, Manifest, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Navigate, NoCors, Cors, SameOrigin }
+
+@derive(Copy, Eq, Show)
+pub enum Credentials { Omit, SameOrigin, Include }
+
+@derive(Copy, Eq, Show)
+pub enum Redirect { Follow, Error, Manual }
+
+/// `Request.cache` of the fetch standard.
+@derive(Copy, Eq, Show)
+pub enum CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+
+@derive(Copy, Eq, Show)
+pub enum ReferrerPolicy {
+    NoReferrer, NoReferrerWhenDowngrade, SameOrigin, Origin, StrictOrigin, OriginWhenCrossOrigin,
+    StrictOriginWhenCrossOrigin, UnsafeUrl
+}
+
+/// One thing to fetch. `Request.new` fills the defaults a document load needs; adjust the rest.
+pub struct Request {
+    /// Absolute. A fragment is kept for the final URL and never sent.
+    url: str
+    method: str = "GET"
+    /// As the page wrote them. Host, cookies, encodings and `Sec-*` are added by the loop.
+    headers: Headers
+    body: Option<Vec<u8>> = .None
+    dest: Dest = .Document
+    mode: Mode = .Navigate
+    credentials: Credentials = .Include
+    redirect: Redirect = .Follow
+    cache: CacheMode = .Default
+    /// URL of the document (or script) that asks, for origin checks and `Referer`. `""` means the
+    /// user or the agent asks, so nothing is cross-origin.
+    page: str = ""
+    referrer_policy: ReferrerPolicy = .StrictOriginWhenCrossOrigin
+    /// Browser context: which cookies, cache and rules apply.
+    context: u32 = 0
+    /// Whole request, redirects included. `0` waits as long as the server does.
+    timeout_ms: u64 = 0
+    /// Where it came from, for the log: `app.js:120`, `img`, `parser`.
+    initiator: str = ""
+    /// The page asks for a response it may read anyway: an XHR upload listener forces a preflight.
+    force_preflight: bool = false
+    /// Does not hold up "the page has settled" (long polls, event streams). For the caller; the loop ignores it.
+    background: bool = false
+}
+
+pub fn Request.new(move url: str) -> Request { Request { url: move url, headers: Headers.new() } }
+
+/// What script may see of a response, after the origin checks.
+@derive(Copy, Eq, Show)
+pub enum ResponseType { Basic, Cors, Opaque, OpaqueRedirect }
+
+@derive(Copy, Eq, Show)
+pub enum FailKind {
+    BadUrl, Dns, Connect, Tls, Closed, Timeout, Protocol, Decode, TooManyRedirects, RedirectBlocked,
+    Cors, Aborted, CacheMiss, Unsupported
+}
+
+pub struct Head {
+    id: u64
+    status: u16
+    status_text: str
+    headers: Headers
+    /// Final URL, fragment included.
+    url: str
+    redirected: bool
+    kind: ResponseType
+    from_cache: bool
+}
+
+/// What [[Loop.poll]] hands back, in order. Per request: `Head`, any number of `Data`, then `Done`;
+/// or `Failed` at any point. Nothing follows `Done`, `Failed` or `WsClose`, or a `cancel`.
+pub enum Event {
+    Head { head: Head }
+    Data { id: u64, bytes: Vec<u8> }
+    Done { id: u64 }
+    Failed { id: u64, kind: FailKind, text: str }
+    /// An `Ask` rule matched: answer with `Loop.fulfill`, `Loop.resume` or `Loop.abort`.
+    Asked { id: u64, url: str, method: str, headers: Headers, body: Vec<u8> }
+    WsOpen { id: u64, protocol: str }
+    WsMessage { id: u64, text: bool, bytes: Vec<u8> }
+    /// `code` 1006 and `clean == false` when the connection just ended.
+    WsClose { id: u64, code: u16, reason: str, clean: bool }
+}
+
+pub const MAX_REDIRECTS: u64 = 20

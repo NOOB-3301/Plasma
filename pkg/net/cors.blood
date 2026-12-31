@@ -1,0 +1,150 @@
+/// The origin checks of the fetch standard, as pure decisions. [[Loop]] applies them; the messages
+/// are written for the console and an agent, so they name the header that is missing.
+namespace net
+
+pub fn is_cors_safe_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" }
+
+/// Whether a header may be sent cross-origin without asking first.
+pub fn is_cors_safe_header(name: str, value: str) -> bool {
+    if value.len() > 128 { return false }
+    match std.text.ascii_lower_str(name) {
+        "accept" => no_unsafe_bytes(value)
+        "accept-language" | "content-language" => {
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                let l = c | 32
+                let ok: bool = (l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || (match c { ' ' | '*' | ',' | '-' | '.' | ';' | '=' => true, _ => false })
+                if !ok { return false }
+            }
+            true
+        }
+        "content-type" => {
+            if !no_unsafe_bytes(value) { return false }
+            let .Some(m) = mime_parse(value) else { return false }
+            m.essence == "application/x-www-form-urlencoded" || m.essence == "multipart/form-data" || m.essence == "text/plain"
+        }
+        "range" => value.starts_with("bytes=") && !value.contains(",") && value.len() > 7 && value.byte(6) != '-'
+        _ => false
+    }
+}
+
+priv fn no_unsafe_bytes(v: str) -> bool {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        let bad: bool = (c < 0x20 && c != '\t') || c == 0x7f || (match c {
+            '"' | '(' | ')' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '{' | '}' => true, _ => false
+        })
+        if bad { return false }
+    }
+    true
+}
+
+/// Lowercase, sorted names of the headers a preflight must ask for.
+pub fn cors_unsafe_headers(h: Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in h.list {
+        if is_cors_safe_header(k, v) { continue }
+        let n = std.text.ascii_lower_str(k)
+        if !out.contains(n) { out.push(n) }
+    }
+    out.sort()
+    out
+}
+
+/// Whether a cross-origin request needs an `OPTIONS` round first.
+pub fn needs_preflight(method: str, h: Headers, force: bool) -> bool {
+    force || !is_cors_safe_method(method) || !cors_unsafe_headers(h).is_empty()
+}
+
+/// Whether script on `origin` may read a response. `with_credentials` is `credentials: "include"`.
+pub fn cors_check(h: Headers, origin: str, with_credentials: bool) -> Result<(), str> {
+    let .Some(allow) = h.get("access-control-allow-origin") else {
+        return .Err("No 'Access-Control-Allow-Origin' header is present on the requested resource.")
+    }
+    if allow == "*" {
+        if with_credentials { return .Err("The 'Access-Control-Allow-Origin' header must not be '*' when the request's credentials mode is 'include'.") }
+        return .Ok(())
+    }
+    if allow != origin {
+        return .Err("The 'Access-Control-Allow-Origin' header has a value '$allow' that is not equal to the supplied origin '$origin'.")
+    }
+    if with_credentials && h.get_or("access-control-allow-credentials", "") != "true" {
+        return .Err("The 'Access-Control-Allow-Credentials' header must be 'true' when the request's credentials mode is 'include'.")
+    }
+    .Ok(())
+}
+
+priv fn list_has(list: str, want: str, ignore_case: bool) -> bool {
+    for p in list.split(",") {
+        let t: str = p.trim()
+        if t == want || (ignore_case && std.text.eq_ignore_ascii_case(t, want)) { return true }
+    }
+    false
+}
+
+/// Whether the answer to a preflight lets `method` with `unsafe_headers` through.
+pub fn preflight_check(status: u16, h: Headers, origin: str, method: str, unsafe_headers: [str], with_credentials: bool) -> Result<(), str> {
+    if cors_check(h, origin, with_credentials) is .Err(e) {
+        return .Err("Response to preflight request doesn't pass access control check: $e")
+    }
+    if status < 200 || status > 299 {
+        return .Err("Response to preflight request doesn't pass access control check: It does not have HTTP ok status.")
+    }
+    let methods = h.get_or("access-control-allow-methods", "")
+    let star = methods == "*" && !with_credentials
+    if !star && !is_cors_safe_method(method) && !list_has(methods, method, false) {
+        return .Err("Method $method is not allowed by Access-Control-Allow-Methods in preflight response.")
+    }
+    let allowed = h.get_or("access-control-allow-headers", "")
+    let any = allowed == "*" && !with_credentials
+    for name in unsafe_headers {
+        if (any && name != "authorization") || list_has(allowed, name, true) { continue }
+        return .Err("Request header field $name is not allowed by Access-Control-Allow-Headers in preflight response.")
+    }
+    .Ok(())
+}
+
+/// The headers script sees on a CORS response.
+pub fn cors_filter(h: Headers, with_credentials: bool) -> Headers {
+    let expose = h.get_or("access-control-expose-headers", "")
+    let all = expose.trim() == "*" && !with_credentials
+    let out = Headers.new()
+    for (k, v) in h.list {
+        let n = std.text.ascii_lower_str(k)
+        if n == "set-cookie" || n == "set-cookie2" { continue }
+        let safe: bool = match n {
+            "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true
+            _ => false
+        }
+        if safe || all || list_has(expose, n, true) { out.append(k, v) }
+    }
+    out
+}
+
+/// Preflight answers worth remembering, per origin and URL.
+pub struct Preflights { list: Vec<Preflight> }
+pub struct Preflight { origin: str, url: str, credentials: bool, methods: Vec<str>, headers: Vec<str>, until_ms: i64 }
+
+pub fn Preflights.new() -> Preflights { Preflights { list: [] } }
+
+pub fn Preflights.covers(mut p: Preflights, origin: str, url: str, method: str, unsafe_headers: [str], credentials: bool, now_ms: i64) -> bool {
+    p.list.retain { e => e.until_ms > now_ms }
+    for e in p.list {
+        if e.origin != origin || e.url != url || e.credentials != credentials { continue }
+        if !is_cors_safe_method(method) && !e.methods.contains(method) { continue }
+        let ok = true
+        for n in unsafe_headers { if !e.headers.contains(n) { ok = false; break } }
+        if ok { return true }
+    }
+    false
+}
+
+/// Remembers what was asked and allowed for `Access-Control-Max-Age` (5 s when absent, 2 h at most).
+pub fn Preflights.add(mut p: Preflights, origin: str, url: str, method: str, unsafe_headers: [str], credentials: bool, h: Headers, now_ms: i64) {
+    let age: i64 = match h.get("access-control-max-age") {
+        .Some(t) => match (try std.num.parse_u64(t.trim())).ok() { .Some(n) => std.num.min(n, 7200).to_i64(), .None => 0 }
+        .None => 5
+    }
+    if age == 0 { return }
+    p.list.push(Preflight { origin: origin.clone(), url: url.clone(), credentials, methods: [method.clone()], headers: unsafe_headers.to_vec(), until_ms: now_ms + age * 1000 })
+}

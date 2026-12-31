@@ -1,0 +1,73 @@
+namespace net
+
+priv const NOW: i64 = 1_800_000_000_000
+
+priv fn at(s: str) -> std.url.Url fails { std.Malformed } { std.url.parse(s)? }
+
+priv fn jar_with(url: str, headers: [str]) -> CookieJar fails { std.Malformed } {
+    let jar = CookieJar.new()
+    for h in headers { let _ = jar.set_from_header(at(url)?, h, NOW) }
+    jar
+}
+
+test "http dates" {
+    assert http_date("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784111777000)
+    assert http_date("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784111777000)
+    assert http_date("Sun Nov  6 08:49:37 1994") == .Some(784111777000)
+    assert http_date("garbage") is .None && http_date("0") is .None
+}
+
+test "cookies: domain, path and order" {
+    let jar = jar_with("https://app.example.com/a/b/c", ["host=1", "wide=2; Domain=.example.com; Path=/", "deep=3; Path=/a/b/c", "no=4; Domain=other.com", "sfx=5; Domain=com"])?
+    assert jar.header_for(at("https://app.example.com/a/b/c")?, .SameSite, NOW) == "deep=3; host=1; wide=2"
+    assert jar.header_for(at("https://example.com/a/b/c")?, .SameSite, NOW) == "wide=2"
+    assert jar.header_for(at("https://app.example.com/a/bc")?, .SameSite, NOW) == "wide=2"
+    assert jar.header_for(at("https://xexample.com/")?, .SameSite, NOW) == ""
+}
+
+test "cookies: expiry and replacement" {
+    let jar = jar_with("http://localhost:3000/", ["a=1; Max-Age=10", "b=2; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "c=3; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=5", "d=4"])?
+    let u = at("http://localhost:8080/")?
+    assert jar.header_for(u, .SameSite, NOW) == "a=1; c=3; d=4"
+    assert jar.header_for(u, .SameSite, NOW + 6000) == "a=1; d=4"
+    assert jar.set_from_header(u, "d=; Max-Age=0", NOW).is_ok()
+    assert jar.header_for(u, .SameSite, NOW + 20000) == ""
+}
+
+test "cookies: SameSite" {
+    let jar = jar_with("https://a.com/", ["s=1; SameSite=Strict", "l=2; SameSite=Lax", "n=3; SameSite=None; Secure", "u=4", "bad=5; SameSite=None"])?
+    let u = at("https://a.com/")?
+    assert jar.header_for(u, .SameSite, NOW) == "s=1; l=2; n=3; u=4"
+    assert jar.header_for(u, .CrossSiteNavigation, NOW) == "l=2; n=3; u=4"
+    assert jar.header_for(u, .CrossSitePost, NOW) == "n=3; u=4" && jar.header_for(u, .CrossSitePost, NOW + 121_000) == "n=3"
+    assert jar.header_for(u, .CrossSite, NOW) == "n=3"
+    assert jar.set_from_header(u, "x=1", NOW, true).is_err()
+}
+
+test "cookies: prefixes, Secure and HttpOnly" {
+    let jar = CookieJar.new()
+    let plain = at("http://a.com/")?
+    let tls = at("https://a.com/")?
+    assert jar.set_from_header(plain, "s=1; Secure", NOW).is_err()
+    assert jar.set_from_header(at("http://localhost/")?, "s=1; Secure", NOW).is_ok()
+    assert jar.set_from_header(tls, "__Secure-a=1", NOW).is_err() && jar.set_from_header(tls, "__Host-a=1; Secure", NOW).is_err()
+    assert jar.set_from_header(tls, "__Host-a=1; Secure; Path=/", NOW).is_ok()
+    assert jar.set_from_header(tls, "__Host-b=1; Secure; Path=/; Domain=a.com", NOW).is_err()
+    assert jar.set_from_header(tls, "h=1; HttpOnly", NOW).is_ok()
+    assert jar.set_from_header(tls, "h=2", NOW, false, false).is_err()
+    assert jar.set_from_header(tls, "z=2; HttpOnly", NOW, false, false).is_err()
+    assert jar.header_for(tls, .Script, NOW) == "__Host-a=1"
+    assert jar.set_from_header(tls, "sec=1; Secure", NOW).is_ok() && jar.set_from_header(plain, "sec=0", NOW).is_err()
+    assert jar.set_from_header(tls, "a\u{1}=1", NOW).is_err()
+}
+
+test "cookies: storageState round trip" {
+    let jar = jar_with("https://a.com/x/y", ["a=1; HttpOnly; Secure; SameSite=Strict; Max-Age=60", "b=\"q\"; Domain=a.com; Path=/"])?
+    let text = jar.to_json()
+    let back = CookieJar.new()
+    assert back.add_json("{\"cookies\":$text,\"origins\":[]}", NOW)? == 2
+    assert back.to_json() == text
+    assert text.contains("\"domain\":\".a.com\"") && text.contains("\"expires\":1800000060,\"httpOnly\":true,\"secure\":true,\"sameSite\":\"Strict\"")
+    assert back.add_json("[{\"name\":\"u\",\"value\":\"v\",\"url\":\"http://localhost:3000\"}]", NOW)? == 1
+    assert back.remove("u", "localhost", "") == 1 && back.remove("", ".a.com", "") == 2
+}
