@@ -1,85 +1,31 @@
 /// What form controls and links are in, as `:checked`, `:disabled` and their kin see it.
 namespace css
 
-/// The type of an `<input>` in lower case, `text` when missing. Empty for other elements.
-pub fn input_type(d: dom.Doc, n: u32) -> str {
-    if !d.is_html(n, dom.names.INPUT) { return "" }
-    if d.attr(n, dom.names.TYPE) is .Some(t) {
-        let v = lower(t)
-        match v {
-            "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button" => return v
-            _ => ()
-        }
-    }
-    "text"
-}
-
 priv fn is_tag(d: dom.Doc, n: u32, a: u32) -> bool { d.nodes[n].name == a && d.nodes[n].ns == dom.Ns.Html }
 
-/// A listed control that `disabled` applies to.
+/// An element that `disabled` applies to.
 priv fn can_disable(d: dom.Doc, n: u32) -> bool {
     if d.nodes[n].ns != dom.Ns.Html { return false }
     let t = d.nodes[n].name
     t == dom.names.BUTTON || t == dom.names.INPUT || t == dom.names.SELECT || t == dom.names.TEXTAREA || t == dom.names.FIELDSET || t == dom.names.OPTGROUP || t == dom.names.OPTION
 }
 
-/// Disabled by its own attribute, a fieldset around it or its optgroup.
-pub fn is_disabled(d: dom.Doc, n: u32) -> bool {
-    if !can_disable(d, n) { return false }
-    if d.has_attr(n, dom.names.DISABLED) { return true }
-    let t = d.nodes[n].name
-    let p = d.parent_elem(n)
-    if t == dom.names.OPTION { return p != 0 && is_tag(d, p, dom.names.OPTGROUP) && d.has_attr(p, dom.names.DISABLED) }
-    if t == dom.names.OPTGROUP { return false }
-    let below = n
-    while p != 0 {
-        if is_tag(d, p, dom.names.FIELDSET) && d.has_attr(p, dom.names.DISABLED) {
-            // Controls in the fieldset's first legend stay usable.
-            let first = d.first_elem(p)
-            while first != 0 && !is_tag(d, first, dom.names.LEGEND) { first = d.next_elem(first) }
-            if first != below || first == 0 { return true }
-        }
-        below = p
-        p = d.parent_elem(p)
-    }
-    false
+priv fn is_on(d: dom.Doc, n: u32) -> bool {
+    if is_tag(d, n, dom.names.OPTION) { return d.is_selected(n) }
+    is_tag(d, n, dom.names.INPUT) && d.input_type(n) is .Checkbox | .Radio && d.is_checked(n)
 }
 
-/// The live value of an input or textarea.
-pub fn control_value(d: dom.Doc, n: u32) -> str {
-    let e = d.nodes[n].data
-    if d.elems[e].form is .Some(f) { return f.view().value.clone() }
-    if is_tag(d, n, dom.names.TEXTAREA) { return d.text_content(n) }
-    d.attr_or_empty(n, dom.names.VALUE).to_owned()
-}
-
-priv fn is_checked(d: dom.Doc, n: u32) -> bool {
-    let e = d.nodes[n].data
-    if is_tag(d, n, dom.names.OPTION) {
-        if d.elems[e].form is .Some(f) { return f.view().selected }
-        return d.has_attr(n, dom.names.SELECTED)
-    }
-    if !is_tag(d, n, dom.names.INPUT) { return false }
-    if !(d.attr_is(n, dom.names.TYPE, "checkbox") || d.attr_is(n, dom.names.TYPE, "radio")) { return false }
-    if d.elems[e].form is .Some(f) { return f.view().checked }
-    d.has_attr(n, dom.names.CHECKED)
-}
-
-priv fn is_text_type(t: str) -> bool {
-    match t { "text" | "search" | "tel" | "url" | "email" | "password" | "number" => true, _ => false }
-}
+priv fn is_text_type(d: dom.Doc, n: u32) -> bool { is_tag(d, n, dom.names.INPUT) && d.input_type(n) is .Text | .Search | .Tel | .Url | .Email | .Password | .Number }
 
 priv fn is_required(d: dom.Doc, n: u32) -> bool {
     if !d.has_attr(n, dom.names.REQUIRED) { return false }
     if is_tag(d, n, dom.names.SELECT) || is_tag(d, n, dom.names.TEXTAREA) { return true }
-    match input_type(d, n) { "" | "hidden" | "range" | "color" | "submit" | "image" | "reset" | "button" => false, _ => true }
+    is_tag(d, n, dom.names.INPUT) && !(d.input_type(n) is .Hidden | .Range | .Color | .Submit | .Image | .Reset | .Button)
 }
 
 priv fn is_editable(d: dom.Doc, n: u32) -> bool {
-    if is_tag(d, n, dom.names.TEXTAREA) { return !d.has_attr(n, dom.names.READONLY) && !is_disabled(d, n) }
-    if is_tag(d, n, dom.names.INPUT) {
-        let ok = match input_type(d, n) { "text" | "search" | "tel" | "url" | "email" | "password" | "number" | "date" | "month" | "week" | "time" | "datetime-local" => true, _ => false }
-        return ok && !d.has_attr(n, dom.names.READONLY) && !is_disabled(d, n)
+    if is_tag(d, n, dom.names.TEXTAREA) || is_tag(d, n, dom.names.INPUT) {
+        return (is_tag(d, n, dom.names.TEXTAREA) || d.takes_readonly(n)) && !d.has_attr(n, dom.names.READONLY) && !d.is_disabled(n)
     }
     let p = n
     while p != 0 {
@@ -93,200 +39,50 @@ priv fn is_editable(d: dom.Doc, n: u32) -> bool {
     false
 }
 
-/// The form a control belongs to, or 0.
-priv fn form_of(d: dom.Doc, n: u32) -> u32 {
-    if d.attr(n, dom.names.FORM) is .Some(id) {
-        let .Some(a) = d.atoms.lookup(id) else { return 0 }
-        return d.peek_id(a)
-    }
-    let p = d.parent_elem(n)
-    while p != 0 {
-        if is_tag(d, p, dom.names.FORM) { return p }
-        p = d.parent_elem(p)
-    }
-    if d.elems[d.nodes[n].data].form is .Some(f) { return f.view().owner }
-    0
-}
-
 /// No radio button of the group is on.
 priv fn group_unchecked(d: dom.Doc, n: u32) -> bool {
-    if is_checked(d, n) { return false }
-    let name = d.attr_or_empty(n, dom.names.NAME)
-    if name.len() == 0 { return true }
-    let form = form_of(d, n)
-    let top = d.root_of(n)
-    let at = d.next_elem_in(top, top)
-    while at != 0 {
-        if is_tag(d, at, dom.names.INPUT) && at != n && d.attr_is(at, dom.names.TYPE, "radio") && d.attr_or_empty(at, dom.names.NAME) == name && form_of(d, at) == form && is_checked(d, at) { return false }
-        at = d.next_elem_in(at, top)
-    }
-    true
-}
-
-priv fn is_submit(d: dom.Doc, n: u32) -> bool {
-    if is_tag(d, n, dom.names.BUTTON) { return !d.attr_is(n, dom.names.TYPE, "button") && !d.attr_is(n, dom.names.TYPE, "reset") }
-    is_tag(d, n, dom.names.INPUT) && (d.attr_is(n, dom.names.TYPE, "submit") || d.attr_is(n, dom.names.TYPE, "image"))
+    for r in d.radio_group(n) { if d.is_checked(r) { return false } }
+    !d.is_checked(n)
 }
 
 priv fn is_default(d: dom.Doc, n: u32) -> bool {
     if is_tag(d, n, dom.names.OPTION) { return d.has_attr(n, dom.names.SELECTED) }
-    if is_tag(d, n, dom.names.INPUT) && (d.attr_is(n, dom.names.TYPE, "checkbox") || d.attr_is(n, dom.names.TYPE, "radio")) { return d.has_attr(n, dom.names.CHECKED) }
-    if !is_submit(d, n) { return false }
-    let form = form_of(d, n)
-    if form == 0 { return false }
-    let at = d.next_elem_in(d.root, d.root)
-    while at != 0 {
-        if is_submit(d, at) && form_of(d, at) == form { return at == n }
-        at = d.next_elem_in(at, d.root)
-    }
-    false
-}
-
-/// The number a control's value, `min` or `max` stands for; dates count in days and times in ms.
-priv fn as_number(kind: str, s: str) -> Option<f64> {
-    match kind {
-        "number" | "range" => (try std.num.parse_f64(s)).ok()
-        "date" | "month" | "week" | "time" | "datetime-local" => {
-            // Fixed-width fields sort the same as numbers made of their digits.
-            let b: [u8] = s
-            if b.len() == 0 { return .None }
-            let v: f64 = 0.0
-            for c in b { if is_digit(c) { v = v * 10.0 + (c - '0').to_f64() } }
-            .Some(v)
-        }
-        _ => .None
-    }
+    if is_tag(d, n, dom.names.INPUT) && d.input_type(n) is .Checkbox | .Radio { return d.has_attr(n, dom.names.CHECKED) }
+    if !d.is_submit_button(n) { return false }
+    let form = d.form_owner(n)
+    form != 0 && d.default_button(form) == n
 }
 
 priv fn range_state(d: dom.Doc, n: u32) -> Option<bool> {
-    let t = input_type(d, n)
-    match t { "number" | "range" | "date" | "month" | "week" | "time" | "datetime-local" => (), _ => return .None }
-    let lo: Option<f64> = if d.attr(n, dom.names.MIN) is .Some(v) { as_number(t, v) } else if t == "range" { .Some(0.0) } else { .None }
-    let hi: Option<f64> = if d.attr(n, dom.names.MAX) is .Some(v) { as_number(t, v) } else if t == "range" { .Some(100.0) } else { .None }
-    if lo.is_none() && hi.is_none() { return .None }
-    let .Some(x) = as_number(t, control_value(d, n)) else { return .Some(true) }
-    if lo is .Some(a) && x < a { return .Some(false) }
-    if hi is .Some(b) && x > b { return .Some(false) }
+    if !is_tag(d, n, dom.names.INPUT) || !d.input_type(n).is_numeric() { return .None }
+    let l = d.limits(n, d.input_type(n))
+    if l.min.is_none() && l.max.is_none() { return .None }
+    let .Some(x) = dom.to_number(d.input_type(n), d.value(n)) else { return .Some(true) }
+    if l.min is .Some(a) && x < a { return .Some(false) }
+    if l.max is .Some(b) && x > b { return .Some(false) }
     .Some(true)
 }
 
-/// `:valid` / `:invalid`. None when the element takes no part. `pattern` needs a regular expression engine:
-/// the page layer reports it through `custom_validity` or `FormState.bad_pattern`.
+/// `:valid` / `:invalid`. None when the element takes no part. The `pattern` attribute needs a regular expression
+/// engine, so its answer comes from `FormState.bad_pattern`.
 pub fn validity(d: dom.Doc, n: u32) -> Option<bool> {
     if d.nodes[n].ns != dom.Ns.Html { return .None }
     let tag = d.nodes[n].name
-    if tag == dom.names.FORM || tag == dom.names.FIELDSET {
-        let at = d.next_elem_in(d.root, d.root)
-        while at != 0 {
-            let inside = if tag == dom.names.FORM { form_of(d, at) == n } else { at != n && d.contains(n, at) }
-            if inside && !is_tag(d, at, dom.names.FIELDSET) && !is_tag(d, at, dom.names.FORM) && validity(d, at) is .Some(false) { return .Some(false) }
-            at = d.next_elem_in(at, d.root)
+    if tag == dom.names.FORM {
+        for c in d.form_elements(n) { if validity(d, c) is .Some(false) { return .Some(false) } }
+        return .Some(true)
+    }
+    if tag == dom.names.FIELDSET {
+        let at_ = d.next_elem_in(n, n)
+        while at_ != 0 {
+            if !is_tag(d, at_, dom.names.FIELDSET) && validity(d, at_) is .Some(false) { return .Some(false) }
+            at_ = d.next_elem_in(at_, n)
         }
         return .Some(true)
     }
-    let control = tag == dom.names.INPUT || tag == dom.names.SELECT || tag == dom.names.TEXTAREA || tag == dom.names.BUTTON || tag == dom.names.OUTPUT || tag == dom.names.OBJECT
-    if !control { return .None }
-    // Controls barred from validation match neither.
-    if is_disabled(d, n) || tag == dom.names.OUTPUT || tag == dom.names.OBJECT { return .None }
-    let t = input_type(d, n)
-    if t == "hidden" || t == "reset" || t == "button" { return .None }
-    if tag == dom.names.BUTTON && !is_submit(d, n) { return .None }
-    if (tag == dom.names.TEXTAREA || is_text_type(t)) && d.has_attr(n, dom.names.READONLY) { return .None }
-    let e = d.nodes[n].data
-    if d.elems[e].form is .Some(f) && (f.view().custom_validity.len() > 0 || f.view().bad_pattern) { return .Some(false) }
-    if tag == dom.names.BUTTON || t == "submit" || t == "image" { return .Some(true) }
-    if is_required(d, n) {
-        let missing = if t == "checkbox" { !is_checked(d, n) } else if t == "radio" { group_unchecked(d, n) }
-            else if t == "file" { if d.elems[e].form is .Some(f) { f.view().files.len() == 0 } else { true } }
-            else if tag == dom.names.SELECT { select_empty(d, n) } else { control_value(d, n).len() == 0 }
-        if missing { return .Some(false) }
-    }
-    if t == "checkbox" || t == "radio" || t == "file" || tag == dom.names.SELECT { return .Some(true) }
-    if range_state(d, n) is .Some(false) { return .Some(false) }
-    let v = control_value(d, n)
-    if v.len() == 0 { return .Some(true) }
-    if t == "email" {
-        if d.has_attr(n, dom.names.MULTIPLE) { for part in v.split(",") { if !is_email(part.trim()) { return .Some(false) } } }
-        else if !is_email(v) { return .Some(false) }
-    }
-    if t == "url" && !is_url(v) { return .Some(false) }
-    if t == "number" && as_number(t, v).is_none() { return .Some(false) }
-    if t == "number" || t == "range" {
-        if !d.attr_is(n, dom.names.STEP, "any") {
-            let step = as_number(t, d.attr_or_empty(n, dom.names.STEP)) ?? 1.0
-            let base = as_number(t, d.attr_or_empty(n, dom.names.MIN)) ?? (as_number(t, d.attr_or_empty(n, dom.names.VALUE)) ?? 0.0)
-            if step > 0.0 {
-                let k = ((as_number(t, v) ?? base) - base) / step
-                if abs(k - std.f64.round(k)) > 1e-7 { return .Some(false) }
-            }
-        }
-    }
-    // Length limits count only for text the user edited.
-    if d.elems[e].form is .Some(f) && f.view().dirty_value {
-        let units = utf16_len(v)
-        if as_number("number", d.attr_or_empty(n, dom.names.MINLENGTH)) is .Some(m) && units < m { return .Some(false) }
-        if as_number("number", d.attr_or_empty(n, dom.names.MAXLENGTH)) is .Some(m) && units > m && m >= 0.0 { return .Some(false) }
-    }
-    .Some(true)
-}
-
-priv fn utf16_len(s: str) -> f64 {
-    let b: [u8] = s
-    let n: u64 = 0
-    for c in b { if c < 128 || c >= 192 { n += if c >= 240 { 2 } else { 1 } } }
-    n.to_f64()
-}
-
-/// A required select whose chosen option is the empty placeholder.
-priv fn select_empty(d: dom.Doc, n: u32) -> bool {
-    let at = d.next_elem_in(n, n)
-    let first: u32 = 0
-    while at != 0 {
-        if is_tag(d, at, dom.names.OPTION) {
-            if first == 0 { first = at }
-            if is_checked(d, at) {
-                let v = if d.attr(at, dom.names.VALUE) is .Some(x) { x.to_owned() } else { d.text_content(at).trim() }
-                return v.len() == 0 && (at == first || d.has_attr(n, dom.names.MULTIPLE))
-            }
-        }
-        at = d.next_elem_in(at, n)
-    }
-    if first == 0 || d.has_attr(n, dom.names.MULTIPLE) { return true }
-    // Nothing chosen yet: the first option shows.
-    let v = if d.attr(first, dom.names.VALUE) is .Some(x) { x.to_owned() } else { d.text_content(first).trim() }
-    v.len() == 0
-}
-
-priv fn is_email(s: str) -> bool {
-    let b: [u8] = s
-    let at_: u64 = 0
-    while at_ < b.len() && b[at_] != '@' {
-        let c = b[at_]
-        let ok = is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ".!#$%&'*+/=?^_`{|}~-".contains(s[at_..at_ + 1])
-        if !ok { return false }
-        at_ += 1
-    }
-    if at_ == 0 || at_ + 1 >= b.len() { return false }
-    let tail: view str = s[at_ + 1..]
-    let host: str = tail.to_owned()
-    for label in host.split(".") {
-        let l: [u8] = label
-        if l.len() == 0 || l.len() > 63 || l[0] == '-' || l[l.len() - 1] == '-' { return false }
-        for c in l { if !(is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return false } }
-    }
-    true
-}
-
-/// An absolute URL: a scheme, a colon and something after it.
-priv fn is_url(s: str) -> bool {
-    let b: [u8] = s
-    let i: u64 = 0
-    while i < b.len() && ((b[i] | 32) >= 'a' && (b[i] | 32) <= 'z' || (i > 0 && (is_digit(b[i]) || b[i] == '+' || b[i] == '-' || b[i] == '.'))) { i += 1 }
-    if i == 0 || i >= b.len() || b[i] != ':' { return false }
-    let special = match lower(s[..i]) { "http" | "https" | "ftp" | "ws" | "wss" => true, _ => false }
-    let rest: view str = s[i + 1..]
-    if special { return rest.trim().replace("/", "").len() > 0 && !rest.contains(" ") }
-    true
+    if !can_disable(d, n) || !d.will_validate(n) { return .None }
+    let bad = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().bad_pattern } else { false }
+    .Some(d.validity(n, { p, v => !bad }) == 0)
 }
 
 /// Does a pseudo-class without argument hold? `anchor` is the scoping root for `:scope`, 0 for the document's.
@@ -309,9 +105,9 @@ priv fn has_state(d: dom.Doc, n: u32, s: State, scope: u32) -> bool {
         .FirstOfType => d.nodes[n].parent != 0 && first_of_type(d, n)
         .LastOfType => d.nodes[n].parent != 0 && last_of_type(d, n)
         .OnlyOfType => d.nodes[n].parent != 0 && first_of_type(d, n) && last_of_type(d, n)
-        .Checked => is_checked(d, n)
-        .Disabled => is_disabled(d, n)
-        .Enabled => can_disable(d, n) && !is_disabled(d, n)
+        .Checked => is_on(d, n)
+        .Disabled => d.is_disabled(n)
+        .Enabled => can_disable(d, n) && !d.is_disabled(n)
         .Required => is_required(d, n)
         .Optional => (is_tag(d, n, dom.names.INPUT) || is_tag(d, n, dom.names.SELECT) || is_tag(d, n, dom.names.TEXTAREA)) && !is_required(d, n)
         .Valid => validity(d, n) == Option<bool>.Some(true)
@@ -320,7 +116,7 @@ priv fn has_state(d: dom.Doc, n: u32, s: State, scope: u32) -> bool {
         .UserInvalid => interacted(d, n) && validity(d, n) == Option<bool>.Some(false)
         .InRange => range_state(d, n) == Option<bool>.Some(true)
         .OutOfRange => range_state(d, n) == Option<bool>.Some(false)
-        .PlaceholderShown => (is_tag(d, n, dom.names.TEXTAREA) || is_text_type(input_type(d, n))) && d.has_attr(n, dom.names.PLACEHOLDER) && control_value(d, n).len() == 0
+        .PlaceholderShown => (is_tag(d, n, dom.names.TEXTAREA) || is_text_type(d, n)) && d.has_attr(n, dom.names.PLACEHOLDER) && d.value(n).len() == 0
         .ReadOnly => !is_editable(d, n)
         .ReadWrite => is_editable(d, n)
         .Default => is_default(d, n)

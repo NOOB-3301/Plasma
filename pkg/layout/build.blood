@@ -464,6 +464,7 @@ priv fn generated<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F,
             .Counter(name, style) => {
                 if name == "list-item" { out.push(ordinal_text(ordinal(doc, s, x.own), style)) } else { t.report("CSS counters") }
             }
+            .Counters(_, _, _) => t.report("CSS counters")
             .OpenQuote => out.push("\u{201c}")
             .CloseQuote => out.push("\u{201d}")
             .Image(_) => t.report("content: url()")
