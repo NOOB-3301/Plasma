@@ -25,6 +25,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         "version" | "--version" => Answer { text: "plasma $VERSION\n" }
         "run" => run_file(rest, json)
         "debug" => debug(rest)
+        "mcp" => mcp()
         "serve" => { serve(name); return 0 }
         _ => { if known(rest[0]) { ask(name, rest) } else { Answer { text: "there is no command ${rest[0]}; plasma help lists them\n", code: 2 } } }
     }
@@ -95,4 +96,3 @@ fn read_stdin() -> str needs { std.sys.Stdio } {
     while true { let n = std.sys.Stdio.read_in(mut b) catch { _ => 0 }; if n == 0 { break } }
     std.text.from_utf8_lossy(b)
 }
-fn debug(args: Vec<str>) -> Answer needs { std.sys.Host } { let _ = args.len(); Answer { text: "not yet\n", code: 2 } }

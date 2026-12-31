@@ -1,11 +1,7 @@
 namespace agent.driver
-pub const SHIFT: u8 = 1
-pub const CTRL: u8 = 2
-pub const ALT: u8 = 4
-pub const META: u8 = 8
 fn scroll_by(mut rt: js.Rt, n: u32, dx: f32, dy: f32) { let _ = (rt.top, n, dx, dy) }
 pub fn reveal(mut rt: js.Rt, n: u32) { let _ = (rt.top, n) }
-pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: i32, count: i32, mods: u8) -> Result<(), str> needs { Io } { let _ = (b.at, i, n, button, count, mods); .Err("not yet") }
+pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32) -> Result<(), str> needs { Io } { let _ = (b.at, i, n, button, count, mods); .Err("not yet") }
 pub fn Browser.hover(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } { let _ = (b.at, i, n); .Err("not yet") }
 pub fn Browser.focus_on(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } { let _ = (b.at, i, n); .Err("not yet") }
 pub fn Browser.fill(mut b: Browser, i: u64, n: u32, text: str) -> Result<(), str> needs { Io } { let _ = (b.at, i, n, text.len()); .Err("not yet") }

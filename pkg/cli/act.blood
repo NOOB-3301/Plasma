@@ -128,7 +128,7 @@ fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> need
     let i = s.i()
     let body = rest.slice(0, if rest.len() > 1 { rest.len() - 1 } else { rest.len() })
     let value = if rest.len() > 1 { rest[rest.len() - 1].clone() } else { "" }
-    let mods: u8 = 0
+    let mods: u32 = 0
     if l.opts.contains("ctrl") { mods |= agent.driver.CTRL }
     if l.opts.contains("shift") { mods |= agent.driver.SHIFT }
     if l.opts.contains("meta") { mods |= agent.driver.META }

@@ -1,0 +1,172 @@
+/// `debug dump <url>`: a page as the JSON that bench/oracle/FORMAT.md describes, to compare with other browsers.
+namespace plasma
+
+const PROPS: [str; 52] = [
+    "display", "position", "float", "visibility", "opacity", "overflow-x", "overflow-y", "z-index", "box-sizing", "font-family", "font-size", "font-weight"
+    "font-style", "line-height", "letter-spacing", "text-align", "text-transform", "text-decoration-line", "white-space-collapse", "text-wrap-mode", "color", "background-color"
+    "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left"
+    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width", "border-top-color", "border-top-left-radius"
+    "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content", "align-items", "row-gap", "column-gap"
+    "grid-template-columns", "transform", "pointer-events", "cursor", "", "", ""
+]
+
+fn debug(args: Vec<str>) -> Answer needs { std.sys.Host } {
+    if args.len() < 3 || args[1] != "dump" { return Answer { text: "usage: plasma debug dump <url> [--steps '<json>']\n", code: 2 } }
+    let s = Session.open() catch { std.sys.IoError { .. } => return Answer { text: "can't start\n", code: 1 } }
+    s.b.goto(0, args[2])
+    let _ = s.b.settle()
+    let bad = ""
+    for k in 3..args.len() { if args[k] == "--steps" && k + 1 < args.len() { bad = s.steps(args[k + 1]) } }
+    let out = if bad.len() > 0 { "$bad\n" } else { s.dump() }
+    Session.close(move s)
+    Answer { text: out, code: if bad.len() > 0 { 1 } else { 0 } }
+}
+
+fn Session.steps(mut s: Session, json: str) -> str needs { Io } {
+    let v = std.json.Value.parse(json) catch { _ => return "bad --steps" }
+    for i in 0..v.len() {
+        let w: Vec<str> = []
+        if v.at_view(i) is .Some(x) { for j in 0..x.len() { if x.at_view(j) is .Some(y) { let word: str = y.as_str() ?? y.encode(); w.push(word) } } }
+        if w.len() < 2 { return "bad --steps" }
+        let line: Vec<str> = match w[0] {
+            "click" | "hover" => [w[0].clone(), "css=${w[1]}", "#1"]
+            "fill" | "select" => [w[0].clone(), "css=${w[1]}", w[2].clone()]
+            "press" => ["press", w[1].clone()]
+            "scroll" => ["scroll", w[1].clone()]
+            "sleep" => ["wait", w[1].clone()]
+            "wait" => ["wait", "css=${w[1]}", "visible"]
+            _ => return "unknown step ${w[0]}"
+        }
+        let a = s.actions(line)
+        if a.code == 1 || a.code == 2 { return a.text }
+    }
+    ""
+}
+
+fn num2(x: f32) -> str { let v = (x.to_f64() * 100.0).round() / 100.0; dom.show_number(if v == 0.0 { 0.0 } else { v }) }
+
+fn Session.dump(mut s: Session) -> str needs { Io } {
+    let i = s.i()
+    s.b.tabs[i].lay()
+    let t = s.tree()
+    let url = s.b.tabs[i].rt.page.url.clone()
+    let b = std.bytes.Bytes.new()
+    let html = s.b.tabs[i].rt.page.doc.html()
+    let (w, h) = s.b.tabs[i].rt.page.scroll_size(html)
+    let title = title_of(s.b.tabs[i].rt.page)
+    b.push_str("{\"format\":1,\"browser\":\"plasma $VERSION\",\"url\":${json_str(path_of(url, url))},\"title\":${json_str(title)},\"viewport\":[${num2(s.b.tabs[i].rt.page.env.width)},${num2(s.b.tabs[i].rt.page.env.height)}],\"page\":[${num2(w)},${num2(h)}],\"scroll\":[0,0],\"elements\":[")
+    let styles: Vec<str> = []
+    let ids: Map<str, u64> = Map.new()
+    let n = html
+    let first = true
+    while n != 0 {
+        if !first { b.push_str(",\n") }
+        first = false
+        s.element(i, t, n, mut b, mut styles, mut ids)
+        n = s.b.tabs[i].rt.page.doc.next_elem_in(n, html)
+    }
+    b.push_str("],\"styles\":[${std.text.join(styles, ",\n")}],\"console\":[")
+    let p: view page.Page = s.b.tabs[i].rt.page
+    let some = false
+    for e in p.errors { if some { b.push_str(",") }; some = true; b.push_str("{\"level\":\"error\",\"text\":${json_str(e.text)}}") }
+    for c in p.console { if some { b.push_str(",") }; some = true; b.push_str("{\"level\":\"${match c.level { .Warn => "warning", .Log => "info", _ => level_name(c.level) }}\",\"text\":${json_str(c.text)}}") }
+    b.push_str("],\"network\":[")
+    some = false
+    for q in s.b.net.log.first..s.b.net.log.next_seq() {
+        if s.b.net.log.at(q) is .Some(e) {
+            if some { b.push_str(",") }
+            some = true
+            b.push_str("{\"method\":\"${e.method}\",\"url\":${json_str(path_of(e.url, url))},\"status\":${e.status},\"type\":\"${match e.dest { .Document => "document", .Script => "script", .Style => "stylesheet", .Image => "image", .Font => "font", .Xhr => "xhr", .WebSocket => "websocket", .Fetch => "fetch", _ => "other" }}\"}")
+        }
+    }
+    b.push_str("],\"unsupported\":[${std.text.join([json_str(m) for m in p.missing], ",")}]}\n")
+    b.to_str() ?? ""
+}
+
+fn path_to(d: dom.Doc, n: u32) -> str {
+    let parts: Vec<str> = []
+    let x = n
+    while x != 0 && d.parent_elem(x) != 0 {
+        let k: u64 = 0
+        let y = d.prev_elem(x)
+        while y != 0 { k += 1; y = d.prev_elem(y) }
+        parts.push("$k")
+        x = d.parent_elem(x)
+    }
+    parts.reverse()
+    std.text.join(parts, "/")
+}
+
+fn Session.element(mut s: Session, i: u64, t: agent.ax.Tree, n: u32, mut b: std.bytes.Bytes, mut styles: Vec<str>, mut ids: Map<str, u64>) {
+    let path = path_to(s.b.tabs[i].rt.page.doc, n)
+    let tag = s.b.tabs[i].rt.page.doc.tag(n).to_owned()
+    b.push_str("{\"path\":\"$path\",\"tag\":\"$tag\"")
+    if s.b.tabs[i].rt.page.doc.attr(n, dom.names.ID) is .Some(v) { b.push_str(",\"id\":${json_str(v)}") }
+    let rects = s.b.tabs[i].rt.page.rects_of(n)
+    let r = s.b.tabs[i].rt.page.rect_of(n)
+    if rects.len() == 0 { b.push_str(",\"rect\":null") } else { b.push_str(",\"rect\":[${num2(r.x)},${num2(r.y)},${num2(r.w)},${num2(r.h)}]") }
+    let own = ""
+    let k = s.b.tabs[i].rt.page.doc.nodes[n].first
+    while k != 0 { if s.b.tabs[i].rt.page.doc.kind(k) == dom.Kind.Text { own.push(s.b.tabs[i].rt.page.doc.data(k)) }; k = s.b.tabs[i].rt.page.doc.nodes[k].next }
+    let text = dom.collapse(own).trim().clone()
+    if text.len() > 0 { b.push_str(",\"text\":${json_str(text)}") }
+    let d: view dom.Doc = s.b.tabs[i].rt.page.doc
+    if (d.is_html(n, dom.names.INPUT) && !d.is_input(n, .Password)) || d.is_html(n, dom.names.TEXTAREA) { b.push_str(",\"value\":${json_str(d.value(n))}") }
+    if d.is_html(n, dom.names.SELECT) { b.push_str(",\"value\":${json_str(d.option_value(d.selected_option(n)))}") }
+    if rects.len() > 0 {
+        let st = std.bytes.Bytes.new()
+        for q in 0..PROPS.len() {
+            if PROPS[q].is_empty() { continue }
+            let v = s.b.tabs[i].computed(n, PROPS[q])
+            st.push_str("${if q == 0 { "{" } else { "," }}\"${PROPS[q]}\":${json_str(v)}")
+        }
+        st.push_str("}")
+        let key = st.to_str() ?? ""
+        let at = ids.lookup(key) ?? styles.len()
+        if at == styles.len() { styles.push(key.clone()); ids.insert(key, at) }
+        b.push_str(",\"style\":$at")
+    }
+    let e = t.of.lookup(n) ?? 0
+    if e != 0 && t.n[e].role != agent.role.CLICKABLE && t.n[e].role != agent.role.TEXT && !(t.has(e, agent.ax.BEHIND)) && !(t.n[e].role is agent.role.BLOCKQUOTE | agent.role.CAPTION | agent.role.DOCUMENT_ROOT) {
+        let f = t.n[e].flags
+        let role = t.n[e].role
+        b.push_str(",\"role\":\"${agent.role.name(role)}\"")
+        let nm = if t.n[e].name.is_empty() { agent.names.of(s.b.tabs[i].rt.page.doc, s.b.tabs[i].rt.page.styles, n, role) } else { t.n[e].name.clone() }
+        if nm.len() > 0 { b.push_str(",\"name\":${json_str(nm)}") }
+        let st: Vec<str> = []
+        if f & agent.ax.CHECKED != 0 { st.push("\"checked\":true") }
+        if f & agent.ax.UNCHECKED != 0 { st.push("\"checked\":false") }
+        if f & agent.ax.MIXED != 0 { st.push("\"checked\":\"mixed\"") }
+        if f & agent.ax.DISABLED != 0 { st.push("\"disabled\":true") }
+        if f & agent.ax.EXPANDED != 0 { st.push("\"expanded\":true") }
+        if f & agent.ax.COLLAPSED != 0 { st.push("\"expanded\":false") }
+        if f & agent.ax.SELECTED != 0 { st.push("\"selected\":true") }
+        if f & agent.ax.PRESSED != 0 { st.push("\"pressed\":true") }
+        if f & agent.ax.UNPRESSED != 0 { st.push("\"pressed\":false") }
+        if t.n[e].level != 0 { st.push("\"level\":${t.n[e].level}") }
+        if f & agent.ax.FOCUSED != 0 { st.push("\"focused\":true") }
+        if f & agent.ax.REQUIRED != 0 { st.push("\"required\":true") }
+        if f & agent.ax.INVALID != 0 { st.push("\"invalid\":true") }
+        if st.len() > 0 { b.push_str(",\"states\":{${std.text.join(st, ",")}}") }
+    }
+    let d2: view dom.Doc = s.b.tabs[i].rt.page.doc
+    let nm2 = d2.nodes[n].name
+    let live = d2.nodes[n].ns == dom.Ns.Html && ((nm2 == dom.names.A && d2.has_attr(n, dom.names.HREF)) || nm2 is dom.names.BUTTON | dom.names.SELECT | dom.names.TEXTAREA | dom.names.SUMMARY || (nm2 == dom.names.INPUT && !d2.is_input(n, .Hidden)) || d2.has_attr(n, dom.names.TABINDEX))
+    if rects.len() > 0 && live {
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        let what = "none"
+        if x < 0.0 || y < 0.0 || x >= s.b.tabs[i].rt.page.env.width || y >= s.b.tabs[i].rt.page.env.height { what = "outside" }
+        else {
+            let raw = s.b.tabs[i].rt.page.hit(x, y)
+            let hit = agent.driver.element_of(s.b.tabs[i].rt.page.doc, raw)
+            if hit != 0 {
+                what = path_to(s.b.tabs[i].rt.page.doc, hit)
+                let q = hit
+                while q != 0 { if q == n { what = "self" }; q = s.b.tabs[i].rt.page.doc.flat_parent(q) }
+                if what != "self" && s.b.tabs[i].rt.page.doc.is_labelable(n) { for l in s.b.tabs[i].rt.page.doc.labels_of(n) { let z = hit; while z != 0 { if z == l { what = "label" }; z = s.b.tabs[i].rt.page.doc.flat_parent(z) } } }
+            }
+        }
+        b.push_str(",\"hit\":\"$what\"")
+    }
+    b.push_str("}")
+}

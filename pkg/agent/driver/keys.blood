@@ -1,0 +1,45 @@
+/// Names of keys and the characters they type.
+namespace agent.driver
+
+pub const CTRL: u32 = 1
+pub const SHIFT: u32 = 2
+pub const ALT: u32 = 4
+pub const META: u32 = 8
+
+pub struct Key { pub key: str, pub code: str, pub num: i32, pub text: str = "" }
+
+const NAMED: [(str, i32); 24] = [
+    ("Enter", 13), ("Tab", 9), ("Escape", 27), ("Backspace", 8), ("Delete", 46), ("ArrowLeft", 37), ("ArrowUp", 38), ("ArrowRight", 39)
+    ("ArrowDown", 40), ("Home", 36), ("End", 35), ("PageUp", 33), ("PageDown", 34), ("Insert", 45), ("Shift", 16), ("Control", 17)
+    ("Alt", 18), ("Meta", 91), ("CapsLock", 20), ("F1", 112), ("F2", 113), ("F5", 116), ("F10", 121), ("F12", 123)
+]
+const SHIFTED: str = "~`!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/"
+const CODES: [(str, str, i32); 11] = [
+    ("`", "Backquote", 192), ("-", "Minus", 189), ("=", "Equal", 187), ("[", "BracketLeft", 219), ("]", "BracketRight", 221), ("\\", "Backslash", 220)
+    (";", "Semicolon", 186), ("'", "Quote", 222), (",", "Comma", 188), (".", "Period", 190), ("/", "Slash", 191)
+]
+
+/// A key by its name or the character it types; none for an unknown name.
+pub fn key_of(name: str) -> Option<Key> {
+    let n = match name { "Esc" => "Escape", "Return" => "Enter", "Space" => " ", "Del" => "Delete", "Left" => "ArrowLeft", "Right" => "ArrowRight", "Up" => "ArrowUp", "Down" => "ArrowDown", "Ctrl" => "Control", "Cmd" => "Meta", _ => name.clone() }
+    for (k, c) in NAMED {
+        if k == n { return .Some(Key { key: n.clone(), code: if n is "Shift" | "Control" | "Alt" | "Meta" { "${n}Left" } else { n.clone() }, num: c, text: if n == "Enter" { "\r" } else { "" } }) }
+    }
+    if n == " " { return .Some(Key { key: " ", code: "Space", num: 32, text: " " }) }
+    if dom.len16(n) > 2 { return .None }
+    let code = ""
+    let num: i32 = 0
+    if n.len() == 1 {
+        let b = n.byte(0)
+        let base = n.clone()
+        let i: u64 = 0
+        while i + 1 < SHIFTED.len() { if SHIFTED.byte(i) == b { base = SHIFTED[i + 1..i + 2].clone() }; i += 2 }
+        let c = base.byte(0)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { code = "Key${std.text.upper(base)}"; num = std.text.upper(base).byte(0).to_i32() }
+        else if c >= '0' && c <= '9' { code = "Digit$base"; num = c.to_i32() }
+        else { for (k, w, q) in CODES { if k == base { code = w.clone(); num = q } } }
+    }
+    .Some(Key { key: n.clone(), code: code, num: num, text: n.clone() })
+}
+
+pub fn element_of(d: dom.Doc, n: u32) -> u32 { let x = n; while x != 0 && !d.is_element(x) { x = d.flat_parent(x) }; x }

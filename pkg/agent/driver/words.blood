@@ -13,3 +13,12 @@ pub fn Tab.query(mut t: Tab, selector: str) -> Option<Vec<u32>> {
     css.query_all(t.rt.page.doc, t.rt.page.doc.root, sel, mut out)
     .Some(out)
 }
+
+/// A resolved style value, as `getComputedStyle` gives it. Call `lay` first.
+pub fn Tab.computed(mut t: Tab, n: u32, name: str) -> str {
+    let k = t.rt.page.tree.box_of(n)
+    if k == 0 { return t.rt.page.styles.computed_value(mut t.rt.page.doc, n, .None, name, .None) }
+    let x = t.rt.page.tree.b[k]
+    let u = css.Used { width: x.w, height: x.h, margin: css.Edges { top: x.m.t, right: x.m.r, bottom: x.m.b, left: x.m.l }, padding: css.Edges { top: x.p.t, right: x.p.r, bottom: x.p.b, left: x.p.l } }
+    t.rt.page.styles.computed_value(mut t.rt.page.doc, n, .None, name, .Some(u))
+}
