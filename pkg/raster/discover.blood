@@ -243,6 +243,25 @@ pub fn Fonts.load_outlines(mut f: Fonts) needs { std.sys.Fs } {
     }
 }
 
+/// Moves outlines that `kept` has into this tab's faces; `load_outlines` reads the rest. `kept` goes by font
+/// entry, so all its users must have opened the same folders.
+pub fn Fonts.borrow_outlines(mut f: Fonts, mut kept: Map<u32, Outlines>) {
+    for i in 0u64..f.faces.len() {
+        if f.faces[i].outlines || f.sources[i] == NONE { continue }
+        if kept.remove(f.sources[i]) is .Some(o) { let x = o; f.faces[i].swap_outlines(mut x) }
+    }
+}
+
+/// Moves the outlines of all installed fonts out again.
+pub fn Fonts.return_outlines(mut f: Fonts, mut kept: Map<u32, Outlines>) {
+    for i in 0u64..f.faces.len() {
+        if !f.faces[i].outlines || f.sources[i] == NONE { continue }
+        let x = Outlines {}
+        f.faces[i].swap_outlines(mut x)
+        kept.insert(f.sources[i], x)
+    }
+}
+
 // Where to look for a character no listed font has, best first. The rest follow, bitmap-like
 // last resorts at the very end.
 const SPARES: [str; 26] = ["dejavu sans", "loma", "wenquanyi zen hei", "noto sans", "noto sans cjk sc", "noto sans cjk jp", "ipagothic", "helvetica neue", "helvetica", "pingfang sc", "hiragino sans", "apple sd gothic neo", "arial unicode ms", "apple symbols", "stixgeneral", "freesans", "freeserif", "freemono", "opensymbol", "dejavu serif", "liberation sans", "liberation serif", "geeza pro", "arial hebrew", "thonburi", "lucida grande"]

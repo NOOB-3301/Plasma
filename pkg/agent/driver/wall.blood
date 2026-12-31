@@ -1,0 +1,50 @@
+/// Watching tabs work: with `PLASMA_WALL=<folder>` each tab keeps a small picture of itself there, for
+/// `tools/wall.mjs` to show. Off, it costs nothing; on, no script or check can tell.
+namespace agent.driver
+
+const WALL_SCALE: f32 = 0.25
+/// A tab is painted at most this often, and a round of the loop spends at most this long on painting.
+const WALL_EVERY_NS: u64 = 250_000_000
+const WALL_ROUND_NS: u64 = 25_000_000
+
+/// What a tile showed last.
+@derive(Copy)
+struct Tile { at: u64 = 0, epoch: u64 = 0, doc: u32 = 0, x: f32 = -1.0, y: f32 = -1.0 }
+
+fn Browser.show(mut b: Browser) needs { Io } {
+    if b.wall.is_empty() || b.tabs.len() == 0 { return }
+    let start = std.perf.now_ns()
+    b.wall_waits = true
+    for _ in 0..b.tabs.len() {
+        b.wall_at = (b.wall_at + 1) % b.tabs.len()
+        b.show_tab(b.wall_at)
+        if std.perf.now_ns() - start > WALL_ROUND_NS { return }
+    }
+    b.wall_waits = false
+}
+
+fn Browser.show_tab(mut b: Browser, i: u64) needs { Io } {
+    let now = std.perf.now_ns()
+    let t: view Tab = b.tabs[i]
+    if t.closed || t.styles_due > 0 || t.rt.page.url == "about:blank" { return }
+    let new = Tile { at: now, epoch: t.rt.page.doc.epoch, doc: t.doc, x: t.mouse_x, y: t.mouse_y }
+    let old = t.tile
+    if old.at != 0 && (now - old.at < WALL_EVERY_NS || new.epoch == old.epoch && new.doc == old.doc && new.x == old.x && new.y == old.y) { return }
+    let (w, h) = (t.rt.page.env.width, t.rt.page.env.height)
+    let about = "${t.rt.page.url}\n${web.title_of(t.rt)}\n${t.mouse_x / w} ${t.mouse_y / h}"
+    let name = std.path.join(b.wall, "${b.wall_id}-${t.id}")
+    // What a picture can't show is no failing of the page.
+    let missing = b.tabs[i].rt.page.missing.len()
+    b.tabs[i].lay()
+    b.tabs[i].rt.page.fonts.borrow_outlines(mut b.outlines)
+    let px = b.tabs[i].picture(layout.Rect { x: 0.0, y: 0.0, w, h }, WALL_SCALE)
+    b.tabs[i].rt.page.fonts.return_outlines(mut b.outlines)
+    b.tabs[i].rt.page.missing.truncate(missing)
+    b.tabs[i].tile = new
+    // Renamed into place, so that nobody reads half a picture. A full disk must not stop the page.
+    try {
+        std.sys.Fs.write("$name.txt", std.bytes.of_str(about))?
+        std.sys.Fs.write("$name.tmp", px.png())?
+        std.sys.Fs.rename("$name.tmp", "$name.png")?
+    } catch { std.sys.IoError { .. } => {} }
+}

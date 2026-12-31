@@ -229,6 +229,21 @@ pub fn Face.add_outlines(mut f: Face, mut t: Tables) {
     f.outlines = true
 }
 
+/// What a face needs only while painting. It can be megabytes, so many tabs can lend each other one copy.
+pub struct Outlines { glyf: Vec<u8> = [], loca: Vec<u8> = [], cff: Vec<u8> = [], gvar: Vec<u8> = [], cbdt: Vec<u8> = [], cblc: Vec<u8> = [], sbix: Vec<u8> = [], cff_info: CffInfo = CffInfo {} }
+
+fn Face.swap_outlines(mut f: Face, mut o: Outlines) {
+    f.glyf = std.mem.replace(mut o.glyf, std.mem.take(mut f.glyf))
+    f.loca = std.mem.replace(mut o.loca, std.mem.take(mut f.loca))
+    f.cff = std.mem.replace(mut o.cff, std.mem.take(mut f.cff))
+    f.gvar = std.mem.replace(mut o.gvar, std.mem.take(mut f.gvar))
+    f.cbdt = std.mem.replace(mut o.cbdt, std.mem.take(mut f.cbdt))
+    f.cblc = std.mem.replace(mut o.cblc, std.mem.take(mut f.cblc))
+    f.sbix = std.mem.replace(mut o.sbix, std.mem.take(mut f.sbix))
+    f.cff_info = std.mem.replace(mut o.cff_info, std.mem.replace(mut f.cff_info, CffInfo {}))
+    f.outlines = !f.outlines
+}
+
 priv fn read_axes(fvar: Vec<u8>) -> Vec<Axis> {
     let out: Vec<Axis> = []
     let at = u16_at(fvar, 4)

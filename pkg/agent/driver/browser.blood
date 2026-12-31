@@ -124,6 +124,7 @@ pub struct Tab {
     pub followed: bool = false       // the agent was taken to this tab
     pub closed: bool = false
     pub scroll_to: str = ""          // fragment to scroll to once there is layout
+    tile: Tile = Tile {}             // see wall.blood
 }
 
 /// Settings of one browser context, where it has its own.
@@ -174,13 +175,18 @@ pub struct Browser {
     /// Kept only when `keep_left` is set, for a caller that reads and clears it.
     pub left: Vec<Left> = []
     pub keep_left: bool = false
+    pub wall: str = ""               // folder for pictures of the tabs, see wall.blood
+    wall_id: u64 = 0
+    wall_at: u64 = 0
+    wall_waits: bool = false         // pictures are due that the last round had no time for
+    outlines: Map<u32, raster.Outlines> = Map.new()
     zone: Option<jslib.date.Zone> = .None   // local time, read once
     fonts: Option<raster.Fonts> = .None     // of a closed document, to save reading them again
 }
 
 pub fn Browser.open(move settings: Settings) -> Browser needs { Io } fails { std.sys.IoError } {
     let loop_ = net.Loop.open(net.Options { ignore_tls_errors: settings.insecure })?
-    let b = Browser { net: move loop_, settings: move settings }
+    let b = Browser { net: move loop_, settings: move settings, wall: std.sys.Env.var("PLASMA_WALL") ?? "", wall_id: std.sys.Clock.wall().ns.to_u64() }
     b.new_tab(0, 0)
     b
 }
@@ -237,6 +243,7 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
     for e in move b.net.poll(wait_ms) { b.on_net(move e) }
     let i: u64 = 0
     while i < b.tabs.len() { b.work(i); i += 1 }
+    b.show()
 }
 
 /// Everything a tab can do right now without waiting.
@@ -373,6 +380,7 @@ pub fn Browser.idle(mut b: Browser, ms: u64) -> bool needs { Io } {
     let hit = false
     for e in move b.net.poll(ms) { if e is .Watched { .. } { hit = true } else { b.on_net(move e) } }
     for i in 0..b.tabs.len() { b.work(i) }
+    b.show()
     hit
 }
 

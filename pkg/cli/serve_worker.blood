@@ -8,7 +8,9 @@
 /// or a timer moved something, never after a fixed sleep. The program ends when the socket closes.
 namespace plasma
 
-struct Context { id: u32, net: u32, first: u32 = 0, active: u32 = 0, watch: bool = false }
+struct Context { id: u32, net: u32, first: u32 = 0, active: u32 = 0, watch: bool = false, used: u64 = 0, resting: bool = false }
+/// A context nobody asked anything for this long lets its tabs rest, see `js.Rt.rest`.
+const REST_AFTER_MS: u64 = 1000
 
 /// How much of a tab has been told.
 struct Told { tab: u32, doc: u32 = 0, console: u64 = 0, repeats: u32 = 0, errors: u64 = 0, dialogs: u64 = 0, missing: u64 = 0, url: str = "" }
@@ -103,6 +105,7 @@ fn Worker.take_lines(mut w: Worker, mut got: std.bytes.Bytes) needs { Io } {
         let now = ms_now()
         if m == "cancel" { let job = num_at(v, "job", 0.0).to_u64(); w.jobs.retain { j => j.id != job }; continue }
         let ctx = num_at(v, "ctx", 0.0).to_u32()
+        if w.context_at(ctx) is .Some(k) { w.contexts[k].used = now; w.contexts[k].resting = false }
         w.jobs.push(Job { id: id, m: m, ctx: ctx, tab: num_at(v, "tab", 0.0).to_u32(), start: now, end: now + num_at(v, "t", 30000.0).to_u64(), msg: move v })
     }
 }
@@ -118,6 +121,13 @@ fn Worker.advance(mut w: Worker) needs { Io } {
         }
     }
     w.jobs = left
+    let now = ms_now()
+    for j in w.jobs { if w.context_at(j.ctx) is .Some(k) { w.contexts[k].used = now; w.contexts[k].resting = false } }
+    for k in 0..w.contexts.len() {
+        if w.contexts[k].resting || now - w.contexts[k].used < REST_AFTER_MS { continue }
+        w.contexts[k].resting = true
+        for t in mut w.b.tabs { if t.context == w.contexts[k].net { t.rt.rest() } }
+    }
 }
 
 fn Worker.context_at(w: Worker, id: u32) -> Option<u64> { for k in 0..w.contexts.len() { if w.contexts[k].id == id { return .Some(k) } }; .None }
@@ -152,7 +162,7 @@ fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io } {
         let c = if w.free.len() > 0 { let x = w.free[w.free.len() - 1]; w.free.truncate(w.free.len() - 1); x } else { w.b.net.add_context() }
         let id = w.next
         w.next += 1
-        w.contexts.push(Context { id: id, net: c })
+        w.contexts.push(Context { id: id, net: c, used: ms_now() })
         w.b.views.insert(c, agent.driver.ContextView { width: num_at(j.msg, "width", 1280.0).to_f32(), height: num_at(j.msg, "height", 720.0).to_f32() })
         return ok("$id")
     }

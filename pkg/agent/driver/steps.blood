@@ -36,7 +36,7 @@ pub fn Browser.tab_busy(b: Browser, i: u64) -> bool { !b.busy_with(i, 0).is_empt
 /// Whether a new document is on its way.
 pub fn Browser.is_leaving(b: Browser, i: u64) -> bool { b.tabs[i].nav is .Some(_) }
 /// Milliseconds until something of any page is due, infinite when nothing is.
-pub fn Browser.next_due(b: Browser) -> f64 { let at = std.f64.INFINITY; for i in 0..b.tabs.len() { let s = soonest(b.tabs[i].rt); if s < at { at = s } }; at }
+pub fn Browser.next_due(b: Browser) -> f64 { let at = if b.wall_waits { 5.0 } else { std.f64.INFINITY }; for i in 0..b.tabs.len() { let s = soonest(b.tabs[i].rt); if s < at { at = s } }; at }
 /// Whether scripts have work that is due now.
 pub fn Browser.has_due(b: Browser, i: u64) -> bool { soonest(b.tabs[i].rt) <= 0.0 }
 pub fn Tab.is_ready(t: Tab) -> bool { t.ready_fired }

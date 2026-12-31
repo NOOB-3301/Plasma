@@ -119,3 +119,24 @@ test "plasma.Worker: the test's clock" {
         Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
     }
 }
+
+test "plasma.Worker: a wall shows each tab and changes nothing for the page" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-wall-test-${std.sys.Clock.wall().ns}")
+        std.sys.Fs.make_dir_all(dir)?
+        let w = bench()?
+        w.b.wall = dir.clone()
+        let _ = show(mut w, "<h1 style='clip-path:circle(9px);height:90px'>Hello</h1>")
+        for _ in 0..20u64 { let _ = w.b.idle(5) }
+        let missing: u64 = 0
+        for t in w.b.tabs { missing += t.rt.page.missing.len() }
+        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        let names: Vec<str> = []
+        let png = ""
+        for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()); if e.name.ends_with(".png") { png = e.name.clone() } }
+        assert names.len() == 2 && png.len() > 0
+        assert std.sys.Fs.read(std.path.join(dir, png))?[1..4] == b"PNG"
+        assert missing == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
