@@ -530,7 +530,8 @@ priv fn lex_name_slow(mut p: Parser, start: u64) fails { Stop } {
     let end = decode_name(mut p, start)?
     let id = intern_buf(mut p)
     p.t.name = id
-    p.t.k = if id <= LAST_RESERVED { .EscKw } else { .Ident }
+    // A blank outside ASCII right after a plain reserved word ends up here too.
+    p.t.k = if id > LAST_RESERVED { .Ident } else if p.t.esc { .EscKw } else { WORD_KIND[id] }
     p.t.start = start.to_u32()
     p.t.end = end.to_u32()
     p.pos = end

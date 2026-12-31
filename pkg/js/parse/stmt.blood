@@ -97,7 +97,17 @@ priv fn class_decl(mut p: Parser, is_default: bool) -> u32 fails { Stop } {
     node(mut p, .ClassDecl, c, 0, 0, 0, start)
 }
 
-priv fn statement(mut p: Parser) -> u32 fails { Stop } { statement_in(mut p, true)? }
+/// The body of a loop, `if` or `with`, where nothing may be declared, not even behind a label.
+priv fn statement(mut p: Parser) -> u32 fails { Stop } {
+    let n = statement_in(mut p, true)?
+    let i = n
+    while kind_of(p, i) is .Labeled { i = p.ast.nodes[i].b }
+    if kind_of(p, i) is .FunctionDecl {
+        let at = p.ast.nodes[i].pos
+        fail stop(mut p, at, "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.")
+    }
+    n
+}
 
 priv fn statement_in(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
     p.depth += 1
@@ -177,16 +187,7 @@ priv fn statement_at(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
             expression_statement(mut p)?
         }
         .Ident => {
-            if peek_colon(p) {
-                let t = p.t
-                check_name(mut p, t)?
-                next(mut p)?
-                if p.t.k == .Colon { return labeled(mut p, t, in_block)? }
-                // A comment stood between; carry on with the name as an expression.
-                let e = resume_expression(mut p, t)?
-                semicolon(mut p)?
-                return node(mut p, .ExprStmt, e, 0, 0, 0, start)
-            }
+            if colon_follows(mut p) { return labeled(mut p, in_block)? }
             if p.t.name == N_LET && !p.t.esc && peek(mut p).k == .LBrack {
                 fail stop(mut p, start, "Lexical declaration cannot appear in a single-statement context")
             }
@@ -206,21 +207,23 @@ priv fn expression_statement(mut p: Parser) -> u32 fails { Stop } {
     node(mut p, .ExprStmt, e, 0, 0, 0, start)
 }
 
-/// Whether a `:` comes after the current name, looking past blanks only.
-priv fn peek_colon(p: Parser) -> bool {
+/// Whether a `:` comes after the current name. Only a comment or a blank outside ASCII in between costs a
+/// real look ahead.
+priv fn colon_follows(mut p: Parser) -> bool {
     let i: u64 = p.t.end.to_u64()
-    while p.src[i] == ' ' || p.src[i] == '\t' || p.src[i] == '\n' || p.src[i] == '\r' { i += 1 }
-    p.src[i] == ':' || (p.src[i] == '/' && (p.src[i + 1] == '/' || p.src[i + 1] == '*'))
+    let c = p.src[i]
+    while c == ' ' || (c >= 9 && c <= 13) {
+        i += 1
+        c = p.src[i]
+    }
+    if c == '/' && (p.src[i + 1] == '/' || p.src[i + 1] == '*') || c >= 0x80 { return peek(mut p).k == .Colon }
+    c == ':'
 }
 
-/// Goes on with an expression statement whose first token, the name `t`, was read to look past it.
-priv fn resume_expression(mut p: Parser, t: Tok) -> u32 fails { Stop } {
-    p.pos = t.end.to_u64()
-    p.t = t
-    expression(mut p)?
-}
-
-priv fn labeled(mut p: Parser, t: Tok, in_block: bool) -> u32 fails { Stop } {
+priv fn labeled(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
+    let t = p.t
+    check_name(mut p, t)?
+    next(mut p)?
     let from: u64 = p.cx.labels.to_u64()
     for i in from..p.labels.len() {
         if p.labels[i].name == t.name {
@@ -248,7 +251,7 @@ priv fn labeled(mut p: Parser, t: Tok, in_block: bool) -> u32 fails { Stop } {
         body = function_decl(mut p, in_block, false)?
     }
     else {
-        if !(p.t.k == .Ident && peek_colon(p)) { close_labels(mut p, from) }
+        if !(p.t.k == .Ident && colon_follows(mut p)) { close_labels(mut p, from) }
         body = statement_in(mut p, in_block)?
     }
     p.labels.truncate(me)

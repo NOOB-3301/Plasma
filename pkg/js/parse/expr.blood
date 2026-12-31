@@ -199,19 +199,16 @@ priv fn assign_at(mut p: Parser) -> u32 fails { Stop } {
             }
             seed = e
         }
-        else if arrow_follows(p) {
+        else if arrow_follows(mut p) {
             let t = p.t
             check_name(mut p, t)?
             next(mut p)?
-            if p.t.k == .Arrow && !p.t.nl {
-                let id = node(mut p, .Ident, t.name, 0, 0, 0, t.start)
-                let mark = p.tmp.len()
-                p.tmp.push(id)
-                let f = arrow(mut p, mark, start, false, 0, 0)?
-                p.cover = old
-                return f
-            }
-            seed = ident_node(mut p, t)?
+            let id = node(mut p, .Ident, t.name, 0, 0, 0, t.start)
+            let mark = p.tmp.len()
+            p.tmp.push(id)
+            let f = arrow(mut p, mark, start, false, 0, 0)?
+            p.cover = old
+            return f
         }
     }
     else if p.t.k == .LParen {
@@ -270,16 +267,21 @@ priv fn assign_op(k: T) -> js.ast.Op {
     }
 }
 
-/// Whether `=>` comes after the current name, looking past blanks only. A comment there makes the answer
-/// a cautious yes.
-priv fn arrow_follows(p: Parser) -> bool {
+/// Whether `=>` comes after the current name on the same line. Only a comment or a blank outside ASCII in
+/// between costs a real look ahead.
+priv fn arrow_follows(mut p: Parser) -> bool {
     let i: u64 = p.t.end.to_u64()
     let c = p.src[i]
     while c == ' ' || c == '\t' {
         i += 1
         c = p.src[i]
     }
-    (c == '=' && p.src[i + 1] == '>') || c == '/' || c >= 0x80
+    if c == '=' { return p.src[i + 1] == '>' }
+    if (c == '/' && (p.src[i + 1] == '/' || p.src[i + 1] == '*')) || c >= 0x80 || c == 11 || c == 12 {
+        let n = peek(mut p)
+        return n.k == .Arrow && !n.nl
+    }
+    false
 }
 
 /// Fails unless `n` can be assigned to: a name or a property.
