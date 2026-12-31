@@ -26,9 +26,13 @@ pub fn parse_longhand(p: P, mut c: Cur) -> Option<Val> {
         .NumPct => number(mut c, true, false)
         .NumOrLen => if number(mut c, false, true) is .Some(v) { .Some(v) } else { length(q, mut c, false, true) }
         .NumOrLenPct => if number(mut c, false, false) is .Some(v) { .Some(v) } else { length(q, mut c, true, false) }
-        .Int => if keyword(q, mut c) is .Some(k) { .Some(k) } else { integer(mut c) }
-        .Idents => idents(mut c)
-        .Text => text_value(q, mut c)
+        .Int => {
+            if keyword(q, mut c) is .Some(k) { return .Some(k) }
+            let v = integer(mut c)?
+            if q is .Orphans | .Widows | .ColumnCount | .WebkitLineClamp && v is .Num(x) && x < 1.0 { return .None }
+            .Some(move v)
+        }
+        .Idents | .Text => text_value(q, mut c)
         .Special => special(q, mut c)
         .Logical | .Shorthand => .None
     }
@@ -86,14 +90,23 @@ priv fn number(mut c: Cur, pct: bool, nonneg: bool) -> Option<Val> {
     r
 }
 
+/// An integer in the range of 32 bits. Large ones don't fit `Num` exactly.
+priv fn whole(x: f64) -> Option<Val> {
+    let v = if x > 2147483647.0 { 2147483647.0 } else if x < -2147483648.0 { -2147483648.0 } else { x }
+    .Some(if v > 16777216.0 || v < -16777216.0 { .Math(Box.new(Node.Num(v))) } else { .Num(v.to_f32()) })
+}
+
 priv fn integer(mut c: Cur) -> Option<Val> {
     let t = c.peek_ws()
     if t.kind is .Number {
         if !t.flag { return .None }
         c.bump()
-        return .Some(.Num(t.num.to_f32()))
+        return whole(t.num)
     }
-    if number(mut c, false, false) is .Some(.Num(x)) { return .Some(.Num(std.f32.floor(x + 0.5))) }
+    if at_math(mut c) && parse_math(mut c) is .Some((.Num(x), _)) {
+        if !x.is_nan() { return whole(std.f64.floor(x + 0.5)) }
+        return .Some(.Num(0.0))
+    }
     .None
 }
 
@@ -158,33 +171,30 @@ fn angle(mut c: Cur) -> Option<Val> {
     .None
 }
 
-priv fn idents(mut c: Cur) -> Option<Val> {
-    let out = ""
-    loop {
-        let t = c.peek_ws()
-        if !(t.kind is .Ident) && !(t.kind is .Comma && out.len() > 0) { break }
-        if t.kind is .Comma { out.push(",") }
-        else {
-            if out.len() > 0 { out.push(" ") }
-            out.push(lower(c.val(t)))
-        }
-        c.bump()
-    }
-    if out.len() == 0 { .None } else { .Some(.Text(move out)) }
-}
-
 priv fn alignment(p: P, mut c: Cur) -> Option<Val> {
     if c.eat("first") { return if c.eat("baseline") { .Some(.Kw(7)) } else { .None } }
     if c.eat("last") { return if c.eat("baseline") { .Some(.Kw(8)) } else { .None } }
-    if c.eat("legacy") {
+    if p is .JustifyItems && c.eat("legacy") {
         let _ = keyword(p, mut c)
         return .Some(.Kw(1))
     }
-    let _ = c.eat("safe") || c.eat("unsafe")
+    let safety = if c.eat("safe") { "safe" } else if c.eat("unsafe") { "unsafe" } else { "" }
     let v = keyword(p, mut c)?
-    if v is .Kw(8) { return .None }
-    if v is .Kw(0) && !(p is .AlignSelf | .JustifySelf) { return .None }
-    .Some(v)
+    let .Kw(k) = v else { return .None }
+    let items = p is .AlignItems | .AlignSelf | .JustifyItems | .JustifySelf
+    let ok = match k {
+        0 => p is .AlignSelf | .JustifySelf
+        7 => !(p is .JustifyContent)
+        8 => false
+        10 | 11 | 12 => !items
+        13 | 14 => p is .JustifyContent | .JustifyItems | .JustifySelf
+        15 | 16 => items
+        _ => true
+    }
+    if !ok { return .None }
+    if safety == "" { return .Some(v) }
+    if k < 2 || (k > 6 && k < 13) { return .None }
+    .Some(.Seq([.Text(safety), v]))
 }
 
 priv fn paint(mut c: Cur) -> Option<Val> {
@@ -219,7 +229,7 @@ fn url(mut c: Cur) -> Option<Val> {
 
 /// Properties whose identifiers are names an author made up.
 priv fn keeps_case(p: P) -> bool {
-    p is .ContainerName | .AnimationName | .ViewTransitionName | .ViewTransitionClass | .AnchorName | .AnchorScope | .PositionAnchor | .PositionTryFallbacks | .CounterReset | .CounterIncrement | .CounterSet | .ScrollTimelineName | .ViewTimelineName | .TransitionProperty | .D | .Page | .FontPalette | .AnimationTimeline
+    p is .ContainerName | .AnimationName | .ViewTransitionName | .ViewTransitionClass | .AnchorName | .AnchorScope | .PositionAnchor | .PositionTryFallbacks | .CounterReset | .CounterIncrement | .CounterSet | .ScrollTimelineName | .ViewTimelineName | .TransitionProperty | .D | .Page | .FontPalette | .AnimationTimeline | .WillChange
 }
 
 /// Text that is only tidied: one space between parts, canonical numbers, quoted URLs.
@@ -234,50 +244,57 @@ priv fn text_value(p: P, mut c: Cur) -> Option<Val> {
             _ => c.skip_one()
         }
     }
-    if p is .TransitionDuration | .TransitionDelay | .AnimationDuration | .AnimationDelay { if !times_only(c, from, p is .TransitionDuration | .AnimationDuration) { return .None } }
-    if p is .Filter | .BackdropFilter | .ClipPath | .Mask | .Perspective | .WillChange && c.toks[from].kind is .Number { return .None }
+    if !fits(p, mut c, from) { return .None }
     let out = tidy(c, from, c.i, keeps_case(p))
     if out.len() == 0 { return .None }
     if p is .CounterReset | .CounterIncrement | .CounterSet { return counters(out, if p is .CounterIncrement { 1 } else { 0 }) }
-    .Some(.Text(move out))
-}
-
-priv fn times_only(c: Cur, from: u64, nonneg: bool) -> bool {
-    let i = from
-    while i < c.i {
-        let t = c.toks[i]
-        match t.kind {
-            .Dim => {
-                if !(unit_named(c.raw(t)) is .Some(.S | .Ms)) || (nonneg && t.num < 0.0) { return false }
-            }
-            .Space | .Comma => ()
-            .Function => return true
-            .Ident => return c.named(t, "auto")
-            _ => return false
-        }
-        i += 1
+    if p is .Filter | .BackdropFilter { return .Some(.Text(filter_text(out, Out {}))) }
+    if p is .MaskImage | .BorderImageSource { return .Some(.Text(images_text(out, Out {})?)) }
+    if p is .MaskRepeat {
+        let d = Cur.new(out)
+        return .Some(.Text(val_text(.BackgroundRepeat, list_of(.BackgroundRepeat, mut d)?)))
     }
-    true
+    if p is .TransitionTimingFunction | .AnimationTimingFunction { return .Some(.Text(out.replace(", end)", ")").replace(", jump-end)", ")").replace("jump-start", "start"))) }
+    if p is .AnimationRangeStart && out.ends_with(" 0%") { return .Some(.Text("${out[0..out.len() - 3]}")) }
+    if p is .AnimationRangeEnd && out.ends_with(" 100%") { return .Some(.Text("${out[0..out.len() - 5]}")) }
+    if p is .BorderImageSlice | .BorderImageWidth | .BorderImageOutset {
+        let filled = out.ends_with(" fill") || out.starts_with("fill ")
+        let v = split_spaces(if out.ends_with(" fill") { "${out[0..out.len() - 5]}" } else if filled { "${out[5..]}" } else { out })
+        let n = v.len()
+        let s = four([v[0].clone(), v[if n > 1 { 1 } else { 0 }].clone(), v[if n > 2 { 2 } else { 0 }].clone(), v[if n > 3 { 3 } else if n > 1 { 1 } else { 0 }].clone()])
+        return .Some(.Text(if filled { "$s fill" } else { s }))
+    }
+    if p is .BorderImageRepeat { let v = split_spaces(out); if v.len() == 2 && v[0] == v[1] { return .Some(.Text(v[0].clone())) } }
+    if p is .FontFeatureSettings { return .Some(.Text(features(out))) }
+    .Some(.Text(ordered(p, move out)))
 }
 
-/// "a 2 b" with the default number filled in after each name.
+/// `"liga" on` is written `"liga"`, and `off` as 0.
+priv fn features(s: str) -> str {
+    let out = ""
+    for f in split_commas(s) {
+        if out.len() > 0 { out.push(", ") }
+        out.push(if f.ends_with(" 1") { "${f[0..f.len() - 2]}" } else if f.ends_with(" on") { "${f[0..f.len() - 3]}" } else if f.ends_with(" off") { "${f[0..f.len() - 4]} 0" } else { f.clone() })
+    }
+    out
+}
+
+/// "a 2 b" with the default number filled in after each name; `reversed(a)` goes without one.
 priv fn counters(s: str, def: i64) -> Option<Val> {
     if s == "none" { return .Some(.Text("none")) }
     let out = ""
-    let named = false
-    for w in s.split(" ") {
-        if (try std.num.parse_i64(w)).ok() is .Some(n) {
-            if !named { return .None }
-            out.push(" $n")
-            named = false
-        } else {
-            if named { out.push(" $def") }
-            if out.len() > 0 { out.push(" ") }
-            out.push(w)
-            named = true
-        }
+    let c = Cur.new(s)
+    while !c.done() {
+        if out.len() > 0 { out.push(" ") }
+        let from = c.i
+        let plain = c.peek().kind is .Ident
+        c.skip_one()
+        out.push(c.span(from, c.i))
+        if integer(mut c) is .Some(n) {
+            out.push(" ")
+            push_val(mut out, .Order, n, Out {})
+        } else if plain { out.push(" $def") }
     }
-    if named { out.push(" $def") }
     .Some(.Text(move out))
 }
 
@@ -440,7 +457,9 @@ fn bg_size(mut c: Cur) -> Option<Val> {
     if c.eat("cover") { return .Some(.Text("cover")) }
     if c.eat("contain") { return .Some(.Text("contain")) }
     let a = auto_or_len(mut c)?
-    if auto_or_len(mut c) is .Some(b) { return .Some(.Seq([move a, move b])) }
+    if auto_or_len(mut c) is .Some(b) {
+        if a is .Text(_) && b is .Text(_) { return .Some(move a) }
+        return .Some(.Seq([move a, move b])) }
     .Some(move a)
 }
 priv fn auto_or_len(mut c: Cur) -> Option<Val> {
@@ -511,11 +530,10 @@ priv fn shadow(mut c: Cur, text: bool) -> Option<Val> {
         break
     }
     if lens.len() < 2 { return .None }
-    let zero: Val = .Dim(0.0, .Px)
     .Some(.Shadow(Box.new(ShadowVal {
         x: lens[0].clone(), y: lens[1].clone()
-        blur: if lens.len() > 2 { lens[2].clone() } else { zero.clone() }
-        spread: if lens.len() > 3 { lens[3].clone() } else { zero }
+        blur: if lens.len() > 2 { lens[2].clone() } else { .Default }
+        spread: if lens.len() > 3 { lens[3].clone() } else { .Default }
         color: color, inset: inset
     })))
 }
@@ -649,12 +667,13 @@ priv fn special(p: P, mut c: Cur) -> Option<Val> {
             .Some(.Seq([move a, move b]))
         }
         .BackgroundImage | .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat => list_of(p, mut c)
-        .ObjectPosition => {
+        .ObjectPosition | .PerspectiveOrigin => {
             let (x, y) = position(mut c)?
             .Some(.Seq([move x, move y]))
         }
         .TransformOrigin => {
             let (x, y) = position(mut c)?
+            if x is .Seq(_) || y is .Seq(_) { return .None }
             if raw_length(mut c, false, false) is .Some(z) { return .Some(.Seq([move x, move y, move z])) }
             .Some(.Seq([move x, move y]))
         }
@@ -705,11 +724,13 @@ priv fn special(p: P, mut c: Cur) -> Option<Val> {
         }
         .Rotate => {
             if c.eat("none") { return .Some(.Text("none")) }
-            if angle(mut c) is .Some(a) { return .Some(a) }
+            let first: Option<Val> = if c.peek_ws().kind is .Dim | .Function { angle(mut c) } else { .None }
+            if first.is_some() && c.done() { return first }
             let ax: Vec<f32> = []
             if c.eat("x") { ax = [1.0, 0.0, 0.0] } else if c.eat("y") { ax = [0.0, 1.0, 0.0] } else if c.eat("z") { ax = [0.0, 0.0, 1.0] }
             else { while ax.len() < 3 { let .Num(x) = number(mut c, false, false)? else { return .None }; ax.push(x) } }
-            let a = angle(mut c)?
+            let a = if first is .Some(f) { f } else { angle(mut c)? }
+            if ax[0] == 0.0 && ax[1] == 0.0 && ax[2] == 1.0 { return .Some(move a) }
             .Some(.Seq([.Num(ax[0]), .Num(ax[1]), .Num(ax[2]), move a]))
         }
         .Scale => {
@@ -737,7 +758,13 @@ priv fn special(p: P, mut c: Cur) -> Option<Val> {
             loop {
                 let t = c.peek_ws()
                 if !(t.kind is .Ident | .Str) { return .None }
-                out.push(if t.kind is .Str { .Str(c.val(t)) } else { .Text(c.val(t)) })
+                let w = c.val(t)
+                let special = lower(w) is "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+                if w.len() == 0 { return .None }
+                if t.kind is .Str { out.push(if special { .Str(move w) } else { .Text(move w) }) }
+                else if !special { out.push(.Text(move w)) }
+                else if c.named(t, "none") { out.push(.Text("none")) }
+                else { return .None }
                 c.bump()
                 if !c.eat_kind(.Comma) { break }
             }
@@ -778,7 +805,11 @@ priv fn display(mut c: Cur) -> Option<Val> {
     let inline = words.contains("inline")
     let outer = inline || words.contains("block") || words.contains("run-in")
     if !outer && !words.contains("list-item") { return .None }
-    if words.contains("list-item") { return if inline { .None } else { display_kw("list-item") } }
+    if words.contains("list-item") {
+        let n: u64 = 0
+        for w in words { match w { "list-item" => { n += 1 }, "block" | "flow" | "flow-root" => (), _ => return .None } }
+        return if n == 1 { display_kw("list-item") } else { .None }
+    }
     let inner = if words[0] == "inline" || words[0] == "block" { words[1].clone() } else { words[0].clone() }
     match inner {
         "flow" => display_kw(if inline { "inline" } else { "block" })

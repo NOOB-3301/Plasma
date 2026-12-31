@@ -90,6 +90,7 @@ priv fn gradient(mut c: Cur, name: str) -> Option<Val> {
             }
         }
     } else if g.kind == 1 {
+        let named = false
         loop {
             c.ws()
             if !g.shape && c.eat("circle") {
@@ -106,9 +107,14 @@ priv fn gradient(mut c: Cur, name: str) -> Option<Val> {
                 g.size = .Explicit
                 if raw_length(mut c, true, true) is .Some(y) { g.ry = .Some(move y) }
             } else { break }
+            if g.size is .Explicit { if named { return .None } } else if !(g.size is .FarthestCorner) { named = true }
             head = true
         }
-        if g.rx.is_some() && g.ry.is_none() { g.circle = true }
+        // One length makes a circle, which takes no percentage.
+        if g.rx is .Some(r) && g.ry.is_none() {
+            if (g.shape && !g.circle) || r is .Dim(_, .Pct) { return .None }
+            g.circle = true
+        }
         if g.circle && g.ry.is_some() { return .None }
         if c.eat("at") {
             g.pos = .Some(position(mut c)?)
@@ -151,6 +157,7 @@ priv fn gradient(mut c: Cur, name: str) -> Option<Val> {
         }
         if !c.eat_kind(.Comma) { break }
     }
+    if !g.webkit && g.space.contains(" ") && !g.space.ends_with(" hue") { return .None }
     if colors < 1 || g.stops[g.stops.len() - 1].color.is_none() { return .None }
     if !c.close() { return .None }
     .Some(.Grad(Box.new(move g)))
@@ -169,6 +176,7 @@ fn line_names(mut c: Cur, mut names: Vec<str>) -> bool {
         loop {
             let t = c.peek_ws()
             if t.kind is .Ident {
+                if lower(c.val(t)) is "span" | "auto" { return false }
                 names.push(c.val(t))
                 c.bump()
             } else { break }
@@ -250,12 +258,7 @@ fn track_list(mut c: Cur, template: bool) -> Option<Val> {
             r.end_names = move inner
             if r.tracks.len() == 0 || !c.close() { return .None }
             if r.count == 0 { for q in out.repeats { if q.count == 0 { return .None } } }
-            // Names before the repetition go with its first track.
-            if names.len() > 0 {
-                let first = std.mem.take(mut names)
-                first.append_cloned(r.tracks[0].names)
-                r.tracks[0].names = move first
-            }
+            r.names = std.mem.take(mut names)
             out.repeats.push(move r)
             continue
         }
@@ -280,7 +283,7 @@ fn areas(mut c: Cur) -> Option<Val> {
 
 fn area_row(s: str) -> Option<Vec<str>> {
     let row: Vec<str> = []
-    for w in s.split(" ") {
+    for w in s.replace("\t", " ").replace("\n", " ").replace("\r", " ").replace("\u{c}", " ").split(" ") {
         if w.len() == 0 { continue }
         row.push(if w.byte(0) == '.' { "." } else { w.clone() })
     }

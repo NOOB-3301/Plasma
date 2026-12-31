@@ -353,7 +353,7 @@ const PROPS: [PropInfo; 473] = [
     PropInfo { name: "transform-box", syn: .Kw, keywords: "view-box content-box border-box fill-box stroke-box", initial: "view-box", flags: 4 },
     PropInfo { name: "transform-style", syn: .Kw, keywords: "flat preserve-3d", initial: "flat", flags: 4 },
     PropInfo { name: "perspective", syn: .Text, initial: "none", flags: 4 },
-    PropInfo { name: "perspective-origin", syn: .Text, initial: "50% 50%", flags: 4 },
+    PropInfo { name: "perspective-origin", syn: .Special, initial: "50% 50%", flags: 4 },
     PropInfo { name: "backface-visibility", syn: .Kw, keywords: "visible hidden", initial: "visible", flags: 4 },
     PropInfo { name: "isolation", syn: .Kw, keywords: "auto isolate", initial: "auto" },
     PropInfo { name: "will-change", syn: .Idents, initial: "auto" },
@@ -889,6 +889,15 @@ pub fn P.css_name(p: P) -> str { PROPS[p.index()].name.clone() }
 pub fn P.inherited(p: P) -> bool { PROPS[p.index()].flags & INHERITED != 0 }
 @inline
 pub fn P.early(p: P) -> bool { PROPS[p.index()].flags & EARLY != 0 }
+/// Do results of `calc()` below zero count as zero?
+pub fn P.nonneg(p: P) -> bool {
+    match p.physical(false) {
+        .MaskSize | .GridTemplateColumns | .GridTemplateRows | .GridAutoColumns | .GridAutoRows | .BackgroundSize | .BorderSpacing | .Perspective | .TabSize => true
+        .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomLeftRadius | .BorderBottomRightRadius => true
+        .BorderImageWidth | .BorderImageOutset | .TransitionDuration | .AnimationDuration | .LineHeight | .FontSize | .R | .Rx | .Ry | .StrokeDasharray => true
+        _ => p.physical(false).syn() is .LenPos | .LenPctPos | .NumPos
+    }
+}
 pub fn P.is_shorthand(p: P) -> bool { p.index() >= LOGICALS.to_u64() }
 @inline
 pub fn P.is_logical(p: P) -> bool { p.index() >= LONGHANDS.to_u64() && p.index() < LOGICALS.to_u64() }

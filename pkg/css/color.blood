@@ -21,6 +21,8 @@ pub enum Col {
     Abs(ColorF)
     Mix { space: CS, hue: u8, a: Val, pa: Option<f64>, b: Val, pb: Option<f64> }   // hue: 0 shorter, 1 longer, 2 increasing, 3 decreasing
     LightDark(Val, Val)
+    From { name: str, base: Val, rest: str }       // `rgb(from base rest)`
+    Contrast(Val)
 }
 
 pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 { (r << 24) | (g << 16) | (b << 8) | a }
@@ -154,14 +156,18 @@ priv fn color_fn(mut c: Cur) -> Option<Val> {
                 if !c.eat_kind(.Comma) { return .None }
                 m
             } else { (CS.Oklab, 0u8) }
-            let (a, pa) = mix_part(mut c)?
-            if !c.eat_kind(.Comma) { return .None }
-            let (b, pb) = mix_part(mut c)?
+            let outer = c.exact
+            c.exact = true
+            let one = mix_part(mut c)
+            let comma = c.eat_kind(.Comma)
+            let two = mix_part(mut c)
+            c.exact = outer
+            let (a, pa) = one?
+            let (b, pb) = two?
+            if !comma { return .None }
             if !c.close() { return .None }
             if (pa ?? 1.0) + (pb ?? 1.0) == 0.0 { return .None }
-            let m = Col.Mix { space: space, hue: hue, a: move a, pa: pa, b: move b, pb: pb }
-            if m.is_fixed() { if m.resolve(255, false) is .Some(x) { return .Some(.ColorFn(Box.new(Col.Abs(x)))) } }
-            .Some(.ColorFn(Box.new(move m)))
+            .Some(.ColorFn(Box.new(Col.Mix { space: space, hue: hue, a: move a, pa: pa, b: move b, pb: pb })))
         }
         "light-dark" => {
             c.bump()
@@ -171,24 +177,13 @@ priv fn color_fn(mut c: Cur) -> Option<Val> {
             if !c.close() { return .None }
             .Some(.ColorFn(Box.new(Col.LightDark(move a, move b))))
         }
+        "contrast-color" => {
+            c.bump()
+            let a = parse_color(mut c)?
+            if !c.close() { return .None }
+            .Some(.ColorFn(Box.new(Col.Contrast(move a))))
+        }
         _ => .None
-    }
-}
-
-/// Does the color depend on neither `currentcolor` nor the color scheme?
-priv fn color_fixed(v: Val) -> bool {
-    match v {
-        .Rgba(_) => true
-        .Named(i) => i < SYSTEM_COLORS
-        .ColorFn(b) => b.view().is_fixed()
-        _ => false
-    }
-}
-priv fn Col.is_fixed(c: Col) -> bool {
-    match c {
-        .Abs(_) => true
-        .Mix { a, b, .. } => color_fixed(a) && color_fixed(b)
-        .LightDark(_, _) => false
     }
 }
 
@@ -222,7 +217,7 @@ priv fn channel(mut c: Cur) -> Option<Chan> {
                 if v.0 == w {
                     let x = v.1
                     c.bump()
-                    return .Some(.Num(x))
+                    return .Some(if x.is_nan() { .None } else { .Num(x) })
                 }
             }
             .None
@@ -255,37 +250,61 @@ priv fn wrap_hue(x: f64) -> f64 {
 
 /// The arguments of a color function whose opening token has been taken.
 priv fn channels(mut c: Cur, name: str) -> Option<Val> {
-    let relative = false
-    let base = ColorF { space: .Srgb, c: [0.0, 0.0, 0.0] }
     if c.eat("from") {
-        relative = true
-        let v = parse_color(mut c)?
-        if !color_fixed(v) { return .None }
-        base = resolve_color(v, 255, false)?
+        let outer = c.exact
+        c.exact = true
+        let v = parse_color(mut c)
+        c.exact = outer
+        let v = v?
+        // The rest is read again with the base's channels at hand each time the color is needed.
+        c.ws()
+        let from = c.i
+        while !(c.peek().kind is .RParen | .Eof) { c.skip_one() }
+        let rest = c.span(from, c.i).trim()
+        if !c.close() { return .None }
+        let f = Col.From { name: name.clone(), base: move v, rest: move rest }
+        if f.resolve(255, false).is_none() { return .None }
+        return .Some(.ColorFn(Box.new(move f)))
     }
-    let space: CS = match name { "rgb" | "rgba" => .Srgb, "hsl" | "hsla" => .Hsl, "hwb" => .Hwb, "lab" => .Lab, "lch" => .Lch, "oklab" => .Oklab, "oklch" => .Oklch, _ => .Srgb }
+    let space = color_space(mut c, name)?
+    channel_list(mut c, name, space, .None)
+}
+
+/// The space a function works in. `color()` names it as its first argument.
+priv fn color_space(mut c: Cur, name: str) -> Option<CS> {
     if name == "color" {
         let t = c.peek_ws()
         if !(t.kind is .Ident) { return .None }
-        space = space_named(lower(c.val(t)))?
+        let space = space_named(lower(c.val(t)))?
         if space.index() > 7 { return .None }
         c.bump()
+        return .Some(space)
     }
-    if relative {
-        let b = base.to_space(space)
-        let k = if name.starts_with("rgb") { 255.0 } else { 1.0 }
-        let names: [str; 3] = match space {
-            .XyzD50 | .XyzD65 => ["x", "y", "z"], .Lab | .Oklab => ["l", "a", "b"], .Lch | .Oklch => ["l", "c", "h"]
-            .Hsl => ["h", "s", "l"], .Hwb => ["h", "w", "b"], _ => ["r", "g", "b"]
-        }
-        c.vars = [(names[0].clone(), b.c[0] * k), (names[1].clone(), b.c[1] * k), (names[2].clone(), b.c[2] * k), ("alpha", b.a)]
-    }
-    let r = channel_list(mut c, name, space, relative, base.a)
-    c.vars = []
-    r
+    .Some(match name { "hsl" | "hsla" => .Hsl, "hwb" => .Hwb, "lab" => .Lab, "lch" => .Lch, "oklab" => .Oklab, "oklch" => .Oklch, _ => .Srgb })
 }
 
-priv fn channel_list(mut c: Cur, name: str, space: CS, relative: bool, base_alpha: f64) -> Option<Val> {
+priv fn relative_color(name: str, base: ColorF, rest: view str) -> Option<ColorF> {
+    let c = Cur.new(rest)
+    let space = color_space(mut c, name)?
+    let b = base.carried(space)
+    let k = if name.starts_with("rgb") { 255.0 } else { 1.0 }
+    let names: [str; 3] = match space {
+        .XyzD50 | .XyzD65 => ["x", "y", "z"], .Lab | .Oklab => ["l", "a", "b"], .Lch | .Oklch => ["l", "c", "h"]
+        .Hsl => ["h", "s", "l"], .Hwb => ["h", "w", "b"], _ => ["r", "g", "b"]
+    }
+    for i in 0u64..3 {
+        c.vars.push((names[i].clone(), if b.none & (1u8 << i.to_u8()) != 0 { std.f64.NAN } else { b.c[i] * k }))
+    }
+    let alpha = if b.none & 8 != 0 { std.f64.NAN } else { b.a }
+    c.vars.push(("alpha", alpha))
+    match channel_list(mut c, name, space, .Some(alpha))? {
+        .ColorFn(x) => match x.view() { .Abs(y) => .Some(y), _ => .None }
+        _ => .None
+    }
+}
+
+priv fn channel_list(mut c: Cur, name: str, space: CS, base_alpha: Option<f64>) -> Option<Val> {
+    let relative = base_alpha.is_some()
     let legacy_fn = name.starts_with("rgb") || name.starts_with("hsl")
     let ch: [Chan; 3] = [.None, .None, .None]
     let commas = false
@@ -297,7 +316,7 @@ priv fn channel_list(mut c: Cur, name: str, space: CS, relative: bool, base_alph
         ch[i] = channel(mut c)?
         if commas && ch[i] is .None { return .None }
     }
-    let alpha: Chan = .Num(if relative { base_alpha } else { 1.0 })
+    let alpha: Chan = if base_alpha is .Some(x) { if x.is_nan() { .None } else { .Num(x) } } else { .Num(1.0) }
     if commas { if c.eat_kind(.Comma) { alpha = channel(mut c)? } }
     else if c.eat_delim('/') { alpha = channel(mut c)? }
     if alpha is .Hue(_) { return .None }
@@ -320,6 +339,7 @@ priv fn channel_list(mut c: Cur, name: str, space: CS, relative: bool, base_alph
             v[i] = scaled(ch[i], 255.0) / 255.0
         }
         if relative { return .Some(.ColorFn(Box.new(Col.Abs(ColorF { space: .Srgb, c: v, a: a, none: none })))) }
+        if c.exact { return .Some(.ColorFn(Box.new(Col.Abs(ColorF { space: .Srgb, c: v, a: a, none: none, legacy: true })))) }
         return .Some(.Rgba(rgba(byte(v[0]), byte(v[1]), byte(v[2]), byte(a))))
     }
     if name == "color" {
@@ -336,6 +356,7 @@ priv fn channel_list(mut c: Cur, name: str, space: CS, relative: bool, base_alph
         .Hsl | .Hwb => {
             if commas && !(ch[1] is .Pct(_) && ch[2] is .Pct(_)) { return .None }
             for i in 1u64..3 { v[i] = if v[i] < 0.0 { 0.0 } else if v[i] > 100.0 && !(relative) { 100.0 } else { v[i] } }
+            if c.exact && !relative { return .Some(.ColorFn(Box.new(Col.Abs(ColorF { space: space, c: v, a: a, none: none, legacy: true })))) }
             let x = ColorF { space: space, c: v, a: a, none: none }.to_space(.Srgb)
             if relative { return .Some(.ColorFn(Box.new(Col.Abs(ColorF { none: none & 8, ..x })))) }
             .Some(.Rgba(rgba(byte(x.c[0]), byte(x.c[1]), byte(x.c[2]), byte(a))))
@@ -375,6 +396,12 @@ priv fn Col.resolve(c: Col, current: u32, dark: bool) -> Option<ColorF> {
     match c {
         .Abs(x) => .Some(x)
         .LightDark(a, b) => resolve_color(if dark { b } else { a }, current, dark)
+        .From { name, base, rest } => relative_color(name, resolve_color(base, current, dark)?, rest)
+        .Contrast(a) => {
+            let y = resolve_color(a, current, dark)?.to_space(.XyzD65).c[1]
+            // Against white and against black, as WCAG 2 measures it.
+            .Some(from_rgba8(if 1.05 / (y + 0.05) > (y + 0.05) / 0.05 { rgba(255, 255, 255, 255) } else { rgba(0, 0, 0, 255) }))
+        }
         .Mix { space, hue, a, pa, b, pb } => {
             let x = resolve_color(a, current, dark)?
             let y = resolve_color(b, current, dark)?
@@ -391,8 +418,8 @@ priv fn Col.resolve(c: Col, current: u32, dark: bool) -> Option<ColorF> {
 
 /// Moves `t` of the way from `x` to `y`.
 pub fn mix(x: ColorF, y: ColorF, t: f64, space: CS, hue: u8) -> ColorF {
-    let a = x.to_space(space)
-    let b = y.to_space(space)
+    let a = x.carried(space)
+    let b = y.carried(space)
     let none = a.none & b.none
     for i in 0u64..3 {
         let bit = 1u8 << i.to_u8()
@@ -543,6 +570,28 @@ priv fn rgb_hsl(c: [f64; 3]) -> [f64; 3] {
     [h * 60.0, s * 100.0, l * 100.0]
 }
 
+/// What a component stands for, so that a missing one stays missing in another space.
+priv fn role(s: CS, i: u64) -> u64 {
+    match s {
+        .Lab | .Oklab => 4 + i                         // lightness, a, b
+        .Lch | .Oklch => if i == 0 { 4 } else { 6 + i } // lightness, colorfulness, hue
+        .Hsl => if i == 0 { 8 } else if i == 1 { 7 } else { 4 }
+        .Hwb => if i == 0 { 8 } else { 8 + i }
+        _ => 1 + i
+    }
+}
+
+/// `to_space`, keeping what was `none` when the new space has a component like it.
+priv fn ColorF.carried(x: ColorF, to: CS) -> ColorF {
+    let r = x.to_space(to)
+    if x.none & 7 == 0 || x.space == to { return r }
+    for i in 0u64..3 {
+        if x.none & (1u8 << i.to_u8()) == 0 { continue }
+        for j in 0u64..3 { if role(x.space, i) == role(to, j) { r.none = r.none | (1u8 << j.to_u8()) } }
+    }
+    r
+}
+
 /// Converts to another space. A hue that means nothing (no chroma) becomes `none`.
 pub fn ColorF.to_space(x: ColorF, to: CS) -> ColorF {
     if x.space == to { return x }
@@ -642,6 +691,19 @@ pub fn push_color(mut out: str, v: Val) {
                 push_color(mut out, p)
                 out.push(", ")
                 push_color(mut out, q)
+                out.push(")")
+            }
+            .From { name, base, rest } => {
+                out.push(name)
+                out.push("(from ")
+                push_color(mut out, base)
+                out.push(" ")
+                out.push(rest)
+                out.push(")")
+            }
+            .Contrast(a) => {
+                out.push("contrast-color(")
+                push_color(mut out, a)
                 out.push(")")
             }
             .Mix { space, hue, a, pa, b, pb } => {

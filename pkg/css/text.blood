@@ -29,12 +29,13 @@ pub fn push_val(mut out: str, p: P, v: Val, o: Out) {
         .Kw(k) => push_kw(mut out, q, k)
         .Num(x) => {
             if q is .TextDecorationLine { push_lines(mut out, x.to_u32()) }
+            else if q.syn() is .Int { out.push_i64(x.to_i64()) }
             else { push_num(mut out, x.to_f64()) }
         }
         .Dim(x, u) => push_dim(mut out, x.to_f64(), u, o)
         .Math(n) => {
-            if o.computed && n.view().linear(o.len) is .Some((px, pct)) { push_px_pct(mut out, px, pct) }
-            else if o.computed { push_node(mut out, absolute(n.view(), o.len), true) }
+            if q.syn() is .Int && n.view() is .Num(x) { out.push_i64(x.to_i64()) }
+            else if o.computed { if n.view().linear(o.len) is .Some((px, pct)) { push_solved(mut out, n.view(), px, pct, q.nonneg()) } else { push_node(mut out, absolute(n.view(), o.len), true) } }
             else { push_node(mut out, n.view(), true) }
         }
         .Rgba(_) | .Named(_) | .Current | .ColorFn(_) => {
@@ -68,11 +69,12 @@ pub fn push_val(mut out: str, p: P, v: Val, o: Out) {
             push_val(mut out, .Top, s2.x, o)
             out.push(" ")
             push_val(mut out, .Top, s2.y, o)
-            out.push(" ")
-            push_val(mut out, .Top, s2.blur, o)
-            if q is .BoxShadow {
+            // Lengths that were left out show only in computed values.
+            for v in [s2.blur.clone(), s2.spread.clone()] {
+                if !o.computed && v is .Default { break }
                 out.push(" ")
-                push_val(mut out, .Top, s2.spread, o)
+                if v is .Default { out.push("0px") } else { push_val(mut out, .Top, v, o) }
+                if !(q is .BoxShadow) { break }
             }
             if s2.inset { out.push(" inset") }
         }
@@ -100,7 +102,7 @@ pub fn push_val(mut out: str, p: P, v: Val, o: Out) {
 
 priv fn is_position(p: P, t: str) -> bool {
     match p {
-        .BackgroundPositionX | .BackgroundPositionY | .ObjectPosition | .TransformOrigin => t == "left" || t == "top" || t == "center" || t == "right" || t == "bottom"
+        .BackgroundPositionX | .BackgroundPositionY | .ObjectPosition | .TransformOrigin | .PerspectiveOrigin => t == "left" || t == "top" || t == "center" || t == "right" || t == "bottom"
         _ => false
     }
 }
@@ -123,9 +125,9 @@ priv fn push_kw(mut out: str, p: P, k: u8) {
 }
 
 fn push_lines(mut out: str, bits: u32) {
-    if bits & 7 == 0 { out.push("none"); return }
+    if bits == 0 { out.push("none"); return }
     let first = true
-    for (b, w) in [(1u32, "underline"), (2u32, "overline"), (4u32, "line-through")] {
+    for (b, w) in [(1u32, "underline"), (2u32, "overline"), (4u32, "line-through"), (8u32, "blink")] {
         if bits & b != 0 {
             if !first { out.push(" ") }
             out.push(w)
@@ -145,6 +147,19 @@ fn push_family(mut out: str, name: str, quoted: bool) {
 fn push_px(mut out: str, x: f64) {
     push_num(mut out, x)
     out.push("px")
+}
+
+/// What a math expression came to, in the unit of its type.
+fn push_solved(mut out: str, n: Node, px: f64, pct: f64, nonneg: bool) {
+    let ty = n.ty()
+    let x = if nonneg && px < 0.0 && pct == 0.0 { 0.0 } else { px }
+    match ty {
+        .Num => push_num(mut out, x)
+        .Angle | .Time | .Freq | .Res => { push_num(mut out, x); out.push(base_unit(ty).css_name()) }
+        .Pct => { push_num(mut out, pct); out.push("%") }
+        .LenPct if pct == 0.0 => { out.push("calc(0% + "); push_px(mut out, x); out.push(")") }
+        _ => push_px_pct(mut out, x, pct)
+    }
 }
 
 /// px and percent as one value: `5px`, `50%` or `calc(50% + 5px)`.
@@ -222,7 +237,13 @@ priv fn push_seq(mut out: str, p: P, vs: Vec<Val>, o: Out) {
         if (w == "right" || w == "bottom" || w == "left" || w == "top") && offset_from(vs, o.len) is .Some((px, pct)) { push_px_pct(mut out, px, pct); return }
     }
     let n = vs.len()
-    if p is .Scale && n == 2 && same { n = 1 }
+    // Parts that change nothing are left out.
+    if p is .Scale && n == 3 && vs[2] == .Num(1.0) { n = 2 }
+    if p is .Translate {
+        if n == 3 && vs[2] is .Dim(z, _) && z == 0.0 { n = 2 }
+        if n == 2 && vs[1] is .Dim(y, u) && y == 0.0 && !(u is .Pct) { n = 1 }
+    }
+    if p is .Scale && n == 2 && vs[0] == vs[1] { n = 1 }
     for i in 0..n {
         if i > 0 { out.push(" ") }
         push_val(mut out, p, vs[i], o)
@@ -252,10 +273,10 @@ priv fn push_grad(mut out: str, g: GradVal, o: Out) {
             if g.angle is .Some(a) { push_val(mut out, .Rotate, a, o) }
             else if g.corner != 0 && !(g.corner == 4) {
                 out.push("to")
-                if g.corner & 1 != 0 { out.push(" top") }
-                if g.corner & 4 != 0 { out.push(" bottom") }
                 if g.corner & 8 != 0 { out.push(" left") }
                 if g.corner & 2 != 0 { out.push(" right") }
+                if g.corner & 1 != 0 { out.push(" top") }
+                if g.corner & 4 != 0 { out.push(" bottom") }
             }
         }
         1 => {
@@ -343,6 +364,10 @@ priv fn push_tracks(mut out: str, t: TracksVal, o: Out) {
             let r: view RepeatVal = t.repeats[k]
             if !first { out.push(" ") }
             first = false
+            if r.names.len() > 0 {
+                push_names(mut out, r.names)
+                out.push(" ")
+            }
             out.push("repeat(")
             if r.count > 0 { out.push_u64(r.count.to_u64()) } else { out.push(if r.fit { "auto-fit" } else { "auto-fill" }) }
             out.push(", ")
@@ -395,6 +420,9 @@ fn push_line(mut out: str, l: GridLine) {
 /// Resolves the lengths, times and colors inside tidied text.
 fn push_computed_text(mut out: str, p: P, t: str, o: Out) {
     // Most texts are plain words.
+    if p is .Filter | .BackdropFilter { out.push(filter_text(t, o)); return }
+    if p is .MaskImage | .BorderImageSource { if images_text(t, o) is .Some(s) { out.push(s); return } }
+    if p is .TransitionTimingFunction | .AnimationTimingFunction { out.push(t.replace("step-start", "steps(1, start)").replace("step-end", "steps(1)")); return }
     let b: [u8] = t
     let plain = true
     for c in b { if is_digit(c) || c == '#' || c == '(' { plain = false; break } }
@@ -425,7 +453,8 @@ fn push_computed_text(mut out: str, p: P, t: str, o: Out) {
                     let from = c.i
                     if parse_math(mut c) is .Some((n, ty)) {
                         let lin = n.linear(o.len)
-                        if ty is .Len | .LenPct | .Pct && lin is .Some((px, pct)) { push_px_pct(mut out, px, pct) } else { push_node(mut out, n, true) }
+                        let _ = ty
+                        if lin is .Some((px, pct)) { push_solved(mut out, n, px, pct, p.nonneg()) } else { push_node(mut out, n, true) }
                     } else {
                         c.i = from
                         c.skip_one()
@@ -442,4 +471,65 @@ fn push_computed_text(mut out: str, p: P, t: str, o: Out) {
             }
         }
     }
+}
+
+/// Images of a list whose text was kept, written the way `background-image` writes them.
+fn images_text(t: str, o: Out) -> Option<str> {
+    let c = Cur.new(t)
+    let out = ""
+    loop {
+        if c.eat("none") { out.push("none") } else { push_val(mut out, .BackgroundImage, image(mut c)?, o) }
+        if !c.eat_kind(.Comma) { break }
+        out.push(", ")
+    }
+    if c.done() { .Some(move out) } else { .None }
+}
+
+/// The functions of `filter`. Computed ones have every argument filled in, and percentages as numbers.
+fn filter_text(t: str, o: Out) -> str {
+    let c = Cur.new(t)
+    let out = ""
+    while !c.done() {
+        if out.len() > 0 { out.push(" ") }
+        if url(mut c) is .Some(u) { push_val(mut out, .Filter, u, o); continue }
+        let k = c.next()
+        if !(k.kind is .Function) { return t.clone() }       // `none`
+        let name = lower(c.val(k))
+        out.push(name)
+        out.push("(")
+        let empty = c.peek_ws().kind is .RParen | .Eof
+        match name {
+            "drop-shadow" => {
+                let color = parse_color(mut c)
+                let ls: Vec<Val> = []
+                while raw_length(mut c, false, false) is .Some(v) { ls.push(move v) }
+                if color.is_none() { color = parse_color(mut c) }
+                if color is .Some(v) { push_val(mut out, .Color, v, o); out.push(" ") }
+                else if o.computed { push_rgba(mut out, o.current); out.push(" ") }
+                for i in 0..ls.len() {
+                    if i > 0 { out.push(" ") }
+                    push_val(mut out, if i == 2 { .Width } else { .Top }, ls[i], o)
+                }
+                if ls.len() == 2 && o.computed { out.push(" 0px") }
+            }
+            "blur" => { if raw_length(mut c, false, true) is .Some(v) { push_val(mut out, .Width, v, o) } else if o.computed { out.push("0px") } }
+            "hue-rotate" => { if angle(mut c) is .Some(v) { push_val(mut out, .Rotate, v, o) } else if o.computed { out.push("0deg") } }
+            _ => {
+                if empty { if o.computed { out.push("1") } }
+                else if o.computed {
+                    if number(mut c, true, true) is .Some(v) {
+                        let caps = name is "grayscale" | "invert" | "opacity" | "sepia"
+                        push_val(mut out, .FlexGrow, if caps && v is .Num(x) && x > 1.0 { .Num(1.0) } else { v }, o)
+                    }
+                } else {
+                    let from = c.i
+                    c.skip_one()
+                    out.push(c.span(from, c.i))
+                }
+            }
+        }
+        out.push(")")
+        if !c.close() { return t.clone() }
+    }
+    out
 }

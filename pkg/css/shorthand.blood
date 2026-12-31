@@ -51,11 +51,26 @@ fn expand(t: Props, p: P, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
             for i in 0..ls.len() { put_decl(mut out, ls[i], imp, if i / k < 3 { vs[i / k].clone() } else { .Default }) }
             true
         }
-        .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd | .Outline | .ColumnRule | .WebkitTextStroke | .FlexFlow | .TextWrap | .Columns | .TextEmphasis => {
+        .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd | .Outline | .ColumnRule | .WebkitTextStroke | .FlexFlow | .TextWrap | .TextEmphasis | .TextBox => {
             let vs: Vec<Val> = []
-            if p is .TextEmphasis { return first_only(ls, mut c, imp, mut out) }
-            if !any_order(ls, mut c, mut vs) { return false }
+            if p is .TextBox && c.eat("normal") { vs = [.Default, .Default] }
+            else if !any_order(ls, mut c, mut vs) { return false }
             for i in 0..ls.len() { put_decl(mut out, ls[i], imp, vs[i].clone()) }
+            true
+        }
+        .Columns => {
+            let vs: Vec<Val> = [.Default, .Default]
+            let autos: u64 = 0
+            while !c.done() {
+                if c.eat("auto") { autos += 1 }
+                else if vs[1] is .Default && take(.ColumnCount, mut c) is .Some(n) { vs[1] = n }
+                else if vs[0] is .Default && raw_length(mut c, false, true) is .Some(w) { vs[0] = w }
+                else { return false }
+            }
+            let set: u64 = 0
+            for v in vs { if !(v is .Default) { set += 1 } }
+            if autos + set == 0 || autos + set > 2 { return false }
+            for i in 0u64..2 { put_decl(mut out, ls[i], imp, vs[i].clone()) }
             true
         }
         .TextDecoration => {
@@ -148,20 +163,130 @@ fn expand(t: Props, p: P, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
             for l in ls { put_decl(mut out, l, imp, v.clone()) }
             true
         }
-        _ => first_only(ls, mut c, imp, mut out)
+        .BorderImage => border_image(mut c, imp, mut out)
+        .ContainIntrinsicSize => {
+            let .Some(a) = take(ls[0], mut c) else { return false }
+            let b = take(ls[1], mut c) ?? a.clone()
+            put_decl(mut out, ls[0], imp, move a)
+            put_decl(mut out, ls[1], imp, move b)
+            true
+        }
+        .PositionTry => {
+            let order = take(.PositionTryOrder, mut c) ?? .Default
+            let .Some(f) = take(.PositionTryFallbacks, mut c) else { return false }
+            put_decl(mut out, .PositionTryOrder, imp, move order)
+            put_decl(mut out, .PositionTryFallbacks, imp, move f)
+            true
+        }
+        .AnimationRange => {
+            let starts: Vec<str> = []
+            let ends: Vec<str> = []
+            loop {
+                let .Some(.Text(a)) = one_range(mut c) else { return false }
+                // Only a phase's name stands for the whole phase.
+                let b = if one_range(mut c) is .Some(.Text(e)) { e } else { let w = split_spaces(a)[0].clone(); if is_name_start(w.byte(0)) { w } else { "normal" } }
+                starts.push(move a)
+                ends.push(move b)
+                if !c.eat_kind(.Comma) { break }
+            }
+            put_text(mut out, .AnimationRangeStart, imp, std.text.join(starts, ", ")) && put_text(mut out, .AnimationRangeEnd, imp, std.text.join(ends, ", "))
+        }
+        .ScrollTimeline | .ViewTimeline => {
+            let names: Vec<str> = []
+            let axes: Vec<str> = []
+            loop {
+                let t = c.peek_ws()
+                if !(t.kind is .Ident) { return false }
+                c.bump()
+                names.push(c.val(t))
+                let u = c.peek_ws()
+                if u.kind is .Ident {
+                    c.bump()
+                    axes.push(c.val(u))
+                } else { axes.push("block") }
+                if !c.eat_kind(.Comma) { break }
+            }
+            put_text(mut out, ls[0], imp, std.text.join(names, ", ")) && put_text(mut out, ls[1], imp, std.text.join(axes, ", "))
+        }
+        .Offset => {
+            let pos = take(.OffsetPosition, mut c)
+            let path = take(.OffsetPath, mut c)
+            let dist: Option<Val> = .None
+            let turn: Option<Val> = .None
+            if path.is_some() {
+                loop {
+                    if dist.is_none() { if raw_length(mut c, true, false) is .Some(v) { dist = .Some(v); continue } }
+                    if turn.is_none() { if take(.OffsetRotate, mut c) is .Some(v) { turn = .Some(v); continue } }
+                    break
+                }
+            }
+            if pos.is_none() && path.is_none() { return false }
+            let anchor: Val = .Default
+            if c.eat_delim('/') { let .Some(v) = take(.OffsetAnchor, mut c) else { return false }; anchor = v }
+            put_decl(mut out, .OffsetPosition, imp, pos ?? .Default)
+            put_decl(mut out, .OffsetPath, imp, path ?? .Default)
+            put_decl(mut out, .OffsetDistance, imp, dist ?? .Default)
+            put_decl(mut out, .OffsetRotate, imp, turn ?? .Default)
+            put_decl(mut out, .OffsetAnchor, imp, move anchor)
+            true
+        }
+        _ => {
+            // Pairs like `mask-position`, one value for all otherwise.
+            let .Some(v) = take(ls[0], mut c) else { return false }
+            for l in ls { put_decl(mut out, l, imp, v.clone()) }
+            true
+        }
     }
 }
 
 priv fn put_decl(mut out: Vec<Decl>, p: P, imp: bool, move v: Val) { out.push(Decl { p: p, important: imp, v: v }) }
 
-/// Rare shorthands: the whole text goes to the first longhand.
-priv fn first_only(ls: Vec<P>, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
+/// Sets a longhand whose value was put together as text. False if the text isn't valid.
+priv fn put_text(mut out: Vec<Decl>, p: P, imp: bool, text: str) -> bool {
+    let c = Cur.new(text)
+    let .Some(v) = parse_longhand(p, mut c) else { return false }
+    if !c.done() { return false }
+    put_decl(mut out, p, imp, move v)
+    true
+}
+
+/// One end of `animation-range`.
+priv fn one_range(mut c: Cur) -> Option<Val> {
+    let t = c.peek_ws()
     let from = c.i
-    while !(c.peek().kind is .Eof) { c.skip_one() }
-    let s = tidy(c, from, c.i, true)
-    if s.len() == 0 { return false }
-    put_decl(mut out, ls[0], imp, .Text(move s))
-    for i in 1..ls.len() { put_decl(mut out, ls[i], imp, .Default) }
+    if t.kind is .Ident {
+        c.bump()
+        if !c.named(t, "normal") { let _ = raw_length(mut c, true, false) }
+    } else { let _ = raw_length(mut c, true, false)? }
+    .Some(.Text(tidy(c, from, c.i, false)))
+}
+
+/// `source || slice [ / width [ / outset ]? ]? || repeat`
+priv fn border_image(mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
+    let vs: Vec<Option<Val>> = [.None, .None, .None, .None, .None]
+    let any = false
+    while !c.done() {
+        any = true
+        if vs[1].is_none() {
+            if take(.BorderImageSlice, mut c) is .Some(v) {
+                vs[1] = .Some(v)
+                if c.eat_delim('/') {
+                    vs[2] = take(.BorderImageWidth, mut c)
+                    if c.eat_delim('/') {
+                        vs[3] = take(.BorderImageOutset, mut c)
+                        if vs[3].is_none() { return false }
+                    } else if vs[2].is_none() { return false }
+                }
+                continue
+            }
+        }
+        if vs[4].is_none() { if take(.BorderImageRepeat, mut c) is .Some(v) { vs[4] = .Some(v); continue } }
+        if vs[0].is_none() { if take(.BorderImageSource, mut c) is .Some(v) { vs[0] = .Some(v); continue } }
+        return false
+    }
+    if !any { return false }
+    let ls: [P; 5] = [.BorderImageSource, .BorderImageSlice, .BorderImageWidth, .BorderImageOutset, .BorderImageRepeat]
+    for i in 0u64..5 { put_decl(mut out, ls[i], imp, vs[i].clone() ?? .Default) }
     true
 }
 
@@ -174,7 +299,7 @@ priv fn any_order(ls: Vec<P>, mut c: Cur, mut vs: Vec<Val>) -> bool {
         let hit = false
         for i in 0..ls.len() {
             if got[i].is_some() { continue }
-            if parse_longhand(ls[i], mut c) is .Some(v) {
+            if take(ls[i], mut c) is .Some(v) {
                 got[i] = .Some(v)
                 hit = true
                 n += 1
@@ -567,12 +692,8 @@ priv fn time_list(p: P, ls: Vec<P>, mut c: Cur, imp: bool, mut out: Vec<Decl>) -
         if !c.eat_kind(.Comma) { break }
     }
     for i in 0..ls.len() {
-        if ls[i] is .AnimationName {
-            let names: Vec<Val> = []
-            for w in split_commas(texts[i]) { names.push(if w.starts_with("\"") { .Str(unquote(w)) } else { .Text(w.clone()) }) }
-            put_decl(mut out, ls[i], imp, .List(move names))
-        } else if ls[i] is .AnimationTimeline | .AnimationRangeStart | .AnimationRangeEnd { put_decl(mut out, ls[i], imp, .Default) }
-        else { put_decl(mut out, ls[i], imp, .Text(texts[i].clone())) }
+        if ls[i] is .AnimationTimeline | .AnimationRangeStart | .AnimationRangeEnd { put_decl(mut out, ls[i], imp, .Default) }
+        else if !put_text(mut out, ls[i], imp, texts[i]) { return false }
     }
     true
 }
@@ -615,12 +736,15 @@ priv fn mask(ls: Vec<P>, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
     loop {
         let got: Vec<str> = ["" for l in ls]
         let any = false
+        let none = false
         loop {
             let t = c.peek_ws()
             if t.kind is .Eof | .Comma { break }
             any = true
             let from = c.i
-            if got[0].len() == 0 && (c.eat("none") || image(mut c).is_some()) { got[0] = tidy(c, from, c.i, false); continue }
+            if got[0].len() == 0 && !none && (c.eat("none") || image(mut c).is_some()) {
+                none = true
+                got[0] = tidy(c, from, c.i, false); continue }
             if t.kind is .Ident {
                 let w = lower(c.val(t))
                 let slot: u64 = match w {
@@ -633,12 +757,16 @@ priv fn mask(ls: Vec<P>, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
                 }
                 if slot < 9 {
                     c.bump()
-                    if got[slot].len() > 0 { got[slot].push(" ") }
+                    if got[slot].len() > 0 {
+                        if slot == 5 || slot > 6 { return false }
+                        if slot == 6 { got[6] = "" } else { got[slot].push(" ") }
+                    }
                     got[slot].push(w)
                     if slot == 5 { got[6] = w.clone() }
                     continue
                 }
             }
+            if got[1].len() > 0 { return false }
             let .Some((x, y)) = position(mut c) else { return false }
             push_val(mut got[1], .BackgroundPositionX, x, Out {})
             push_val(mut got[2], .BackgroundPositionY, y, Out {})
@@ -655,7 +783,7 @@ priv fn mask(ls: Vec<P>, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
         layer += 1
         if !c.eat_kind(.Comma) { break }
     }
-    for i in 0..ls.len() { put_decl(mut out, ls[i], imp, .Text(texts[i].clone())) }
+    for i in 0..ls.len() { if !put_text(mut out, ls[i], imp, texts[i]) { return false } }
     true
 }
 
@@ -698,17 +826,30 @@ pub fn assemble(t: Props, p: P, vs: Vec<str>) -> str {
             out
         }
         .GridTemplate | .Grid => {
+            if p is .Grid && vs[2] == "none" && vs[5] != "row" {
+                // Automatic placement along the axis whose tracks aren't given.
+                let dense = if vs[5].contains("dense") { " dense" } else { "" }
+                let (auto, other, tracks) = if vs[5].contains("column") { (vs[4].clone(), vs[3].clone(), vs[0].clone()) } else { (vs[3].clone(), vs[4].clone(), vs[1].clone()) }
+                if other != "auto" || (vs[5].contains("column") && vs[1] != "none") || (!vs[5].contains("column") && vs[0] != "none") { return "" }
+                let flow = if auto == "auto" { "auto-flow$dense" } else { "auto-flow$dense $auto" }
+                return if vs[5].contains("column") { "$tracks / $flow" } else { "$flow / $tracks" }
+            }
+            if p is .Grid && vs[2] == "none" && vs[3] != "auto" && vs[4] == "auto" && vs[0] == "none" { return "auto-flow ${vs[3]} / ${vs[1]}" }
             for i in 3..vs.len() { if vs[i] != ls[i].initial() { return "" } }
             if vs[2] == "none" { return if vs[0] == "none" && vs[1] == "none" { "none" } else { "${vs[0]} / ${vs[1]}" } }
+            // One size for each row of areas, with line names in between.
             let rows = split_strings(vs[2])
-            let sizes = split_spaces(vs[0])
-            if rows.len() != sizes.len() { return "" }
             let out = ""
-            for i in 0..rows.len() {
-                if i > 0 { out.push(" ") }
+            let i: u64 = 0
+            for z in split_spaces(vs[0]) {
+                if out.len() > 0 { out.push(" ") }
+                if z.starts_with("[") { out.push(z); continue }
+                if i >= rows.len() || z.starts_with("repeat(") { return "" }
                 out.push(rows[i])
-                if sizes[i] != "auto" { out.push(" "); out.push(sizes[i]) }
+                i += 1
+                if z != "auto" { out.push(" "); out.push(z) }
             }
+            if i != rows.len() { return "" }
             if vs[1] != "none" { out.push(" / "); out.push(vs[1]) }
             out
         }
@@ -767,6 +908,56 @@ pub fn assemble(t: Props, p: P, vs: Vec<str>) -> str {
             _ => "${vs[0]} ${vs[1]}"
         }
         .Container => if vs[1] == "normal" { vs[0].clone() } else { "${vs[0]} / ${vs[1]}" }
+        .ListStyle => words(ls, vs, "outside")
+        .TextWrap => if vs[1] == "auto" { vs[0].clone() } else if vs[0] == "wrap" { vs[1].clone() } else { "${vs[0]} ${vs[1]}" }
+        .FontSynthesis => {
+            let out = ""
+            for i in 0u64..3 { if vs[i] == "auto" { if out.len() > 0 { out.push(" ") }; out.push(match i { 0 => "weight", 1 => "style", _ => "small-caps" }) } }
+            if out.len() == 0 { "none" } else { out }
+        }
+        .PositionTry => if vs[0] == "normal" { vs[1].clone() } else { "${vs[0]} ${vs[1]}" }
+        .BorderImage => {
+            let out = if vs[0] == "none" { "" } else { vs[0].clone() }
+            let outset = vs[3] != "0"
+            let wide = vs[2] != "1" || outset
+            if vs[1] != "100%" || wide { if out.len() > 0 { out.push(" ") }; out.push(vs[1]) }
+            if wide { out.push(" / "); out.push(vs[2]) }
+            if outset { out.push(" / "); out.push(vs[3]) }
+            if vs[4] != "stretch" { if out.len() > 0 { out.push(" ") }; out.push(vs[4]) }
+            if out.len() == 0 { "none" } else { out }
+        }
+        .AnimationRange => {
+            let a = split_commas(vs[0])
+            let b = split_commas(vs[1])
+            if a.len() != b.len() { return "" }
+            let out = ""
+            for i in 0..a.len() {
+                if i > 0 { out.push(", ") }
+                out.push(a[i])
+                let w = split_spaces(a[i])[0].clone()
+                let implied = if is_name_start(w.byte(0)) && w != "normal" { w } else { "normal" }
+                if b[i] != implied { out.push(" "); out.push(b[i]) }
+            }
+            out
+        }
+        .ScrollTimeline | .ViewTimeline => {
+            let a = split_commas(vs[0])
+            let b = split_commas(vs[1])
+            if a.len() != b.len() { return "" }
+            let out = ""
+            for i in 0..a.len() {
+                if i > 0 { out.push(", ") }
+                out.push(a[i])
+                if b[i] != "block" { out.push(" "); out.push(b[i]) }
+            }
+            out
+        }
+        .Offset => {
+            let out = words([.OffsetPosition, .OffsetPath, .OffsetDistance, .OffsetRotate], [vs[0].clone(), vs[1].clone(), vs[2].clone(), vs[3].clone()], "")
+            if out.len() == 0 { out.push(vs[0]) }
+            if vs[4] != "auto" { out.push(" / "); out.push(vs[4]) }
+            out
+        }
         .TextDecoration => words(ls, vs, "none")
         .Outline => words([.OutlineColor, .OutlineStyle, .OutlineWidth], vs, "none")
         .FlexFlow => words(ls, vs, "row")
@@ -843,6 +1034,8 @@ priv fn layers(p: P, ls: Vec<P>, vs: Vec<str>) -> str {
                 if bg && j == 7 { continue }
                 let o: view str = lists[j][i % lists[j].len()]
                 let k = if bg { 7u64 } else { 6u64 }
+                if !bg && j == 6 && o == lists[5][i % lists[5].len()] { continue }
+                if !bg && j == 6 && lists[5][i % lists[5].len()] == ls[5].initial() && out.len() > mark { out.push(" ${ls[5].initial()}") }
                 if bg {
                     let cl: view str = lists[k][i % lists[k].len()]
                     if o == "padding-box" && cl == "border-box" { continue }

@@ -390,9 +390,10 @@ priv fn pseudo_class(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selec
         }
         if !(sel.pseudo is .None) {
             // `::-webkit-scrollbar-thumb:hover`: a state of the pseudo-element, which no box here has.
-            sel.pseudo = .Other
             sel.spec += CLASS_SPEC
-            if sel.pseudo_name == 0 { sel.pseudo_name = add_str(mut out, "before") + 1 }
+            if sel.pseudo_name == 0 { sel.pseudo_name = add_str(mut out, PSEUDO_NAMES[sel.pseudo.index()].clone()) + 1 }
+            sel.pseudo = .Other
+            out.strs[sel.pseudo_name.to_u64() - 1].push(":$name")
             for i in 0..STATE_NAMES.len() { if STATE_NAMES[i] == name { return true } }
             return name.starts_with("-webkit-") || name == "horizontal" || name == "vertical" || name == "start" || name == "end" || name == "increment" || name == "decrement" || name == "single-button" || name == "double-button" || name == "no-button" || name == "corner-present" || name == "window-inactive"
         }
@@ -435,6 +436,7 @@ priv fn pseudo_class(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selec
             "has" => {
                 let .Some(s) = selector_list(mut c, mut atoms, parent, .Relative, false) else { return false }
                 if !c.close() { return false }
+                for q in s.parts { if q is .Has(_) { return false } }
                 sel.spec += max_spec(s)
                 parts.push(.Has(add_sub(mut out, move s)))
                 true
@@ -636,6 +638,8 @@ priv fn push_sel(mut out: str, s: Selectors, k: u64, atoms: dom.Atoms) {
         let anchor = i < sel.to.to_u64() && s.parts[i] is .Anchor
         while i < sel.to.to_u64() {
             if s.parts[i] is .Comb(_) { break }
+            // `*::before` is written `::before`.
+            if j == 0 && s.parts[i] is .Any && !(sel.pseudo is .None) && i + 1 == sel.to.to_u64() && i == starts[0] { break }
             push_part(mut out, s, s.parts[i], atoms)
             i += 1
         }

@@ -64,6 +64,7 @@ priv fn Styles.value_of(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, 
                 }
                 return out
             }
+            .BorderImage => { if vs[0] != "none" { return "${vs[0]} ${vs[1]} / ${vs[2]} / ${vs[3]} ${vs[4]}" } }
             _ => ()
         }
         return assemble(s.rules.props, p, vs)
@@ -114,9 +115,14 @@ priv fn Styles.value_of(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, 
                 return out
             }
             .PerspectiveOrigin => {
-                push_px(mut out, u.width.to_f64() / 2.0)
+                let (x, y) = (u.width.to_f64() / 2.0, u.height.to_f64() / 2.0)
+                if s.winner(mut doc, n, which, id, q) is .Some((.Seq(vs), ctx)) {
+                    x = place(vs[0], ctx, u.width.to_f64())
+                    y = place(vs[1], ctx, u.height.to_f64())
+                }
+                push_px(mut out, x)
                 out.push(" ")
-                push_px(mut out, u.height.to_f64() / 2.0)
+                push_px(mut out, y)
                 return out
             }
             _ => ()
@@ -125,7 +131,7 @@ priv fn Styles.value_of(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, 
     match q {
         .Display => { out.push(display_name(c.display)); return out }
         .Position => { out.push(q.keyword_at(c.position.index().to_u8())); return out }
-        .Float => { out.push(q.keyword_at(c.float.index().to_u8())); return out }
+        .Float => { if s.winner(mut doc, n, which, id, q) is .Some((.Kw(k), _)) && !(c.float is .None) { return q.keyword_at(k) }; out.push(q.keyword_at(c.float.index().to_u8())); return out }
         .OverflowX => { out.push(q.keyword_at(c.overflow_x.index().to_u8())); return out }
         .OverflowY => { out.push(q.keyword_at(c.overflow_y.index().to_u8())); return out }
         .FontSize => { push_px(mut out, c.inh.font_size.to_f64()); return out }
@@ -185,6 +191,13 @@ priv fn Styles.value_of(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, 
         return out
     }
     initial_text(q)
+}
+
+/// One axis of a position in px, in a box of the given size.
+priv fn place(v: Val, x: LenCtx, size: f64) -> f64 {
+    if v is .Text(w) { return match w { "left" | "top" => 0.0, "center" => size / 2.0, _ => size } }
+    let r = if v is .Seq(vs) { offset_from(vs, x) } else { val_len(v, x) }
+    if r is .Some((px, pct)) { px + pct * size / 100.0 } else { 0.0 }
 }
 
 /// Initial values as they come out of `getComputedStyle`.

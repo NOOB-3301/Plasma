@@ -83,7 +83,13 @@ priv fn color_of(v: Val, x: Ctx) -> u32 { color_rgba(v, x.current, x.dark) ?? x.
 fn deg_of(v: Val) -> f32 {
     match v { .Dim(n, u) => (n.to_f64() * (u.fixed() ?? 1.0)).to_f32(), .Num(n) => n, _ => 0.0 }
 }
-priv fn kw_of(v: Val) -> u64 { if v is .Kw(k) { k.to_u64() } else { 0 } }
+priv fn kw_of(v: Val) -> u64 {
+    match v {
+        .Kw(k) => k.to_u64()
+        .Seq(vs) if vs.len() == 2 && vs[0] is .Text(_) => kw_of(vs[1])       // `safe center`
+        _ => 0
+    }
+}
 
 /// Sizes with keywords. `none_` and friends come in the order of the property's list.
 priv fn size_of(v: Val, mut pool: Pool, x: Ctx, first: LenKind) -> Len {
@@ -202,9 +208,14 @@ priv fn tracks_of(v: Val, mut pool: Pool, x: Ctx) -> TrackList {
     for i in 0..t.tracks.len() + 1 {
         while k < t.repeats.len() && t.repeats[k].at == i {
             let r: view RepeatVal = t.repeats[k]
+            carry.append_cloned(r.names)
             if r.count == 0 {
                 let rep: Vec<Track> = []
                 for q in r.tracks { rep.push(track_of(q, mut pool, x)) }
+                if carry.len() > 0 {
+                    carry.append_cloned(rep[0].names)
+                    rep[0].names = std.mem.take(mut carry)
+                }
                 out.auto_fill = .Some(Repeat { at: out.tracks.len(), fit: r.fit, tracks: rep })
             } else {
                 for n in 0..r.count {
@@ -264,7 +275,7 @@ fn apply(mut c: Computed, mut w: Work, mut pool: Pool, p: P, v: Val, x: Ctx, par
         .OverflowX => { c.overflow_x = Overflow.of(kw_of(v)) }
         .OverflowY => { c.overflow_y = Overflow.of(kw_of(v)) }
         .Visibility => { c.inh.visibility = Visibility.of(kw_of(v)) }
-        .ZIndex => { c.z_index = if v is .Num(n) { .Some(n.to_i32()) } else { .None } }
+        .ZIndex => { c.z_index = if v is .Num(_) | .Math(_) { .Some(num_of(v, x).to_i32()) } else { .None } }
         .Opacity => { let o = num_of(v, x); c.opacity = if o < 0.0 { 0.0 } else if o > 1.0 { 1.0 } else { o } }
         .Width => { c.width = size_of(v, mut pool, x, .Auto) }
         .Height => { c.height = size_of(v, mut pool, x, .Auto) }

@@ -1,0 +1,103 @@
+namespace css
+
+priv fn unesc(s: view str) -> str {
+    let out = ""
+    let b: [u8] = s
+    let i: u64 = 0
+    let a: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            out.push(s[a..i])
+            let c = b[i + 1]
+            if c == 'n' { out.push("\n") } else if c == 't' { out.push("\t") } else if c == 'r' { out.push("\r") } else if c == 'f' { out.push("\u{c}") } else if c == '0' { out.push("\u{0}") } else { out.push("\\") }
+            i += 2
+            a = i
+            continue
+        }
+        i += 1
+    }
+    out.push(s[a..])
+    out
+}
+
+/// Runs what `tools/wpt-css.py` made of the web-platform-tests when `PLASMA_WPT_CSS` names its output.
+/// What differs goes to the same name with `.out` added. Many cases are for drafts that no browser has yet,
+/// so this holds the count instead of asking for all of them.
+test "css: web-platform-tests data" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("PLASMA_WPT_CSS") else { return }
+        let good = wpt_run(path)
+        assert good >= 10880
+    }
+}
+
+priv fn wpt_run(path: str) -> u64 needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text(path) catch { _ => return 0 }
+    let t = Props.new()
+    let good: u64 = 0
+    let report = ""
+    for line in all.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 7 { continue }
+        let kind = f[0]
+        let name = f[1]
+        let input = unesc(f[2])
+        let want = unesc(f[3])
+        let got = ""
+        let atoms = dom.Atoms.new()
+        if kind == "valid_selector" || kind == "invalid_selector" {
+            if parse_selectors(input, mut atoms) is .Some(q) { push_selectors(mut got, q, atoms) } else { got = "INVALID" }
+        } else {
+            if t.find(name) is .None && !name.starts_with("--") { { report.push("NOPROP\t${name}\t${f[6]}"); report.push("\n") }; continue }
+            if kind == "computed" || kind == "color" {
+                let d = dom.Doc.new()
+                let n = d.root
+                for id in ["", "", "container", "target"] {
+                    let e = d.new_element(d.atoms.intern(if n == d.root { "html" } else if id == "" { "body" } else { "div" }), .Html)
+                    if id != "" { d.set_attr(e, dom.names.ID, id.clone()) }
+                    d.append(n, e)
+                    n = e
+                }
+                let s = Styles.new()
+                let sheet = "#container{${unesc(f[4])}}#target{${unesc(f[5])}}#target{${name}:${input}}"
+                let id = s.add_sheet(mut d, sheet, 0, "", "")
+                s.use_sheets(mut d, [id])
+                s.update(mut d, Env {})
+                got = s.computed_value(mut d, n, .None, name, .None)
+            } else {
+                let d = Decls.parse(t, "", mut atoms)
+                let _ = d.set(t, name, input, false, mut atoms)
+                got = d.get(t, name, atoms)
+                if got == "" { got = "INVALID" }
+            }
+        }
+        let ok = false
+        if kind == "invalid" || kind == "invalid_selector" { ok = got == "INVALID" }
+        else { for w in want.split("\u{1f}") { if w == got || (kind == "color" && near(w, got)) { ok = true } } }
+        if ok { good += 1 } else { { report.push("${kind}\t${name}\t${f[2]}\t${got}\t${f[3]}\t${f[6]}"); report.push("\n") } }
+    }
+    { report.push("GOOD ${good}"); report.push("\n") }
+    std.sys.write_text("$path.out", report) catch { _ => {} }
+    good
+}
+
+/// Same text, but for numbers that differ by a hundredth of what a color channel spans.
+priv fn near(a: view str, b: view str) -> bool {
+    let x = pieces(a)
+    let y = pieces(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] == y[i] { continue }
+        let p = std.num.parse_f64(x[i]) catch { _ => return false }
+        let q = std.num.parse_f64(y[i]) catch { _ => return false }
+        if (p - q).abs() > (if p.abs() > 2.0 { 1.01 } else { 0.011 }) { return false }
+    }
+    true
+}
+
+priv fn pieces(s: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = s.to_owned().replace("(", " ( ").replace(")", " ) ").replace(",", " , ")
+    for w in t.split(" ") { if w != "" { out.push(w.clone()) } }
+    out
+}

@@ -1,0 +1,402 @@
+/// Checks values against the value definition syntax the CSS specifications use, for the properties whose
+/// values are kept as text. An invalid value has to be recognized: an earlier declaration then counts instead.
+///
+/// The notation is that of the specifications, with these types: `<length>`, `<pct>`, `<lp>` (either), `<num>`,
+/// `<np>` (number or percentage), `<int>`, each with `+` for "not negative"; `<int1>` from 1 up; `<unit>` from 0
+/// to 1; `<cid>` a name of the author's, never `none` or `auto`; `<tag>` a string of four characters; `<any>` whatever
+/// is left of a function. The names in `named` stand for a longer grammar.
+namespace css
+
+priv fn named(name: str) -> str {
+    match name {
+        "radius" => "<lp+> | closest-side | farthest-side | closest-corner | farthest-corner"
+        "round" => "round <lp+>{1,4} [ / <lp+>{1,4} ]?"
+        "shape" => "inset( <lp>{1,4} <round>? ) | rect( [ <lp> | auto ]{4} <round>? ) | xywh( <lp>{2} <lp+>{2} <round>? ) | circle( <radius>? [ at <position> ]? ) | ellipse( [ <radius>{2} ]? [ at <position> ]? ) | polygon( [ [ nonzero | evenodd ] , ]? [ <lp>{2} ]# ) | path( [ [ nonzero | evenodd ] , ]? <string> ) | shape( <any> )"
+        "geom" => "border-box | padding-box | content-box | margin-box | fill-box | stroke-box | view-box"
+        "easing" => "linear | ease | ease-in | ease-out | ease-in-out | step-start | step-end | cubic-bezier( <unit> , <num> , <unit> , <num> ) | steps( <int1> [ , [ jump-start | jump-end | jump-none | jump-both | start | end ] ]? ) | linear( [ <num> && <pct>{0,2} ]# )"
+        "range" => "normal | <lp> | [ cover | contain | entry | exit | entry-crossing | exit-crossing | scroll ] <lp>?"
+        "axis" => "block | inline | x | y"
+        "blend" => "normal | multiply | screen | overlay | darken | lighten | color-dodge | color-burn | hard-light | soft-light | difference | exclusion | hue | saturation | color | luminosity"
+        "filters" => "none | [ <url> | blur( <length+>? ) | brightness( <np+>? ) | contrast( <np+>? ) | grayscale( <np+>? ) | invert( <np+>? ) | opacity( <np+>? ) | saturate( <np+>? ) | sepia( <np+>? ) | hue-rotate( <angle>? ) | drop-shadow( <color>? && <length>{2} <length+>? ) ]+"
+        _ => ""
+    }
+}
+
+/// The grammar of a property's value; "" when its text isn't looked into. Where the order of the words doesn't
+/// matter, they are written back in the order they have here.
+priv fn grammar_of(p: P) -> str {
+    match p {
+        .ColorScheme => "normal | [ <cid>+ && only? ]"
+        .FontSizeAdjust => "none | [ ex-height | cap-height | ch-width | ic-width | ic-height ]? [ from-font | <num+> ]"
+        .FontPalette => "normal | light | dark | <dashed> | palette-mix( <any> )"
+        .FontFeatureSettings => "normal | [ <tag> [ <int+> | on | off ]? ]#"
+        .FontVariationSettings => "normal | [ <tag> <num> ]#"
+        .FontVariantLigatures => "normal | none | [ [ common-ligatures | no-common-ligatures ] || [ discretionary-ligatures | no-discretionary-ligatures ] || [ historical-ligatures | no-historical-ligatures ] || [ contextual | no-contextual ] ]"
+        .FontVariantNumeric => "normal | [ [ lining-nums | oldstyle-nums ] || [ proportional-nums | tabular-nums ] || [ diagonal-fractions | stacked-fractions ] || ordinal || slashed-zero ]"
+        .FontVariantEastAsian => "normal | [ [ jis78 | jis83 | jis90 | jis04 | simplified | traditional ] || [ full-width | proportional-width ] || ruby ]"
+        .FontVariantAlternates => "normal | [ stylistic( <cid> ) || historical-forms || styleset( <cid># ) || character-variant( <cid># ) || swash( <cid> ) || ornaments( <cid> ) || annotation( <cid> ) ]"
+        .HyphenateCharacter => "auto | <string>"
+        .HyphenateLimitChars => "[ auto | <int+> ]{1,3}"
+        .TextUnderlinePosition => "auto | [ from-font | under ] || [ left | right ]"
+        .TextEmphasisStyle => "none | [ filled | open ] || [ dot | circle | double-circle | triangle | sesame ] | <string>"
+        .TextEmphasisPosition => "[ over | under ] && [ right | left ]?"
+        .TextSizeAdjust => "none | auto | <pct+>"
+        .StrokeDasharray => "none | [ [ <lp+> | <num+> ]+ ]#"
+        .PaintOrder => "normal | [ fill || stroke || markers ]"
+        .MarkerStart | .MarkerMid | .MarkerEnd => "none | <url>"
+        .Quotes => "auto | none | match-parent | [ <string> <string> ]+"
+        .ImageOrientation => "from-image | none"
+        .MathDepth => "auto-add | add( <int> ) | <int>"
+        .ScrollbarColor => "auto | <color>{2}"
+        .BorderImageSource => "none | <image>"
+        .BorderImageSlice => "<np+>{1,4} && fill?"
+        .BorderImageWidth => "[ <lp+> | <num+> | auto ]{1,4}"
+        .BorderImageOutset => "[ <length+> | <num+> ]{1,4}"
+        .BorderImageRepeat => "[ stretch | repeat | round | space ]{1,2}"
+        .BackgroundBlendMode => "[ <blend> ]#"
+        .Perspective => "none | <length+>"
+        .OffsetAnchor => "auto | <position>"
+        .OffsetPosition => "normal | auto | <position>"
+        .WillChange => "auto | <cid>#"
+        .Filter | .BackdropFilter => "<filters>"
+        .ClipPath => "none | <url> | <shape> || [ <geom> ]"
+        .Clip => "auto | rect( [ <length> | auto ] , [ <length> | auto ] , [ <length> | auto ] , [ <length> | auto ] ) | rect( [ <length> | auto ]{4} )"
+        .MaskImage => "[ none | <image> ]#"
+        .MaskMode => "[ alpha | luminance | match-source ]#"
+        .MaskRepeat => "[ repeat-x | repeat-y | [ repeat | space | round | no-repeat ]{1,2} ]#"
+        .MaskPositionX => "[ <lp> | center | [ left | right ] <lp>? ]#"
+        .MaskPositionY => "[ <lp> | center | [ top | bottom ] <lp>? ]#"
+        .MaskClip => "[ <geom> | no-clip | text | border | padding | content ]#"
+        .MaskOrigin => "[ <geom> | border | padding | content ]#"
+        .MaskSize => "[ cover | contain | [ <lp+> | auto ]{1,2} ]#"
+        // The second half is what `-webkit-mask-composite` takes.
+        .MaskComposite => "[ add | subtract | intersect | exclude | source-over | source-in | source-out | xor ]#"
+        .Contain => "none | strict | content | [ [ size | inline-size ] || layout || style || paint ]"
+        .ContainIntrinsicWidth | .ContainIntrinsicHeight => "auto? [ none | <length+> ]"
+        .CounterReset => "none | [ [ <cid> | reversed( <cid> ) ] <int>? ]+"
+        .CounterIncrement | .CounterSet => "none | [ <cid> <int>? ]+"
+        .ScrollbarGutter => "auto | stable && both-edges?"
+        .TransitionProperty => "none | [ all | <cid> ]#"
+        .TransitionDuration => "<time+>#"
+        .AnimationDuration => "[ auto | <time+> ]#"
+        .TransitionDelay | .AnimationDelay => "<time>#"
+        .TransitionTimingFunction | .AnimationTimingFunction => "[ <easing> ]#"
+        .TransitionBehavior => "[ normal | allow-discrete ]#"
+        .AnimationIterationCount => "[ infinite | <num+> ]#"
+        .AnimationDirection => "[ normal | reverse | alternate | alternate-reverse ]#"
+        .AnimationFillMode => "[ none | forwards | backwards | both ]#"
+        .AnimationPlayState => "[ running | paused ]#"
+        .AnimationComposition => "[ replace | add | accumulate ]#"
+        .AnimationTimeline => "[ auto | none | <dashed> | scroll( [ [ <axis> ] || [ root | nearest | self ] ]? ) | view( [ [ <axis> ] || [ <lp> | auto ]{1,2} ]? ) ]#"
+        .AnimationRangeStart | .AnimationRangeEnd => "[ <range> ]#"
+        .ScrollSnapType => "none | [ x | y | block | inline | both ] [ mandatory | proximity ]?"
+        .ScrollSnapAlign => "[ none | start | end | center ]{1,2}"
+        .ScrollTimelineName | .ViewTimelineName => "[ none | <dashed> ]#"
+        .ScrollTimelineAxis | .ViewTimelineAxis => "[ <axis> ]#"
+        .OverflowClipMargin => "[ content-box | padding-box | border-box ] || <length>"
+        .TouchAction => "auto | none | manipulation | [ [ pan-x | pan-left | pan-right ] || [ pan-y | pan-up | pan-down ] || pinch-zoom ]"
+        .ShapeOutside => "none | <image> | <shape> || [ margin-box | border-box | padding-box | content-box ]"
+        .ObjectViewBox => "none | <shape>"
+        .OffsetPath => "none | [ ray( <angle> && [ closest-side | closest-corner | farthest-side | farthest-corner | sides ]? && contain? && [ at <position> ]? ) | <url> | <shape> ] || [ <geom> ]"
+        .OffsetRotate => "[ auto | reverse ] || <angle>"
+        .ViewTransitionName => "none | auto | match-element | <cid>"
+        .ViewTransitionClass => "none | <cid>+"
+        .Zoom => "normal | reset | <np+>"
+        .TextBoxTrim => "none | trim-start | trim-end | trim-both"
+        .TextBoxEdge => "auto | [ text | cap | ex | ideographic | ideographic-ink ] [ text | alphabetic | ideographic | ideographic-ink ]?"
+        .TextCombineUpright => "none | all"
+        .AnchorName => "none | <dashed>#"
+        .AnchorScope => "none | all | <dashed>#"
+        .PositionAnchor => "auto | normal | none | <dashed>"
+        .PositionArea => "none | <cid>{1,2}"
+        .PositionVisibility => "always | [ anchors-valid | anchor-valid ] || [ anchors-visible | anchor-visible ] || no-overflow"
+        .PositionTryOrder => "normal | most-width | most-height | most-block-size | most-inline-size"
+        .PositionTryFallbacks => "none | [ <dashed> || [ flip-block || flip-inline || flip-start || flip-x || flip-y ] | <cid>{1,2} ]#"
+        .AlignmentBaseline => "auto | baseline | text-bottom | alphabetic | ideographic | middle | central | mathematical | text-top | hanging | before-edge | text-before-edge | after-edge | text-after-edge"
+        .BaselineShift => "<lp> | baseline | sub | super | top | center | bottom"
+        .Page => "auto | <cid>"
+        .X | .Y | .Cx | .Cy => "<lp>"
+        .R => "<lp+>"
+        .Rx | .Ry => "auto | <lp+>"
+        .D => "none | path( [ [ nonzero | evenodd ] , ]? <string> )"
+        _ => ""
+    }
+}
+
+priv enum GK { Word, Type, Mark, Func, Seq, Alt, Any, All, Rep }
+priv struct GNode {
+    kind: GK
+    text: str = ""
+    kids: Vec<u32> = []
+    min: u32 = 0
+    max: u32 = 0
+    comma: bool = false
+}
+priv struct Grammar { nodes: Vec<GNode> = [], words: Vec<str> = [], at: u64 = 0 }
+
+priv fn Grammar.add(mut g: Grammar, move n: GNode) -> u32 {
+    g.nodes.push(move n)
+    (g.nodes.len() - 1).to_u32()
+}
+
+/// Reads a grammar; gives the node of the whole.
+priv fn Grammar.read(mut g: Grammar, text: str) -> u32 {
+    let words = move g.words
+    let at = g.at
+    g.words = text.split(" ")
+    g.at = 0
+    let r = g.level(0)
+    g.words = move words
+    g.at = at
+    r
+}
+
+/// Loosest first: `|`, `||`, `&&`, one after the other.
+priv fn Grammar.level(mut g: Grammar, depth: u32) -> u32 {
+    let kids: Vec<u32> = []
+    let mark = match depth { 0 => "|", 1 => "||", 2 => "&&", _ => "" }
+    loop {
+        if depth == 3 {
+            if g.at >= g.words.len() { break }
+            match g.words[g.at] { "|" | "||" | "&&" | ")" => break, _ => () }
+            if g.words[g.at].starts_with("]") { break }
+            kids.push(g.term())
+            continue
+        }
+        kids.push(g.level(depth + 1))
+        if g.at < g.words.len() && g.words[g.at] == mark { g.at += 1 } else { break }
+    }
+    if kids.len() == 1 { return kids[0] }
+    let k: GK = match depth { 0 => .Alt, 1 => .Any, 2 => .All, _ => .Seq }
+    g.add(GNode { kind: k, kids: move kids })
+}
+
+priv fn Grammar.term(mut g: Grammar) -> u32 {
+    let w = g.words[g.at].clone()
+    g.at += 1
+    if w == "[" {
+        let n = g.level(0)
+        let tail = g.words[g.at].clone()          // `]` with what follows it
+        g.at += 1
+        return g.repeated(n, tail[1..])
+    }
+    if w.ends_with("(") {
+        let n = g.level(0)
+        g.at += 1
+        return g.add(GNode { kind: .Func, text: w[0..w.len() - 1].clone(), kids: [n] })
+    }
+    if w == "," || w == "/" { return g.add(GNode { kind: .Mark, text: move w }) }
+    let end = w.len()
+    let b: [u8] = w
+    if b[0] == '<' {
+        end = 1
+        while b[end - 1] != '>' { end += 1 }
+        let name = w[1..end - 1]
+        let longer = named(name)
+        if longer.len() > 0 {
+            let inner = g.read(longer)
+            return g.repeated(inner, w[end..])
+        }
+        let n = g.add(GNode { kind: .Type, text: name.clone() })
+        return g.repeated(n, w[end..])
+    }
+    if b[end - 1] == '?' { end -= 1 }
+    let n = g.add(GNode { kind: .Word, text: w[0..end].clone() })
+    g.repeated(n, w[end..])
+}
+
+/// Applies `?`, `+`, `#`, `{2}` or `{1,4}`.
+priv fn Grammar.repeated(mut g: Grammar, n: u32, tail: view str) -> u32 {
+    if tail.len() == 0 { return n }
+    let b: [u8] = tail
+    let (min, max, comma) = match b[0] {
+        '?' => (0u32, 1u32, false)
+        '+' => (1u32, 9999u32, false)
+        '#' => (1u32, 9999u32, true)
+        _ => {
+            let lo = (b[1] - '0').to_u32()
+            (lo, if b[2] == ',' { (b[3] - '0').to_u32() } else { lo }, false)
+        }
+    }
+    g.add(GNode { kind: .Rep, kids: [n], min: min, max: max, comma: comma })
+}
+
+priv fn add_end(mut out: Vec<u64>, e: u64) { if !out.contains(e) { out.push(e) } }
+
+/// Every place where a match of node `n` starting at token `i` can end.
+priv fn Grammar.ends(g: Grammar, n: u32, mut c: Cur, i: u64) -> Vec<u64> {
+    let node: view GNode = g.nodes[n]
+    let out: Vec<u64> = []
+    match node.kind {
+        .Word => {
+            c.i = i
+            if c.eat(node.text) { out.push(c.i) }
+        }
+        .Mark => {
+            c.i = i
+            if (if node.text == "," { c.eat_kind(.Comma) } else { c.eat_delim('/') }) { out.push(c.i) }
+        }
+        .Type => {
+            c.i = i
+            if typed(node.text, mut c) { out.push(c.i) }
+        }
+        .Func => {
+            c.i = i
+            if c.eat_fn(node.text) {
+                for e in g.ends(node.kids[0], mut c, c.i) {
+                    c.i = e
+                    if c.close() { add_end(mut out, c.i) }
+                }
+            }
+        }
+        .Seq => {
+            out.push(i)
+            for k in node.kids {
+                let next: Vec<u64> = []
+                for s in out { for e in g.ends(k, mut c, s) { add_end(mut next, e) } }
+                out = move next
+            }
+        }
+        .Alt => { for k in node.kids { for e in g.ends(k, mut c, i) { add_end(mut out, e) } } }
+        .Any | .All => g.some_of(node.kids, node.kind is .All, 0, mut c, i, mut out)
+        .Rep => {
+            if node.min == 0 { out.push(i) }
+            let now: Vec<u64> = [i]
+            for r in 1u32..node.max + 1 {
+                let next: Vec<u64> = []
+                for s in now {
+                    let from = s
+                    if node.comma && r > 1 {
+                        c.i = s
+                        if !c.eat_kind(.Comma) { continue }
+                        from = c.i
+                    }
+                    for e in g.ends(node.kids[0], mut c, from) { if e > from { add_end(mut next, e) } }
+                }
+                if next.len() == 0 { break }
+                if r >= node.min { for e in next { add_end(mut out, e) } }
+                now = move next
+            }
+        }
+    }
+    out
+}
+
+/// The kids in any order: all of them, or at least one. `used` has a bit for each one taken.
+priv fn Grammar.some_of(g: Grammar, kids: Vec<u32>, all: bool, used: u32, mut c: Cur, i: u64, mut out: Vec<u64>) {
+    if used == (1u32 << kids.len().to_u32()) - 1 || (!all && used != 0) { add_end(mut out, i) }
+    for k in 0..kids.len() {
+        let bit = 1u32 << k.to_u32()
+        if used & bit != 0 { continue }
+        for e in g.ends(kids[k], mut c, i) { if e > i || all { g.some_of(kids, all, used | bit, mut c, e, mut out) } }
+    }
+}
+
+priv fn typed(t: str, mut c: Cur) -> bool {
+    match t {
+        "length" => raw_length(mut c, false, false).is_some()
+        "length+" => raw_length(mut c, false, true).is_some()
+        "lp" => raw_length(mut c, true, false).is_some()
+        "lp+" => raw_length(mut c, true, true).is_some()
+        "position" => position(mut c).is_some()
+        "color" => parse_color(mut c).is_some()
+        "image" => url(mut c).is_some() || image(mut c).is_some()
+        "url" => url(mut c).is_some()
+        "angle" => c.peek_ws().kind is .Dim | .Function && angle(mut c).is_some()
+        "any" => {
+            while !(c.peek().kind is .RParen | .Eof) { c.skip_one() }
+            true
+        }
+        _ => {
+            let k = c.peek_ws()
+            if k.kind is .Function { return typed_math(t, mut c) }
+            let ok = match t {
+                "pct" => k.kind is .Percent
+                "pct+" => k.kind is .Percent && k.num >= 0.0
+                "num" => k.kind is .Number
+                "num+" => k.kind is .Number && k.num >= 0.0
+                "unit" => k.kind is .Number && k.num >= 0.0 && k.num <= 1.0
+                "np+" => k.kind is .Number | .Percent && k.num >= 0.0
+                "int" => k.kind is .Number && k.flag
+                "int+" => k.kind is .Number && k.flag && k.num >= 0.0
+                "int1" => k.kind is .Number && k.flag && k.num >= 1.0
+                "time" => k.kind is .Dim && unit_named(c.raw(k)) is .Some(.S | .Ms)
+                "time+" => k.kind is .Dim && k.num >= 0.0 && unit_named(c.raw(k)) is .Some(.S | .Ms)
+                "string" => k.kind is .Str
+                "tag" => k.kind is .Str && c.val(k).len() == 4
+                "dashed" => k.kind is .Ident && c.raw(k).starts_with("--")
+                "cid" => k.kind is .Ident && !(lower(c.val(k)) is "none" | "auto" | "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default" | "normal" | "only")
+                _ => false
+            }
+            if ok { c.bump() }
+            ok
+        }
+    }
+}
+
+priv fn typed_math(t: str, mut c: Cur) -> bool {
+    if !at_math(mut c) { return false }
+    let start = c.i
+    let ok = if parse_math(mut c) is .Some((_, ty)) {
+        match t {
+            "pct" | "pct+" => ty is .Pct, "np+" => ty is .Pct | .Num, "time" | "time+" => ty is .Time
+            "num" | "num+" | "unit" | "int" | "int+" | "int1" => ty is .Num
+            _ => false
+        }
+    } else { false }
+    if !ok { c.i = start }
+    ok
+}
+
+/// Do the tokens from `from` to where `c` stands form a value of `p`?
+fn fits(p: P, mut c: Cur, from: u64) -> bool {
+    let text = grammar_of(p)
+    if text.len() == 0 { return true }
+    let to = c.i
+    let g = Grammar {}
+    let top = g.read(text)
+    let ok = false
+    for e in g.ends(top, mut c, from) {
+        c.i = e
+        c.ws()
+        if c.i >= to { ok = true }
+    }
+    c.i = to
+    ok
+}
+
+/// The longest value of `p` that starts here, for shorthands whose parts are kept as text.
+fn take(p: P, mut c: Cur) -> Option<Val> {
+    if !(p.syn() is .Text | .Idents) { return parse_longhand(p, mut c) }
+    let start = c.i
+    let g = Grammar {}
+    let top = g.read(grammar_of(p))
+    let end = start
+    for e in g.ends(top, mut c, start) { if e > end { end = e } }
+    c.i = start
+    if end == start { return .None }
+    let part = Cur.new(c.span(start, end))
+    let v = parse_longhand(p, mut part)?
+    c.i = end
+    .Some(move v)
+}
+
+/// Puts words whose order doesn't matter in the order of the grammar.
+fn ordered(p: P, move s: str) -> str {
+    let free = p is .Contain | .FontVariantLigatures | .FontVariantNumeric | .FontVariantEastAsian | .TextUnderlinePosition | .PositionVisibility | .TouchAction | .TextEmphasisPosition | .TextEmphasisStyle | .ScrollbarGutter
+    if s.contains("(") || !s.contains(" ") { return s }
+    if p is .ColorScheme && s.starts_with("only ") { return "${s[5..]} only" }
+    if p is .ScrollSnapType && s.ends_with(" proximity") { return "${s[0..s.len() - 10]}" }
+    if !free { return s }
+    if p is .TextEmphasisStyle && s.contains("filled") { return s.replace("filled ", "").replace(" filled", "") }
+    let out = ""
+    for w in grammar_of(p).split(" ") {
+        let name = if w.ends_with("?") { w[0..w.len() - 1] } else { w }
+        for x in s.split(" ") { if x == name { if out.len() > 0 { out.push(" ") }; out.push(x) } }
+    }
+    if p is .Contain {
+        if out == "layout style paint" { return "content" }
+        if out == "size layout style paint" { return "strict" }
+    }
+    out
+}

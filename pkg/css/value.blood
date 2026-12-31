@@ -194,7 +194,7 @@ pub struct TracksVal {
     pub subgrid: bool = false
 }
 @derive(Eq)
-pub struct RepeatVal { pub at: u64, pub count: u32, pub fit: bool = false, pub tracks: Vec<TrackVal>, pub end_names: Vec<str> = [] } // count 0 = auto-fill or auto-fit
+pub struct RepeatVal { pub at: u64, pub count: u32, pub fit: bool = false, pub tracks: Vec<TrackVal>, pub names: Vec<str> = [], pub end_names: Vec<str> = [] } // `names` come before it; count 0 = auto-fill or auto-fit
 
 /// A math expression, simplified as far as possible when parsed.
 @derive(Eq)
@@ -246,6 +246,29 @@ pub fn Node.linear(n: Node, c: LenCtx) -> Option<(f64, f64)> {
             let ops: Vec<MathOp> = []
             n.emit(c, mut ops)
             .Some((eval_math(ops, 0.0).to_f64(), 0.0))
+        }
+    }
+}
+
+/// What kind of value it gives.
+pub fn Node.ty(n: Node) -> Ty {
+    match n {
+        .Num(_) | .Inv(_) => .Num
+        .Dim(_, u) => u.ty()
+        .Sum(xs) => {
+            let t = xs[0].ty()
+            for x in xs { t = add_ty(t, x.ty()) }
+            t
+        }
+        .Mul(xs) => {
+            for x in xs { if !(x.ty() is .Num) { return x.ty() } }
+            .Num
+        }
+        .Call(f, xs) => match f {
+            .One(.Asin | .Acos | .Atan) | .Two(.Atan2) => .Angle
+            .One(.Abs) | .Min | .Max | .Clamp => { let t = xs[0].ty(); for x in xs { t = add_ty(t, x.ty()) }; t }
+            .One(_) => .Num
+            .Two(_) => xs[0].ty()
         }
     }
 }
@@ -610,7 +633,7 @@ priv fn math_value(mut c: Cur) -> Option<(Node, Ty)> {
 }
 
 priv fn Cur.variable(c: Cur, name: str) -> Option<f64> {
-    for v in c.vars { if v.0 == name { return .Some(v.1) } }
+    for v in c.vars { if v.0 == name { return .Some(if v.1.is_nan() { 0.0 } else { v.1 }) } }
     .None
 }
 
