@@ -10,6 +10,9 @@ pub const NIL: u32 = 0
 /// `a`, `b`, `c`, `d` hold what the comment beside each kind says. `node` = node index,
 /// `list` = list index, `name` = index into `Ast.names`, `fn` = index into `Ast.fns`,
 /// `scope` = index into `Ast.scopes`, `op` = an `Op` tag, `flag` = 0 or 1.
+///
+/// `d` is 1 on an Ident, Array, Object, Assign, Logical or Function that was written in parentheses
+/// (`(x) = function () {}` doesn't name the function).
 @derive(Copy, Eq, Show)
 @repr(u8)
 pub enum Kind {
@@ -35,9 +38,9 @@ pub enum Kind {
     Prop            // a = key node (Str, Num, BigInt, PrivateName, or any expression when computed), b = value node, c = PropKind tag, d = PROP_* flags
     Spread          // a = expression. Also in calls, arrays, objects
     Function        // a = fn. Any function or arrow used as an expression
-    Class           // a = name (0 = anonymous), b = superclass node, c = list of Prop / StaticBlock nodes, d = class scope
+    Class           // a = name (0 = anonymous), b = superclass node, c = list of Prop / StaticBlock nodes, d = class scope (never 0)
     StaticBlock     // a = fn (a synthetic method that takes no parameters)
-    PrivateName     // a = name (without the '#')
+    PrivateName     // a = name (with the '#'), b = reference to its Private binding in the class scope
     // Expressions
     Unary           // a = op, b = operand. Neg, Plus, Not, BitNot, TypeOf, Void, Delete
     Update          // a = op (Inc or Dec), b = target, c = flag: prefix
@@ -48,7 +51,7 @@ pub enum Kind {
     Call            // a = callee, b = list of arguments, c = flag: optional `?.(`
     New             // a = callee, b = list of arguments
     Member          // a = object, b = name, c = flag: optional `?.`
-    PrivateMember   // a = object, b = name, c = flag: optional
+    PrivateMember   // a = object, b = name (with the '#'), c = flag: optional, d = reference to its Private binding
     Index           // a = object, b = key expression, c = flag: optional
     Chain           // a = expression: the extent an optional `?.` inside it short-circuits
     Sequence        // a = list of expressions
@@ -63,7 +66,9 @@ pub enum Kind {
     // Statements
     VarDecl         // a = VarKind tag, b = list of Declarator
     Declarator      // a = target, b = initializer (Nil = none)
-    FunctionDecl    // a = fn, b = binding reference (hoisted: the compiler creates it on scope entry)
+    FunctionDecl    // a = fn, b = binding reference (hoisted: the compiler creates it on scope entry),
+                    //   c = Annex B: when not 0, a second reference, to the function's `var` of the same name. Reaching
+                    //   the declaration copies the block's binding to it
     ClassDecl       // a = Class node, b = binding reference
     ExprStmt        // a = expression
     Block           // a = list of statements, b = scope (0 = no scope needed)
@@ -83,11 +88,11 @@ pub enum Kind {
     Switch          // a = discriminant, b = list of Case, c = scope
     Case            // a = test (Nil = default), b = list of statements
     Labeled         // a = label name, b = statement
-    With            // a = object, b = body (sloppy mode only)
+    With            // a = object, b = body, c = scope (`is_with`: one environment slot that holds the object). Sloppy mode only
     Empty
     Debugger
     // Module items. Bindings are described in Ast.imports / Ast.exports; these mark evaluation order
-    ExportDefault   // a = expression (declarations appear as FunctionDecl / ClassDecl bound to `*default*`)
+    ExportDefault   // a = expression, b = reference to the `*default*` binding (declarations appear as FunctionDecl / ClassDecl bound to `*default*`)
 }
 
 @derive(Copy, Eq, Show)
@@ -163,7 +168,7 @@ pub struct Node {
     pub pos: u32 = 0        // byte offset in the source
 }
 
-/// Where a name resolves, one per Ident use or declaration, in `Ast.refs`.
+/// Where a name resolves, one per Ident use or declaration, in `Ast.refs`. `refs[0]` is unused.
 @derive(Copy, Eq, Show)
 pub enum Ref {
     /// Not found in any enclosing function: a global object property or global lexical binding.
@@ -172,7 +177,8 @@ pub enum Ref {
     Local { slot: u32 }
     /// A captured variable: `depth` environments up from the one current at this point, at `slot`.
     Env { depth: u32, slot: u32 }
-    /// The binding may be shadowed by a sloppy direct eval or `with`: look it up by name at run time.
+    /// The binding may be shadowed by a sloppy direct eval or `with`, or the code is eval code and the
+    /// name comes from its caller: look it up by name at run time.
     Dynamic
 }
 
@@ -197,27 +203,45 @@ pub enum BindKind {
     CatchParam
     /// The function's own name inside a named function expression: writes are ignored (strict: throw).
     FnName
-    /// An imported binding: read-only and live.
+    /// An imported binding: read-only and live. Always captured, always `needs_tdz`.
     Import
+    /// A class's private name (`#x`), read-only: holds the key made afresh each time the class runs.
+    Private
 }
 
 /// One lexical scope. It gets a heap environment at run time only if `env_slots > 0`.
+///
+/// - A script's top scope (`fns[1].scope`) only lists its declarations: they live on the global object or
+///   in the global lexical environment, uses of them are `Ref.Global`, and their `slot` is `std.u32.MAX`.
+/// - In a module, exported bindings and imports are always captured, so other modules can reach them.
+/// - A class scope holds the class's own name (kind Const, only when used inside) and its Private names.
+/// - A named function expression's own name is in `Fn.scope` (kind FnName), only when used and not shadowed.
+/// - `arguments` is a Var in `Fn.scope`, present only when `Fn.uses_args`.
 pub struct Scope {
     pub parent: u32            // 0 = none
     pub func: u32              // index into Ast.fns
     pub bindings: Vec<Binding> = []
     pub env_slots: u32 = 0     // captured bindings
-    pub fn_decls: Vec<u32> = [] // FunctionDecl nodes to create on entry
+    pub fn_decls: Vec<u32> = [] // FunctionDecl nodes to create on entry, in order (a later one wins)
+    pub start: u32 = 0         // source byte range; a class scope's is the class's text, for toString
+    pub end: u32 = 0
+    pub is_with: bool = false
+    pub has_eval: bool = false // a direct eval can see this scope by name: every binding is captured
 }
 
 pub struct Fn {
     pub name: u32 = 0          // name, 0 = anonymous (the compiler infers one from context)
     pub params: u32 = 0        // list of targets / Default / Rest
     pub body: u32 = 0          // Block node, or an expression node when `expr_body`
-    pub scope: u32 = 0         // scope of parameters and (when params are simple) the body's top level
-    pub body_scope: u32 = 0    // separate var scope when parameters have expressions; else 0
+    pub scope: u32 = 0         // scope of parameters and (when there is no `body_scope`) the body's top level. The body Block's own `b` is 0
+    /// Separate scope of the body's top level when parameters have expressions, else 0. A Var in it with
+    /// the name of a Param or FnName in `scope` starts with that binding's value.
+    pub body_scope: u32 = 0
     pub length: u32 = 0        // expected argument count, for `.length`
-    pub locals: u32 = 0        // register-allocated local slots used by all scopes in this function
+    /// Register-allocated local slots used by all scopes in this function; scopes that can't be live
+    /// together share slots. Slots `0..count of params` belong to the arguments in order: an uncaptured
+    /// simple parameter's slot is its position.
+    pub locals: u32 = 0
     pub start: u32 = 0         // source byte range, for toString and stack traces
     pub end: u32 = 0
     pub is_arrow: bool = false
@@ -266,6 +290,7 @@ pub struct Ast {
     pub fns: Vec<Fn> = []          // fns[0] is unused; fns[1] is the script or module body
     pub scopes: Vec<Scope> = []    // scopes[0] is unused
     pub requests: Vec<str> = []    // module specifiers, in order of first appearance
+    pub request_types: Vec<str> = [] // for each request, the `type` import attribute, or ""
     pub imports: Vec<ImportEntry> = []
     pub exports: Vec<ExportEntry> = []
     pub is_module: bool = false
@@ -283,7 +308,12 @@ pub struct SyntaxError {
 pub struct ParseOptions {
     pub module: bool = false
     pub strict: bool = false
-    pub in_function: bool = false  // for `new Function` bodies and direct eval in a function
+    pub in_function: bool = false  // `new.target` is allowed at the top level (direct eval in a function)
+    pub allow_super: bool = false  // `super.x` is allowed at the top level (direct eval in a method)
+    /// Eval code: its top-level let, const and class are ordinary bindings of the top scope, and so are var and
+    /// function when strict. Sloppy var and function go to the caller by name: they're listed in the top
+    /// scope with slot `std.u32.MAX` and referred to, like every free name, as `Dynamic`.
+    pub eval: bool = false
 }
 
 /// The items of list `l`.
