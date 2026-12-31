@@ -83,6 +83,8 @@ pub struct Painter {
     shapes: Vec<GradientKind> = []
     loops: Vec<bool> = []
     run: Vec<Glyph> = []
+    pics: Vec<Pixels> = []
+    pic_boxes: Map<u64, PicBox> = []
     /// What the last paints couldn't draw, each named once.
     pub unsupported: Vec<str> = []
 }
@@ -340,7 +342,7 @@ priv fn Painter.path(mut p: Painter, list: DisplayList, shape: Path, paint: Pain
     p.pour(evenodd, src, images)
 }
 
-priv fn Painter.tile(mut p: Painter, list: DisplayList, area: Rect, radii: [f32; 8], paint: Paint, tile: Rect, step_x: f32, step_y: f32, smooth: bool, images: Vec<Pixels>) {
+pub fn Painter.tile(mut p: Painter, list: DisplayList, area: Rect, radii: [f32; 8], paint: Paint, tile: Rect, step_x: f32, step_y: f32, smooth: bool, images: Vec<Pixels>) {
     if !(tile.w > 0.0 && tile.h > 0.0) { return }
     match paint {
         .Color(c) => p.box(area, radii, .Solid(premul(c))),

@@ -1,0 +1,998 @@
+/// SVG pictures: turns a tree of elements into display list operations. The tree comes from an SVG
+/// file (`SvgDoc.parse`) or from inline `<svg>` in a page, whose styles the caller writes in as
+/// attributes. What isn't drawn is named in `SvgDoc.unsupported`.
+namespace raster
+
+pub struct SvgNode {
+    pub tag: str
+    pub parent: u32 = NONE
+    pub attrs: Vec<(str, str)> = []
+    pub text: str = ""           // for a `#text` node
+    pub kids: Vec<u32> = []
+}
+
+pub struct SvgDoc {
+    pub nodes: Vec<SvgNode> = []
+    pub unsupported: Vec<str> = []
+    rules: Vec<(str, str)> = []  // selector and declarations of <style> sheets
+    budget: u64 = 0
+}
+
+/// Adds a node; parents go before children. The first is the outermost `<svg>`.
+pub fn SvgDoc.add(mut d: SvgDoc, move n: SvgNode) -> u32 {
+    let id = d.nodes.len().to_u32()
+    if n.parent != NONE { d.nodes[n.parent.to_u64()].kids.push(id) }
+    d.nodes.push(move n)
+    id
+}
+
+priv fn attr(n: SvgNode, name: str) -> view str {
+    for (k, v) in n.attrs { if k == name { return v } }
+    ""
+}
+
+/// Reads an SVG file.
+pub fn SvgDoc.parse(s: str) -> SvgDoc fails { BadImage } {
+    let d = SvgDoc {}
+    let b: [u8] = s
+    let open: Vec<u32> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '<' {
+            let end = s.find_from("<", at) ?? b.len()
+            if open.len() > 0 && end > at { d.add_text(open[open.len() - 1], unescape(s[at..end].clone())) }
+            at = end
+            continue
+        }
+        let rest: view str = s[at..]
+        if rest.starts_with("<!--") {
+            at = (s.find_from("-->", at + 4) ?? b.len() - 3) + 3
+        } else if rest.starts_with("<![CDATA[") {
+            let end = s.find_from("]]>", at) ?? b.len()
+            if open.len() > 0 { d.add_text(open[open.len() - 1], s[at + 9..std.num.max(end, at + 9)].clone()) }
+            at = std.num.min(end + 3, b.len())
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            // A doctype may hold a bracketed part with its own ">".
+            let end = s.find_from(">", at) ?? b.len()
+            let bracket = s.find_from("[", at) ?? b.len()
+            if bracket < end { end = s.find_from("]>", at) ?? b.len() }
+            at = std.num.min(end + 1, b.len())
+            while at < b.len() && (b[at] == '>' || b[at] == ']') { at += 1 }
+        } else if rest.starts_with("</") {
+            let _ = try open.pop()
+            at = std.num.min((s.find_from(">", at) ?? b.len()) + 1, b.len())
+        } else {
+            at += 1
+            let from = at
+            while at < b.len() && !is_gap(b[at]) && b[at] != '>' && b[at] != '/' { at += 1 }
+            let n = SvgNode { tag: bare_name(s[from..at].clone()), parent: if open.len() > 0 { open[open.len() - 1] } else { NONE } }
+            let closed = false
+            while at < b.len() {
+                while at < b.len() && is_gap(b[at]) { at += 1 }
+                if at >= b.len() { break }
+                if b[at] == '>' {
+                    at += 1
+                    break
+                }
+                if b[at] == '/' {
+                    closed = true
+                    at += 1
+                    continue
+                }
+                let k = at
+                while at < b.len() && b[at] != '=' && b[at] != '>' && b[at] != '/' && !is_gap(b[at]) { at += 1 }
+                let name = bare_name(s[k..at].clone())
+                while at < b.len() && is_gap(b[at]) { at += 1 }
+                if at + 1 >= b.len() || b[at] != '=' {
+                    if at == k { at += 1 }
+                    continue
+                }
+                at += 1
+                while at < b.len() && is_gap(b[at]) { at += 1 }
+                if at >= b.len() || (b[at] != '"' && b[at] != '\'') { continue }
+                let q = b[at]
+                let v = at + 1
+                at = v
+                while at < b.len() && b[at] != q { at += 1 }
+                n.attrs.push((move name, unescape(s[v..at].clone())))
+                at += 1
+            }
+            if n.parent == NONE && d.nodes.len() > 0 { break }
+            let id = d.add(move n)
+            if !closed { open.push(id) }
+        }
+    }
+    if d.nodes.len() == 0 || d.nodes[0].tag != "svg" { fail BadImage { why: "not an SVG file" } }
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].tag == "style" {
+            let css = ""
+            for k in d.nodes[i].kids { css.push(d.nodes[k.to_u64()].text) }
+            d.read_sheet(css)
+        }
+    }
+    d.apply_sheet()
+    d
+}
+
+@inline
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn bare_name(s: str) -> str { if s.starts_with("svg:") { s[4..].clone() } else if s == "xlink:href" { "href" } else { s.clone() } }
+
+priv fn SvgDoc.add_text(mut d: SvgDoc, parent: u32, move text: str) { let _ = d.add(SvgNode { tag: "#text", parent, text: move text }) }
+
+priv fn unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let amp = s.find_from("&", at) ?? s.len()
+        out.push(s[at..amp])
+        if amp == s.len() { break }
+        let end = s.find_from(";", amp) ?? s.len()
+        if end == s.len() || end - amp > 10 {
+            out.push("&")
+            at = amp + 1
+            continue
+        }
+        let name: view str = s[amp + 1..end]
+        match name {
+            "amp" => out.push("&"),
+            "lt" => out.push("<"),
+            "gt" => out.push(">"),
+            "quot" => out.push("\""),
+            "apos" => out.push("'"),
+            _ => {
+                let c: u64 = if name.starts_with("#x") { hex_number(name[2..]) } else if name.starts_with("#") { std.num.parse_u64(name[1..]) ?? 0xFFFD } else { 0xFFFD }
+                if c == 0 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { c = 0xFFFD }
+                std.text.push_char(mut out, std.text.Char(c.to_u32()))
+            },
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn hex_number(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let k: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return 0xFFFD }
+        v = (v << 4) | k.to_u64()
+        if v > 0x10FFFF { return 0xFFFD }
+    }
+    v
+}
+
+// The simple sheets drawing programs write: `.a, #b, path { fill: red }`.
+priv fn SvgDoc.read_sheet(mut d: SvgDoc, css: str) {
+    for rule in css.split("}") {
+        let cut = rule.find("{") ?? rule.len()
+        if cut == rule.len() { continue }
+        let head = rule[..cut].clone()
+        if head.contains("@") {
+            d.note("svg <style> at-rule")
+            continue
+        }
+        for sel in head.split(",") {
+            let t = sel.trim()
+            if t.contains(" ") || t.contains(">") || t.contains(":") || t.contains("[") { d.note("svg <style> selector") } else if !t.is_empty() { d.rules.push((t.clone(), rule[cut + 1..].clone())) }
+        }
+    }
+}
+
+// Sheets win over attributes, and an element's own `style` over both.
+priv fn SvgDoc.apply_sheet(mut d: SvgDoc) {
+    for i in 0u64..d.nodes.len() {
+        let extra: Vec<(str, str)> = []
+        for want in 0u64..3 {
+            for (sel, body) in d.rules {
+                let n: view SvgNode = d.nodes[i]
+                let rank: u64 = if sel.starts_with("#") { 2 } else if sel.starts_with(".") { 1 } else { 0 }
+                let hit = if rank == 2 { attr(n, "id") == sel[1..] } else if rank == 1 { has_word(attr(n, "class"), sel[1..]) } else { sel == n.tag || sel == "*" }
+                if hit && rank == want { declarations(body, mut extra) }
+            }
+        }
+        declarations(attr(d.nodes[i], "style"), mut extra)
+        for (k, v) in extra { set_attr(mut d.nodes[i], k, v) }
+    }
+}
+
+priv fn has_word(s: str, w: str) -> bool {
+    for x in s.split(" ") { if x == w { return true } }
+    false
+}
+
+priv fn declarations(s: str, mut out: Vec<(str, str)>) {
+    for part in s.split(";") {
+        let c = part.find(":") ?? part.len()
+        if c < part.len() {
+            let name = part[..c].clone()
+            let value = part[c + 1..].clone().replace("!important", "")
+            out.push((name.trim().clone(), value.trim().clone()))
+        }
+    }
+}
+
+priv fn set_attr(mut n: SvgNode, k: str, v: str) {
+    for i in 0u64..n.attrs.len() {
+        if n.attrs[i].0 == k {
+            n.attrs[i].1 = v.clone()
+            return
+        }
+    }
+    n.attrs.push((k.clone(), v.clone()))
+}
+
+pub fn SvgDoc.note(mut d: SvgDoc, what: str) { if !d.unsupported.contains(what) { d.unsupported.push(what.clone()) } }
+
+// ---- Numbers ----
+
+// The next number at or after `at`, and where it ends.
+priv fn number(b: [u8], from: u64) -> Option<(f32, u64)> {
+    let at = from
+    while at < b.len() && (is_gap(b[at]) || b[at] == ',') { at += 1 }
+    let neg = false
+    if at < b.len() && (b[at] == '-' || b[at] == '+') {
+        neg = b[at] == '-'
+        at += 1
+    }
+    let v: f64 = 0.0
+    let any = false
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+        v = v * 10.0 + (b[at] - '0').to_f64()
+        any = true
+        at += 1
+    }
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        let k: f64 = 0.1
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+            v += (b[at] - '0').to_f64() * k
+            k *= 0.1
+            any = true
+            at += 1
+        }
+    }
+    if !any { return .None }
+    if at + 1 < b.len() && (b[at] == 'e' || b[at] == 'E') && (b[at + 1] == '-' || b[at + 1] == '+' || (b[at + 1] >= '0' && b[at + 1] <= '9')) {
+        let p = at + 1
+        let down = b[p] == '-'
+        if b[p] == '-' || b[p] == '+' { p += 1 }
+        let e: u64 = 0
+        while p < b.len() && b[p] >= '0' && b[p] <= '9' {
+            if e < 100 { e = e * 10 + (b[p] - '0').to_u64() }
+            p += 1
+        }
+        for _ in 0u64..std.num.min(e, 60) { v = if down { v / 10.0 } else { v * 10.0 } }
+        at = p
+    }
+    .Some((if neg { (0.0 - v).to_f32() } else { v.to_f32() }, at))
+}
+
+priv fn numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while number(s, at) is .Some((v, next)) {
+        out.push(v)
+        at = next
+    }
+    out
+}
+
+/// A length in user units; `whole` is what 100% means.
+priv fn length(s: str, whole: f32, em: f32) -> Option<f32> {
+    let .Some((v, at)) = number(s, 0) else { return .None }
+    let unit = s[at..].trim()
+    match unit {
+        "" | "px" => .Some(v),
+        "%" => .Some(v * whole / 100.0),
+        "em" => .Some(v * em),
+        "rem" => .Some(v * 16.0),
+        "pt" => .Some(v * 4.0 / 3.0),
+        "pc" => .Some(v * 16.0),
+        "in" => .Some(v * 96.0),
+        "cm" => .Some(v * 96.0 / 2.54),
+        "mm" => .Some(v * 96.0 / 25.4),
+        _ => .None,
+    }
+}
+
+priv fn len_of(n: SvgNode, name: str, whole: f32, or: f32) -> f32 { length(attr(n, name), whole, 16.0) ?? or }
+
+/// A color as 0xRRGGBBAA: names, hex, rgb() and hsl().
+pub fn svg_color(s: str) -> Option<u32> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.starts_with("#") { return color.parse_hex(t) }
+    if t.starts_with("rgb") { return color.parse_rgb(t) }
+    if t == "transparent" { return .Some(0) }
+    if t.starts_with("hsl") {
+        let v = numbers(t[(t.find("(") ?? 0)..].clone().replace("(", " ").replace("/", " ").replace("%", " ").replace("deg", " "))
+        if v.len() < 3 { return .None }
+        let a: f32 = if v.len() < 4 { 1.0 } else if v[3] > 1.0 { v[3] / 100.0 } else { v[3] }
+        let h = v[0] / 360.0
+        let s = std.f32.clamp(v[1] / 100.0, 0.0, 1.0)
+        let l = std.f32.clamp(v[2] / 100.0, 0.0, 1.0)
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+        let p = 2.0 * l - q
+        return .Some(pack(hue(p, q, h + 1.0 / 3.0) * 255.0, hue(p, q, h) * 255.0, hue(p, q, h - 1.0 / 3.0) * 255.0, a))
+    }
+    let .Some(c) = color.lookup_named(t) else { return .None }
+    .Some(c)
+}
+
+priv fn hue(p: f32, q: f32, t: f32) -> f32 {
+    let t = t - t.floor()
+    if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 } else { p }
+}
+
+priv fn pack(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let c = 0u32
+    for v in [r, g, b, a * 255.0] { c = (c << 8) | (std.f32.clamp(v, 0.0, 255.0) + 0.5).floor().to_u32() }
+    c
+}
+
+/// `transform="translate(1 2) rotate(30)"` and the like.
+pub fn svg_transform(s: str) -> Mat {
+    let m = Mat {}
+    for part in s.split(")") {
+        let open = part.find("(") ?? part.len()
+        if open == part.len() { continue }
+        let v = numbers(part[open + 1..])
+        let name = part[..open].clone().replace(",", " ").trim().clone()
+        let n = v.len()
+        let one = if name == "translate" && n > 0 { Mat.translate(v[0], if n > 1 { v[1] } else { 0.0 }) } else if name == "scale" && n > 0 { Mat.scale(v[0], if n > 1 { v[1] } else { v[0] }) } else if name == "rotate" && n > 0 {
+            if n > 2 { Mat.translate(v[1], v[2]).mul(Mat.rotate(v[0])).mul(Mat.translate(0.0 - v[1], 0.0 - v[2])) } else { Mat.rotate(v[0]) }
+        } else if name == "matrix" && n >= 6 { Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else if name == "skewX" && n > 0 { Mat { c: (v[0].to_f64() * 3.14159265 / 180.0).tan().to_f32() } } else if name == "skewY" && n > 0 { Mat { b: (v[0].to_f64() * 3.14159265 / 180.0).tan().to_f32() } } else { Mat {} }
+        m = m.mul(one)
+    }
+    m
+}
+
+/// A path's `d` attribute. Like browsers, keeps what comes before a mistake.
+pub fn svg_path(s: str) -> Path {
+    let p = Path {}
+    let b: [u8] = s
+    let at: u64 = 0
+    let cmd: u8 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    // The last curve's second control point, for S and T.
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let last: u8 = 0
+    loop {
+        while at < b.len() && (is_gap(b[at]) || b[at] == ',') { at += 1 }
+        if at >= b.len() { break }
+        let c = b[at]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            cmd = c
+            at += 1
+        } else if cmd == 0 || cmd == 'z' || cmd == 'Z' { break }
+        let up = if cmd >= 'a' { cmd - 32 } else { cmd }
+        let rel = cmd >= 'a'
+        if up == 'Z' {
+            p.close()
+            x = sx
+            y = sy
+            last = up
+            continue
+        }
+        let need: u64 = match up { 'M' | 'L' | 'T' => 2, 'H' | 'V' => 1, 'S' | 'Q' => 4, 'C' => 6, 'A' => 7, _ => 0 }
+        if need == 0 { break }
+        let v: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let ok = true
+        for i in 0u64..need {
+            if up == 'A' && (i == 3 || i == 4) {
+                // Flags may touch what follows: "a1 1 0 011 1".
+                while at < b.len() && (is_gap(b[at]) || b[at] == ',') { at += 1 }
+                if at < b.len() && (b[at] == '0' || b[at] == '1') {
+                    v[i] = (b[at] - '0').to_f32()
+                    at += 1
+                    continue
+                }
+                ok = false
+                break
+            }
+            if number(b, at) is .Some((n, next)) {
+                v[i] = n
+                at = next
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        let bx: f32 = if rel { x } else { 0.0 }
+        let by: f32 = if rel { y } else { 0.0 }
+        if p.is_empty() && up != 'M' { break }
+        if last == 'Z' && up != 'M' { p.move_to(sx, sy) }
+        if up == 'M' {
+            x = bx + v[0]
+            y = by + v[1]
+            sx = x
+            sy = y
+            p.move_to(x, y)
+            cmd = if rel { 'l' } else { 'L' }
+        } else if up == 'L' || up == 'H' || up == 'V' {
+            if up != 'V' { x = bx + v[0] }
+            if up == 'L' { y = by + v[1] }
+            if up == 'V' { y = by + v[0] }
+            p.line_to(x, y)
+        } else if up == 'C' || up == 'S' {
+            let k: u64 = if up == 'C' { 2 } else { 0 }
+            let ax = if up == 'C' { bx + v[0] } else if last == 'C' || last == 'S' { x * 2.0 - cx } else { x }
+            let ay = if up == 'C' { by + v[1] } else if last == 'C' || last == 'S' { y * 2.0 - cy } else { y }
+            cx = bx + v[k]
+            cy = by + v[k + 1]
+            x = bx + v[k + 2]
+            y = by + v[k + 3]
+            p.cubic_to(ax, ay, cx, cy, x, y)
+        } else if up == 'Q' || up == 'T' {
+            if up == 'Q' {
+                cx = bx + v[0]
+                cy = by + v[1]
+                x = bx + v[2]
+                y = by + v[3]
+            } else {
+                cx = if last == 'Q' || last == 'T' { x * 2.0 - cx } else { x }
+                cy = if last == 'Q' || last == 'T' { y * 2.0 - cy } else { y }
+                x = bx + v[0]
+                y = by + v[1]
+            }
+            p.quad_to(cx, cy, x, y)
+        } else {
+            arc(mut p, x, y, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, bx + v[5], by + v[6])
+            x = bx + v[5]
+            y = by + v[6]
+        }
+        last = up
+    }
+    p
+}
+
+// An elliptical arc between two points, as curves of a quarter turn at most.
+priv fn arc(mut p: Path, x0: f32, y0: f32, rx: f32, ry: f32, turn: f32, large: bool, sweep: bool, x1: f32, y1: f32) {
+    let rx = rx.abs().to_f64()
+    let ry = ry.abs().to_f64()
+    if x0 == x1 && y0 == y1 { return }
+    if rx == 0.0 || ry == 0.0 {
+        p.line_to(x1, y1)
+        return
+    }
+    let phi = turn.to_f64() * 3.14159265358979 / 180.0
+    let c = phi.cos()
+    let s = phi.sin()
+    let dx = (x0 - x1).to_f64() / 2.0
+    let dy = (y0 - y1).to_f64() / 2.0
+    let ux = c * dx + s * dy
+    let uy = c * dy - s * dx
+    let grow = ux * ux / (rx * rx) + uy * uy / (ry * ry)
+    if grow > 1.0 {
+        rx *= grow.sqrt()
+        ry *= grow.sqrt()
+    }
+    let low = rx * rx * uy * uy + ry * ry * ux * ux
+    let k = std.f64.max(rx * rx * ry * ry - low, 0.0) / low
+    let k = if large == sweep { 0.0 - k.sqrt() } else { k.sqrt() }
+    let ex = k * rx * uy / ry
+    let ey = 0.0 - k * ry * ux / rx
+    let mx = c * ex - s * ey + (x0 + x1).to_f64() / 2.0
+    let my = s * ex + c * ey + (y0 + y1).to_f64() / 2.0
+    let a0 = ((uy - ey) / ry).atan2((ux - ex) / rx)
+    let a1 = ((0.0 - uy - ey) / ry).atan2((0.0 - ux - ex) / rx)
+    let d = a1 - a0
+    if sweep && d < 0.0 { d += 6.28318530717959 }
+    if !sweep && d > 0.0 { d -= 6.28318530717959 }
+    let n = std.f64.max((d.abs() / 1.5708).ceil(), 1.0)
+    let step = d / n
+    let h = 4.0 / 3.0 * (step / 4.0).tan()
+    let a = a0
+    let i: f64 = 0.0
+    while i < n {
+        let b = a + step
+        let pts: [f64; 6] = [a.cos() - h * a.sin(), a.sin() + h * a.cos(), b.cos() + h * b.sin(), b.sin() - h * b.cos(), b.cos(), b.sin()]
+        let o: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for j in 0u64..3 {
+            o[j * 2] = (mx + c * rx * pts[j * 2] - s * ry * pts[j * 2 + 1]).to_f32()
+            o[j * 2 + 1] = (my + s * rx * pts[j * 2] + c * ry * pts[j * 2 + 1]).to_f32()
+        }
+        i += 1.0
+        if i >= n {
+            o[4] = x1
+            o[5] = y1
+        }
+        p.cubic_to(o[0], o[1], o[2], o[3], o[4], o[5])
+        a = b
+    }
+}
+
+// ---- Drawing ----
+
+// What children inherit.
+struct Look {
+    fill: str = "black"
+    stroke: str = "none"
+    fill_alpha: f32 = 1.0
+    stroke_alpha: f32 = 1.0
+    evenodd: bool = false
+    clip_evenodd: bool = false
+    color: u32 = 255
+    pen: Pencil = Pencil {}
+    hidden: bool = false
+    families: Vec<str> = ["sans-serif"]
+    size: f32 = 16.0
+    weight: u32 = 400
+    italic: bool = false
+    anchor: str = "start"
+    middle: str = "auto"
+    w: f32 = 0.0                 // the viewport, for percentages
+    h: f32 = 0.0
+}
+
+/// The size an SVG file asks for: width, height, and the shape its `viewBox` gives it.
+pub fn SvgDoc.size(d: SvgDoc) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let n: view SvgNode = d.nodes[0]
+    let vb = numbers(attr(n, "viewBox"))
+    let w = attr(n, "width")
+    let h = attr(n, "height")
+    let shape: Option<f32> = if vb.len() == 4 && vb[3] > 0.0 && vb[2] > 0.0 { .Some(vb[2] / vb[3]) } else { .None }
+    (if w.contains("%") { .None } else { length(w, 0.0, 16.0) }, if h.contains("%") { .None } else { length(h, 0.0, 16.0) }, shape)
+}
+
+/// Draws the picture into `box`. `color` is what `currentColor` means (0xRRGGBBAA).
+pub fn SvgDoc.draw(mut d: SvgDoc, mut l: DisplayList, mut fonts: Fonts, box: Rect, color: u32) {
+    if d.nodes.len() == 0 || !(box.w > 0.0 && box.h > 0.0) { return }
+    d.budget = 200_000
+    let look = Look { color, w: box.w, h: box.h }
+    let root: Look = d.look_of(0, look)
+    d.viewport(0, mut l, mut fonts, root, box, 0)
+}
+
+// An <svg> or <symbol> in a box: maps its viewBox and clips.
+priv fn SvgDoc.viewport(mut d: SvgDoc, id: u32, mut l: DisplayList, mut fonts: Fonts, look: Look, box: Rect, depth: u64) {
+    let n: view SvgNode = d.nodes[id.to_u64()]
+    let vb = numbers(attr(n, "viewBox"))
+    let m = Mat.translate(box.x, box.y)
+    let inner = look.clone()
+    inner.w = box.w
+    inner.h = box.h
+    if vb.len() == 4 {
+        if !(vb[2] > 0.0 && vb[3] > 0.0) { return }
+        inner.w = vb[2]
+        inner.h = vb[3]
+        let par = attr(n, "preserveAspectRatio")
+        let kx = box.w / vb[2]
+        let ky = box.h / vb[3]
+        let x = box.x
+        let y = box.y
+        if !par.starts_with("none") {
+            let k = if par.contains("slice") { std.f32.max(kx, ky) } else { std.f32.min(kx, ky) }
+            let fx: f32 = if par.contains("xMin") { 0.0 } else if par.contains("xMax") { 1.0 } else { 0.5 }
+            let fy: f32 = if par.contains("YMin") { 0.0 } else if par.contains("YMax") { 1.0 } else { 0.5 }
+            x += (box.w - vb[2] * k) * fx
+            y += (box.h - vb[3] * k) * fy
+            kx = k
+            ky = k
+        }
+        m = Mat { a: kx, d: ky, e: x - vb[0] * kx, f: y - vb[1] * ky }
+    }
+    let clip = attr(n, "overflow") != "visible"
+    if clip { l.ops.push(.PushClip { r: box, radii: SQUARE }) }
+    l.ops.push(.PushMat { m })
+    d.children(id, mut l, mut fonts, inner, depth)
+    l.ops.push(.PopMat)
+    if clip { l.ops.push(.PopClip) }
+}
+
+priv fn SvgDoc.children(mut d: SvgDoc, id: u32, mut l: DisplayList, mut fonts: Fonts, look: Look, depth: u64) {
+    for i in 0u64..d.nodes[id.to_u64()].kids.len() {
+        let k = d.nodes[id.to_u64()].kids[i]
+        d.element(k, mut l, mut fonts, look, depth)
+    }
+}
+
+priv fn SvgDoc.look_of(d: SvgDoc, id: u32, base: Look) -> Look {
+    let k = base.clone()
+    let whole = (base.w * base.w + base.h * base.h).sqrt() / 1.4142135
+    for (name, v) in d.nodes[id.to_u64()].attrs {
+        if v == "inherit" { continue }
+        match name {
+            "fill" => { k.fill = v.clone() },
+            "stroke" => { k.stroke = v.clone() },
+            "color" => { k.color = svg_color(v) ?? k.color },
+            "fill-opacity" => { k.fill_alpha = alpha_of(v) },
+            "stroke-opacity" => { k.stroke_alpha = alpha_of(v) },
+            "fill-rule" => { k.evenodd = v == "evenodd" },
+            "clip-rule" => { k.clip_evenodd = v == "evenodd" },
+            "stroke-width" => { k.pen.width = length(v, whole, k.size) ?? k.pen.width },
+            "stroke-linecap" => { k.pen.cap = if v == "round" { .Round } else if v == "square" { .Square } else { .Butt } },
+            "stroke-linejoin" => { k.pen.join = if v == "round" { .Round } else if v == "bevel" { .Bevel } else { .Miter } },
+            "stroke-miterlimit" => { k.pen.miter = length(v, 0.0, 0.0) ?? 4.0 },
+            "stroke-dasharray" => { k.pen.dashes = if v == "none" { [] } else { numbers(v.replace("px", " ")) } },
+            "stroke-dashoffset" => { k.pen.offset = length(v, whole, k.size) ?? 0.0 },
+            "visibility" => { k.hidden = v != "visible" },
+            "font-size" => { k.size = length(v, base.size, base.size) ?? k.size },
+            "font-family" => { k.families = [std.text.lower(x.replace("\"", "").replace("'", "").trim()) for x in v.split(",")] },
+            "font-weight" => { k.weight = if v == "bold" { 700 } else if v == "normal" { 400 } else { (std.num.parse_u64(v) ?? 400).to_u32() } },
+            "font-style" => { k.italic = v == "italic" || v == "oblique" },
+            "text-anchor" => { k.anchor = v.clone() },
+            "dominant-baseline" => { k.middle = v.clone() },
+            _ => {},
+        }
+    }
+    let bad = false
+    for v in k.pen.dashes { if v < 0.0 { bad = true } }
+    if bad { k.pen.dashes = [] }
+    k
+}
+
+priv fn alpha_of(s: str) -> f32 { std.f32.clamp(length(s, 1.0, 1.0) ?? 1.0, 0.0, 1.0) }
+
+priv fn SvgDoc.find_id(d: SvgDoc, reference: str) -> Option<u32> {
+    let at = reference.find("#") ?? reference.len()
+    if at == reference.len() || at > 6 { return .None }
+    let end = at + 1
+    while end < reference.len() && !")\"' ".contains(reference[end..end + 1]) { end += 1 }
+    let name = reference[at + 1..end].clone()
+    for i in 0u64..d.nodes.len() { if attr(d.nodes[i], "id") == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn SvgDoc.element(mut d: SvgDoc, id: u32, mut l: DisplayList, mut fonts: Fonts, base: Look, depth: u64) {
+    if d.budget == 0 || depth > 32 { return }
+    d.budget -= 1
+    let i = id.to_u64()
+    let tag = d.nodes[i].tag.clone()
+    match tag {
+        "defs" | "symbol" | "clipPath" | "linearGradient" | "radialGradient" | "title" | "desc" | "metadata" | "style" | "#text" | "script" => { return },
+        "mask" | "filter" | "pattern" | "marker" => { return },     // named where they are used
+        "g" | "a" | "svg" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" | "text" | "switch" => {},
+        "image" | "foreignObject" | "textPath" | "animate" | "animateTransform" | "animateMotion" | "set" => {
+            d.note("svg <$tag>")
+            return
+        },
+        _ => { return },
+    }
+    if attr(d.nodes[i], "display") == "none" { return }
+    for name in ["mask", "filter", "marker-start", "marker-mid", "marker-end", "mix-blend-mode"] {
+        let v = attr(d.nodes[i], name)
+        if !v.is_empty() && v != "none" && v != "normal" { d.note("svg $name") }
+    }
+    if attr(d.nodes[i], "vector-effect") == "non-scaling-stroke" { d.note("svg vector-effect") }
+    let look = d.look_of(id, base)
+    let t = svg_transform(attr(d.nodes[i], "transform"))
+    let moved = t != Mat {}
+    if moved { l.ops.push(.PushMat { m: t }) }
+    let clips = false
+    let clip = attr(d.nodes[i], "clip-path").clone()
+    if !clip.is_empty() && clip != "none" {
+        if d.find_id(clip) is .Some(c) {
+            let shape = Path {}
+            let own = d.shape_of(id, look)
+            d.clip_shape(c, look, own, mut shape, 0)
+            l.paths.push(move shape)
+            l.ops.push(.PushClipPath { path: (l.paths.len() - 1).to_u32(), evenodd: d.clip_rule(c) })
+            clips = true
+        } else { d.note("svg clip-path shape") }
+    }
+    let opacity = attr(d.nodes[i], "opacity")
+    let alpha: f32 = if opacity.is_empty() { 1.0 } else { alpha_of(opacity) }
+    let group = tag == "g" || tag == "a" || tag == "svg" || tag == "use" || tag == "text" || tag == "switch"
+    // One shape with only a fill or only a stroke fades by itself; anything more needs a layer.
+    let layer = alpha < 1.0 && (group || (look.fill != "none" && look.stroke != "none"))
+    if layer { l.push_layer(alpha, []) }
+    let own: f32 = if layer { 1.0 } else { alpha }
+    match tag {
+        "g" | "a" | "switch" => d.children(id, mut l, mut fonts, look, depth + 1),
+        "svg" => {
+            let n: view SvgNode = d.nodes[i]
+            let box = Rect { x: len_of(n, "x", base.w, 0.0), y: len_of(n, "y", base.h, 0.0), w: len_of(n, "width", base.w, base.w), h: len_of(n, "height", base.h, base.h) }
+            if box.w > 0.0 && box.h > 0.0 { d.viewport(id, mut l, mut fonts, look, box, depth + 1) }
+        },
+        "use" => {
+            if d.find_id(attr(d.nodes[i], "href")) is .Some(to) {
+                let n: view SvgNode = d.nodes[i]
+                let x = len_of(n, "x", base.w, 0.0)
+                let y = len_of(n, "y", base.h, 0.0)
+                let w = len_of(n, "width", base.w, base.w)
+                let h = len_of(n, "height", base.h, base.h)
+                let kind: view str = d.nodes[to.to_u64()].tag
+                if kind == "symbol" || kind == "svg" {
+                    let inner = d.look_of(to, look)
+                    d.viewport(to, mut l, mut fonts, inner, Rect { x, y, w, h }, depth + 1)
+                } else {
+                    l.ops.push(.PushMat { m: Mat.translate(x, y) })
+                    d.element(to, mut l, mut fonts, look, depth + 1)
+                    l.ops.push(.PopMat)
+                }
+            } else { d.note("svg <use> of another file") }
+        },
+        "text" => d.text(id, mut l, mut fonts, look),
+        _ => {
+            if !look.hidden { d.shape(id, mut l, look, own) }
+        },
+    }
+    if layer { l.ops.push(.PopLayer) }
+    if clips { l.ops.push(.PopClip) }
+    if moved { l.ops.push(.PopMat) }
+}
+
+// The outline of a basic shape in its own coordinates.
+priv fn SvgDoc.shape_of(d: SvgDoc, id: u32, look: Look) -> Path {
+    let n: view SvgNode = d.nodes[id.to_u64()]
+    let p = Path {}
+    let w = look.w
+    let h = look.h
+    let diag = (w * w + h * h).sqrt() / 1.4142135
+    match n.tag {
+        "path" => { return svg_path(attr(n, "d")) },
+        "rect" => {
+            let rw = len_of(n, "width", w, 0.0)
+            let rh = len_of(n, "height", h, 0.0)
+            if !(rw > 0.0 && rh > 0.0) { return p }
+            let rx = length(attr(n, "rx"), w, 16.0)
+            let ry = length(attr(n, "ry"), h, 16.0)
+            let a = std.f32.min(rx ?? (ry ?? 0.0), rw / 2.0)
+            let b = std.f32.min(ry ?? (rx ?? 0.0), rh / 2.0)
+            let x = len_of(n, "x", w, 0.0)
+            let y = len_of(n, "y", h, 0.0)
+            if a > 0.0 && b > 0.0 { p.round_rect(x, y, rw, rh, [a, b, a, b, a, b, a, b]) } else { p.rect(x, y, rw, rh) }
+        },
+        "circle" => {
+            let r = len_of(n, "r", diag, 0.0)
+            if r > 0.0 { p.ellipse(len_of(n, "cx", w, 0.0), len_of(n, "cy", h, 0.0), r, r) }
+        },
+        "ellipse" => {
+            let rx = len_of(n, "rx", w, 0.0)
+            let ry = len_of(n, "ry", h, 0.0)
+            if rx > 0.0 && ry > 0.0 { p.ellipse(len_of(n, "cx", w, 0.0), len_of(n, "cy", h, 0.0), rx, ry) }
+        },
+        "line" => {
+            p.move_to(len_of(n, "x1", w, 0.0), len_of(n, "y1", h, 0.0))
+            p.line_to(len_of(n, "x2", w, 0.0), len_of(n, "y2", h, 0.0))
+        },
+        "polyline" | "polygon" => {
+            let v = numbers(attr(n, "points"))
+            for i in 0u64..v.len() / 2 { if i == 0 { p.move_to(v[0], v[1]) } else { p.line_to(v[i * 2], v[i * 2 + 1]) } }
+            if n.tag == "polygon" && v.len() >= 2 { p.close() }
+        },
+        _ => {},
+    }
+    p
+}
+
+priv fn SvgDoc.shape(mut d: SvgDoc, id: u32, mut l: DisplayList, look: Look, alpha: f32) {
+    let p = d.shape_of(id, look)
+    if p.is_empty() { return }
+    let bounds = p.bounds()
+    if d.nodes[id.to_u64()].tag != "line" {
+        if d.paint_of(look.fill, look, bounds, mut l) is .Some(paint) { l.path(p.clone(), paint, alpha * look.fill_alpha, look.evenodd) }
+    }
+    if look.stroke != "none" && look.pen.width > 0.0 {
+        if d.paint_of(look.stroke, look, bounds, mut l) is .Some(paint) {
+            // How big it will be on screen isn't known here; allow for a good enlargement.
+            l.path(stroke(p, look.pen, 4.0), paint, alpha * look.stroke_alpha, false)
+        }
+    }
+}
+
+priv fn SvgDoc.paint_of(mut d: SvgDoc, s: str, look: Look, b: (f32, f32, f32, f32), mut l: DisplayList) -> Option<Paint> {
+    if s == "none" || s.is_empty() { return .None }
+    if s == "currentColor" || s == "currentcolor" { return .Some(.Color(look.color)) }
+    if s.starts_with("url(") {
+        if d.find_id(s) is .Some(g) {
+            let kind: view str = d.nodes[g.to_u64()].tag
+            if kind == "linearGradient" || kind == "radialGradient" { return d.gradient(g, look, b, mut l) }
+            d.note("svg <$kind> as paint")
+            return .None
+        }
+        let end = s.find(")") ?? s.len() - 1
+        return d.paint_of(s[end + 1..].trim(), look, b, mut l)
+    }
+    let c = svg_color(s)
+    if c is .None { d.note("svg color $s") }
+    if c is .Some(v) { .Some(.Color(v)) } else { .None }
+}
+
+// An attribute of a gradient, or of the one it refers to.
+priv fn SvgDoc.inherited(d: SvgDoc, id: u32, name: str) -> str {
+    let at = id
+    for _ in 0u64..8 {
+        let v = attr(d.nodes[at.to_u64()], name)
+        if !v.is_empty() { return v.to_owned() }
+        if d.find_id(attr(d.nodes[at.to_u64()], "href")) is .Some(next) { at = next } else { break }
+    }
+    ""
+}
+
+priv fn SvgDoc.gradient(mut d: SvgDoc, id: u32, look: Look, b: (f32, f32, f32, f32), mut l: DisplayList) -> Option<Paint> {
+    let (x0, y0, x1, y1) = b
+    let boxed = d.inherited(id, "gradientUnits") != "userSpaceOnUse"
+    let mat = svg_transform(d.inherited(id, "gradientTransform"))
+    if boxed {
+        if !(x1 > x0 && y1 > y0) { return .None }
+        mat = Mat { a: x1 - x0, d: y1 - y0, e: x0, f: y0 }.mul(mat)
+    }
+    let w: f32 = if boxed { 1.0 } else { look.w }
+    let h: f32 = if boxed { 1.0 } else { look.h }
+    // Stops come from the nearest gradient in the chain that has any.
+    let from = id
+    for _ in 0u64..8 {
+        let any = false
+        for k in d.nodes[from.to_u64()].kids { if d.nodes[k.to_u64()].tag == "stop" { any = true } }
+        if any { break }
+        if d.find_id(attr(d.nodes[from.to_u64()], "href")) is .Some(next) { from = next } else { break }
+    }
+    let list: Vec<(u32, Option<f32>)> = []
+    for k in d.nodes[from.to_u64()].kids {
+        let n: view SvgNode = d.nodes[k.to_u64()]
+        if n.tag != "stop" { continue }
+        let c = attr(n, "stop-color")
+        let c = if c == "currentColor" { look.color } else { svg_color(c) ?? 255 }
+        let o = attr(n, "stop-opacity")
+        if !o.is_empty() { c = (c & 0xFFFFFF00) | ((c & 255).to_f32() * alpha_of(o) + 0.5).to_u32() }
+        list.push((c, .Some(std.f32.clamp(len_of(n, "offset", 1.0, 0.0), 0.0, 1.0))))
+    }
+    if list.len() == 0 { return .None }
+    let spread = d.inherited(id, "spreadMethod")
+    if spread == "reflect" { d.note("svg spreadMethod reflect") }
+    let get = d.nodes[id.to_u64()].tag == "linearGradient"
+    let kind: GradientKind = if get {
+        .Linear {
+            x0: length(d.inherited(id, "x1"), w, 16.0) ?? 0.0, y0: length(d.inherited(id, "y1"), h, 16.0) ?? 0.0,
+            x1: length(d.inherited(id, "x2"), w, 16.0) ?? w, y1: length(d.inherited(id, "y2"), h, 16.0) ?? 0.0,
+        }
+    } else {
+        let whole = (w * w + h * h).sqrt() / 1.4142135
+        let cx = length(d.inherited(id, "cx"), w, 16.0) ?? w / 2.0
+        let cy = length(d.inherited(id, "cy"), h, 16.0) ?? h / 2.0
+        let r = length(d.inherited(id, "r"), whole, 16.0) ?? whole / 2.0
+        let fx = length(d.inherited(id, "fx"), w, 16.0) ?? cx
+        let fy = length(d.inherited(id, "fy"), h, 16.0) ?? cy
+        if (fx - cx).abs() + (fy - cy).abs() > 0.001 * whole { d.note("svg radial gradient focus") }
+        .Radial { cx, cy, rx: r, ry: r }
+    }
+    l.gradients.push(Gradient { kind, stops: place_stops(list), repeating: spread == "repeat", mat })
+    .Some(.Gradient((l.gradients.len() - 1).to_u32()))
+}
+
+priv fn SvgDoc.clip_rule(d: SvgDoc, id: u32) -> bool {
+    for k in d.nodes[id.to_u64()].kids { if attr(d.nodes[k.to_u64()], "clip-rule") == "evenodd" { return true } }
+    attr(d.nodes[id.to_u64()], "clip-rule") == "evenodd"
+}
+
+// Every shape in a <clipPath>, as one path.
+priv fn SvgDoc.clip_shape(mut d: SvgDoc, id: u32, look: Look, own: Path, mut out: Path, depth: u64) {
+    if depth > 4 { return }
+    let n: view SvgNode = d.nodes[id.to_u64()]
+    let m = svg_transform(attr(n, "transform"))
+    if attr(n, "clipPathUnits") == "objectBoundingBox" {
+        let (x0, y0, x1, y1) = own.bounds()
+        m = Mat { a: x1 - x0, d: y1 - y0, e: x0, f: y0 }.mul(m)
+    }
+    for i in 0u64..n.kids.len() {
+        let k = d.nodes[id.to_u64()].kids[i]
+        let c: view SvgNode = d.nodes[k.to_u64()]
+        let t = m.mul(svg_transform(attr(c, "transform")))
+        if c.tag == "use" {
+            if d.find_id(attr(c, "href")) is .Some(to) {
+                let at = Mat.translate(len_of(c, "x", look.w, 0.0), len_of(c, "y", look.h, 0.0))
+                let t = t.mul(at).mul(svg_transform(attr(d.nodes[to.to_u64()], "transform")))
+                out.append(d.shape_of(to, look), t)
+            }
+        } else if c.tag == "text" { d.note("svg text in a clip-path") } else { out.append(d.shape_of(k, look), t) }
+    }
+}
+
+priv fn SvgDoc.text(mut d: SvgDoc, id: u32, mut l: DisplayList, mut fonts: Fonts, look: Look) {
+    // Gather the pieces first: an anchor shifts everything up to the next set position.
+    let parts: Vec<TextPart> = []
+    d.text_parts(id, look, true, mut parts)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i].x is .Some(v) { x = v }
+        if parts[i].y is .Some(v) { y = v }
+        let j = i
+        let width: f32 = 0.0
+        while j < parts.len() && (j == i || (parts[j].x is .None)) {
+            let q: view TextPart = parts[j]
+            let f = fonts.font(q.look.families, q.look.size, q.look.weight, q.look.italic)
+            width += fonts.measure(f, q.text) + (if j > i { q.dx } else { 0.0 })
+            j += 1
+        }
+        let anchor: view str = parts[i].look.anchor
+        x -= if anchor == "middle" { width / 2.0 } else if anchor == "end" { width } else { 0.0 }
+        for k in i..j {
+            let q: view TextPart = parts[k]
+            if k > i { if q.y is .Some(v) { y = v } }
+            x += q.dx
+            y += q.dy
+            let f = fonts.font(q.look.families, q.look.size, q.look.weight, q.look.italic)
+            let m = fonts.metrics(f)
+            let down = match q.look.middle {
+                "middle" => m.x_height / 2.0,
+                "central" => (m.ascent - m.descent) / 2.0,
+                "hanging" | "text-before-edge" | "text-top" => m.ascent * 0.8,
+                _ => 0.0,
+            }
+            let b = (x, y, x, y)
+            let paint = d.paint_of(q.look.fill, q.look, b, mut l)
+            if paint is .Some(.Color(c)) {
+                let a = ((c & 255).to_f32() * q.look.fill_alpha + 0.5).to_u32()
+                if !q.look.hidden { l.text_run(f, q.text, x, y + down, (c & 0xFFFFFF00) | a) }
+            } else if paint is .Some(_) { d.note("svg text with a gradient") }
+            if q.look.stroke != "none" { d.note("svg stroked text") }
+            x += fonts.measure(f, q.text)
+        }
+        i = j
+    }
+}
+
+struct TextPart {
+    text: str
+    look: Look
+    x: Option<f32>
+    y: Option<f32>
+    dx: f32
+    dy: f32
+}
+
+priv fn SvgDoc.text_parts(mut d: SvgDoc, id: u32, look: Look, first: bool, mut out: Vec<TextPart>) {
+    let n: view SvgNode = d.nodes[id.to_u64()]
+    let em = look.size
+    let x = length(attr(n, "x"), look.w, em)
+    let y = length(attr(n, "y"), look.h, em)
+    let dx = length(attr(n, "dx"), look.w, em) ?? 0.0
+    let dy = length(attr(n, "dy"), look.h, em) ?? 0.0
+    if first {
+        if x is .None { x = .Some(0.0) }
+        if y is .None { y = .Some(0.0) }
+    }
+    for i in 0u64..n.kids.len() {
+        let k = d.nodes[id.to_u64()].kids[i]
+        let c: view SvgNode = d.nodes[k.to_u64()]
+        if c.tag == "tspan" {
+            let inner = d.look_of(k, look)
+            let before = out.len()
+            d.text_parts(k, inner, false, mut out)
+            // A position on the parent holds for whatever text comes first.
+            if out.len() > before {
+                if (out[before].x is .None) && (x is .Some(_)) { out[before].x = x }
+                if (out[before].y is .None) && (y is .Some(_)) { out[before].y = y }
+                x = .None
+                y = .None
+            }
+            continue
+        }
+        if c.tag != "#text" { continue }
+        let s = squash(c.text, out.len() == 0 || (x is .Some(_)))
+        if s.is_empty() { continue }
+        out.push(TextPart { text: move s, look: look.clone(), x, y, dx, dy })
+        x = .None
+        y = .None
+        dx = 0.0
+        dy = 0.0
+    }
+}
+
+// White space runs become one space; none at the start of a line.
+priv fn squash(s: str, start: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = start
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if is_gap(b[i]) {
+            if !gap { out.push_byte(' ') }
+            gap = true
+        } else {
+            out.push_byte(b[i])
+            gap = false
+        }
+    }
+    out.to_str() ?? ""
+}

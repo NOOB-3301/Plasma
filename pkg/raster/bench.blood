@@ -28,6 +28,19 @@ pub fn time_measure() -> str needs { std.sys.Fs, std.sys.Env } {
     "open ${(t1 - t0) / 1000}us, load ${(t2 - t1) / 1000}us, new word ${(t3 - t2) / n}ns, known word ${(t4 - t3) / 120_000}ns (${sum > 0.0})"
 }
 
+/// How long looking into every font file takes, without the kept list.
+pub fn time_scan() -> str needs { std.sys.Fs, std.sys.Env } {
+    let t0 = std.perf.now_ns()
+    let dirs: Vec<(str, i64)> = []
+    let files: Vec<str> = []
+    for r in roots(std.os.target() is .MacOs) { scan_dir(r, 0, mut dirs, mut files) }
+    let t1 = std.perf.now_ns()
+    let entries: Vec<Entry> = []
+    for p in files { index_file(p, 0, mut entries) catch { _ => {} } }
+    let t2 = std.perf.now_ns()
+    "list ${(t1 - t0) / 1000}us for ${files.len()} files, look inside ${(t2 - t1) / 1000}us"
+}
+
 /// Paints the demo scene; answers its PNG and a line of timings.
 pub fn time_paint(scale: f32) -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Env } {
     let f = Fonts.new(Settings.host())

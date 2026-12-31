@@ -1,0 +1,87 @@
+namespace raster
+
+priv fn drawn(svg: str, w: u64, h: u64) -> (Surface, Vec<str>) fails { BadImage } {
+    let d = SvgDoc.parse(svg)?
+    let l = DisplayList {}
+    let f = Fonts.new(Settings {})
+    d.draw(mut l, mut f, Rect { w: w.to_f32(), h: h.to_f32() }, 0x112233FF)
+    let s = Surface.new(w, h)
+    let p = Painter {}
+    p.paint(l, mut f, [], 1.0, 0.0, 0.0, Area {}, mut s)
+    (move s, d.unsupported.clone())
+}
+
+// The color at a pixel, as 0xRRGGBBAA.
+priv fn at(s: Surface, x: u64, y: u64) -> u32 { straight(s.px[y * s.w + x]).swap_bytes() }
+
+test "shapes, currentColor and the viewBox" {
+    let (s, no) = drawn("<svg viewBox='0 0 4 4'><rect x='1' y='1' width='2' height='2' fill='currentColor'/><rect width='1' height='1' fill='red'/></svg>", 8, 8)?
+    assert no.len() == 0
+    assert at(s, 3, 3) == 0x112233FF
+    assert at(s, 1, 1) == 0xFF0000FF
+    assert at(s, 7, 7) == 0
+}
+
+test "a wide picture is centred, or stretched with none" {
+    let body = "<rect width='10' height='10' fill='lime'/></svg>"
+    let (s, _) = drawn("<svg viewBox='0 0 10 10'>$body", 20, 10)?
+    assert at(s, 1, 5) == 0 && at(s, 6, 5) == 0x00FF00FF && at(s, 18, 5) == 0
+    let (s, _) = drawn("<svg viewBox='0 0 10 10' preserveAspectRatio='none'>$body", 20, 10)?
+    assert at(s, 1, 5) == 0x00FF00FF && at(s, 18, 5) == 0x00FF00FF
+}
+
+test "style: sheet over attribute, inline over sheet, inheritance and use" {
+    let (s, _) = drawn("<svg><style>.a { fill: blue } #b{fill:lime}</style><defs><rect id='r' width='2' height='2'/></defs><rect class='a' fill='red' width='2' height='2'/><rect id='b' style='fill: #ff00ff' x='2' width='2' height='2'/><g fill='yellow'><use href='#r' x='4'/></g></svg>", 6, 2)?
+    assert at(s, 0, 0) == 0x0000FFFF
+    assert at(s, 2, 0) == 0xFF00FFFF
+    assert at(s, 4, 0) == 0xFFFF00FF
+}
+
+test "gradients in the shape's box, with borrowed stops" {
+    let (s, _) = drawn("<svg><linearGradient id='a'><stop stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient><linearGradient id='b' href='#a' x1='0' x2='0' y2='1'/><rect y='10' width='20' height='100' fill='url(#b)'/></svg>", 20, 120)?
+    assert at(s, 5, 10) >> 24 < 4
+    assert at(s, 5, 109) >> 24 > 250
+    assert at(s, 5, 60) == at(s, 15, 60)
+}
+
+test "opacity fades a group once and clip paths cut" {
+    let (s, _) = drawn("<svg><clipPath id='c'><rect width='3' height='4'/></clipPath><g opacity='.5' clip-path='url(#c)'><rect width='4' height='4'/><rect width='4' height='4'/></g></svg>", 4, 4)?
+    assert at(s, 0, 0) & 255 == 128
+    assert at(s, 3, 0) == 0
+}
+
+test "path data: relative steps, flags without spaces, smooth curves, repeats" {
+    assert svg_path("m1 2 3 4h-1v.5.5z").pts == [1.0, 2.0, 4.0, 6.0, 3.0, 6.0, 3.0, 6.5, 3.0, 7.0]
+    let arc = svg_path("M0 0a5 5 0 0110 0")
+    let n = arc.pts.len()
+    assert arc.pts[n - 2] == 10.0 && arc.pts[n - 1] == 0.0
+    let (_, y0, _, y1) = arc.bounds()
+    assert y0 < -4.9 && y0 > -5.1 && y1 == 0.0
+    // The control point is mirrored.
+    let s = svg_path("M0 0C1 1 2 2 3 0S5 1 6 0")
+    assert s.pts[8] == 4.0 && s.pts[9] == -2.0
+    // What comes before a mistake stays.
+    assert svg_path("M1 1L2 2 L x").pts == [1.0, 1.0, 2.0, 2.0]
+    assert svg_path("L1 1").is_empty()
+}
+
+test "colors" {
+    assert svg_color("#abc") == .Some(0xAABBCCFF)
+    assert svg_color(" #11223344 ") == .Some(0x11223344)
+    assert svg_color("rgb(1, 2, 3)") == .Some(0x010203FF)
+    assert svg_color("hsl(120, 100%, 50%)") == .Some(0x00FF00FF)
+    assert svg_color("RebeccaPurple") == .Some(0x663399FF)
+    assert svg_color("nonsense") is .None
+}
+
+test "what isn't drawn is named" {
+    let (_, no) = drawn("<svg><foreignObject/><rect filter='url(#f)' width='1' height='1'/></svg>", 2, 2)?
+    assert no == ["svg <foreignObject>", "svg filter"]
+}
+
+test "broken files fail or draw what they can, and loops end" {
+    for bad in ["", "hello", "<html></html>", "<svg", "<svg viewBox="] { if (try drawn(bad, 4, 4)) is .Ok(_) { assert bad.starts_with("<svg") } }
+    let _ = drawn("<svg><g id='a'><use href='#a'/><use href='#a'/></g></svg>", 4, 4)?
+    let whole = "<svg viewBox='0 0 9 9'><!-- x --><g transform='rotate(4 1 1)'><path d='M1 1a2 2 0 1 1 3 3z' stroke='red' stroke-dasharray='1 2'/>&#x41;&bad;</g></svg>"
+    for cut in 0u64..whole.len() { let _ = try drawn(whole[..cut].clone(), 9, 9) }
+}

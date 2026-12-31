@@ -12,6 +12,7 @@ pub struct Shaped {
     kind: Vec<u8> = []           // GDEF class: 1 base, 2 ligature, 3 mark, 4 part; 16 = shows nothing
     onto: Vec<u32> = []          // the glyph this mark sits on, NONE when it sits on none
     pos: Vec<u64> = []           // scratch: where a context's glyphs are
+    coords: Vec<f32> = []        // the variation position in use
 }
 
 const NONE: u32 = 0xFFFF_FFFF
@@ -256,6 +257,8 @@ priv fn rule_at(d: [u8], look: u64, value: u32, pos: bool) -> Rule {
 /// `1 / grid` font units (0 = exact), as the platform's font code does before kerning.
 pub fn Face.shape(f: Face, text: [u8], from: u64, to: u64, coords: [f32], grid: f32, plan: ShapePlan, ligatures: bool, kerning: bool, mut b: Shaped) {
     b.clear()
+    b.coords.clear()
+    for c in coords { b.coords.push(c) }
     let at = from
     let prev: u32 = 0
     while at < to {
@@ -363,7 +366,7 @@ priv fn apply_at(f: Face, r: Rule, i: u64, depth: u64, mut b: Shaped) -> u64 {
     for s in 0u64..u16_at(d, r.look + 4) {
         let (kind, at) = subtable(d, r.look, s, r.pos)
         let next = if r.pos {
-            if kind == 1 { place_single(d, at, i, mut b) } else if kind == 2 { place_pair(f, d, at, r, i, mut b) } else if kind == 4 || kind == 5 || kind == 6 { place_mark(f, d, at, kind, r, i, mut b) } else if kind == 7 || kind == 8 { apply_context(f, d, at, kind == 8, r, i, depth, mut b) } else { 0 }
+            if kind == 1 { place_single(f, d, at, i, mut b) } else if kind == 2 { place_pair(f, d, at, r, i, mut b) } else if kind == 4 || kind == 5 || kind == 6 { place_mark(f, d, at, kind, r, i, mut b) } else if kind == 7 || kind == 8 { apply_context(f, d, at, kind == 8, r, i, depth, mut b) } else { 0 }
         } else if kind == 1 { swap_single(f, d, at, i, mut b) } else if kind == 2 { swap_many(f, d, at, i, mut b) } else if kind == 3 { swap_choice(f, d, at, r.value, i, mut b) } else if kind == 4 { swap_ligature(f, d, at, r, i, mut b) } else if kind == 5 || kind == 6 { apply_context(f, d, at, kind == 6, r, i, depth, mut b) } else { 0 }
         if next > 0 { return next }
     }
@@ -581,8 +584,11 @@ priv fn try_context(f: Face, d: [u8], r: Rule, i: u64, depth: u64, kinds: [u64; 
 
 priv fn value_size(form: u64) -> u64 { form.to_u32().popcount().to_u64() * 2 }
 
-priv fn add_value(d: [u8], at: u64, form: u64, i: u64, mut b: Shaped) {
+// Adds a value record at `at`; its variation tables are offsets from `base`.
+priv fn add_value(f: Face, d: [u8], base: u64, at: u64, form: u64, i: u64, mut b: Shaped) {
     let p = at
+    let vary = (form & 0xF0) != 0 && b.coords.len() > 0
+    let v = at + value_size(form & 15)
     if (form & 1) != 0 {
         b.dx[i] += i16_at(d, p).to_f32()
         p += 2
@@ -592,14 +598,32 @@ priv fn add_value(d: [u8], at: u64, form: u64, i: u64, mut b: Shaped) {
         p += 2
     }
     if (form & 4) != 0 { b.adv[i] += i16_at(d, p).to_f32() }
+    if vary {
+        if (form & 16) != 0 {
+            b.dx[i] += device_delta(f, d, base, v, b.coords)
+            v += 2
+        }
+        if (form & 32) != 0 {
+            b.dy[i] += device_delta(f, d, base, v, b.coords)
+            v += 2
+        }
+        if (form & 64) != 0 { b.adv[i] += device_delta(f, d, base, v, b.coords) }
+    }
 }
 
-priv fn place_single(d: [u8], at: u64, i: u64, mut b: Shaped) -> u64 {
+// What the variation table named at `at` adds. Tables with pixel-size tweaks add nothing.
+priv fn device_delta(f: Face, d: [u8], base: u64, at: u64, coords: [f32]) -> f32 {
+    let off = u16_at(d, at)
+    if off == 0 || u16_at(d, base + off + 4) != 0x8000 || u16_at(f.gdef, 2) < 3 { return 0.0 }
+    store_delta(f.gdef, u32_at(f.gdef, 14), u16_at(d, base + off), u16_at(d, base + off + 2), coords)
+}
+
+priv fn place_single(f: Face, d: [u8], at: u64, i: u64, mut b: Shaped) -> u64 {
     let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
     if k == MISS { return 0 }
     let form = u16_at(d, at + 4)
     let p = if u16_at(d, at) == 1 { at + 6 } else { at + 8 + k * value_size(form) }
-    add_value(d, p, form, i, mut b)
+    add_value(f, d, at, p, form, i, mut b)
     i + 1
 }
 
@@ -614,8 +638,10 @@ priv fn place_pair(f: Face, d: [u8], at: u64, r: Rule, i: u64, mut b: Shaped) ->
     let size = size1 + value_size(v2)
     let g = b.gid[j]
     let p: u64 = 0
+    let base = at
     if u16_at(d, at) == 1 {
         let set = at + u16_at(d, at + 10 + k * 2)
+        base = set
         let lo: u64 = 0
         let hi = u16_at(d, set)
         while lo < hi {
@@ -635,12 +661,17 @@ priv fn place_pair(f: Face, d: [u8], at: u64, r: Rule, i: u64, mut b: Shaped) ->
         if c1 < u16_at(d, at + 12) && c2 < n2 { p = at + 16 + (c1 * n2 + c2) * size }
     }
     if p == 0 { return 0 }
-    add_value(d, p, v1, i, mut b)
-    add_value(d, p + size1, v2, j, mut b)
+    add_value(f, d, base, p, v1, i, mut b)
+    add_value(f, d, base, p + size1, v2, j, mut b)
     if v2 != 0 { j + 1 } else { j }
 }
 
-priv fn anchor(d: [u8], at: u64) -> (f32, f32) { (i16_at(d, at + 2).to_f32(), i16_at(d, at + 4).to_f32()) }
+priv fn anchor(f: Face, d: [u8], at: u64, coords: [f32]) -> (f32, f32) {
+    let x = i16_at(d, at + 2).to_f32()
+    let y = i16_at(d, at + 4).to_f32()
+    if u16_at(d, at) != 3 || coords.len() == 0 { return (x, y) }
+    (x + device_delta(f, d, at, at + 6, coords), y + device_delta(f, d, at, at + 8, coords))
+}
 
 priv fn place_mark(f: Face, d: [u8], at: u64, kind: u64, r: Rule, i: u64, mut b: Shaped) -> u64 {
     let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
@@ -662,7 +693,7 @@ priv fn place_mark(f: Face, d: [u8], at: u64, kind: u64, r: Rule, i: u64, mut b:
     let bases = at + u16_at(d, at + 10)
     let class = u16_at(d, marks + 2 + k * 4)
     if class >= classes { return 0 }
-    let (mx, my) = anchor(d, marks + u16_at(d, marks + 4 + k * 4))
+    let (mx, my) = anchor(f, d, marks + u16_at(d, marks + 4 + k * 4), b.coords)
     let from = bases
     let slot = bases + 2 + (on * classes + class) * 2
     if kind == 5 {
@@ -672,7 +703,7 @@ priv fn place_mark(f: Face, d: [u8], at: u64, kind: u64, r: Rule, i: u64, mut b:
         slot = from + 2 + ((parts - 1) * classes + class) * 2
     }
     if u16_at(d, slot) == 0 { return 0 }
-    let (bx, by) = anchor(d, from + u16_at(d, slot))
+    let (bx, by) = anchor(f, d, from + u16_at(d, slot), b.coords)
     b.dx[i] = bx - mx
     b.dy[i] = by - my
     b.onto[i] = j.to_u32()

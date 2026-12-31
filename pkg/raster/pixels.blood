@@ -19,6 +19,10 @@ pub fn image_size(bytes: [u8]) -> Option<(u32, u32)> {
 
 /// Decodes a picture; an animation gives its first frame.
 pub fn decode_image(bytes: [u8]) -> Pixels fails { BadImage } {
+    // The decoder knows formats browsers don't show; showing them here would hide a broken page.
+    if image.probe(bytes, image.Caps {}) is .Some(h) {
+        if h.format is .Tiff | .Tga | .Qoi | .Ppm { fail BadImage { why: "unsupported: image format" } }
+    }
     let got = image.decode(bytes, image.Caps {}) catch {
         image.Error.Malformed => fail BadImage { why: "broken image data" },
         image.Error.Unsupported => fail BadImage { why: "unsupported: image format" },

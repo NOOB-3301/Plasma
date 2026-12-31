@@ -101,7 +101,7 @@ struct Font {
 const FAILED: u32 = 0xFFFF_FFFE
 
 @derive(Copy)
-struct Fallback { c: u32, bold: bool, italic: bool }
+struct Fallback { c: u32, bold: bool, italic: bool, emoji: bool }
 
 pub struct Fonts {
     pub settings: Settings
@@ -473,10 +473,10 @@ priv fn Fonts.pick(mut f: Fonts, id: u64, c: u32, emoji: bool) -> u32 {
 priv fn Fonts.fall_back(mut f: Fonts, id: u64, c: u32, emoji: bool) -> u32 {
     let bold = f.fonts[id].desc.weight >= 600 && !emoji
     let italic = f.fonts[id].desc.italic && !emoji
-    let key = fallback_key(c, bold, italic)
+    let key = fallback_key(c, bold, italic, emoji)
     let .Some(e) = f.fallback.get_cloned(key) else {
         f.missed = true
-        f.wanted_chars.push(Fallback { c, bold, italic })
+        f.wanted_chars.push(Fallback { c, bold, italic, emoji })
         return NONE
     }
     if e == NONE { return NONE }
@@ -486,8 +486,8 @@ priv fn Fonts.fall_back(mut f: Fonts, id: u64, c: u32, emoji: bool) -> u32 {
     f.inst_for(id, face)
 }
 
-priv fn fallback_key(c: u32, bold: bool, italic: bool) -> u64 {
-    c.to_u64() | (if bold { 1u64 << 32 } else { 0 }) | (if italic { 1u64 << 33 } else { 0 })
+priv fn fallback_key(c: u32, bold: bool, italic: bool, emoji: bool) -> u64 {
+    c.to_u64() | (if bold { 1u64 << 32 } else { 0 }) | (if italic { 1u64 << 33 } else { 0 }) | (if emoji { 1u64 << 34 } else { 0 })
 }
 
 // The first font of the list that can draw a space: it sets the line's metrics.
@@ -513,6 +513,7 @@ priv fn Fonts.stretch(mut f: Fonts, id: u64, text: [u8], at: u64) -> (u64, u32) 
         let before = prev
         let (c, n) = if text[p] < 128 { (text[p].to_u32(), 1u64) } else { decode(text, p) }
         prev = c
+        if c >= 0x600 && c < 0xE00 || (c >= 0x1000 && c < 0x10A0) || (c >= 0x1780 && c < 0x1800) { f.note("joining and reordering scripts (Arabic, Indic)") }
         let glue = c >= 0x300 && (ignorable(c) || (std.text.mark_kind(std.text.Char(c)) is .Some(_)) || (c >= 0x1F3FB && c <= 0x1F3FF))
         // What follows a joiner belongs to the same picture.
         let joined = p >= at + 3 && text[p - 1] == 0x8D && text[p - 2] == 0x80 && text[p - 3] == 0xE2
@@ -577,6 +578,23 @@ pub fn Fonts.metrics(mut f: Fonts, id: u32) -> Metrics {
     m.height = m.ascent + m.descent + m.line_gap.round()
     if !f.missed { f.fonts[i].metrics = .Some(m) }
     m
+}
+
+/// Where lines on text go when the style leaves it open: `top` is the line's upper edge measured
+/// down from the baseline (negative is above).
+@derive(Copy, Eq, Show)
+pub struct TextLine {
+    pub top: f32
+    pub thick: f32
+}
+
+/// `which` is 1 for an underline, 2 for an overline, 4 for a line through, as `text-decoration-line`
+/// bits; `thick` is the wanted thickness, or 0 for auto.
+pub fn Fonts.text_line(mut f: Fonts, id: u32, which: u32, thick: f32) -> TextLine {
+    let m = f.metrics(id)
+    let t = std.f32.max(if thick > 0.0 { thick } else { f.fonts[id.to_u64()].desc.size / 10.0 }, 1.0)
+    let top = if which == 1 { std.f32.max((t / 2.0).ceil(), 1.0) } else if which == 2 { 0.0 - m.ascent } else { 0.0 - m.ascent / 3.0 - t / 2.0 }
+    TextLine { top, thick: t }
 }
 
 // Chromium gives three old Mac fonts more room above, to match pages made for other systems.
@@ -773,7 +791,6 @@ priv fn Fonts.walk<S: Sink>(mut f: Fonts, id: u64, text: [u8], mut sink: S) -> f
             sink.glyph(Glyph { face: inst, id: f.buf.gid[i], at: cl, x: pen + f.buf.dx[i] * k, y: f.buf.dy[i] * k, adv: full })
             pen += full
         }
-        if face.color { f.note("color emoji") }
         at = to
     }
     pen

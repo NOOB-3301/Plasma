@@ -45,8 +45,8 @@ pub struct TableRec {
 }
 
 /// What measuring needs. The rest (outlines) loads when something is painted.
-const MEASURE_TABLES: [str; 17] = ["head", "hhea", "maxp", "hmtx", "cmap", "OS/2", "post", "kern", "GSUB", "GPOS", "GDEF", "fvar", "avar", "HVAR", "trak", "COLR", "CBLC"]
-const OUTLINE_TABLES: [str; 5] = ["glyf", "loca", "CFF ", "gvar", "CFF2"]
+const MEASURE_TABLES: [str; 18] = ["head", "hhea", "maxp", "hmtx", "cmap", "OS/2", "post", "kern", "GSUB", "GPOS", "GDEF", "fvar", "avar", "HVAR", "trak", "COLR", "CBLC", "sbix"]
+const OUTLINE_TABLES: [str; 8] = ["glyf", "loca", "CFF ", "gvar", "CFF2", "CBDT", "CBLC", "sbix"]
 
 /// Where face `index` of a file starts, given the file's first bytes. Collections list theirs.
 pub fn face_offset(head: [u8], index: u64) -> Option<u64> {
@@ -115,7 +115,7 @@ pub struct Face {
     pub strike_size: f32
     pub weight: u32
     pub italic: bool
-    pub color: bool           // its glyphs are pictures this package can't draw
+    pub color: bool           // its glyphs are pictures, or colored layers (which aren't supported)
     pub axes: Vec<Axis>
     ascii: Vec<u16>
     hmtx: Vec<u8>
@@ -136,6 +136,9 @@ pub struct Face {
     cff: Vec<u8> = []
     gvar: Vec<u8> = []
     cff_info: CffInfo = CffInfo {}
+    cbdt: Vec<u8> = []
+    cblc: Vec<u8> = []
+    sbix: Vec<u8> = []
     pub outlines: bool = false
     plan: ShapePlan = ShapePlan {}
     kinds: Vec<u8> = []
@@ -187,7 +190,7 @@ pub fn Face.build(mut t: Tables) -> Face fails { BadFont } {
         strike_size: if has_os2 { i16_at(os2, 26).to_f32() } else { 0.0 },
         weight: if has_os2 { u16_at(os2, 4).to_u32() } else if (u16_at(head, 44) & 1) != 0 { 700 } else { 400 },
         italic: (sel & 1) != 0 || (u16_at(head, 44) & 2) != 0,
-        color: t.take("COLR").len() + t.take("CBLC").len() > 0,
+        color: t.take("COLR").len() + t.take("CBLC").len() + t.take("sbix").len() > 0,
         axes: read_axes(t.take("fvar")),
         ascii: [],
         hmtx: move hmtx,
@@ -219,6 +222,9 @@ pub fn Face.add_outlines(mut f: Face, mut t: Tables) {
     f.loca = t.take("loca")
     f.cff = t.take("CFF ")
     f.gvar = t.take("gvar")
+    f.cbdt = t.take("CBDT")
+    f.cblc = t.take("CBLC")
+    f.sbix = t.take("sbix")
     f.cff_info = CffInfo.read(f.cff)
     f.outlines = true
 }

@@ -64,3 +64,27 @@ The display list takes shaped glyphs (`Op.Glyphs`) or text to shape again (`Op.T
 baseline's position. Call `f.load_outlines()` once before painting.
 
 `f.unsupported` lists what text needed and this package can't draw, such as `color emoji`.
+
+Lines on text: `f.text_line(id, 1 | 2 | 4, thickness or 0)` gives the top (down from the baseline) and
+thickness of an underline, overline or line-through; draw it with `Op.Line`.
+
+# Painting
+
+`display.blood` lists every `Op`; build a `DisplayList` in CSS pixels in painting order, then
+
+```blood
+let p = raster.Painter {}                  // keep it: caches glyphs, scaled images, shadows
+let s = raster.Surface.new(1280, 720)      // device pixels
+raster.fill_solid(mut s.px, 0xFFFFFFFF)    // the white canvas behind the page
+p.paint(list, mut fonts, images, scale, scroll_x, scroll_y, raster.Area {}, mut s)
+let file = s.shrink(800).png()
+```
+
+- `images: Vec<Pixels>`, from `raster.decode_image(bytes)`; `Paint.Image(n)` is an index into it.
+- Helpers for style values: `list.round` (corner radii), `linear_line` (angle), `place_stops`,
+  `fit_rect` (object-fit, background-size cover and contain), `list.push_layer` (opacity, filters).
+- Boxes snap to device pixels as in Chromium; give unrounded layout positions.
+- An SVG file: `SvgDoc.parse(text)`, `size()`, `draw(mut list, mut fonts, box, color)`. Inline `<svg>`:
+  build the same `SvgDoc` with `add`, one node per element (`#text` for text), writing computed styles in
+  as attributes (`fill`, `stroke`, `stroke-width`, `opacity`, `font-size`, ...).
+- After a paint, `p.unsupported`, `fonts.unsupported` and `doc.unsupported` name what wasn't drawn.

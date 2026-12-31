@@ -1,0 +1,140 @@
+/// Glyphs that are little pictures: `CBDT` (Noto Color Emoji) and `sbix` (Apple Color Emoji).
+namespace raster
+
+/// Where a glyph's PNG is and how it sits, in pixels of its own size.
+@derive(Copy)
+struct Picture {
+    from: u64
+    to: u64
+    apple: bool
+    ppem: f32
+    x: f32                       // from the pen to its left side
+    y: f32                       // from the baseline up to its top, or to its bottom for Apple's
+}
+
+priv fn glyph_picture(f: Face, g: u32, want: f32) -> Option<Picture> {
+    if f.sbix.len() > 0 { sbix_picture(f, g.to_u64(), want) } else { cbdt_picture(f.cblc, f.cbdt, g.to_u64(), want) }
+}
+
+priv fn sbix_picture(f: Face, g: u64, want: f32) -> Option<Picture> {
+    let d: [u8] = f.sbix
+    let best: u64 = 0
+    let size: f32 = 0.0
+    // The smallest set that is big enough, or else the biggest.
+    for i in 0u64..std.num.min(u32_at(d, 4), 64) {
+        let at = u32_at(d, 8 + i * 4)
+        let ppem = u16_at(d, at).to_f32()
+        if ppem > 0.0 && (size == 0.0 || (size < want && ppem > size) || (ppem >= want && ppem < size)) {
+            size = ppem
+            best = at
+        }
+    }
+    if best == 0 || g >= f.glyphs { return .None }
+    let a = best + u32_at(d, best + 4 + g * 4)
+    let b = best + u32_at(d, best + 8 + g * 4)
+    if b <= a + 8 || b > d.len() || u32_at(d, a + 4) != 0x706E6720 { return .None }
+    // The offsets count from the corner of the glyph's box.
+    let k = size / f.upem
+    let long = f.loca_long
+    let box = if long { u32_at(f.loca, g * 4) } else { u16_at(f.loca, g * 2) * 2 }
+    let x = i16_at(f.glyf, box + 2).to_f32() * k
+    let y = i16_at(f.glyf, box + 4).to_f32() * k
+    .Some(Picture { from: a + 8, to: b, apple: true, ppem: size, x: x + i16_at(d, a).to_f32(), y: y + i16_at(d, a + 2).to_f32() })
+}
+
+priv fn cbdt_picture(d: [u8], data: [u8], g: u64, want: f32) -> Option<Picture> {
+    let best: u64 = 0
+    let size: f32 = 0.0
+    for i in 0u64..std.num.min(u32_at(d, 4), 64) {
+        let r = 8 + i * 48
+        let ppem = u8_at(d, r + 45).to_f32()
+        if g < u16_at(d, r + 40) || g > u16_at(d, r + 42) || ppem == 0.0 { continue }
+        if size == 0.0 || (size < want && ppem > size) || (ppem >= want && ppem < size) {
+            size = ppem
+            best = r
+        }
+    }
+    if best == 0 { return .None }
+    let list = u32_at(d, best)
+    for i in 0u64..std.num.min(u32_at(d, best + 8), 65_536) {
+        let e = list + i * 8
+        let first = u16_at(d, e)
+        if g < first || g > u16_at(d, e + 2) { continue }
+        let t = list + u32_at(d, e + 4)
+        let form = u16_at(d, t)
+        let kind = u16_at(d, t + 2)
+        let base = u32_at(d, t + 4)
+        let k = g - first
+        let a: u64 = 0
+        let b: u64 = 0
+        if form == 1 {
+            a = u32_at(d, t + 8 + k * 4)
+            b = u32_at(d, t + 12 + k * 4)
+        } else if form == 3 {
+            a = u16_at(d, t + 8 + k * 2)
+            b = u16_at(d, t + 10 + k * 2)
+        } else if form == 2 {
+            a = u32_at(d, t + 8) * k
+            b = a + u32_at(d, t + 8)
+        } else if form == 4 {
+            for j in 0u64..u32_at(d, t + 8) {
+                if u16_at(d, t + 12 + j * 4) == g {
+                    a = u16_at(d, t + 14 + j * 4)
+                    b = u16_at(d, t + 18 + j * 4)
+                    break
+                }
+            }
+        }
+        if b <= a { continue }
+        let at = base + a
+        // Small metrics, large ones, or the index's own for format 2.
+        let m: u64 = if kind == 17 { 5 } else if kind == 18 { 8 } else { 0 }
+        let (x, y) = if m > 0 { (i8_at(data, at + 2), i8_at(data, at + 3)) } else { (i8_at(d, t + 14), i8_at(d, t + 15)) }
+        let len = u32_at(data, at + m)
+        let from = at + m + 4
+        if kind < 17 || kind > 19 || len == 0 || from + len > data.len() { return .None }
+        return .Some(Picture { from, to: from + len, apple: false, ppem: size, x: x.to_f32(), y: y.to_f32() })
+    }
+    .None
+}
+
+// A picture glyph, decoded and placed: sizes and offsets are fractions of the font size.
+@derive(Copy)
+struct PicBox {
+    image: u32                   // index into `Painter.pics`, NONE when it can't be drawn
+    x: f32 = 0.0
+    y: f32 = 0.0                 // from the baseline down to the top, usually negative
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+/// Draws a picture glyph. False when there's no picture for it.
+pub fn Painter.emoji(mut p: Painter, g: Glyph, fonts: Fonts, x: f32, y: f32) -> bool {
+    let n: view Inst = fonts.insts[g.face.to_u64()]
+    let f: view Face = fonts.faces[n.face.to_u64()]
+    let want = n.size * p.mat.size()
+    // Sharper sets of pictures are for larger sizes, so the choice is part of the key.
+    let step: u64 = if want <= 32.0 { 0 } else if want <= 64.0 { 1 } else { 2 }
+    let key = (n.face.to_u64() << 34) | (step << 32) | g.id.to_u64()
+    let b = p.pic_boxes.get_cloned(key) ?? PicBox { image: NONE }
+    if b.image == NONE && !p.pic_boxes.contains(key) {
+        if glyph_picture(f, g.id, want) is .Some(q) {
+            let bytes: [u8] = if q.apple { f.sbix } else { f.cbdt }
+            if (try decode_image(bytes[q.from..q.to])) is .Ok(pix) {
+                let w = pix.w.to_f32() / q.ppem
+                let h = pix.h.to_f32() / q.ppem
+                let up = q.y / q.ppem
+                b = PicBox { image: p.pics.len().to_u32(), x: q.x / q.ppem, y: if q.apple { 0.0 - up - h } else { 0.0 - up }, w, h }
+                p.pics.push(pix.clone())
+            }
+        }
+        p.pic_boxes.insert(key, b)
+    }
+    if b.image == NONE { return false }
+    let r = Rect { x: x + g.x + b.x * n.size, y: y - g.y + b.y * n.size, w: b.w * n.size, h: b.h * n.size }
+    let pics = std.mem.take(mut p.pics)
+    let none = DisplayList {}
+    p.tile(none, r, NO_RADII, .Image(b.image), r, 0.0, 0.0, true, pics)
+    p.pics = move pics
+    true
+}

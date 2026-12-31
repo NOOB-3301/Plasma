@@ -403,7 +403,9 @@ pub fn Painter.glyph_run(mut p: Painter, run: [Glyph], mut fonts: Fonts, x: f32,
     let zoom = p.mat.a
     if !p.mat.is_upright() || p.mat.a != p.mat.d {
         let shape = Path {}
-        for g in run { p.glyph_path(g, mut fonts, x, y, mut shape) }
+        for g in run {
+            if g.face != NONE && fonts.faces[fonts.insts[g.face.to_u64()].face.to_u64()].color { let _ = p.emoji(g, fonts, x, y) } else { p.glyph_path(g, mut fonts, x, y, mut shape) }
+        }
         p.start_path(shape, p.mat)
         p.pour(false, .Solid(color), none)
         return
@@ -422,8 +424,12 @@ pub fn Painter.glyph_run(mut p: Painter, run: [Glyph], mut fonts: Fonts, x: f32,
     let (ox, oy) = p.mat.apply(x, y)
     let clip = p.clip.area
     for g in run {
-        if g.face == NONE || (g.id == 0 && g.adv > 0.0) || fonts.faces[fonts.insts[g.face.to_u64()].face.to_u64()].color {
-            if g.adv > 0.0 { p.missing_box(g, x, y, fonts, color) }
+        let color_font = g.face != NONE && fonts.faces[fonts.insts[g.face.to_u64()].face.to_u64()].color
+        if g.face == NONE || (g.id == 0 && g.adv > 0.0) || color_font {
+            if g.adv > 0.0 && !(color_font && p.emoji(g, fonts, x, y)) {
+                p.missing_box(g, x, y, fonts, color)
+                if color_font { p.note("color emoji") }
+            }
             continue
         }
         // Glyphs are drawn at quarter pixels across and whole pixels down.

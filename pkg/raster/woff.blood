@@ -12,7 +12,7 @@ pub fn Face.from_bytes(d: [u8], index: u64) -> Face fails { BadFont } {
     let outlines = Tables {}
     for name in OUTLINE_TABLES {
         let tag = tag_of(name)
-        for i in 0u64..t.tags.len() { if t.tags[i] == tag { outlines.push(tag, std.mem.take(mut t.data[i])) } }
+        for i in 0u64..t.tags.len() { if t.tags[i] == tag { outlines.push(tag, t.data[i].clone()) } }
     }
     let f = Face.build(mut t)?
     f.add_outlines(mut outlines)
