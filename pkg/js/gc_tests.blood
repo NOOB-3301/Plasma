@@ -102,3 +102,13 @@ test "a listener that points back at its node doesn't keep it" {
     assert rt.page.doc.nodes[ul].wrapper == 0
     let _u: u64 = used
 }
+
+test "arguments still works once so many shapes exist that unused ones go" {
+    let rt: Rt = fresh()
+    // Both kinds of `arguments` are made once, so that how they look is remembered.
+    assert ev_in(mut rt, "var loose = function() { return arguments.length + ':' + arguments[0] + ':' + [...arguments].length }; var strict = function() { 'use strict'; return arguments.length + ':' + arguments[0] + ':' + [...arguments].length }; loose(7, 8) + ' ' + strict(7, 8)") == "2:7:2 2:7:2"
+    assert ev_in(mut rt, "var keep = []; for (let i = 0; i < 21000; i++) keep.push({ ['k' + i]: 1 }); keep.length") == "21000"
+    rt.collect()
+    // New shapes take the numbers of those that went.
+    assert ev_in(mut rt, "for (let i = 0; i < 100; i++) keep.push({ ['z' + i]: 1 }); loose(7, 8) + ' ' + strict(7, 8)") == "2:7:2 2:7:2"
+}

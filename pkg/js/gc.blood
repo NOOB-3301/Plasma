@@ -74,6 +74,7 @@ fn Rt.mark_roots(mut rt: Rt) {
     rt.mark_shape(rt.array_shape)
     rt.mark_shape(rt.fn_shape)
     rt.mark_shape(rt.result_shape)
+    for i in 0u64..2 { let h: u64 = rt.args_like[i].head; if h != 0 { rt.mark_shape((h & 0xFFFF_FFFF).to_u32()) } }
     let r: u64 = rt.result
     rt.mark(r)
     rt.mark(rt.empty_str)
