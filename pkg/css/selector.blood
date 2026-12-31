@@ -1,0 +1,741 @@
+/// Selectors level 4: parsing, specificity and serialization. Matching is in `matching.blood`.
+namespace css
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Comb { Desc, Child, Next, Later }
+
+/// Pseudo-classes that need no argument.
+@derive(Copy, Eq, Show, std.Enum)
+@repr(u8)
+pub enum State {
+    Root, Scope, Empty, FirstChild, LastChild, OnlyChild, FirstOfType, LastOfType, OnlyOfType
+    Checked, Disabled, Enabled, Required, Optional, Valid, Invalid, UserValid, UserInvalid, InRange, OutOfRange
+    PlaceholderShown, ReadOnly, ReadWrite, Default, Indeterminate
+    Hover, Active, Focus, FocusVisible, FocusWithin, Target, Link, AnyLink, Visited
+    Defined, Modal, Open, PopoverOpen, Fullscreen, Autofill, Playing, Paused, PictureInPicture, TargetWithin
+}
+const STATE_NAMES: [str; 44] = ["root", "scope", "empty", "first-child", "last-child", "only-child", "first-of-type", "last-of-type", "only-of-type", "checked", "disabled", "enabled", "required", "optional", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "placeholder-shown", "read-only", "read-write", "default", "indeterminate", "hover", "active", "focus", "focus-visible", "focus-within", "target", "link", "any-link", "visited", "defined", "modal", "open", "popover-open", "fullscreen", "autofill", "playing", "paused", "picture-in-picture", "target-within"]
+
+@derive(Copy, Eq, Show, std.Enum)
+@repr(u8)
+pub enum Pseudo { None, Before, After, Marker, Placeholder, Selection, Backdrop, FileButton, FirstLine, FirstLetter, Other }
+const PSEUDO_NAMES: [str; 11] = ["", "before", "after", "marker", "placeholder", "selection", "backdrop", "file-selector-button", "first-line", "first-letter", ""]
+
+/// The pseudo-element called `::name`, as `getComputedStyle` takes it.
+pub fn pseudo_named(name: str) -> Pseudo {
+    let n = lower(name)
+    for i in 1..10 { if PSEUDO_NAMES[i] == n { return Pseudo.of(i) } }
+    .Other
+}
+
+/// One test on an element, or the step to another one. Indexes point into the owning `Selectors`.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Any
+    Tag(u32, u32)              // atoms: lower case for HTML elements, as written for others
+    Id(u32)
+    Class(u32)
+    Attr(u32)
+    Is(u32)
+    Where(u32)
+    Not(u32)
+    Has(u32)
+    Amp(u32)                   // `&`: any of the parent rule's selectors
+    AmpScope                   // `&` outside any rule
+    Nth(u32)
+    State(State)
+    Host
+    HostFn(u32)
+    HostContext(u32)
+    Slotted(u32)
+    PartName(u32)              // index into strs
+    Lang(u32)
+    Dir(bool)                  // true = rtl
+    Never(u32)                 // a vendor pseudo-class that never matches; name in strs
+    Anchor                     // the element `:has()` was asked about
+    Comb(Comb)
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum AttrOp { Has, Equals, Word, Dash, Prefix, Suffix, Contains }
+
+@derive(Eq)
+pub struct AttrSel {
+    pub name: u32              // atom in lower case, for HTML elements
+    pub exact: u32             // as written
+    pub op: AttrOp = .Has
+    pub val: str = ""
+    pub ci: bool = false       // values compare without case
+    pub flag: u8 = 0           // the `i` or `s` written
+    pub any_ns: bool = false
+}
+
+@derive(Eq)
+pub struct Nth {
+    pub a: i32
+    pub b: i32
+    pub last: bool = false
+    pub of_type: bool = false
+    pub of: Option<u32> = .None    // index into subs
+}
+
+/// One complex selector: `parts[from..to]`, compounds from right to left, so matching reads forwards.
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub from: u32
+    pub to: u32
+    pub spec: u32 = 0          // ids << 20 | classes << 10 | types
+    pub pseudo: Pseudo = .None
+    pub pseudo_name: u32 = 0   // index into strs + 1, for `Other`
+}
+
+/// A parsed selector list. It owns everything its parts point to.
+@derive(Eq)
+pub struct Selectors {
+    pub sels: Vec<Sel> = []
+    pub parts: Vec<Part> = []
+    pub subs: Vec<Selectors> = []
+    pub attrs: Vec<AttrSel> = []
+    pub nths: Vec<Nth> = []
+    pub strs: Vec<str> = []
+    pub amp: bool = false      // has `&` somewhere
+}
+
+priv const CLASS_SPEC: u32 = 1024
+priv const ID_SPEC: u32 = 1048576
+
+@derive(Copy)
+priv enum How { Plain, Relative, Nested }  // Relative: `:has()`; Nested: inside a style rule
+
+/// Parses a selector list, as for `querySelectorAll`. None if any part is invalid.
+pub fn parse_selectors(text: str, mut atoms: dom.Atoms) -> Option<Selectors> {
+    let c = Cur.new(text)
+    let r = selector_list(mut c, mut atoms, .None, .Plain, false)?
+    if !c.done() { return .None }
+    .Some(move r)
+}
+
+/// Parses the selector list of a style rule. `parent` holds the selectors of the rule it is nested in.
+pub fn parse_rule_selectors(text: str, mut atoms: dom.Atoms, parent: Option<view Selectors>) -> Option<Selectors> {
+    let c = Cur.new(text)
+    let how: How = if parent.is_some() { .Nested } else { .Plain }
+    let r = selector_list(mut c, mut atoms, parent, how, false)?
+    if !c.done() { return .None }
+    .Some(move r)
+}
+
+/// Reads up to `)` or the end. `forgiving` drops invalid selectors instead of failing.
+priv fn selector_list(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selectors>, how: How, forgiving: bool) -> Option<Selectors> {
+    let out = Selectors {}
+    if forgiving {
+        let t = c.peek_ws()
+        if t.kind is .RParen | .Eof { return .Some(move out) }
+    }
+    loop {
+        let start = c.i
+        let marks = (out.parts.len(), out.subs.len(), out.attrs.len())
+        let ok = complex(mut c, mut atoms, parent, how, mut out)
+        if ok {
+            let t = c.peek_ws()
+            if !(t.kind is .Comma | .RParen | .Eof) { ok = false }
+        }
+        if !ok {
+            if !forgiving { return .None }
+            if out.sels.len() > 0 && out.sels[out.sels.len() - 1].to.to_u64() > marks.0 { out.sels.truncate(out.sels.len() - 1) }
+            out.parts.truncate(marks.0)
+            c.i = start
+            loop {
+                let t = c.peek()
+                if t.kind is .Comma | .RParen | .Eof { break }
+                c.skip_one()
+            }
+        }
+        if !c.eat_kind(.Comma) { break }
+    }
+    .Some(move out)
+}
+
+/// One complex selector, appended to `out`.
+priv fn complex(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selectors>, how: How, mut out: Selectors) -> bool {
+    let compounds: Vec<Vec<Part>> = []
+    let combs: Vec<Comb> = []     // combs[i] stands before compounds[i + 1]
+    let sel = Sel { from: 0, to: 0 }
+    let has_amp = false
+    let lead: Option<Comb> = combinator(mut c)
+    if lead.is_some() && how is .Plain { return false }
+    if how is .Relative {
+        compounds.push([.Anchor])
+        combs.push(lead ?? .Desc)
+    }
+    loop {
+        let parts: Vec<Part> = []
+        let before = c.i
+        if !compound(mut c, mut atoms, parent, how, mut out, mut parts, mut sel) { return false }
+        if c.i == before { return false }
+        for p in parts {
+            match p {
+                .Amp(_) | .AmpScope => { has_amp = true }
+                .Is(k) | .Where(k) | .Not(k) | .Has(k) => { if out.subs[k].amp { has_amp = true } }
+                .Nth(k) => { if out.nths[k].of is .Some(q) && out.subs[q].amp { has_amp = true } }
+                _ => ()
+            }
+        }
+        compounds.push(move parts)
+        let start = c.i
+        let spaced = c.peek().kind is .Space
+        let k = combinator(mut c)
+        if k is .Some(x) {
+            if !(sel.pseudo is .None) { return false }
+            combs.push(x)
+        } else {
+            let t = c.peek_ws()
+            if t.kind is .Comma | .RParen | .Eof || !spaced {
+                break
+            }
+            if !(sel.pseudo is .None) { return false }
+            combs.push(.Desc)
+        }
+    }
+    if how is .Nested && (!has_amp || lead.is_some()) {
+        if parent is .Some(p) {
+            out.subs.push(p.to_owned())
+            sel.spec += max_spec(p)
+            let first: Vec<Part> = [.Amp((out.subs.len() - 1).to_u32())]
+            let all: Vec<Vec<Part>> = [move first]
+            all.append_move(move compounds)
+            compounds = move all
+            let ks: Vec<Comb> = [lead ?? .Desc]
+            ks.append_move(move combs)
+            combs = move ks
+        }
+    }
+    if has_amp { out.amp = true }
+    sel.from = out.parts.len().to_u32()
+    let i = compounds.len()
+    while i > 0 {
+        i -= 1
+        for p in compounds[i] { out.parts.push(p) }
+        if i > 0 { out.parts.push(.Comb(combs[i - 1])) }
+    }
+    sel.to = out.parts.len().to_u32()
+    out.sels.push(sel)
+    true
+}
+
+/// `>`, `+` or `~` with the spaces around it.
+priv fn combinator(mut c: Cur) -> Option<Comb> {
+    let t = c.peek_ws()
+    if !(t.kind is .Delim) { return .None }
+    let k: Comb = match t.ch { '>' => .Child, '+' => .Next, '~' => .Later, _ => return .None }
+    c.bump()
+    c.ws()
+    .Some(k)
+}
+
+priv fn compound(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selectors>, how: How, mut out: Selectors, mut parts: Vec<Part>, mut sel: Sel) -> bool {
+    c.ws()
+    let first = true
+    loop {
+        let t = c.peek()
+        match t.kind {
+            .Ident => {
+                if !first { return false }
+                let next = c.toks[c.i + 1]
+                if next.kind is .Delim && next.ch == '|' && !(c.toks[c.i + 2].kind is .Delim && c.toks[c.i + 2].ch == '=') { return false } // no @namespace prefixes
+                let name = c.val(t)
+                parts.push(.Tag(atoms.intern_lower(name), atoms.intern(name)))
+                sel.spec += 1
+                c.bump()
+            }
+            .Delim if t.ch == '*' => {
+                if !first { return false }
+                c.bump()
+                if c.peek().kind is .Delim && c.peek().ch == '|' {
+                    c.bump()
+                    let u = c.peek()
+                    if u.kind is .Ident {
+                        let name = c.val(u)
+                        parts.push(.Tag(atoms.intern_lower(name), atoms.intern(name)))
+                        sel.spec += 1
+                    } else if u.kind is .Delim && u.ch == '*' { parts.push(.Any) }
+                    else { return false }
+                    c.bump()
+                } else { parts.push(.Any) }
+            }
+            .Delim if t.ch == '&' => {
+                if !(sel.pseudo is .None) { return false }
+                c.bump()
+                if parent is .Some(p) {
+                    out.subs.push(p.to_owned())
+                    sel.spec += max_spec(p)
+                    parts.push(.Amp((out.subs.len() - 1).to_u32()))
+                } else { parts.push(.AmpScope) }
+                // A type selector may follow `&`.
+                if first && c.peek().kind is .Ident { continue }
+            }
+            .Hash => {
+                if !t.flag || !(sel.pseudo is .None) { return false }
+                parts.push(.Id(atoms.intern(c.val(t))))
+                sel.spec += ID_SPEC
+                c.bump()
+            }
+            .Delim if t.ch == '.' => {
+                c.bump()
+                let u = c.peek()
+                if !(u.kind is .Ident) || !(sel.pseudo is .None) { return false }
+                parts.push(.Class(atoms.intern(c.val(u))))
+                sel.spec += CLASS_SPEC
+                c.bump()
+            }
+            .LBrack => {
+                if !(sel.pseudo is .None) { return false }
+                c.bump()
+                if !attribute(mut c, mut atoms, mut out, mut parts) { return false }
+                sel.spec += CLASS_SPEC
+            }
+            .Colon => {
+                c.bump()
+                if c.peek().kind is .Colon {
+                    c.bump()
+                    if !pseudo_element(mut c, mut atoms, mut out, mut parts, mut sel) { return false }
+                } else if !pseudo_class(mut c, mut atoms, parent, mut out, mut parts, mut sel) { return false }
+            }
+            _ => break
+        }
+        first = false
+    }
+    !first
+}
+
+priv fn attribute(mut c: Cur, mut atoms: dom.Atoms, mut out: Selectors, mut parts: Vec<Part>) -> bool {
+    let any_ns = false
+    if c.eat_delim('*') {
+        if !c.eat_delim('|') { return false }
+        any_ns = true
+    } else { let _ = c.eat_delim('|') }
+    let t = c.peek_ws()
+    if !(t.kind is .Ident) { return false }
+    let name = c.val(t)
+    let a = AttrSel { name: atoms.intern_lower(name), exact: atoms.intern(name), any_ns: any_ns }
+    c.bump()
+    let u = c.next()
+    if u.kind is .Space { u = c.peek_ws(); c.bump() }
+    if !(u.kind is .RBrack | .Eof) {
+        if !(u.kind is .Delim) { return false }
+        if u.ch == '=' { a.op = .Equals }
+        else {
+            a.op = match u.ch { '~' => .Word, '|' => .Dash, '^' => .Prefix, '$' => .Suffix, '*' => .Contains, _ => return false }
+            let e = c.next()
+            if !(e.kind is .Delim) || e.ch != '=' { return false }
+        }
+        let v = c.peek_ws()
+        if !(v.kind is .Ident | .Str) { return false }
+        a.val = c.val(v)
+        c.bump()
+        let f = c.peek_ws()
+        a.ci = value_ignores_case(lower(name))
+        if f.kind is .Ident {
+            if c.named(f, "i") {
+                a.ci = true
+                a.flag = 'i'
+            } else if c.named(f, "s") {
+                a.ci = false
+                a.flag = 's'
+            } else { return false }
+            c.bump()
+        }
+        let e = c.peek_ws()
+        if !(e.kind is .RBrack | .Eof) { return false }
+        c.bump()
+    }
+    out.attrs.push(move a)
+    parts.push(.Attr((out.attrs.len() - 1).to_u32()))
+    true
+}
+
+/// Attributes whose values HTML compares without case.
+priv fn value_ignores_case(name: str) -> bool {
+    match name {
+        "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset" | "checked" | "clear" | "codetype" | "color" | "compact" | "declare" | "defer" | "dir" | "direction" | "disabled" | "enctype" | "face" | "frame" | "hreflang" | "http-equiv" | "lang" | "language" | "link" | "media" | "method" | "multiple" | "nohref" | "noresize" | "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" | "scope" | "scrolling" | "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink" => true
+        _ => false
+    }
+}
+
+priv fn add_sub(mut out: Selectors, move s: Selectors) -> u32 {
+    out.subs.push(move s)
+    (out.subs.len() - 1).to_u32()
+}
+priv fn add_str(mut out: Selectors, move s: str) -> u32 {
+    out.strs.push(move s)
+    (out.strs.len() - 1).to_u32()
+}
+
+priv fn max_spec(s: Selectors) -> u32 {
+    let m: u32 = 0
+    for x in s.sels { if x.spec > m { m = x.spec } }
+    m
+}
+
+priv fn pseudo_class(mut c: Cur, mut atoms: dom.Atoms, parent: Option<view Selectors>, mut out: Selectors, mut parts: Vec<Part>, mut sel: Sel) -> bool {
+    let t = c.next()
+    let name = lower(c.val(t))
+    if t.kind is .Ident {
+        if name == "before" || name == "after" || name == "first-line" || name == "first-letter" {
+            if !(sel.pseudo is .None) { return false }
+            sel.pseudo = pseudo_named(name)
+            sel.spec += 1
+            return true
+        }
+        if !(sel.pseudo is .None) {
+            // `::-webkit-scrollbar-thumb:hover`: a state of the pseudo-element, which no box here has.
+            sel.pseudo = .Other
+            sel.spec += CLASS_SPEC
+            if sel.pseudo_name == 0 { sel.pseudo_name = add_str(mut out, "before") + 1 }
+            for i in 0..STATE_NAMES.len() { if STATE_NAMES[i] == name { return true } }
+            return name.starts_with("-webkit-") || name == "horizontal" || name == "vertical" || name == "start" || name == "end" || name == "increment" || name == "decrement" || name == "single-button" || name == "double-button" || name == "no-button" || name == "corner-present" || name == "window-inactive"
+        }
+        sel.spec += CLASS_SPEC
+        if name == "host" {
+            parts.push(.Host)
+            return true
+        }
+        for i in 0..STATE_NAMES.len() {
+            if STATE_NAMES[i] == name {
+                parts.push(.State(State.of(i)))
+                return true
+            }
+        }
+        if name == "-webkit-any-link" {
+            parts.push(.State(.AnyLink))
+            return true
+        }
+        match name {
+            "-webkit-autofill" | "-webkit-full-screen" | "-webkit-full-page-media" | "-webkit-drag" | "-internal-autofill-selected" | "-internal-autofill-previewed" | "active-view-transition" | "buffering" | "muted" | "seeking" | "stalled" | "volume-locked" | "current" | "past" | "future" | "has-slotted" | "target-current" | "xr-overlay" => {
+                parts.push(.Never(add_str(mut out, move name)))
+                true
+            }
+            _ => false
+        }
+    } else if t.kind is .Function {
+        if !(sel.pseudo is .None) { return false }
+        match name {
+            "is" | "where" | "not" | "-webkit-any" | "-moz-any" | "matches" => {
+                if name == "-moz-any" || name == "matches" { return false }
+                let forgiving = name != "not"
+                let .Some(s) = selector_list(mut c, mut atoms, parent, .Plain, forgiving) else { return false }
+                if !c.close() { return false }
+                for x in s.sels { if !(x.pseudo is .None) { return false } }
+                if name != "where" { sel.spec += max_spec(s) }
+                let k = add_sub(mut out, move s)
+                parts.push(if name == "not" { .Not(k) } else if name == "where" { .Where(k) } else { .Is(k) })
+                true
+            }
+            "has" => {
+                let .Some(s) = selector_list(mut c, mut atoms, parent, .Relative, false) else { return false }
+                if !c.close() { return false }
+                sel.spec += max_spec(s)
+                parts.push(.Has(add_sub(mut out, move s)))
+                true
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                let .Some((a, b)) = an_plus_b(mut c) else { return false }
+                let n = Nth { a: a, b: b, last: name.starts_with("nth-last"), of_type: name.ends_with("type") }
+                sel.spec += CLASS_SPEC
+                if !n.of_type && c.eat("of") {
+                    let .Some(s) = selector_list(mut c, mut atoms, parent, .Plain, false) else { return false }
+                    sel.spec += max_spec(s)
+                    n.of = .Some(add_sub(mut out, move s))
+                }
+                if !c.close() { return false }
+                out.nths.push(move n)
+                parts.push(.Nth((out.nths.len() - 1).to_u32()))
+                true
+            }
+            "host" | "host-context" => {
+                let .Some(s) = selector_list(mut c, mut atoms, .None, .Plain, false) else { return false }
+                if !c.close() || s.sels.len() != 1 { return false }
+                sel.spec += CLASS_SPEC + max_spec(s)
+                let k = add_sub(mut out, move s)
+                parts.push(if name == "host" { .HostFn(k) } else { .HostContext(k) })
+                true
+            }
+            "lang" => {
+                let from = c.i
+                loop {
+                    let u = c.peek()
+                    if u.kind is .RParen | .Eof { break }
+                    if !(u.kind is .Ident | .Str | .Comma | .Space) && !(u.kind is .Delim && u.ch == '*') { return false }
+                    c.bump()
+                }
+                let list = ""
+                for i in from..c.i {
+                    let u = c.toks[i]
+                    if u.kind is .Ident | .Str {
+                        if list.len() > 0 { list.push(" ") }
+                        list.push(c.val(u))
+                    }
+                }
+                if list.len() == 0 || !c.close() { return false }
+                sel.spec += CLASS_SPEC
+                parts.push(.Lang(add_str(mut out, move list)))
+                true
+            }
+            "dir" => {
+                let u = c.peek_ws()
+                if !(u.kind is .Ident) { return false }
+                let v = lower(c.val(u))
+                c.bump()
+                if !c.close() { return false }
+                sel.spec += CLASS_SPEC
+                parts.push(if v == "ltr" || v == "rtl" { .Dir(v == "rtl") } else { .Never(add_str(mut out, "dir($v)")) })
+                true
+            }
+            "state" | "active-view-transition-type" => {
+                let from = c.i
+                while !(c.peek().kind is .RParen | .Eof) { c.skip_one() }
+                let text = "$name(${c.span(from, c.i)})"
+                if !c.close() { return false }
+                sel.spec += CLASS_SPEC
+                parts.push(.Never(add_str(mut out, move text)))
+                true
+            }
+            _ => false
+        }
+    } else { false }
+}
+
+priv fn pseudo_element(mut c: Cur, mut atoms: dom.Atoms, mut out: Selectors, mut parts: Vec<Part>, mut sel: Sel) -> bool {
+    if !(sel.pseudo is .None) { return false }
+    let t = c.next()
+    let name = lower(c.val(t))
+    if t.kind is .Function {
+        match name {
+            "slotted" => {
+                let .Some(s) = selector_list(mut c, mut atoms, .None, .Plain, false) else { return false }
+                if !c.close() || s.sels.len() != 1 { return false }
+                sel.spec += 1 + max_spec(s)
+                parts.push(.Slotted(add_sub(mut out, move s)))
+                true
+            }
+            "part" => {
+                let names = ""
+                loop {
+                    let u = c.peek_ws()
+                    if !(u.kind is .Ident) { break }
+                    if names.len() > 0 { names.push(" ") }
+                    names.push(c.val(u))
+                    c.bump()
+                }
+                if names.len() == 0 || !c.close() { return false }
+                sel.spec += 1
+                parts.push(.PartName(add_str(mut out, move names)))
+                true
+            }
+            "highlight" | "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "picker" | "scroll-button" | "cue" => {
+                let from = c.i
+                while !(c.peek().kind is .RParen | .Eof) { c.skip_one() }
+                let text = "$name(${c.span(from, c.i)})"
+                if !c.close() { return false }
+                sel.pseudo = .Other
+                sel.pseudo_name = add_str(mut out, move text) + 1
+                sel.spec += 1
+                true
+            }
+            _ => false
+        }
+    } else if t.kind is .Ident {
+        let p = pseudo_named(name)
+        if name == "-webkit-input-placeholder" { p = .Placeholder }
+        if name == "-webkit-file-upload-button" { p = .FileButton }
+        if p is .Other {
+            let known = name.starts_with("-webkit-") || name.starts_with("-internal-")
+            match name { "cue" | "details-content" | "grammar-error" | "spelling-error" | "target-text" | "view-transition" | "scroll-marker" | "scroll-marker-group" | "column" | "checkmark" | "picker-icon" | "search-text" => { known = true }, _ => () }
+            if !known { return false }
+            sel.pseudo_name = add_str(mut out, move name) + 1
+        }
+        sel.pseudo = p
+        sel.spec += 1
+        true
+    } else { false }
+}
+
+/// The argument of `:nth-child()`: `odd`, `even`, `3`, `2n + 1`, `-n+3` ...
+priv fn an_plus_b(mut c: Cur) -> Option<(i32, i32)> {
+    let t = c.peek_ws()
+    if t.kind is .Number {
+        if !t.flag { return .None }
+        c.bump()
+        return .Some((0, t.num.to_i32()))
+    }
+    // The tokens of `-n-3` and friends split in many ways, so read the text itself.
+    let from = c.i
+    let text = ""
+    loop {
+        let u = c.peek()
+        if u.kind is .RParen | .Eof { break }
+        if u.kind is .Ident && text.len() > 0 && c.named(u, "of") { break }
+        if !(u.kind is .Ident | .Number | .Dim | .Space) && !(u.kind is .Delim && (u.ch == '+' || u.ch == '-')) { return .None }
+        text.push(c.src[u.at.to_u64()..u.end.to_u64()])
+        c.bump()
+    }
+    text = lower(text.trim())
+    if text == "odd" { return .Some((2, 1)) }
+    if text == "even" { return .Some((2, 0)) }
+    let b: [u8] = text
+    let i: u64 = 0
+    let sign: i32 = 1
+    if at(b, 0) == '+' || at(b, 0) == '-' {
+        if b[0] == '-' { sign = -1 }
+        i = 1
+    }
+    let n: i32 = 0
+    let digits = i
+    while is_digit(at(b, i)) {
+        if n < 100000000 { n = n * 10 + (b[i] - '0').to_i32() }
+        i += 1
+    }
+    if i == digits { n = 1 }
+    if at(b, i) != 'n' { return .None }
+    i += 1
+    let a = sign * n
+    while at(b, i) == ' ' || at(b, i) == '\n' || at(b, i) == '\t' { i += 1 }
+    if i >= b.len() { return .Some((a, 0)) }
+    let s2: i32 = if b[i] == '-' { -1 } else if b[i] == '+' { 1 } else { return .None }
+    i += 1
+    while at(b, i) == ' ' || at(b, i) == '\n' || at(b, i) == '\t' { i += 1 }
+    let m: i32 = 0
+    if !is_digit(at(b, i)) { return .None }
+    while is_digit(at(b, i)) {
+        if m < 100000000 { m = m * 10 + (b[i] - '0').to_i32() }
+        i += 1
+    }
+    if i != b.len() { return .None }
+    .Some((a, s2 * m))
+}
+
+/// Appends the list as `selectorText` gives it.
+pub fn push_selectors(mut out: str, s: Selectors, atoms: dom.Atoms) {
+    for i in 0..s.sels.len() {
+        if i > 0 { out.push(", ") }
+        push_sel(mut out, s, i, atoms)
+    }
+}
+
+priv fn push_sel(mut out: str, s: Selectors, k: u64, atoms: dom.Atoms) {
+    let sel = s.sels[k]
+    // Compounds were stored right to left: find where each starts.
+    let starts: Vec<u64> = [sel.from.to_u64()]
+    for i in sel.from.to_u64()..sel.to.to_u64() { if s.parts[i] is .Comb(_) { starts.push(i + 1) } }
+    let n = starts.len()
+    let j = n
+    while j > 0 {
+        j -= 1
+        let i = starts[j]
+        let anchor = i < sel.to.to_u64() && s.parts[i] is .Anchor
+        while i < sel.to.to_u64() {
+            if s.parts[i] is .Comb(_) { break }
+            push_part(mut out, s, s.parts[i], atoms)
+            i += 1
+        }
+        if j > 0 {
+            if s.parts[starts[j] - 1] is .Comb(x) {
+                match x {
+                    .Desc => { if !anchor { out.push(" ") } }
+                    .Child => { out.push(if anchor { "> " } else { " > " }) }
+                    .Next => { out.push(if anchor { "+ " } else { " + " }) }
+                    .Later => { out.push(if anchor { "~ " } else { " ~ " }) }
+                }
+            }
+        }
+    }
+    if !(sel.pseudo is .None) {
+        out.push("::")
+        out.push(if sel.pseudo is .Other && sel.pseudo_name > 0 { s.strs[sel.pseudo_name.to_u64() - 1].clone() } else { PSEUDO_NAMES[sel.pseudo.index()].clone() })
+    }
+}
+
+priv fn push_sub(mut out: str, name: str, s: Selectors, k: u32, atoms: dom.Atoms) {
+    out.push(":")
+    out.push(name)
+    out.push("(")
+    push_selectors(mut out, s.subs[k], atoms)
+    out.push(")")
+}
+
+priv fn push_part(mut out: str, s: Selectors, p: Part, atoms: dom.Atoms) {
+    match p {
+        .Any => { out.push("*") }
+        .Tag(_, e) => push_ident(mut out, atoms.text(e))
+        .Id(a) => {
+            out.push("#")
+            push_ident(mut out, atoms.text(a))
+        }
+        .Class(a) => {
+            out.push(".")
+            push_ident(mut out, atoms.text(a))
+        }
+        .Attr(k) => {
+            let a: view AttrSel = s.attrs[k]
+            out.push(if a.any_ns { "[*|" } else { "[" })
+            push_ident(mut out, atoms.text(a.exact))
+            if !(a.op is .Has) {
+                out.push(match a.op { .Equals => "=", .Word => "~=", .Dash => "|=", .Prefix => "^=", .Suffix => "$=", .Contains => "*=", .Has => "" })
+                push_string(mut out, a.val)
+                if a.flag == 'i' { out.push(" i") }
+                if a.flag == 's' { out.push(" s") }
+            }
+            out.push("]")
+        }
+        .Is(k) => push_sub(mut out, "is", s, k, atoms)
+        .Where(k) => push_sub(mut out, "where", s, k, atoms)
+        .Not(k) => push_sub(mut out, "not", s, k, atoms)
+        .Has(k) => push_sub(mut out, "has", s, k, atoms)
+        .Amp(_) | .AmpScope => { out.push("&") }
+        .Nth(k) => {
+            let n: view Nth = s.nths[k]
+            out.push(if n.last { ":nth-last-" } else { ":nth-" })
+            out.push(if n.of_type { "of-type(" } else { "child(" })
+            if n.a == 0 { out.push_i64(n.b.to_i64()) }
+            else {
+                if n.a == -1 { out.push("-") } else if n.a != 1 { out.push_i64(n.a.to_i64()) }
+                out.push("n")
+                if n.b > 0 { out.push("+") }
+                if n.b != 0 { out.push_i64(n.b.to_i64()) }
+            }
+            if n.of is .Some(q) {
+                out.push(" of ")
+                push_selectors(mut out, s.subs[q], atoms)
+            }
+            out.push(")")
+        }
+        .State(x) => {
+            out.push(":")
+            out.push(STATE_NAMES[x.index()])
+        }
+        .Host => { out.push(":host") }
+        .HostFn(k) => push_sub(mut out, "host", s, k, atoms)
+        .HostContext(k) => push_sub(mut out, "host-context", s, k, atoms)
+        .Slotted(k) => {
+            out.push(":")
+            push_sub(mut out, "slotted", s, k, atoms)
+        }
+        .PartName(k) => {
+            out.push("::part(")
+            out.push(s.strs[k])
+            out.push(")")
+        }
+        .Lang(k) => {
+            out.push(":lang(")
+            out.push(s.strs[k].replace(" ", ", "))
+            out.push(")")
+        }
+        .Dir(rtl) => { out.push(if rtl { ":dir(rtl)" } else { ":dir(ltr)" }) }
+        .Never(k) => {
+            out.push(":")
+            out.push(s.strs[k])
+        }
+        .Anchor | .Comb(_) => ()
+    }
+}
