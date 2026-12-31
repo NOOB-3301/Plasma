@@ -1,0 +1,32 @@
+namespace jslib.bigint
+
+priv fn big(s: str) -> std.bigint.BigInt { from_latin1(s) ?? std.bigint.BigInt.zero() }
+
+test "BigInt text forms" {
+    assert big(" 12 ").to_str() == "12" && big("").is_zero() && big("-0").to_str() == "0" && big("0xfF").to_str() == "255"
+    assert big("0b101").to_str() == "5" && big("+7").to_str() == "7" && big("007").to_str() == "7"
+    for bad in ["1n", "-0x1", "1.5", "1e3", "0x", "-", "1_0", "0b2", "abc"] { assert from_latin1(bad) is .None }
+    assert from_literal("1_000_000").to_str() == "1000000" && from_literal("0xFFFF_FFFF_FFFF_FFFF_F").to_str() == "295147905179352825855"
+    assert from_utf16([0xfeff, 0x39]) is .Some(_) && from_utf16([0x661]) is .None
+}
+
+test "limbs round trip" {
+    let x = big("-123456789012345678901234567890123456789012345678901234567890")
+    assert from_limbs(true, limbs(x)) == x && limbs(big("18446744073709551616")) == [0, 1] && limbs(big("0")).len() == 0
+}
+
+test "asIntN and asUintN" {
+    assert as_uint_n(8, big("-1"))?.to_str() == "255" && as_uint_n(8, big("256"))?.is_zero() && as_int_n(8, big("128"))?.to_str() == "-128"
+    assert as_int_n(8, big("-129"))?.to_str() == "127" && as_int_n(64, big("18446744073709551615"))?.to_str() == "-1"
+    assert as_int_n(1, big("1"))?.to_str() == "-1" && as_int_n(200, big("-5"))?.to_str() == "-5" && as_uint_n(0, big("9"))?.is_zero()
+}
+
+test "numbers and shifts" {
+    assert (from_f64(1e21) ?? big("0")).to_str() == "1000000000000000000000" && from_f64(1.5) is .None && from_f64(std.f64.NAN) is .None
+    assert cmp_f64(big("1"), 1.5) == .Some(.Less) && cmp_f64(big("-1"), -1.5) == .Some(.Greater) && cmp_f64(big("2"), 2.0) == .Some(.Equal)
+    assert cmp_f64(big("2"), std.f64.NAN) is .None && cmp_f64(big("9007199254740993"), 9007199254740992.0) == .Some(.Greater)
+    assert shl(big("-5"), big("-1"))?.to_str() == "-3" && shr(big("5"), big("99999999999999999999"))?.is_zero()
+    assert shr(big("-5"), big("99999999999999999999"))?.to_str() == "-1" && (try shl(big("1"), big("9999999999"))) is .Err(_)
+    assert pow(big("-1"), big("99999999999999999999"))?.to_str() == "-1" && (try pow(big("2"), big("9999999999"))) is .Err(_)
+    assert pow(big("0"), big("0"))?.to_str() == "1"
+}

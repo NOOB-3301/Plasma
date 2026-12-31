@@ -1,0 +1,172 @@
+/// What JavaScript's BigInt needs on top of `std.bigint.BigInt`, whose arithmetic, comparison and
+/// two's-complement bitwise operations already follow the same rules: `div` and `rem` truncate,
+/// `shr` rounds down, and `bit_not(x)` is `-x - 1`.
+namespace jslib.bigint
+
+/// The result would be larger than the engine allows. JavaScript throws
+/// `RangeError: Maximum BigInt size exceeded`.
+@derive(Copy, Show)
+pub struct TooBig {
+    pub bits: u64
+}
+
+/// Largest magnitude, in bits. Browsers stop at twice this.
+pub const MAX_BITS: u64 = 536_870_912
+
+/// Builds a value from its sign and 64-bit limbs, least significant first.
+pub fn from_limbs(negative: bool, limbs: [u64]) -> std.bigint.BigInt {
+    let x = join(limbs)
+    if negative { x.neg() } else { x }
+}
+
+fn join(limbs: [u64]) -> std.bigint.BigInt {
+    let n = limbs.len()
+    if n == 0 { return std.bigint.BigInt.zero() }
+    if n == 1 { return std.bigint.BigInt.from_u64(limbs[0]) }
+    let half = n / 2
+    join(limbs[half..]).shl(half * 64).add(join(limbs[..half]))
+}
+
+/// The magnitude as 64-bit limbs, least significant first, with no zero limb on top.
+pub fn limbs(x: std.bigint.BigInt) -> Vec<u64> {
+    let n = (x.bit_len() + 63) / 64
+    let out = Vec.with_capacity<u64>(n)
+    split(x.abs(), n, mut out)
+    out
+}
+
+fn split(x: std.bigint.BigInt, n: u64, mut out: Vec<u64>) {
+    if n == 0 { return }
+    if n == 1 {
+        out.push(x.to_u64_wrapping())
+        return
+    }
+    let half = n / 2
+    let hi = x.shr(half * 64)
+    split(x.sub(hi.shl(half * 64)), half, mut out)
+    split(hi, n - half, mut out)
+}
+
+/// The value of a BigInt literal without its `n`: decimal, `0x`, `0o` or `0b`, with `_` separators.
+pub fn from_literal(s: [u8]) -> std.bigint.BigInt {
+    let digits = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { if c != '_' { digits.push_byte(c) } }
+    from_latin1(digits.view_of()) ?? std.bigint.BigInt.zero()
+}
+
+/// `BigInt(text)` for Latin-1 text; `.None` is a SyntaxError.
+pub fn from_latin1(s: [u8]) -> Option<std.bigint.BigInt> {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && jslib.num.is_space(s[a].to_u32()) { a += 1 }
+    while b > a && jslib.num.is_space(s[b - 1].to_u32()) { b -= 1 }
+    if a == b { return .Some(std.bigint.BigInt.zero()) }
+    let radix: u32 = 10
+    let negative = false
+    if b - a > 2 && s[a] == '0' && s[a + 1] > '9' {
+        radix = match s[a + 1] {
+            'x' | 'X' => 16,
+            'o' | 'O' => 8,
+            'b' | 'B' => 2,
+            _ => return .None,
+        }
+        a += 2
+    } else if s[a] == '-' || s[a] == '+' {
+        negative = s[a] == '-'
+        a += 1
+    }
+    if a == b { return .None }
+    let digits = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        if s[i] >= 128 || jslib.num.digit_of(s[i]) >= radix { return .None }
+        digits.push_byte(s[i])
+    }
+    let text = digits.into_str_lossy()
+    let x = std.bigint.BigInt.parse_radix(text, radix) catch { std.Malformed { .. } => return .None }
+    .Some(if negative { x.neg() } else { x })
+}
+
+/// `BigInt(text)` for UTF-16 text.
+pub fn from_utf16(s: [u16]) -> Option<std.bigint.BigInt> { from_latin1(jslib.num.narrow(s)) }
+
+/// The exact value of a whole number; `.None` for a fraction, NaN or an infinity (a RangeError).
+pub fn from_f64(x: f64) -> Option<std.bigint.BigInt> {
+    if x != x || x.is_infinite() || x.trunc() != x { return .None }
+    let m = x.abs()
+    let v = if m < 9007199254740992.0 {
+        std.bigint.BigInt.from_u64(m.to_u64())
+    } else {
+        let bits = m.to_bits()
+        std.bigint.BigInt.from_u64((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000).shl((bits >> 52) - 1075)
+    }
+    .Some(if x < 0.0 { v.neg() } else { v })
+}
+
+/// Compares exactly with a number; `.None` for NaN.
+pub fn cmp_f64(x: std.bigint.BigInt, y: f64) -> Option<Ordering> {
+    if y != y { return .None }
+    if y.is_infinite() { return .Some(if y > 0.0 { .Less } else { .Greater }) }
+    let whole = y.floor()
+    let .Some(w) = from_f64(whole) else { return .None }
+    let c = x.cmp(w)
+    .Some(if c == .Equal && whole < y { .Less } else { c })
+}
+
+/// `a * b`, refusing results over [[MAX_BITS]].
+pub fn mul(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    let bits = a.bit_len() + b.bit_len()
+    if bits > MAX_BITS + 1 { fail TooBig { bits } }
+    a.mul(b)
+}
+
+/// `base ** exp`. The caller has thrown the RangeError for a negative `exp`.
+pub fn pow(base: std.bigint.BigInt, exp: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    if exp.is_zero() { return std.bigint.BigInt.one() }
+    if base.bit_len() <= 1 {
+        // 0, 1 or -1.
+        let odd = exp.to_u64_wrapping() & 1 == 1
+        return if base.is_neg() && !odd { std.bigint.BigInt.one() } else { base.clone() }
+    }
+    if exp.bit_len() > 32 { fail TooBig { bits: std.u64.MAX } }
+    let e = exp.to_u64_wrapping()
+    // The result has at least this many bits.
+    let least = (base.bit_len() - 1) * e
+    if least > MAX_BITS || base.bit_len() * e > MAX_BITS { fail TooBig { bits: least } }
+    base.pow(e.to_u32())
+}
+
+/// `x << by`; a negative `by` shifts right.
+pub fn shl(x: std.bigint.BigInt, by: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    if by.is_neg() { return shift_right(x, by.neg()) }
+    if x.is_zero() || by.is_zero() { return x.clone() }
+    let n = if by.bit_len() > 40 { MAX_BITS } else { by.to_u64_wrapping() }
+    if x.bit_len() + n > MAX_BITS { fail TooBig { bits: x.bit_len() + n } }
+    x.shl(n)
+}
+
+/// `x >> by`; a negative `by` shifts left.
+pub fn shr(x: std.bigint.BigInt, by: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    if by.is_neg() { shl(x, by.neg())? } else { shift_right(x, by) }
+}
+
+fn shift_right(x: std.bigint.BigInt, by: std.bigint.BigInt) -> std.bigint.BigInt {
+    let gone = by.bit_len() > 40 || by.to_u64_wrapping() >= x.bit_len()
+    if !gone { return x.shr(by.to_u64_wrapping()) }
+    if x.is_neg() { std.bigint.BigInt.from_i64(-1) } else { std.bigint.BigInt.zero() }
+}
+
+/// `BigInt.asUintN(bits, x)`: `x` modulo `2^bits`.
+pub fn as_uint_n(bits: u64, x: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    if bits == 0 { return std.bigint.BigInt.zero() }
+    if !x.is_neg() && x.bit_len() <= bits { return x.clone() }
+    if bits > MAX_BITS - 1 { fail TooBig { bits } }
+    x.bit_and(std.bigint.BigInt.one().shl(bits).sub(std.bigint.BigInt.one()))
+}
+
+/// `BigInt.asIntN(bits, x)`: the same, read as a signed number of `bits` bits.
+pub fn as_int_n(bits: u64, x: std.bigint.BigInt) -> std.bigint.BigInt fails { TooBig } {
+    if bits == 0 { return std.bigint.BigInt.zero() }
+    if x.bit_len() < bits { return x.clone() }
+    let low = as_uint_n(bits, x)?
+    if low.bit_len() == bits { low.sub(std.bigint.BigInt.one().shl(bits)) } else { low }
+}
