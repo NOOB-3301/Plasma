@@ -1,0 +1,50 @@
+/// Short names for things on the page. A name belongs to one element for good: when the element goes, the
+/// name goes with it and is never given to another.
+namespace agent
+
+pub struct Refs {
+    priv num: Map<u64, u32> = Map.new()
+    priv nodes: Vec<u64> = [0]       // e1, e2, ..
+    priv row_num: Map<u64, u32> = Map.new()
+    priv rows: Vec<u64> = [0]        // r1, r2, ..
+}
+
+fn key_of(d: dom.Doc, n: u32) -> u64 { d.nodes[n].gen.to_u64() << 32 | n.to_u64() }
+
+pub fn Refs.of(mut r: Refs, d: dom.Doc, n: u32) -> u32 {
+    let k = key_of(d, n)
+    if r.num.lookup(k) is .Some(i) { return i }
+    let i = r.nodes.len().to_u32()
+    r.nodes.push(k)
+    r.num.insert(k, i)
+    i
+}
+pub fn Refs.row(mut r: Refs, d: dom.Doc, n: u32) -> u32 {
+    let k = key_of(d, n)
+    if r.row_num.lookup(k) is .Some(i) { return i }
+    let i = r.rows.len().to_u32()
+    r.rows.push(k)
+    r.row_num.insert(k, i)
+    i
+}
+/// Forgets which elements the names belong to, but not which names were given: for a new document.
+pub fn Refs.new_document(mut r: Refs) {
+    r.num.clear()
+    r.row_num.clear()
+    for k in mut r.nodes { k = 0 }
+    for k in mut r.rows { k = 0 }
+}
+
+pub enum Found { Node(u32), Gone, Unknown }
+
+/// The element behind `e4` or `r3`.
+pub fn Refs.find(r: Refs, d: dom.Doc, word: str) -> Found {
+    if word.len() < 2 || !(word.byte(0) is 'e' | 'r') { return .Unknown }
+    let n = std.num.parse_u64(word[1..]) catch { _ => return .Unknown }
+    let row = word.byte(0) == 'r'
+    if n == 0 || n >= (if row { r.rows.len() } else { r.nodes.len() }) { return .Unknown }
+    let k = if row { r.rows[n] } else { r.nodes[n] }
+    let node = (k & 0xFFFF_FFFF).to_u32()
+    if k == 0 || node >= d.nodes.len() || key_of(d, node) != k || !d.is_connected(node) { return .Gone }
+    .Node(node)
+}

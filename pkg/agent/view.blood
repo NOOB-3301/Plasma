@@ -1,0 +1,491 @@
+/// The short view: a page in as few words as it takes, with nothing left out silently.
+///
+/// Page text appears as plain lines or in quotes; everything Plasma says itself is a role word, a state in
+/// parentheses or a reference in brackets.
+namespace agent
+
+pub struct ViewOptions {
+    /// Show every row, item and character.
+    all: bool = false
+    /// First line, row or item to show, counted from 1.
+    from: u64 = 1
+    /// How deep to go, 0 = no limit.
+    depth: u64 = 0
+}
+
+const LIST_WHOLE: u64 = 5            // lists and tables up to this long are shown whole
+const LIST_SHOWN: u64 = 3
+const TEXT_CUT: u64 = 280
+const CELL_CUT: u64 = 100
+const LINES: u64 = 120
+
+struct View {
+    refs: Refs
+    opts: ViewOptions
+    lines: Vec<str> = []
+    cur: str = ""
+    indent: u64 = 0
+    seen: Map<str, u32> = Map.new()  // role and name -> how many have it
+    target: u32 = 0                  // the entry asked for, shown in full
+}
+
+fn quoted(s: str) -> str {
+    let out = "\""
+    out.push(if s.contains("\"") { s.replace("\"", "\\\"") } else { s.clone() })
+    out.push("\"")
+    out
+}
+
+/// `s` cut near `most` bytes, and how many characters are missing.
+fn cut(s: str, most: u64) -> (str, u64) {
+    if s.len() <= most + 40 { return (s.clone(), 0) }
+    let at = s.floor_char_boundary(most)
+    let sp = at
+    while sp > at - 20 && s.byte(sp) != ' ' { sp -= 1 }
+    if s.byte(sp) == ' ' { at = sp }
+    let left: u64 = 0
+    for i in at..s.len() { if s.byte(i) & 0xC0 != 0x80 { left += 1 } }
+    (s[..at].to_owned(), left)
+}
+
+fn seen_key(t: agent.ax.Tree, i: u32) -> str { "${agent.role.name(t.n[i].role)} ${t.n[i].name}" }
+
+fn View.count(mut v: View, t: agent.ax.Tree) {
+    let i = t.next_in(0, 0)
+    while i != 0 {
+        if t.n[i].role != agent.role.TEXT && t.n[i].role != agent.role.OPTION {
+            let k = seen_key(t, i)
+            let c = v.seen.lookup(k) ?? 0
+            v.seen.insert(k, c + 1)
+            if t.n[i].name.len() > 0 { { let r = "${agent.role.name(t.n[i].role)} "; let c2 = v.seen.lookup(r) ?? 0; v.seen.insert(r, c2 + 1) } }
+        }
+        i = t.next_in(i, 0)
+    }
+}
+
+/// The shortest words that name entry `i` in a command.
+fn View.address(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let r = agent.role.name(t.n[i].role)
+    if t.n[i].role == agent.role.ROW { return "r${v.refs.row(d, t.n[i].node)}" }
+    if t.n[i].role != agent.role.TEXT && (v.seen.lookup("$r ") ?? 0) == 1 { return r }
+    if t.n[i].name.len() > 0 && t.n[i].name.len() < 40 && t.n[i].role != agent.role.TEXT && (v.seen.lookup(seen_key(t, i)) ?? 0) == 1 { return "$r ${quoted(t.n[i].name)}" }
+    "e${v.refs.of(d, t.n[i].node)}"
+}
+
+pub fn states_text(f: u32, role: u8) -> str {
+    let out: Vec<str> = []
+    if f & agent.ax.CHECKED != 0 { out.push("checked") }
+    if f & agent.ax.UNCHECKED != 0 { out.push(if role is agent.role.SWITCH { "off" } else { "unchecked" }) }
+    if f & agent.ax.MIXED != 0 { out.push("mixed") }
+    if f & agent.ax.PRESSED != 0 { out.push("pressed") }
+    if f & agent.ax.SELECTED != 0 { out.push("selected") }
+    if f & agent.ax.CURRENT != 0 { out.push("current") }
+    if f & agent.ax.EXPANDED != 0 { out.push("expanded") }
+    if f & agent.ax.COLLAPSED != 0 { out.push("collapsed") }
+    if f & agent.ax.DISABLED != 0 { out.push("disabled") }
+    if f & agent.ax.READONLY != 0 { out.push("readonly") }
+    if f & agent.ax.REQUIRED != 0 { out.push("required") }
+    if f & agent.ax.INVALID != 0 { out.push("invalid") }
+    if f & agent.ax.BUSY != 0 { out.push("busy") }
+    if f & agent.ax.MODAL != 0 { out.push("modal") }
+    std.text.join(out, ", ")
+}
+
+/// One control or named thing: `textbox "Email" [e3] = "a@b.c" (required)`.
+fn View.item(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let x = t.n[i]
+    if x.role == agent.role.TEXT {
+        if v.opts.all || i == v.target || t.n[i].parent == v.target { return x.name.clone() }
+        let (s, left) = cut(x.name, TEXT_CUT)
+        if left > 0 { s.push("... (+$left characters: look e${v.refs.of(d, d.flat_parent(x.node))})") }
+        return s
+    }
+    let out = agent.role.name(x.role)
+    let named = x.name.len() > 0
+    let cutname = false
+    if named {
+        let (s, left) = if v.opts.all || i == v.target { (x.name.clone(), 0u64) } else { cut(x.name, 120) }
+        out.push(" ")
+        if left > 0 { s.push("..."); cutname = true }
+        out.push(quoted(s))
+    }
+    let many = (v.seen.lookup(seen_key(t, i)) ?? 0) != 1
+    if (agent.role.is_control(x.role) && (many || !named || cutname || agent.role.is_field(x.role))) && x.role != agent.role.OPTION { out.push(" [e${v.refs.of(d, x.node)}]") }
+    if x.value.len() > 0 {
+        if x.flags & agent.ax.PASSWORD != 0 { out.push(" = (${dom.len16(x.value)} characters)") }
+        else {
+            let (s, left) = if v.opts.all || i == v.target { (x.value.clone(), 0u64) } else { cut(x.value, 120) }
+            out.push(" = ${quoted(agent.names.squash(s))}")
+            if left > 0 { out.push(" (+$left characters: look e${v.refs.of(d, x.node)})") }
+        }
+    }
+    let st = states_text(x.flags, x.role)
+    if st.len() > 0 { out.push(" ($st)") }
+    if x.role is agent.role.COMBOBOX | agent.role.LISTBOX && x.first != 0 { out.push(v.options(t, d, i)) }
+    if x.desc.len() > 0 && (x.flags & agent.ax.INVALID != 0 || !d.has_attr(x.node, dom.names.ARIA_DESCRIBEDBY)) && x.role != agent.role.IMG { out.push(" - ${quoted(cut(x.desc, 160).0)}") }
+    out
+}
+
+fn View.options(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let names: Vec<str> = []
+    let k = t.n[i].first
+    while k != 0 {
+        if t.n[k].role == agent.role.OPTION {
+            let o = t.n[k].name.clone()
+            if t.has(k, agent.ax.DISABLED) { o.push(" (disabled)") }
+            if t.n[i].role == agent.role.LISTBOX && t.has(k, agent.ax.SELECTED) { o.push(" (selected)") }
+            names.push(o)
+        }
+        k = t.next_in(k, i)
+    }
+    if names.len() == 0 { return "" }
+    let whole = v.opts.all || i == v.target || names.len() <= 6
+    let left = if whole { 0u64 } else { names.len() - 4 }
+    if left > 0 { names.truncate(4) }
+    let out = " {${std.text.join(names, " | ")}"
+    if left > 0 { out.push(" | $left more: look e${v.refs.of(d, t.n[i].node)}") }
+    out.push("}")
+    out
+}
+
+fn is_simple(r: u8) -> bool {
+    r is agent.role.TEXT | agent.role.IMG | agent.role.METER | agent.role.PROGRESSBAR | agent.role.IFRAME | agent.role.MATH || agent.role.is_control(r)
+}
+/// Roles that add nothing to their content but a place in the tree.
+fn is_transparent(r: u8) -> bool {
+    r is agent.role.LISTITEM | agent.role.BANNER | agent.role.MAIN | agent.role.ROWGROUP | agent.role.TERM | agent.role.DEFINITION | agent.role.CAPTION | agent.role.DOCUMENT | agent.role.APPLICATION | agent.role.BLOCKQUOTE
+        | agent.role.GENERIC
+}
+fn is_wrapper(t: agent.ax.Tree, i: u32) -> bool {
+    let r = t.n[i].role
+    is_transparent(r) || (r is agent.role.GROUP | agent.role.FIGURE | agent.role.ARTICLE | agent.role.LISTITEM && t.n[i].name.is_empty())
+}
+fn is_quiet(r: u8) -> bool { r is agent.role.SEPARATOR | agent.role.SCROLLBAR }
+
+/// Adds a piece to the line being built, or starts a new one.
+fn View.piece(mut v: View, brk: u8, space: bool, s: str, wordy: bool) {
+    if s.is_empty() { return }
+    if v.cur.len() > 0 {
+        if brk == agent.ax.LINE { v.flush() }
+        else if brk == agent.ax.BESIDE { v.cur.push(" | ") }
+        else if space || wordy { v.cur.push(" ") }
+    }
+    v.cur.push(s)
+}
+fn View.flush(mut v: View) {
+    if v.cur.is_empty() { return }
+    let s = ""
+    for _ in 0..v.indent { s.push("  ") }
+    s.push(std.mem.take(mut v.cur))
+    v.lines.push(s)
+}
+fn View.line(mut v: View, s: str) { v.flush(); v.cur = s.clone(); v.flush() }
+
+/// Everything inside `i` on one line, or nothing when it has structure that a line can't show.
+fn View.one_line(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, sep: str) -> Option<str> {
+    let out = ""
+    let k = t.next_in(i, i)
+    while k != 0 {
+        let r = t.n[k].role
+        if is_simple(r) {
+            let s = v.item(t, d, k)
+            if out.len() > 0 { out.push(if t.n[k].brk == agent.ax.FLOW && !agent.role.is_control(r) { " " } else { sep.clone() }) }
+            out.push(s)
+            if out.len() > 400 { return .None }
+            k = t.skip_in(k, i)
+            continue
+        }
+        if !(is_transparent(r) || is_quiet(r) || r is agent.role.LIST | agent.role.GROUP | agent.role.TOOLBAR && t.n[k].name.is_empty()) { return .None }
+        k = t.next_in(k, i)
+    }
+    .Some(out)
+}
+
+fn View.kids(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
+    let k = t.n[i].first
+    while k != 0 {
+        v.show(t, d, k, depth)
+        k = t.n[k].next
+    }
+}
+
+/// The word a container is shown with.
+fn head_word(r: u8) -> str {
+    match r { agent.role.NAVIGATION => "nav", agent.role.CONTENTINFO => "footer", agent.role.COMPLEMENTARY => "aside", _ => agent.role.name(r) }
+}
+
+fn View.show(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
+    let x = t.n[i]
+    let r = x.role
+    let space = x.flags & agent.ax.SPACE != 0
+    if is_simple(r) {
+        let prev_control = v.cur.ends_with("]") || v.cur.ends_with("\"") || v.cur.ends_with(")") || v.cur.ends_with("}")
+        let s = v.item(t, d, i)
+        v.piece(x.brk, space, s, (agent.role.is_control(r) || prev_control) && !(r == agent.role.TEXT && s.len() > 0 && s.byte(0) is '.' | ',' | ';' | ':' | ')'))
+        return
+    }
+    if is_quiet(r) { v.flush(); return }
+    if x.brk == agent.ax.LINE || !is_wrapper(t, i) { v.flush() }
+    if is_wrapper(t, i) {
+        if x.first != 0 && x.brk == agent.ax.BESIDE && v.cur.len() > 0 { v.cur.push(" |") }
+        v.kids(t, d, i, depth)
+        if x.brk == agent.ax.LINE { v.flush() }
+        return
+    }
+    if r == agent.role.HEADING {
+        // A dialog or region is usually named by its heading: once is enough.
+        if x.parent != 0 && t.n[x.parent].name == x.name && t.n[x.parent].role != agent.role.TEXT { return }
+        let s = "h${x.level} ${x.name}"
+        let k = t.next_in(i, i)
+        while k != 0 {
+            if agent.role.is_control(t.n[k].role) { s.push(" | ${v.item(t, d, k)}") }
+            k = t.next_in(k, i)
+        }
+        v.line(s)
+        return
+    }
+    if r is agent.role.TABLE | agent.role.GRID | agent.role.TREEGRID { v.table(t, d, i); return }
+    if r is agent.role.LIST | agent.role.FEED | agent.role.MENU | agent.role.TREE | agent.role.DIRECTORY { v.list(t, d, i, depth); return }
+    let head = head_word(r)
+    if x.name.len() > 0 { head.push(" ${quoted(cut(x.name, 120).0)}") }
+    if x.value.len() > 0 { head.push(" = ${quoted(x.value)}") }
+    let st = states_text(x.flags, r)
+    if st.len() > 0 { head.push(" ($st)") }
+    if x.first == 0 { if x.name.len() > 0 { v.line(head) }; return }
+    if v.opts.depth != 0 && depth >= v.opts.depth { v.line("$head: (look ${v.address(t, d, i)})"); return }
+    let k = x.first
+    if r is agent.role.STATUS | agent.role.ALERT | agent.role.LOG | agent.role.TOOLTIP && t.n[k].role == agent.role.TEXT && t.n[k].next == 0 {
+        v.line("$head ${quoted(v.item(t, d, k))}")
+        return
+    }
+    if !(r is agent.role.DIALOG | agent.role.ALERTDIALOG) {
+        let sep = if r is agent.role.STATUS | agent.role.ALERT { " " } else { " | " }
+        if v.one_line(t, d, i, sep) is .Some(s) { if s.len() <= 300 { v.line("$head: $s"); return } }
+    }
+    v.line("$head:")
+    v.indent += 1
+    v.kids(t, d, i, depth + 1)
+    v.flush()
+    v.indent -= 1
+}
+
+fn View.list(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
+    let items: Vec<u32> = []
+    let k = t.n[i].first
+    while k != 0 { items.push(k); k = t.n[k].next }
+    if items.len() == 0 { return }
+    let head = agent.role.name(t.n[i].role)
+    if t.n[i].name.len() > 0 { head.push(" ${quoted(t.n[i].name)}") }
+    let whole = v.opts.all || i == v.target || items.len() <= LIST_WHOLE
+    if items.len() <= 12 {
+        if v.one_line(t, d, i, " | ") is .Some(s) { if s.len() <= 160 { v.line("$head: $s"); return } }
+    }
+    let from: u64 = if i == v.target && v.opts.from > 1 { v.opts.from - 1 } else { 0 }
+    let to = if v.opts.all { items.len() } else if whole { std.num.min(items.len(), from + 100) } else { LIST_SHOWN }
+    v.line("$head ${items.len()} items:")
+    v.indent += 1
+    for j in from..to {
+        v.flush()
+        if v.one_line(t, d, items[j], " | ") is .Some(s) && !is_simple(t.n[items[j]].role) {
+            let (short, left) = if whole { (s.clone(), 0u64) } else { cut(s, 200) }
+            if left > 0 { short.push("... (+$left characters: look e${v.refs.of(d, t.n[items[j]].node)})") }
+            v.line("- $short")
+        } else {
+            let at = v.lines.len()
+            v.show(t, d, items[j], depth + 1)
+            v.flush()
+            // Mark where an item of several lines begins.
+            if at < v.lines.len() && !is_simple(t.n[items[j]].role) {
+                let l = v.lines[at].clone()
+                let pad = v.indent * 2
+                if l.len() > pad { v.lines[at] = "${l[..pad]}- ${l[pad..]}" }
+            }
+        }
+    }
+    if to < items.len() { v.line("(${items.len() - to} more items: look ${v.address(t, d, i)}${if to > LIST_SHOWN { " --from ${to + 1}" } else { "" }})") }
+    v.indent -= 1
+}
+
+/// Rows of a table entry, without those of tables inside it.
+pub fn rows_of(t: agent.ax.Tree, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k = t.next_in(i, i)
+    while k != 0 {
+        if t.n[k].role == agent.role.ROW { out.push(k); k = t.skip_in(k, i) }
+        else if t.n[k].role is agent.role.ROWGROUP { k = t.next_in(k, i) }
+        else { k = t.skip_in(k, i) }
+    }
+    out
+}
+pub fn cells_of(t: agent.ax.Tree, row: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k = t.n[row].first
+    while k != 0 {
+        if t.n[k].role is agent.role.CELL | agent.role.GRIDCELL | agent.role.COLUMNHEADER | agent.role.ROWHEADER { out.push(k) }
+        k = t.n[k].next
+    }
+    out
+}
+/// The table around entry `i`, 0 = none.
+pub fn table_of(t: agent.ax.Tree, i: u32) -> u32 {
+    let k = i
+    while k != 0 && !(t.n[k].role is agent.role.TABLE | agent.role.GRID | agent.role.TREEGRID) { k = t.n[k].parent }
+    k
+}
+/// Column names, and whether the first row is where they come from. A nameless column is `""`.
+pub fn columns_of(t: agent.ax.Tree, table: u32) -> (Vec<str>, bool) {
+    let rows = rows_of(t, table)
+    let names: Vec<str> = []
+    if rows.len() == 0 { return (names, false) }
+    for c in cells_of(t, rows[0]) {
+        if t.n[c].role != agent.role.COLUMNHEADER { return ([], false) }
+        names.push(t.text_of(c))
+    }
+    let yes = names.len() > 0
+    (names, yes)
+}
+
+/// Controls directly in a cell.
+fn cell_controls(t: agent.ax.Tree, c: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k = t.next_in(c, c)
+    while k != 0 {
+        if agent.role.is_control(t.n[k].role) { out.push(k); k = t.skip_in(k, c) } else { k = t.next_in(k, c) }
+    }
+    out
+}
+fn has_text(t: agent.ax.Tree, c: u32) -> bool {
+    let k = t.next_in(c, c)
+    while k != 0 {
+        if t.n[k].role is agent.role.TEXT | agent.role.HEADING | agent.role.IMG { return true }
+        k = if agent.role.is_control(t.n[k].role) { t.skip_in(k, c) } else { t.next_in(k, c) }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+enum Col { Plain, Links, Controls }
+
+fn View.table(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) {
+    let rows = rows_of(t, i)
+    let (cols, headed) = columns_of(t, i)
+    if headed { let _ = rows.remove(0) }
+    let head = agent.role.name(t.n[i].role)
+    if t.n[i].name.len() > 0 { head.push(" ${quoted(t.n[i].name)}") }
+    head.push(" ${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }}")
+    // What each column holds, over all rows, so that the odd one out is never hidden.
+    let kinds: Vec<Col> = []
+    let same: Vec<str> = []
+    for c in 0..cols.len() {
+        let links = rows.len() > 0
+        let controls = rows.len() > 0
+        let sig = ""
+        let one = true
+        for q in 0..rows.len() {
+            let cells = cells_of(t, rows[q])
+            if c >= cells.len() { links = false; controls = false; break }
+            let ks = cell_controls(t, cells[c])
+            let words = has_text(t, cells[c])
+            if ks.len() == 0 || words { links = false; controls = false; break }
+            if ks.len() != 1 || t.n[ks[0]].role != agent.role.LINK || t.n[ks[0]].name.is_empty() { links = false }
+            let mine = ""
+            for k in ks {
+                if !(t.n[k].role is agent.role.BUTTON | agent.role.LINK) || t.n[k].flags & ~(agent.ax.POPUP | agent.ax.COLLAPSED | agent.ax.SPACE | agent.ax.FOCUSED) != 0 { controls = false }
+                if mine.len() > 0 { mine.push(", ") }
+                mine.push("${agent.role.name(t.n[k].role)} ${quoted(t.n[k].name)}")
+            }
+            if q == 0 { sig = mine } else if sig != mine { one = false }
+        }
+        kinds.push(if controls && (one || !links) { Col.Controls } else if links { Col.Links } else { Col.Plain })
+        same.push(if !controls { "" } else if one { if sig == "button ${quoted(cols[c])}" { "" } else { sig } } else { "names differ by row" })
+    }
+    if headed && !(v.opts.all && rows.len() == 0) {
+        let hs: Vec<str> = []
+        for c in 0..cols.len() {
+            let name = if cols[c].is_empty() { "-" } else { cols[c].clone() }
+            hs.push(match kinds[c] {
+                .Plain => name
+                .Links => if cols[c].is_empty() { "link" } else { "$name (link)" }
+                .Controls => if same[c].is_empty() { "[$name]" } else if cols[c].is_empty() { "[${same[c]}]" } else { "[$name: ${same[c]}]" }
+            })
+        }
+        head.push(": ${std.text.join(hs, " | ")}")
+    } else { head.push(":") }
+    v.line(head)
+    let whole = v.opts.all || i == v.target || rows.len() <= LIST_WHOLE
+    let from: u64 = if i == v.target && v.opts.from > 1 { v.opts.from - 1 } else { 0 }
+    let to = if v.opts.all { rows.len() } else if whole { std.num.min(rows.len(), from + 100) } else { LIST_SHOWN }
+    for r in from..to { let s = v.row(t, d, rows[r], kinds); v.line(s) }
+    if to < rows.len() { v.line("(${rows.len() - to} more rows: look ${v.address(t, d, i)}${if whole { " --from ${to + 1}" } else { "" }})") }
+}
+
+fn View.row(mut v: View, t: agent.ax.Tree, d: dom.Doc, row: u32, kinds: Vec<Col>) -> str {
+    let parts: Vec<str> = []
+    let cells = cells_of(t, row)
+    let cutted = false
+    for c in 0..cells.len() {
+        let kind = kinds.get_cloned(c) ?? Col.Plain
+        if kind is .Controls { continue }
+        let s = if kind is .Links { t.text_of(cells[c]) } else { v.cell(t, d, cells[c]) }
+        let (short, left) = if v.opts.all || row == v.target { (s, 0u64) } else { cut(s, CELL_CUT) }
+        if left > 0 { short.push("..."); cutted = true }
+        parts.push(short)
+    }
+    let out = "r${v.refs.row(d, t.n[row].node)} ${std.text.join(parts, " | ")}"
+    let st = states_text(t.n[row].flags, agent.role.ROW)
+    if st.len() > 0 { out.push(" ($st)") }
+    if cutted { out.push(" (cut: look r${v.refs.row(d, t.n[row].node)})") }
+    out
+}
+
+fn View.cell(mut v: View, t: agent.ax.Tree, d: dom.Doc, c: u32) -> str {
+    let ks = cell_controls(t, c)
+    if ks.len() == 1 && !has_text(t, c) && t.n[ks[0]].role is agent.role.CHECKBOX | agent.role.RADIO {
+        return if t.has(ks[0], agent.ax.CHECKED) { "[x]" } else if t.has(ks[0], agent.ax.MIXED) { "[-]" } else { "[ ]" }
+    }
+    if ks.len() == 0 { return t.text_of(c) }
+    v.one_line(t, d, c, " ") ?? t.text_of(c)
+}
+
+fn new_view(move refs: Refs, t: agent.ax.Tree, o: ViewOptions, target: u32) -> View {
+    let v = View { refs: move refs, opts: ViewOptions { all: o.all, from: o.from, depth: o.depth }, target: target }
+    v.count(t)
+    v
+}
+
+/// The view of entry `at` (0 = the whole page), without a header line.
+pub fn view(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, at: u32, o: ViewOptions) -> str {
+    let v = new_view(std.mem.replace(mut refs, Refs {}), t, o, at)
+    if at == 0 {
+        v.kids(t, d, 0, 0)
+        if t.modal != 0 { v.line("(the rest of the page is inert while this dialog is open)") }
+    } else if t.n[at].role == agent.role.ROW {
+        let tb = table_of(t, at)
+        let (cols, _) = columns_of(t, tb)
+        let cells = cells_of(t, at)
+        for c in 0..cells.len() {
+            let name = cols.get_cloned(c) ?? ""
+            let s = v.cell(t, d, cells[c])
+            v.line("${if name.is_empty() { "${c + 1}" } else { name }}: $s")
+        }
+    } else { v.show(t, d, at, 0) }
+    v.flush()
+    refs = std.mem.replace(mut v.refs, Refs {})
+    let out = ""
+    let lines = v.lines.len()
+    let from = if at == 0 && o.from > 1 { std.num.min(o.from - 1, lines) } else { 0u64 }
+    let to = if o.all || at != 0 { lines } else { std.num.min(lines, from + LINES) }
+    for i in from..to { out.push(v.lines[i]); out.push("\n") }
+    if to < lines { out.push("(${lines - to} more lines: look --from ${to + 1})\n") }
+    out
+}
+
+/// One entry in words, for messages and lists of candidates.
+pub fn describe(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let r = t.n[i].role
+    let e = "e${refs.of(d, t.n[i].node)}"
+    if r == agent.role.TEXT { return "text ${quoted(cut(t.n[i].name, 60).0)} [$e]" }
+    if r == agent.role.ROW { return "r${refs.row(d, t.n[i].node)} ${cut(t.text_of(i), 60).0}" }
+    let nm = cut(t.text_of(i), 60).0
+    "${agent.role.name(r)}${if nm.is_empty() { "" } else { " ${quoted(nm)}" }} [$e]"
+}

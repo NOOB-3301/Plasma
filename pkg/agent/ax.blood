@@ -92,6 +92,7 @@ struct Build {
     space: bool = false
     lines: u32 = 0                   // hard breaks met, to tell a one-line item from a block of text
     emitted: u32 = 0
+    mute: bool = false               // inside a label whose text is already the name of its control
 }
 
 /// The tree of a page whose styles are up to date.
@@ -153,6 +154,7 @@ fn is_rowish(c: css.Computed) -> bool {
 fn is_inline(c: css.Computed) -> bool { c.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents }
 
 fn text(mut b: Build, d: dom.Doc, node: u32, raw: str, parent: u32) {
+    if b.mute { return }
     let t = agent.names.squash(raw)
     let blank = t.is_empty()
     if raw.len() > 0 && (blank || dom.is_space(raw.byte(0))) { b.space = true }
@@ -168,11 +170,12 @@ fn text(mut b: Build, d: dom.Doc, node: u32, raw: str, parent: u32) {
 }
 
 fn generated(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, before: bool, parent: u32) {
-    let t = agent.names.generated(d, s, n, before)
+    if b.mute || (if before { !s.has_before(n) } else { !s.has_after(n) }) { return }
+    let t = agent.names.squash(agent.names.generated(d, s, n, before))
     if t.len() > 0 {
         let last = b.t.n[parent].last
         if b.pend == FLOW && last != 0 && b.t.n[last].role == agent.role.TEXT { b.t.n[last].name.push(t) }
-        else { let _ = add(mut b, d, Node { node: n, role: agent.role.TEXT, name: agent.names.squash(t) }, parent) }
+        else { let _ = add(mut b, d, Node { node: n, role: agent.role.TEXT, name: t }, parent) }
     }
 }
 
@@ -206,7 +209,9 @@ fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool
             }
         }
     } else if !(role == agent.role.IMG && agent.names.of(d, s, n, role).is_empty()) {
-        let x = Node { node: n, role: role, name: agent.names.of(d, s, n, role), level: level_of(d, n, role), flags: states(d, s, n, role) }
+        // Names of cells and rows are their content, which is in the tree anyway: `Tree.text_of` has it.
+        let nm = if is_content_named(role) && !d.has_attr(n, dom.names.ARIA_LABEL) { "" } else { agent.names.of(d, s, n, role) }
+        let x = Node { node: n, role: role, name: nm, level: level_of(d, n, role), flags: states(d, s, n, role) }
         x.value = value_of(d, n, role)
         x.desc = agent.names.description(d, s, n, x.name)
         at = add(mut b, d, move x, parent)
@@ -215,6 +220,8 @@ fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool
     let own = at != parent
     if own { b.pend = FLOW; b.space = false; b.lead = true }
     let leaf = agent.role.is_leaf(role) || d.nodes[n].ns != dom.Ns.Html || d.is_text_control(n) || (role is agent.role.TEXTBOX | agent.role.SEARCHBOX)
+    let mute = b.mute
+    if names_another(d, s, n) { b.mute = true }
     if d.is_html(n, dom.names.SELECT) { options(mut b, d, n, n, at) }
     else if !leaf {
         generated(mut b, d, s, n, true, at)
@@ -226,6 +233,7 @@ fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool
         }
         generated(mut b, d, s, n, false, at)
     }
+    b.mute = mute
     if own { b.pend = FLOW; b.space = false; b.lead = false }
     if b.emitted > emitted {
         if item { want(mut b, if b.lines > lines + 1 { LINE } else { BESIDE }) }
@@ -349,4 +357,34 @@ fn value_of(d: dom.Doc, n: u32, role: u8) -> str {
     }
     if role is agent.role.TEXTBOX | agent.role.SEARCHBOX | agent.role.COMBOBOX { return agent.names.squash(d.text_content(n)) }
     ""
+}
+
+fn is_content_named(r: u8) -> bool { r is agent.role.CELL | agent.role.GRIDCELL | agent.role.ROW | agent.role.ROWHEADER | agent.role.COLUMNHEADER }
+
+/// A label, legend or caption whose text the tree already shows as somebody's name.
+fn names_another(d: dom.Doc, s: css.Styles, n: u32) -> bool {
+    if d.nodes[n].ns != dom.Ns.Html { return false }
+    match d.nodes[n].name {
+        dom.names.LABEL => { let c = d.labeled_control(n); c != 0 && s.has(c) && !d.has_attr(c, dom.names.ARIA_LABEL) && !d.has_attr(c, dom.names.ARIA_LABELLEDBY) }
+        dom.names.LEGEND => d.is_html(d.parent_elem(n), dom.names.FIELDSET)
+        dom.names.CAPTION => true
+        dom.names.FIGCAPTION => d.is_html(d.parent_elem(n), dom.names.FIGURE)
+        _ => false
+    }
+}
+
+/// What a part of the tree says, on one line: texts, names and values.
+pub fn Tree.text_of(t: Tree, i: u32) -> str {
+    if t.n[i].name.len() > 0 { return t.n[i].name.clone() }
+    let out = ""
+    let k = t.n[i].first
+    while k != 0 {
+        let x = if t.n[k].value.len() > 0 && agent.role.is_field(t.n[k].role) { t.n[k].value.clone() } else { t.text_of(k) }
+        if x.len() > 0 {
+            if out.len() > 0 && (t.n[k].brk != FLOW || t.has(k, SPACE)) { out.push(" ") }
+            out.push(x)
+        }
+        k = t.n[k].next
+    }
+    out
 }
