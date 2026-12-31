@@ -35,7 +35,7 @@ fn play(name: str, ignore: bool, cut: u64) -> (Compat, Vec<str>, str) {
                 .Ok(.NeedMore) => break
                 .Ok(.Data) => {}
                 .Ok(n) => { news.push("$n"); if n is .Closed { break } }
-                .Err(e) => { news.push(e.text); return (c, news, std.text.from_utf8_lossy(plain)) }
+                .Err(e) => { news.push(e.text.clone()); return (c, news, std.text.from_utf8_lossy(plain)) }
             }
         }
         if i == sent.len() { break }
