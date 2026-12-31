@@ -2,7 +2,7 @@
 
 What `e2e` 0.27 asks of a browser, for whoever writes `npm/plasma-e2e` and the browser side of it.
 Read from the published `e2e@0.27.0-beta.2`, `@e2e-dev/core@0.27.0-beta.2`, `@e2e-dev/web@0.18.0-beta.2`
-and the `e2e-inc/e2e` source. The npm `beta` tag is 0.27.0-beta.2; `latest` is 0.26.1, whose custom
+and the `e2e-inc/e2e` source. The npm `beta` tag was 0.27.0-beta.2 on 2026-12-31; `latest` is 0.26.1, whose custom
 engine contract (version 1) is different and not covered here.
 
 The full reference ships in the package: `node_modules/e2e/docs/reference/engine.mdx` (types and rules),
@@ -339,9 +339,9 @@ Learned from running it:
 - `--output` must lie inside the project.
 - The `chromium` target downloads its browser on the first run if there is none; `e2e doctor` tells beforehand.
 - React Router compares a link with the **rendered** location. A second click in the same few milliseconds, before React has committed the first
-  navigation, replaces the history entry instead of adding one. A very fast browser will meet this more often than Chromium: returning from `perform` after the
-  resulting render, not just after the event, keeps us like the others.
-- `useMutation().isPending` shows only after a render. Two clicks of a `doubleTap` arrive before it, here as in Chromium's own fast double clicks.
+  navigation, replaces the history entry instead of adding one. A very fast browser is likely to meet this more often: returning from `perform` after the
+  resulting render, not just after the event, should avoid it.
+- `useMutation().isPending` shows only after a render. Both clicks of a `doubleTap` can arrive before it.
 
 ## 11. Order of work
 
