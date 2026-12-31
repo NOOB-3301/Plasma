@@ -1,0 +1,295 @@
+/// The syntax tree the parser hands the compiler.
+///
+/// A flat arena: every node is one fixed-size `Node`, children are `u32` indexes, and lists live
+/// in `Ast.lists`. Index 0 is a reserved `Nil` node that means "absent". A list operand `L` is an
+/// index into `Ast.lists` where `lists[L]` is the count and the items follow; `L == 0` is an empty list.
+namespace js.ast
+
+pub const NIL: u32 = 0
+
+/// `a`, `b`, `c`, `d` hold what the comment beside each kind says. `node` = node index,
+/// `list` = list index, `name` = index into `Ast.names`, `fn` = index into `Ast.fns`,
+/// `scope` = index into `Ast.scopes`, `op` = an `Op` tag, `flag` = 0 or 1.
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Kind {
+    Nil
+    // Literals
+    Num             // a = index into Ast.nums
+    Str             // a = index into Ast.strs
+    BigInt          // a = index into Ast.strs (decimal digits)
+    Regex           // a = strs index of the body, b = strs index of the flags
+    Template        // a = list of cooked strs indexes (u32.MAX = undefined), b = list of raw strs indexes, c = list of expression nodes
+    TaggedTemplate  // a = tag node, b = Template node
+    True
+    False
+    Null
+    This
+    Super           // only as a Call callee, or as the object of Member/Index
+    NewTarget
+    ImportMeta
+    // Names and compounds
+    Ident           // a = name, b = binding reference (see Ast.refs), filled by scope analysis
+    Array           // a = list of element nodes (Nil = hole, Spread allowed)
+    Object          // a = list of Prop nodes
+    Prop            // a = key node (Str, Num, BigInt, PrivateName, or any expression when computed), b = value node, c = PropKind tag, d = PROP_* flags
+    Spread          // a = expression. Also in calls, arrays, objects
+    Function        // a = fn. Any function or arrow used as an expression
+    Class           // a = name (0 = anonymous), b = superclass node, c = list of Prop / StaticBlock nodes, d = class scope
+    StaticBlock     // a = fn (a synthetic method that takes no parameters)
+    PrivateName     // a = name (without the '#')
+    // Expressions
+    Unary           // a = op, b = operand. Neg, Plus, Not, BitNot, TypeOf, Void, Delete
+    Update          // a = op (Inc or Dec), b = target, c = flag: prefix
+    Binary          // a = op, b = left, c = right. Includes In, InstanceOf; `#x in o` has a PrivateName left
+    Logical         // a = op (And, Or, Nullish), b = left, c = right
+    Assign          // a = op (Nop for plain `=`), b = target (Ident, Member, Index, or a pattern), c = value
+    Cond            // a = test, b = then, c = else
+    Call            // a = callee, b = list of arguments, c = flag: optional `?.(`
+    New             // a = callee, b = list of arguments
+    Member          // a = object, b = name, c = flag: optional `?.`
+    PrivateMember   // a = object, b = name, c = flag: optional
+    Index           // a = object, b = key expression, c = flag: optional
+    Chain           // a = expression: the extent an optional `?.` inside it short-circuits
+    Sequence        // a = list of expressions
+    Yield           // a = argument (Nil = none), b = flag: delegate `yield*`
+    Await           // a = argument
+    ImportCall      // a = specifier expression, b = options node
+    // Patterns. A pattern element is a target (Ident, Member, Index, nested pattern) or a Default / Rest around one
+    ArrayPattern    // a = list (Nil = hole)
+    ObjectPattern   // a = list of Prop (b = target, may be Default) and Rest nodes
+    Default         // a = target, b = initializer
+    Rest            // a = target
+    // Statements
+    VarDecl         // a = VarKind tag, b = list of Declarator
+    Declarator      // a = target, b = initializer (Nil = none)
+    FunctionDecl    // a = fn, b = binding reference (hoisted: the compiler creates it on scope entry)
+    ClassDecl       // a = Class node, b = binding reference
+    ExprStmt        // a = expression
+    Block           // a = list of statements, b = scope (0 = no scope needed)
+    If              // a = test, b = then, c = else
+    For             // a = init (VarDecl, ExprStmt or Nil), b = test, c = update, d = body; per-iteration scope is on the ForScope wrapper
+    ForScope        // a = scope of the let/const head, b = the For / ForIn / ForOf node
+    ForIn           // a = VarDecl (one declarator) or target, b = object, d = body
+    ForOf           // a = VarDecl (one declarator) or target, b = iterable, c = flag: `for await`, d = body
+    While           // a = test, d = body
+    DoWhile         // a = test, d = body
+    Return          // a = argument
+    Break           // a = label name (0 = none)
+    Continue        // a = label name (0 = none)
+    Throw           // a = argument
+    Try             // a = Block, b = Catch node, c = finally Block
+    Catch           // a = parameter pattern (Nil = none), b = scope, c = Block
+    Switch          // a = discriminant, b = list of Case, c = scope
+    Case            // a = test (Nil = default), b = list of statements
+    Labeled         // a = label name, b = statement
+    With            // a = object, b = body (sloppy mode only)
+    Empty
+    Debugger
+    // Module items. Bindings are described in Ast.imports / Ast.exports; these mark evaluation order
+    ExportDefault   // a = expression (declarations appear as FunctionDecl / ClassDecl bound to `*default*`)
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Op {
+    Nop
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Shl
+    Shr
+    UShr
+    BitAnd
+    BitOr
+    BitXor
+    Eq
+    Ne
+    StrictEq
+    StrictNe
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    InstanceOf
+    And
+    Or
+    Nullish
+    Neg
+    Plus
+    Not
+    BitNot
+    TypeOf
+    Void
+    Delete
+    Inc
+    Dec
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum PropKind {
+    Init       // `key: value`, a method, or a class field (PROP_FIELD)
+    Get
+    Set
+}
+
+pub const PROP_COMPUTED: u32 = 1
+pub const PROP_SHORTHAND: u32 = 2
+pub const PROP_METHOD: u32 = 4
+pub const PROP_STATIC: u32 = 8
+pub const PROP_FIELD: u32 = 16     // class field; `b` is a Function node wrapping the initializer (called with `this`), or Nil
+pub const PROP_PROTO: u32 = 32     // `__proto__: v` in an object literal
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum VarKind {
+    Var
+    Let
+    Const
+}
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind = .Nil
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    pub pos: u32 = 0        // byte offset in the source
+}
+
+/// Where a name resolves, one per Ident use or declaration, in `Ast.refs`.
+@derive(Copy, Eq, Show)
+pub enum Ref {
+    /// Not found in any enclosing function: a global object property or global lexical binding.
+    Global
+    /// A local that no inner function captures: `slot` is a register-allocated local of this function.
+    Local { slot: u32 }
+    /// A captured variable: `depth` environments up from the one current at this point, at `slot`.
+    Env { depth: u32, slot: u32 }
+    /// The binding may be shadowed by a sloppy direct eval or `with`: look it up by name at run time.
+    Dynamic
+}
+
+@derive(Copy)
+pub struct Binding {
+    pub name: u32              // index into Ast.names
+    pub kind: BindKind
+    pub captured: bool         // lives in the scope's heap environment, else in a register
+    pub slot: u32              // environment slot when captured, function-local slot when not
+    pub needs_tdz: bool        // a use may run before initialization, so reads must check
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum BindKind {
+    Var
+    Let
+    Const
+    Class
+    Function
+    Param
+    CatchParam
+    /// The function's own name inside a named function expression: writes are ignored (strict: throw).
+    FnName
+    /// An imported binding: read-only and live.
+    Import
+}
+
+/// One lexical scope. It gets a heap environment at run time only if `env_slots > 0`.
+pub struct Scope {
+    pub parent: u32            // 0 = none
+    pub func: u32              // index into Ast.fns
+    pub bindings: Vec<Binding> = []
+    pub env_slots: u32 = 0     // captured bindings
+    pub fn_decls: Vec<u32> = [] // FunctionDecl nodes to create on entry
+}
+
+pub struct Fn {
+    pub name: u32 = 0          // name, 0 = anonymous (the compiler infers one from context)
+    pub params: u32 = 0        // list of targets / Default / Rest
+    pub body: u32 = 0          // Block node, or an expression node when `expr_body`
+    pub scope: u32 = 0         // scope of parameters and (when params are simple) the body's top level
+    pub body_scope: u32 = 0    // separate var scope when parameters have expressions; else 0
+    pub length: u32 = 0        // expected argument count, for `.length`
+    pub locals: u32 = 0        // register-allocated local slots used by all scopes in this function
+    pub start: u32 = 0         // source byte range, for toString and stack traces
+    pub end: u32 = 0
+    pub is_arrow: bool = false
+    pub is_async: bool = false
+    pub is_generator: bool = false
+    pub is_strict: bool = false
+    pub is_method: bool = false      // has a home object, no [[Construct]]
+    pub is_ctor: bool = false        // class constructor
+    pub is_derived: bool = false     // constructor of a class with `extends`
+    pub is_getter: bool = false
+    pub is_setter: bool = false
+    pub expr_body: bool = false
+    pub simple_params: bool = true
+    pub uses_args: bool = false      // needs `arguments`; its binding is in `scope`
+    pub uses_this: bool = false      // this, super or new.target used here or in an inner arrow
+    pub this_captured: bool = false  // an inner arrow needs this / new.target / home object
+    pub has_eval: bool = false       // contains a direct eval
+}
+
+pub struct ImportEntry {
+    pub module: u32            // index into Ast.requests
+    pub imported: u32          // name, or 0 for `* as ns`
+    pub local: u32             // name; its Binding has kind Import
+}
+
+pub struct ExportEntry {
+    pub exported: u32          // name; 0 for `export * from`
+    pub local: u32 = 0         // local name, when not a re-export
+    pub module: u32 = std.u32.MAX  // index into Ast.requests for a re-export
+    pub imported: u32 = 0      // name in that module; 0 = the whole namespace
+}
+
+/// A JavaScript string constant: UTF-8 when it is well formed, else UTF-16 with lone surrogates.
+pub enum JsStr {
+    Utf8(str)
+    Utf16(Vec<u16>)
+}
+
+pub struct Ast {
+    pub nodes: Vec<Node> = []
+    pub lists: Vec<u32> = []
+    pub names: Vec<str> = []       // interned identifiers; names[0] = ""
+    pub nums: Vec<f64> = []
+    pub strs: Vec<JsStr> = []
+    pub refs: Vec<Ref> = []
+    pub fns: Vec<Fn> = []          // fns[0] is unused; fns[1] is the script or module body
+    pub scopes: Vec<Scope> = []    // scopes[0] is unused
+    pub requests: Vec<str> = []    // module specifiers, in order of first appearance
+    pub imports: Vec<ImportEntry> = []
+    pub exports: Vec<ExportEntry> = []
+    pub is_module: bool = false
+    pub has_tla: bool = false      // top-level await
+    pub line_starts: Vec<u32> = [] // byte offset of each line, for error positions
+}
+
+/// What stopped the parse. `msg` is the text of the SyntaxError.
+pub struct SyntaxError {
+    pub msg: str
+    pub pos: u32
+}
+
+@derive(Copy)
+pub struct ParseOptions {
+    pub module: bool = false
+    pub strict: bool = false
+    pub in_function: bool = false  // for `new Function` bodies and direct eval in a function
+}
+
+/// The items of list `l`.
+pub fn Ast.list(t: Ast, l: u32) -> [u32] {
+    if l == 0 { return t.lists.view_of()[0..0] }
+    let at: u64 = l.to_u64()
+    let n: u64 = t.lists[at].to_u64()
+    t.lists.view_of()[at + 1..at + 1 + n]
+}

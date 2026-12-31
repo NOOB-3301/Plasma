@@ -1,0 +1,118 @@
+/// The document tree: one arena per page, nodes named by `u32` ids. Id 0 means "no node".
+///
+/// The tree knows nothing about JavaScript or styles. JavaScript wrappers, style data and layout
+/// boxes are kept beside it, keyed by node id, and use `Doc.epoch` / dirty flags to notice changes.
+namespace dom
+
+pub const NONE: u32 = 0
+
+// An interned string: tag names, attribute names, class names, ids. 0 is the empty string.
+// An atom is a plain `u32` everywhere; field comments say when one is meant.
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Kind {
+    Free
+    Document
+    Doctype
+    Element
+    Text
+    Comment
+    Fragment
+    ShadowRoot
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Ns {
+    Html
+    Svg
+    MathMl
+    Other
+}
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind = .Free
+    pub ns: Ns = .Html
+    pub flags: u32 = 0
+    pub name: u32 = 0         // element: local name (lower case for HTML); doctype: name
+    pub parent: u32 = 0
+    pub first: u32 = 0
+    pub last: u32 = 0
+    pub prev: u32 = 0
+    pub next: u32 = 0
+    pub data: u32 = 0          // element: index into Doc.elems; text/comment: index into Doc.texts
+    pub wrapper: u32 = 0       // JavaScript wrapper object (heap reference), 0 = none yet
+}
+
+// Node.flags
+pub const CONNECTED: u32 = 1          // reachable from the document root
+pub const DIRTY_STYLE: u32 = 2        // this element's own style must be recomputed
+pub const DIRTY_STYLE_BELOW: u32 = 4  // some descendant has DIRTY_STYLE
+pub const DIRTY_LAYOUT: u32 = 8       // its box or text changed
+pub const DIRTY_LAYOUT_BELOW: u32 = 16
+pub const DIRTY_SUBTREE: u32 = 32     // the whole subtree needs new style (class/id/structure change that selectors may see)
+
+pub struct Attr {
+    pub name: u32             // qualified name as written (`xlink:href`), lower case for HTML
+    pub value: str
+}
+
+/// Everything only elements have.
+pub struct Elem {
+    pub attrs: Vec<Attr> = []
+    pub id: u32 = 0
+    pub classes: Vec<u32> = []
+    pub shadow: u32 = 0        // ShadowRoot node
+    pub content: u32 = 0       // <template>: its Fragment
+    pub form: Option<Box<FormState>> = .None
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+}
+
+/// Live state of input, textarea, select, option, button, details, dialog.
+pub struct FormState {
+    pub value: str = ""        // current value of input/textarea
+    pub dirty_value: bool = false
+    pub checked: bool = false
+    pub dirty_checked: bool = false
+    pub indeterminate: bool = false
+    pub selected: bool = false // option
+    pub dirty_selected: bool = false
+    pub sel_start: u32 = 0     // UTF-16 offsets
+    pub sel_end: u32 = 0
+    pub sel_backward: bool = false
+    pub custom_validity: str = ""
+    pub files: Vec<File> = []  // input type=file
+    pub modal: bool = false    // dialog.showModal
+}
+
+pub struct File {
+    pub name: str
+    pub mime: str
+    pub bytes: Vec<u8>
+    pub modified_ms: f64 = 0.0
+}
+
+pub struct Doc {
+    pub nodes: Vec<Node> = []
+    pub elems: Vec<Elem> = []
+    pub texts: Vec<str> = []
+    pub atoms: Atoms = Atoms.new()
+    pub root: u32 = 0          // the Document node
+    pub epoch: u64 = 0         // bumped by every mutation that can change style, layout or the accessibility tree
+    pub quirks: bool = false
+    pub focus: u32 = 0
+    pub hover: u32 = 0
+    pub active: u32 = 0
+    pub url: str = "about:blank"
+}
+
+/// String interner. Common names get fixed ids at start-up, see `names.blood`.
+pub struct Atoms {
+    pub strs: Vec<str> = []
+    pub index: Map<str, u32> = Map.new()
+}
+
+pub fn Atoms.new() -> Atoms { Atoms {} }

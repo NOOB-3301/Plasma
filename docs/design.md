@@ -1,0 +1,66 @@
+# Plasma: design
+
+A headless browser for coding agents and e2e tests, written from scratch in pure Blood. One small
+binary, short answers, light on memory, no Chrome or V8 or any other engine inside.
+
+**The rule above all:** anything unsupported stops with an error that names it (`unsupported: canvas`).
+It never counts as a pass. A wrong pass is the worst bug this product can have. If a feature is half
+done, say so through `Page.unsupported(name)` rather than returning a plausible wrong value.
+
+## Fixed decisions
+
+- Blood 0.0.28, pinned. Blood's own `std` and `pkg/*` libraries are allowed. Nothing else is: no code
+  copied or translated from other browsers, engines or libraries. Public specs and ideas are fine.
+- Targets: `aarch64-apple-darwin` and `x86_64-linux`. Program under 10 MB. Start to first page under 10 ms.
+- Not in the first version: video, audio, PDF, canvas, WebGL, WebAssembly, embedded frames, service
+  workers, a visible window, extensions, a debugger, a JavaScript compiler to machine code.
+
+## Packages (each depends only on those above it)
+
+| Package | Holds |
+|---|---|
+| `dom` | node arena, attributes, HTML parser and serializer, tree edits, text content |
+| `css` | tokenizer, parser, selectors, media queries, variables, cascade, `Computed` styles |
+| `raster` | fonts (find, load, measure, glyphs), path filling, images, PNG output |
+| `layout` | boxes from styles: block, inline, flex, grid, table, positioned, scrolling, hit testing |
+| `net` | HTTP/1.1 client, TLS, cookies, decompression, WebSocket, one poll loop |
+| `page` | `Page`: one tab's plain data (document, styles, layout, queues, logs, storage). No JavaScript |
+| `js` | the JavaScript engine. `Rt.page` is a `page.Page`, touched only by the garbage collector hook |
+| `web` | JavaScript bindings: DOM, events, timers, fetch, storage, observers, forms, history |
+| `agent` | accessibility tree, short view, changes, checks, actions (real clicks and typing) |
+| `cli` | the `plasma` program: commands, background session, MCP server, help |
+
+`npm/` holds the e2e package, `testapp/` the test apps, `bench/` the benchmark scripts.
+
+## JavaScript engine
+
+- **Heap:** one `Vec<u64>` (`rt.heap`). An object, environment, function, array and so on is a cell of
+  words named by its `u32` word index. No Blood `Box`/`Vec` per JavaScript object. A cell starts with a
+  header word (kind, mark, size). String bytes live in a second heap, `rt.bytes: Vec<u8>`, Latin-1 or
+  UTF-16; only string cells point into it, so the collector can compact it. This layout lets a page be
+  copied or frozen with a memory copy later.
+- **Values:** `u64`, NaN-boxed: doubles, `i32`, and tagged heap indexes. A dedicated bit pattern,
+  `EXC`, is what a native or helper returns when it threw; the error value is in `rt.exc`.
+- **Objects:** shapes (hidden classes) with inline caches; dense arrays have a separate element cell;
+  big or churned objects switch to a dictionary.
+- **Collector:** mark and sweep, non-moving, size-class free lists. **It runs only at interpreter
+  safepoints (function entry, loop back-edge, event-loop turn), never inside a native or an
+  allocation.** So a native that doesn't call back into JavaScript needs no rooting. One that does keeps
+  what it holds in its argument window or pushes it with `rt.root(v)` / `rt.unroot_to(mark)`.
+- **Natives:** `fn(mut Rt, Args) -> u64`, stored in a table; `Args` is a Copy struct with the
+  register-window base, count, `this` and `new.target`. Natives can't do I/O: they queue work on
+  `rt.page`, and the event loop does it.
+- **Code:** register bytecode in `Vec<u32>`, compiled lazily, one function at a time, on first call,
+  from the flat syntax tree in `js/ast.blood`.
+- No dependence on the machine stack for JavaScript-to-JavaScript calls: one `run` loop pushes frames.
+  Generators and async functions save and restore their register window.
+- Designed for later: breakpoints (every statement has a position entry) and copying a loaded page.
+
+## Data flow of one turn
+
+`cli` loop: poll network and timers -> run one task in `js` -> drain microtasks -> run mutation, resize
+and intersection observers and animation frames when due -> when someone asks (a hit test, a rect, a
+screenshot, the agent's view), bring style and layout up to date from the dirty flags.
+
+"Settled" means: no pending navigation, script, fetch or due timer (under 500 ms), and no animation frame
+request beyond a few; long polls and WebSockets don't count. `do` returns after the page settles.
