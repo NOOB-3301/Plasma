@@ -265,7 +265,9 @@ pub const POLL: u64 = 65_536
 /// A runtime with the standard global object. `page` is the tab it runs for.
 pub fn Rt.new(move page: page.Page) -> Rt {
     let rt: Rt = Rt { gc: Heap.new(), page }
-    rt.heap = Vec.with_capacity(16_777_216)
+    // 1 GB of addresses: the system gives memory only to pages in use, and a heap that outgrew this would be copied,
+    // which needs the old and the new block at once.
+    rt.heap = Vec.with_capacity(134_217_728)
     rt.stack = Vec.with_capacity(STACK_WORDS)
     rt.code = Vec.with_capacity(2_097_152)
     rt.bytes = Vec.with_capacity(16_777_216)
