@@ -262,7 +262,7 @@ pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
     let ty: u64 = slot(rt, e, SLOT_TYPE)
     let steps: Vec<Step> = []
     let acting: u32 = 0
-    let is_click: bool = n != 0 && rt.str_is(ty, "click") && slot_count(rt, e) > SLOT_FIELDS + 2
+    let is_click: bool = n != 0 && rt.str_is(ty, "click") && is_mouse_event(rt, e)
     if n == 0 { steps.push(Step { node: 0, gen: 0, target: 0, value: t }) } else {
         steps = path_from(rt, n, flags & EV_COMPOSED != 0, !rt.str_is(ty, "load"))
         if is_click {
@@ -402,7 +402,7 @@ fn call_listener(mut rt: js.Rt, t: u64, e: u64, f: u64, bits: i32, name: str) {
         if g != EXC && !rt.is_callable(g) { g = rt.throw_type("The object's 'handleEvent' property is not a function") }
         if g == EXC { let x: u64 = rt.take_exc(); rt.report_error(x); report_events(mut rt); return }
     }
-    if bits & L_HANDLER != 0 && name == "error" && t == window_of(rt) && slot_count(rt, e) == SLOT_FIELDS + 5 {
+    if bits & L_HANDLER != 0 && name == "error" && t == window_of(rt) && event_class(rt, e) == W_ERROR_EVENT {
         let args: Vec<u64> = []
         for i in 0u64..5 { args.push(slot(rt, e, SLOT_FIELDS + i)) }
         let r: u64 = rt.callback_call(g, this, args)
@@ -472,6 +472,8 @@ fn report_rejection(mut rt: js.Rt, promise: u64, reason: u64, handled: bool) {
 
 /// `reportError`: an ErrorEvent at the window, then the page's error list unless a handler said it's dealt with.
 pub fn report_error(mut rt: js.Rt, err: u64) {
+    // An error of an error handler is only noted, or the two would call each other forever.
+    if rt.page.web.reporting { log_error(mut rt, err, false); return }
     let mark: u64 = rt.root_mark()
     rt.root(err)
     let at: Place = place_of_error(mut rt, err)
@@ -486,7 +488,10 @@ pub fn report_error(mut rt: js.Rt, err: u64) {
     set_field(mut rt, e, "colno", js.int(at.col.to_i32()))
     set_field(mut rt, e, "error", err)
     let g: u64 = window_of(rt)
-    if dispatch(mut rt, g, e) { log_error(mut rt, err, false) }
+    rt.page.web.reporting = true
+    let unseen: bool = dispatch(mut rt, g, e)
+    rt.page.web.reporting = false
+    if unseen { log_error(mut rt, err, false) }
     rt.unroot_to(mark)
 }
 

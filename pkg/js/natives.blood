@@ -278,6 +278,7 @@ pub struct HostHooks {
     pub set: fn(mut Rt, u64, u32, u64) -> u64
     pub delete: fn(mut Rt, u64, u32) -> u64
     pub keys: fn(mut Rt, u64, mut Vec<u32>) -> ()
+    pub always: bool = true   // false: only for wrappers given F_EXOTIC one by one
 }
 
 /// A wrapper object: `class` picks the prototype, `tag` (up to 16 bits) and `payload` are yours to read back
@@ -291,7 +292,7 @@ pub fn Rt.new_host(mut rt: Rt, class: u32, tag: u32, payload: u32) -> u64 {
 pub fn Rt.new_host_from(mut rt: Rt, proto: u64, tag: u32, payload: u32) -> u64 {
     let o: u64 = rt.new_kind(K_HOST, proto, 0)
     rt.heap[o + 2] = payload.to_u64() | ((tag & 0x7FFF).to_u64() << 32)
-    if tag < rt.host_hooks.len() && rt.host_hooks[tag].is_some() { rt.set_flag(o, F_EXOTIC) }
+    if tag < rt.host_hooks.len() && rt.host_hooks[tag] is .Some(h) { if h.always { rt.set_flag(o, F_EXOTIC) } }
     OBJ0 | o
 }
 

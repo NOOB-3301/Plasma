@@ -1,0 +1,138 @@
+/// The DOM as pages use it. Each test runs twice, the second time collecting garbage at every chance.
+namespace web
+
+fn kit_rt(html: str, gc: bool) -> (Kit, js.Rt) {
+    let kit: Kit = Kit {}
+    let rt: js.Rt = js.Rt.new(page.Page.new("https://app.test/dir/page"))
+    install(mut rt)
+    if gc { rt.gc_always = true; rt.poll = 1 }
+    kit.load(mut rt, html.clone())
+    (kit, rt)
+}
+/// The value of a script as text once everything due has run, or its error.
+fn value_of(mut kit: Kit, mut rt: js.Rt, src: str) -> str {
+    let v: u64 = rt.run_script(src, "t.js")
+    if v == EXC { let e: u64 = rt.take_exc(); return "threw ${rt.error_text(e)}" }
+    kit.settle(mut rt)
+    let o: u64 = rt.get_named(window_of(rt), "out")
+    let s: u64 = rt.to_str(if o != UNDEF { o } else { v })
+    if s == EXC { let e: u64 = rt.take_exc(); return "threw ${rt.error_text(e)}" }
+    rt.to_utf8(s)
+}
+/// Runs lines of `code` and `=> expected` pairs on one page.
+fn expect_lines(html: str, lines: [(str, str)]) {
+    let bad: u32 = 0
+    for gc in [false, true] {
+        let (kit, rt) = kit_rt(html, gc)
+        for (code, want) in lines {
+            let got: str = value_of(mut kit, mut rt, code)
+            let _: u64 = rt.run_script("globalThis.out = undefined", "t.js")
+            if got != want { bad += 1; dbg("gc $gc: $code\n   got  $got\n   want $want") }
+        }
+        for e in rt.page.errors { bad += 1; dbg("error: ${e.text} ${e.line}:${e.col}") }
+    }
+    assert bad == 0
+}
+
+test "events: phases, options, composed path" {
+    expect_lines("<div id=a><p id=b><span id=c>x</span></p></div>", [
+        ("""
+            var log = []; const ids = { a, b, c };
+            for (const k in ids) for (const cap of [true, false]) ids[k].addEventListener('hit', (e) => log.push(k + (cap ? 'C' : 'B') + e.eventPhase), cap);
+            c.dispatchEvent(new Event('hit', { bubbles: true })) + ' ' + log
+            """, "true aC1,bC1,cC2,cB2,bB3,aB3"),
+        ("log = []; b.addEventListener('hit', (e) => e.stopPropagation(), true); c.dispatchEvent(new Event('hit', { bubbles: true })); '' + log", "aC1,bC1"),
+        ("""
+            log = []; const ac = new AbortController(); const h = { n: 0, handleEvent(e) { this.n++; log.push(this === h, e.currentTarget === a) } };
+            a.addEventListener('one', h, { once: true }); a.addEventListener('two', h, { signal: ac.signal }); a.addEventListener('two', h);
+            for (const t of ['one', 'one', 'two']) a.dispatchEvent(new Event(t)); ac.abort(); a.dispatchEvent(new Event('two')); h.n + ' ' + log
+            """, "2 true,true,true,true"),
+        ("const p = new Event('x', { cancelable: true }); a.addEventListener('x', (e) => { e.preventDefault(); out0 = e.defaultPrevented }, { passive: true }); var out0; a.dispatchEvent(p) + ' ' + out0 + ' ' + p.isTrusted + ' ' + p.eventPhase + ' ' + p.target.id", "true false false 0 a"),
+        ("a.setAttribute('onfoo', '1'); a.setAttribute('onclick', 'this.hit = event.type; return false'); const ck = new MouseEvent('click', { cancelable: true, clientX: 5.5, button: 1 }); [a.dispatchEvent(ck), a.hit, ck.clientX, ck.button, typeof a.onclick, ck instanceof UIEvent].join()", "false,click,5.5,1,function,true"),
+        ("a.onclick = null; const k = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true }); [k.key, k.code, k.ctrlKey, k.getModifierState('Control'), k.bubbles, Object.prototype.toString.call(k)].join()", "a,KeyA,true,true,false,[object KeyboardEvent]"),
+        ("""
+            const host = document.createElement('div'); document.body.append(host); const sr = host.attachShadow({ mode: 'open' }); sr.innerHTML = '<b id=in>x</b>'; const seen = [];
+            host.addEventListener('q', (e) => seen.push(e.target === host, e.composedPath().length)); sr.addEventListener('q', (e) => seen.push(e.target.id));
+            sr.getElementById('in').dispatchEvent(new CustomEvent('q', { bubbles: true, composed: true, detail: 3 })); sr.getElementById('in').dispatchEvent(new Event('q', { bubbles: true })); seen.join()
+            """, "in,true,7,in"),
+        ("var got = []; onerror = (m, src, line, col, err) => { got.push(m, src, line, err.message); return true }; a.addEventListener('boom', () => { throw new TypeError('no') }); a.dispatchEvent(new Event('boom')); onerror = null; got.join()", "Uncaught TypeError: no,t.js,1,no"),
+        ("var out = []; addEventListener('unhandledrejection', (e) => { out.push(e.reason, e.type); e.preventDefault() }); Promise.reject(7); 0", "7,unhandledrejection"),
+        ("const t = new EventTarget(); let c2 = 0; t.addEventListener('z', () => c2++); t.dispatchEvent(new Event('z')); try { t.dispatchEvent({}) } catch (e) { c2 += ' ' + e.name } c2", "1 TypeError"),
+    ])
+}
+
+test "nodes: tree, collections, attributes, markup" {
+    expect_lines("<ul id=u><li class='a b'>1</li><li>2</li></ul><p id=p title=t data-foo-bar=1>x<!--c--></p>", [
+        ("const lis = u.getElementsByTagName('li'), kids = u.childNodes, q = u.querySelectorAll('li'); u.append(document.createElement('li'), 'text'); [lis.length, kids.length, q.length, u.children.length, u.childElementCount, lis[2].tagName, u.lastChild.nodeType].join()", "3,4,2,3,3,LI,3"),
+        ("[...u.children].map((x) => x.textContent).join('|') + ' ' + (u.children === u.children) + ' ' + (lis.item(9)) + ' ' + ('0' in lis) + ' ' + Object.keys(lis)", "1|2| true null true 0,1,2"),
+        ("[p.title, p.getAttribute('nope'), p.dataset.fooBar, Object.keys(p.dataset), p.hasAttributes(), p.getAttributeNames(), p.attributes[1].name, p.attributes.title.value].join()", "t,,1,fooBar,true,id,title,data-foo-bar,title,t"),
+        ("p.dataset.newOne = 5; delete p.dataset.fooBar; p.toggleAttribute('hidden'); p.outerHTML", "<p id=\"p\" title=\"t\" data-new-one=\"5\" hidden=\"\">x<!--c--></p>"),
+        ("const cl = u.firstElementChild.classList; cl.add('c', 'a'); cl.remove('b'); [cl.toggle('d'), cl.toggle('d'), cl.toggle('a', true), cl.replace('a', 'z'), cl.contains('z'), cl.length, cl.value, [...cl]].join()", "true,false,true,true,true,2,z c,z,c"),
+        ("p.innerHTML = '<b>1</b><i>2</i>'; p.insertAdjacentHTML('afterbegin', '<s>0</s>'); p.insertAdjacentText('beforeend', '3<'); p.innerHTML", "<s>0</s><b>1</b><i>2</i>3&lt;"),
+        ("const c = p.cloneNode(true); [c.isEqualNode(p), c.isSameNode(p), c.isConnected, p.contains(p.firstChild), p.compareDocumentPosition(p.firstChild), p.firstChild.closest('p') === p, p.matches('#p, a')].join()", "true,false,false,true,20,true,true"),
+        ("try { p.firstChild.appendChild(p) } catch (e) { e.name + ' ' + e.code + ' ' + (e instanceof DOMException) + ' ' + (e instanceof Error) }", "HierarchyRequestError 3 true true"),
+        ("try { document.querySelector('a[') } catch (e) { e.name }", "SyntaxError"),
+        ("const t = document.createElement('template'); t.innerHTML = '<td>1</td>'; [t.content.childNodes.length, t.childNodes.length, t.content.firstChild.tagName, t.innerHTML].join()", "1,0,TD,<td>1</td>"),
+        ("const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.innerHTML = '<circle r=\"1\"/>'; [s.tagName, s instanceof SVGElement, s.firstChild instanceof SVGCircleElement, s.namespaceURI, s.outerHTML].join()", "svg,true,true,http://www.w3.org/2000/svg,<svg><circle r=\"1\"></circle></svg>"),
+        ("const d = new DOMParser().parseFromString('<title>T</title><p>1', 'text/html'); [d.title, d.body.innerHTML, d !== document, document.adoptNode(d.body.firstChild).ownerDocument === document].join()", "T,<p>1</p>,true,true"),
+        ("const f = document.createDocumentFragment(); f.append('a', 'b'); f.normalize(); [f.childNodes.length, f.textContent, new XMLSerializer().serializeToString(document.createElement('br'))].join()", "1,ab,<br xmlns=\"http://www.w3.org/1999/xhtml\" />"),
+        ("const w = document.createTreeWalker(u, NodeFilter.SHOW_TEXT), ws = []; while (w.nextNode()) ws.push(w.currentNode.data); ws.join('|')", "1|2|text"),
+        ("const r = document.createRange(); r.setStart(u.firstChild.firstChild, 0); r.setEnd(u.children[1], 1); [r.toString(), r.collapsed, r.commonAncestorContainer.id, r.cloneContents().childNodes.length].join()", "12,false,u,2"),
+        ("getSelection().selectAllChildren(u.firstChild); [getSelection().toString(), getSelection().rangeCount, getSelection().type].join()", "1,1,Range"),
+        ("const x = document.createElement('a'); x.href = '/q?a=1#h'; [x.href, x.pathname, x.search, x.hash, x.host, x.protocol, '' + x].join()", "https://app.test/q?a=1#h,/q,?a=1,#h,app.test,https:,https://app.test/q?a=1#h"),
+        ("[Object.prototype.toString.call(p), p.constructor.name, HTMLElement.prototype.isPrototypeOf(p), document.constructor.name, u.firstChild.firstChild.constructor.name, String(document.body)].join()", "[object HTMLParagraphElement],HTMLParagraphElement,true,HTMLDocument,Text,[object HTMLBodyElement]"),
+        ("p.hidden = false; p.replaceChildren('n'); p.before('x'); p.after(document.createElement('hr')); [p.previousSibling.data, p.nextElementSibling.tagName, p.textContent, p.innerText].join()", "x,HR,n,n"),
+    ])
+}
+
+test "forms: values, validity, submission" {
+    let form: str = "<form id=f action=/go><input id=i name=n value=v required><input id=c type=checkbox name=c><input type=radio name=r value=1 id=r1><input type=radio name=r value=2 id=r2 checked><select id=s name=s><option>a<option value=B selected>b</select><textarea id=t name=t>x\ny</textarea><button id=b name=go value=1>Go</button></form><label id=l for=i>L</label>"
+    expect_lines(form, [
+        ("[i.value, i.defaultValue, c.checked, r2.checked, s.value, s.selectedIndex, s.options.length, t.value, b.type, f.elements.length, f.n === i, f.elements.r.value, i.form === f, i.labels[0].id].join()", "v,v,false,true,B,1,2,x\ny,submit,7,true,2,true,l"),
+        ("i.value = 'w'; i.setAttribute('value', 'z'); r1.checked = true; s.value = 'a'; [i.value, i.defaultValue, r2.checked, s.selectedIndex, s.selectedOptions[0].text].join()", "w,z,false,0,a"),
+        ("i.value = ''; [i.validity.valueMissing, i.validity.valid, i.checkValidity(), f.checkValidity(), i.matches(':invalid'), i.validationMessage !== ''].join()", "true,false,false,false,true,true"),
+        ("var log = []; f.onsubmit = (e) => { log.push('submit', e.submitter && e.submitter.id); e.preventDefault() }; i.addEventListener('invalid', () => log.push('invalid')); b.click(); i.value = 'ok'; b.click(); f.requestSubmit(); log.join()", "invalid,submit,b,submit,"),
+        ("log = []; c.onclick = (e) => { log.push(c.checked); e.preventDefault() }; c.onchange = () => log.push('change'); c.click(); log.push(c.checked); c.onclick = null; c.click(); log.push(c.checked); log.join()", "true,false,change,true"),
+        ("[...new FormData(f)].map((x) => x.join('=')).join('&')", "n=ok&c=on&r=1&s=a&t=x\ny"),
+        ("f.reset(); [i.value, c.checked, r2.checked, s.value, t.value].join()", "z,false,true,B,x\ny"),
+        ("t.setSelectionRange(1, 2); t.setRangeText('--'); [t.value, t.selectionStart, t.selectionEnd].join()", "x--y,1,3"),
+        ("i.setCustomValidity('bad'); const m = [i.validity.customError, i.validationMessage, i.checkValidity()]; i.setCustomValidity(''); m.join()", "true,bad,false"),
+        ("const n = document.createElement('input'); n.type = 'number'; n.value = 'abc'; const e0 = n.value; n.value = '5'; n.step = 2; n.stepUp(); [e0, n.value, n.valueAsNumber].join()", ",6,6"),
+        ("s.add(new Option('c', 'C', false, true)); [s.value, s.length, s.options[2].selected, s.type].join()", "C,3,true,select-one"),
+    ])
+    let (kit, rt) = kit_rt(form, false)
+    assert value_of(mut kit, mut rt, "f.submit(); f.method = 'post'; b.click(); 1") == "1"
+    assert kit.log == ["navigate GET https://app.test/go?n=v&r=2&s=B&t=x%0D%0Ay", "navigate POST https://app.test/go n=v&r=2&s=B&t=x%0D%0Ay&go=1"]
+}
+
+test "input: a person's clicks and keys" {
+    for gc in [false, true] {
+        let (kit, rt) = kit_rt("<body style='margin:0'><input id=i><button id=b>Go</button><label id=l><input type=checkbox id=c> on</label><a id=a href='#x'>link</a><select id=s><option>1<option>2</select><input type=number id=n></body>", gc)
+        let log: str = value_of(mut kit, mut rt, "log = []; for (const t of ['pointerdown', 'mousedown', 'focusin', 'focusout', 'pointerup', 'mouseup', 'click', 'beforeinput', 'input', 'change', 'keydown', 'keypress', 'keyup']) document.addEventListener(t, (e) => { log.push(t + ':' + (e.target.id || e.target.tagName) + (e.key ? '=' + e.key : e.data ? '=' + e.data : '') + (e.isTrusted ? '' : '!')) }, true); 1")
+        assert log == "1"
+        let b: u32 = find(mut rt, "#b")
+        kit.click(mut rt, b)
+        dbg_same(value_of(mut kit, mut rt, "const r = log.join(' '); log = []; r"), "pointerdown:b mousedown:b focusin:b pointerup:b mouseup:b click:b")
+        let l: u32 = find(mut rt, "#i")
+        kit.click(mut rt, l)
+        let _: bool = key_down(mut rt, "a", "KeyA", 0, false)
+        key_up(mut rt, "a", "KeyA", 0)
+        let _: bool = key_down(mut rt, "Tab", "Tab", 0, false)
+        dbg_same(value_of(mut kit, mut rt, "const r2 = log.join(' ') + ' ' + i.value + ' ' + document.activeElement.id; log = []; r2"), "pointerdown:i mousedown:i focusout:b focusin:i pointerup:i mouseup:i click:i keydown:i=a keypress:i=a beforeinput:i=a input:i=a keyup:i=a keydown:i=Tab change:i focusout:i focusin:b a b")
+        let l: u32 = find(mut rt, "#l")
+        kit.click(mut rt, l)
+        dbg_same(value_of(mut kit, mut rt, "const r3 = c.checked + ' ' + log.filter((x) => /click|change|input/.test(x)).join(' '); log = []; r3"), "true click:l click:c input:c change:c")
+        let x_i: u32 = find(mut rt, "#i")
+        assert fill(mut rt, x_i, "hello")
+        let x_n: u32 = find(mut rt, "#n")
+        assert fill(mut rt, x_n, "12")
+        dbg_same(value_of(mut kit, mut rt, "const r4 = [i.value, n.value, log.filter((x) => /change|input/.test(x)).join(' ')].join(); log = []; r4"), "hello,12,beforeinput:i=hello input:i=hello change:i input:n change:n")
+        let sel: u32 = find(mut rt, "#s")
+        choose_options(mut rt, sel, [1])
+        dbg_same(value_of(mut kit, mut rt, "const r5 = s.value + ' ' + log.filter((x) => /change|input/.test(x)).join(' '); log = []; r5"), "2 input:s change:s")
+        let a: u32 = find(mut rt, "#a")
+        kit.click(mut rt, a)
+        dbg_same(value_of(mut kit, mut rt, "location.hash + ' ' + history.length"), "#x 2")
+    }
+}
+fn dbg_same(got: str, want: str) { if got != want { dbg("got  $got\nwant $want"); assert false } }

@@ -15,6 +15,7 @@ pub struct Web {
     pub current_script: u32 = 0
     pub current_event: u32 = NO_HANDLE
     pub dispatching: u32 = 0
+    pub reporting: bool = false        // an `error` event is on its way
     pub last_node: u32 = 0             // sequence for ids that need no meaning
     // Observers
     pub mutation: Vec<MutationObserver> = []
@@ -54,6 +55,7 @@ pub struct Web {
     pub returns: Map<u32, str> = Map.new()      // dialog.returnValue
     pub came_from: Map<u32, u32> = Map.new()    // what had the focus before a dialog opened
     pub submitting: Vec<u32> = []
+    pub toggles: Map<u32, (bool, bool)> = Map.new()   // open before and after, of `toggle` events on their way
     pub focus_value: str = ""                   // value of the focused text box when it was last committed
     pub commit_node: u32 = 0                    // text box typed in since, whose `change` is due
     pub clicking: Vec<u32> = []                 // elements whose `click()` is running

@@ -37,6 +37,7 @@ const TAG_PORT: u32 = 22
 const TAG_INTERNALS: u32 = 23      // node
 const TAG_VALIDITY: u32 = 24       // node
 const TAG_TRANSFER: u32 = 25
+const TAG_NAMED: u32 = 27          // stands behind the window for elements by id
 /// Tags from here on belong to `web/io_*.blood`.
 pub const TAG_IO: u32 = 64
 
@@ -110,7 +111,9 @@ pub fn wrap(mut rt: js.Rt, n: u32) -> u64 {
     let w: u32 = rt.page.doc.nodes[n].wrapper
     if w != 0 { return js.OBJ0 | w.to_u64() }
     let c: u32 = class_of_node(rt.page.doc, n)
-    rt.node_wrapper(n, c, TAG_NODE)
+    let v: u64 = rt.node_wrapper(n, c, TAG_NODE)
+    if c == W_H_FORM_ELEMENT || c == W_H_SELECT_ELEMENT { rt.set_flag(js.ref_of(v), js.F_EXOTIC) }
+    v
 }
 
 fn class_of_node(d: dom.Doc, n: u32) -> u32 {

@@ -28,6 +28,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         if a == "--time" { timed = true; continue }
         let x: str = args[i].clone()
         i += 1
+        if a == "--fill" { let parts: Vec<str> = x.split("="); let n: u32 = web.find(mut rt, parts[0]); if n == 0 || !web.fill(mut rt, n, parts[1]) { std.sys.Stdio.write_out("can't fill: $x\n")? }; kit.settle(mut rt); continue }
+        if a == "--key" { let _: bool = web.key_down(mut rt, x, x, 0, false); web.key_up(mut rt, x, x, 0); kit.settle(mut rt); continue }
+        if a == "--wait" { kit.wait(mut rt, std.num.parse_f64(x) ?? 0.0); continue }
         if a == "--click" {
             let n: u32 = web.find(mut rt, x)
             if n == 0 { std.sys.Stdio.write_out("no element: $x\n")? } else { kit.click(mut rt, n) }
@@ -52,6 +55,7 @@ fn gather(dir: str, rel: str, mut kit: web.Kit) needs { std.sys.Fs } fails { std
     for e in std.sys.Fs.list(dir)? {
         let at: str = "$dir/${e.name}"
         if e.kind is .Dir { if e.name != "node_modules" { gather(at, "$rel/${e.name}", mut kit)? }; continue }
+        if e.name.ends_with(".json") { kit.files.insert("http://localhost$rel/${e.name[0..e.name.len() - 5]}", std.sys.Fs.read_text(at)?); continue }
         if e.name.ends_with(".js") || e.name.ends_with(".css") || e.name.ends_with(".svg") { kit.files.insert("http://localhost$rel/${e.name}", std.sys.Fs.read_text(at)?) }
     }
 }

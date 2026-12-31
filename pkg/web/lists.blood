@@ -245,7 +245,22 @@ fn list_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
 }
 fn list_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { if js.is_index(k) && js.index_of(k) < list_len(mut rt, js.OBJ0 | o) { FALSE } else { ABSENT } }
 fn list_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { for i in 0..list_len(mut rt, js.OBJ0 | o) { out.push(js.index_key(i)) } }
-fn install_lists(mut rt: js.Rt) { rt.hook_host(TAG_LIST, js.HostHooks { own: list_own, set: list_set, delete: list_delete, keys: list_keys }) }
+/// `form.email`, `form[0]` and `select[0]`. A control's name wins over the form's own members, as in browsers.
+fn control_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    let form: bool = rt.page.doc.is_html(n, dom.names.FORM)
+    if rt.is_symbol_key(k) || !form && !js.is_index(k) { return js.Desc {} }
+    let name: str = if js.is_index(k) { "" } else { rt.key_text(k) }
+    if name.starts_with("_") { return js.Desc {} }
+    let a: js.Args = js.Args { base: 0, n: 0, this: js.OBJ0 | o }
+    let l: u64 = if form { form_elements(mut rt, a) } else { select_options(mut rt, a) }
+    let v: u64 = if js.is_index(k) { list_at(mut rt, l, js.index_of(k)) } else { list_find(mut rt, l, name) }
+    if v == NULL { js.Desc {} } else { js.data_desc(v, js.C | js.W) }
+}
+fn control_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = rt.top + o + v + k.to_u64(); ABSENT }
+fn install_lists(mut rt: js.Rt) {
+    rt.hook_host(TAG_NODE, js.HostHooks { own: control_own, set: control_set, delete: none_delete, keys: none_keys, always: false })
+     rt.hook_host(TAG_LIST, js.HostHooks { own: list_own, set: list_set, delete: list_delete, keys: list_keys }) }
 
 fn options_init(mut rt: js.Rt, c: u64, p: u64) {
     let _: u64 = c

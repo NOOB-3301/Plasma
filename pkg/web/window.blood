@@ -7,6 +7,11 @@ fn install_window(mut rt: js.Rt) {
     let g: u64 = rt.global
     let wp: u64 = rt.proto(W_WINDOW)
     let _: u64 = rt.set_proto(g, js.OBJ0 | wp)
+    // Elements answer to their id as globals, after everything the window has itself.
+    rt.hook_host(TAG_NAMED, js.HostHooks { own: named_own, set: none_set, delete: none_delete, keys: none_keys })
+    let ep: u64 = rt.proto(W_EVENT_TARGET)
+    let named: u64 = rt.new_host_from(ep, TAG_NAMED, 0)
+    let _: u64 = rt.set_proto(wp, named)
     rt.tag(wp, "Window")
     for n in ["window", "self", "frames", "parent", "top"] { let k: u32 = rt.atom(n); rt.def(g, k, js.OBJ0 | g, js.WEC) }
     rt.lazy_value(g, "document", make_document_global, js.E)
@@ -557,4 +562,16 @@ pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) {
         dispatch(mut rt, v, e)
     }
     rt.page.web.edits += 1
+}
+
+fn none_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = rt.top + o + v + k.to_u64(); ABSENT }
+fn named_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    let _: u64 = o
+    if js.is_index(k) || rt.is_symbol_key(k) { return js.Desc {} }
+    let name: str = rt.key_text(k)
+    let .Some(id) = rt.page.doc.atoms.lookup(name) else { return js.Desc {} }
+    let n: u32 = rt.page.doc.by_id(id)
+    if n == 0 { return js.Desc {} }
+    let v: u64 = wrap(mut rt, n)
+    js.data_desc(v, js.WC)
 }

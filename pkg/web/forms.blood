@@ -608,9 +608,21 @@ fn toggle_event(mut rt: js.Rt, ty: str, open: bool, flags: u32) -> u64 {
     e
 }
 fn toggle_later(mut rt: js.Rt, n: u32, open: bool) {
-    let e: u64 = toggle_event(mut rt, "toggle", open, 0)
+    let was: bool = !open
+    // Changes in one turn make one event, from the first state to the last.
+    if rt.page.web.toggles.lookup(n) is .Some(t) { let first: bool = t.0; rt.page.web.toggles.insert(n, (first, open)); return }
+    rt.page.web.toggles.insert(n, (was, open))
     let w: u64 = wrap(mut rt, n)
-    dispatch_later(mut rt, w, e)
+    let f: u64 = rt.closure("%toggle", 0, send_toggle, w, UNDEF)
+    queue_task(mut rt, f)
+}
+fn send_toggle(mut rt: js.Rt, a: js.Args) -> u64 {
+    let w: u64 = rt.data(a, 0)
+    let .Some(t) = rt.page.web.toggles.remove(node_of(rt, w)) else { return UNDEF }
+    let e: u64 = toggle_event(mut rt, "toggle", t.1, 0)
+    if t.0 == t.1 { rt.root(e); let s: u64 = rt.str(if t.0 { "open" } else { "closed" }); set_field(mut rt, e, "oldState", s) }
+    dispatch(mut rt, w, e)
+    UNDEF
 }
 fn dialog_init(mut rt: js.Rt, c: u64, p: u64) {
     reflect_init(mut rt, c, p)

@@ -5,7 +5,8 @@ namespace web
 pub struct Kit { pub files: Map<str, str> = Map.new(), pub log: Vec<str> = [] }
 
 /// Parses `html` into the document, running its classic scripts where they stand, then the deferred ones, and fires
-/// `DOMContentLoaded` and `load`. Module scripts are not run.
+/// `DOMContentLoaded` and `load`. Modules
+/// run when they import nothing.
 pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) {
     let p: dom.Parser = dom.Parser.new(rt.page.doc.root)
     p.feed_str(move html)
@@ -18,7 +19,7 @@ pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) {
         match step {
             .Script(n) => {
                 let ty: str = rt.page.doc.attr_or_empty(n, dom.names.TYPE).to_owned()
-                if is_js_type(ty) { if rt.page.doc.has_attr(n, dom.names.DEFER) { later.push(n) } else { kit.run(mut rt, n) } }
+                if ty == "module" { later.push(n) } else if is_js_type(ty) { if rt.page.doc.has_attr(n, dom.names.DEFER) { later.push(n) } else { kit.run(mut rt, n) } }
                 p.script_done()
             }
             _ => break
@@ -41,7 +42,10 @@ fn Kit.run(mut kit: Kit, mut rt: js.Rt, n: u32) {
         url = rt.page.resolve(rt.page.doc.attr_or_empty(n, dom.names.SRC)) ?? ""
         if kit.files.lookup(url) is .Some(t) { text = t.clone() } else { kit.log.push("missing: $url"); fire_node(mut rt, n, "error"); return }
     }
-    run_classic(mut rt, n, text, url)
+    if rt.page.doc.attr_or_empty(n, dom.names.TYPE) == "module" {
+        let m: u32 = rt.add_module(url, text)
+        if m == 0 || !rt.link_module(m) || rt.evaluate_module(m) == EXC { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
+    } else { run_classic(mut rt, n, text, url) }
     rt.run_jobs()
     kit.answer(mut rt)
 }
@@ -65,7 +69,16 @@ pub fn Kit.answer(mut kit: Kit, mut rt: js.Rt) {
                 .Download { req, name, .. } => kit.log.push("download ${req.url} $name")
                 .SetCookie { text, .. } => kit.log.push("cookie $text")
                 .ChooseFiles { .. } => kit.log.push("choose files")
-                .Fetch { req, .. } => kit.log.push("fetch ${req.method} ${req.url}")
+                .Fetch { id, req } => {
+                    let bare: str = req.url.split("?")[0].clone()
+                    let body: Option<str> = if kit.files.lookup(req.url) is .Some(t) { .Some(t.clone()) } else if kit.files.lookup(bare) is .Some(t) { .Some(t.clone()) } else { .None }
+                    kit.log.push("fetch ${req.method} ${req.url}")
+                    if body is .Some(b) {
+                        on_net(mut rt, id, .Head(net.Head { id: 1, status: 200, status_text: "OK", headers: net.Headers { list: [("content-type", "application/json")] }, url: req.url.clone(), redirected: false, kind: .Basic, from_cache: false }))
+                        on_net(mut rt, id, .Data { id: 1, bytes: std.bytes.of_str(b) })
+                        on_net(mut rt, id, .Done(1))
+                    } else { on_net(mut rt, id, .Failed { id: 1, kind: .Connect, text: "no such file" }) }
+                }
                 _ => {}
             }
             rt.run_jobs()

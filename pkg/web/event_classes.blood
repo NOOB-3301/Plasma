@@ -70,7 +70,10 @@ fn set_event_flags(mut rt: js.Rt, e: u64, f: u32) { rt.heap[js.ref_of(e) + 2] = 
 fn slot(rt: js.Rt, e: u64, i: u64) -> u64 { rt.heap[js.ref_of(rt.host_value(e)) + 1 + i] }
 @inline
 fn set_slot(mut rt: js.Rt, e: u64, i: u64, v: u64) { let c: u64 = js.ref_of(rt.host_value(e)); rt.heap[c + 1 + i] = v }
+
+/// How many slots there is room for: at least as many as the event has.
 fn slot_count(rt: js.Rt, e: u64) -> u64 { rt.heap[js.ref_of(rt.host_value(e))] & 0xFFFF_FFFF }
+fn is_mouse_event(rt: js.Rt, e: u64) -> bool { let c: u32 = event_class(rt, e); while c != 0 { if c == W_MOUSE_EVENT { return true }; c = rt.classes[c].parent }; false }
 
 fn make_event(mut rt: js.Rt, proto: u64, class: u32, ty: u64, flags: u32) -> u64 {
     let spec: str = all_fields(rt, class)
