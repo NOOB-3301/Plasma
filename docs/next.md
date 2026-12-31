@@ -21,9 +21,9 @@ stay under the Mac's 104-byte limit, the font list goes to `~/Library/Caches/pla
 
 | Target | Now | Where it goes, what to try |
 |---|---|---|
-| 1,000-row React re-render under 50 ms | about 92 ms | The interpreter. Allocation and calls first; a compiler to machine code is the larger step. |
-| 10 orders pages under 60 MB | about 127 MB | 12 MB a tab, nearly all of it the script heap: a tab without scripts costs about 1 MB. Share the source and bytecode of the same script between tabs, give back the syntax tree after compiling, trim the heap after load. |
-| Start to first page under 10 ms | about 11.6 ms | Two process starts (command, then background session) and the font list. `plasma run` has one. |
+| 1,000-row React re-render under 50 ms | about 91 ms | The interpreter. Allocation and calls first; a compiler to machine code is the larger step. |
+| 10 orders pages under 60 MB | about 131 MB | 12 MB a tab, nearly all of it the script heap: a tab without scripts costs about 1 MB. Share the source and bytecode of the same script between tabs, give back the syntax tree after compiling, trim the heap after load. |
+| Start to first page under 10 ms | about 11.9 ms | Two process starts (command, then background session) and the font list. `plasma run` has one. |
 | Empty page under 1 ms | about 1.2 ms | Installing the web classes for every page. Copy a prepared heap: the layout allows a plain memory copy. |
 
 `open` waits for timers under 500 ms, so a debounced search box adds its delay to every load. Waiting only for timers that
