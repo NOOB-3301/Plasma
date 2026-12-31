@@ -1,0 +1,167 @@
+namespace jslib.text
+
+@derive(Copy, Eq)
+pub enum Form {
+    Nfc
+    Nfd
+    Nfkc
+    Nfkd
+}
+
+/// The form a name like `"NFC"` means; `.None` is a RangeError.
+pub fn Form.parse(name: str) -> Option<Form> {
+    match name {
+        "NFC" => .Some(.Nfc),
+        "NFD" => .Some(.Nfd),
+        "NFKC" => .Some(.Nfkc),
+        "NFKD" => .Some(.Nfkd),
+        _ => .None,
+    }
+}
+
+/// `s.normalize(form)`, or `.None` when `s` is already in that form.
+pub fn normalize(s: jslib.Subject, form: Form) -> Option<Text> {
+    match s {
+        .Latin1(b) => normalize_units(b, form),
+        .Utf16(w) => normalize_units(w, form),
+    }
+}
+
+fn normalize_units<U: jslib.Unit + std.Copy>(s: [U], form: Form) -> Option<Text> {
+    // Everything under these limits is always in the form.
+    let safe: u32 = match form {
+        .Nfc => 0x300,
+        .Nfd => 0xc0,
+        _ => 0xa0,
+    }
+    let start: u64 = 0
+    while start < s.len() && s[start].code() < safe { start += 1 }
+    if start == s.len() { return .None }
+    let compat = form == .Nfkc || form == .Nfkd
+    let index: Vec<Compat> = if compat { compat_index() } else { [] }
+    let points = Vec.with_capacity<u32>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = jslib.code_point_at(s, i)
+        i += if c >= 0x10000 { 2 } else { 1 }
+        if c < 0xa0 || is_surrogate(c) { points.push(c) } else { decompose(mut points, c, index) }
+    }
+    order_marks(mut points)
+    if form == .Nfc || form == .Nfkc { compose(mut points) }
+    let out = Vec.with_capacity<u16>(points.len())
+    for c in points { jslib.push_code_point(mut out, c) }
+    if out.len() == s.len() {
+        let same = true
+        for k in 0..s.len() { if s[k].code() != out[k] { same = false } }
+        if same { return .None }
+    }
+    .Some(.of(move out))
+}
+
+/// `count` characters from `first`, mapping either to consecutive ones from `to`, or to the UTF-8
+/// text at `to..to + size` of the table.
+@derive(Copy)
+struct Compat {
+    first: u32
+    count: u32
+    to: u32
+    size: u32
+}
+
+fn compat_index() -> Vec<Compat> {
+    let out = Vec.with_capacity<Compat>(1800)
+    let at: u64 = 0
+    let c: u32 = 0
+    while at < COMPAT.len() {
+        c += jslib.read_varint(COMPAT, mut at)
+        let n = jslib.read_varint(COMPAT, mut at)
+        if n & 1 == 0 {
+            let to = jslib.read_varint(COMPAT, mut at)
+            out.push(Compat { first: c, count: n / 2, to, size: 0 })
+            c += n / 2
+        } else {
+            out.push(Compat { first: c, count: 1, to: at.to_u32(), size: n / 2 })
+            at += (n / 2).to_u64()
+            c += 1
+        }
+    }
+    out
+}
+
+/// Appends the full decomposition of `c`.
+fn decompose(mut out: Vec<u32>, c: u32, index: Vec<Compat>) {
+    let k = index.view_of().partition_point { e => e.first <= c }
+    if k > 0 {
+        let e = index[k - 1]
+        if c - e.first < e.count {
+            if e.size == 0 {
+                out.push(e.to + (c - e.first))
+            } else {
+                let units: Vec<u16> = []
+                push_utf8(mut units, COMPAT[e.to.to_u64()..(e.to + e.size).to_u64()])
+                let i: u64 = 0
+                while i < units.len() {
+                    let u = jslib.code_point_at<u16>(units.view_of(), i)
+                    out.push(u)
+                    i += if u >= 0x10000 { 2 } else { 1 }
+                }
+            }
+            return
+        }
+    }
+    match std.text.decompose(std.text.Char(c)) {
+        .None => out.push(c),
+        .Some(.Single(a)) => decompose(mut out, a, index),
+        .Some(.Pair(a, b)) => {
+            decompose(mut out, a, index)
+            decompose(mut out, b, index)
+        },
+    }
+}
+
+fn class_of(c: u32) -> u8 { if c < 0x300 || is_surrogate(c) { 0 } else { std.text.combining_class(std.text.Char(c)) } }
+
+/// Sorts each run of marks by class, keeping the order of equals.
+fn order_marks(mut p: Vec<u32>) {
+    let i: u64 = 1
+    while i < p.len() {
+        let c = p[i]
+        let k = class_of(c)
+        if k != 0 {
+            let j = i
+            while j > 0 && class_of(p[j - 1]) > k {
+                p[j] = p[j - 1]
+                j -= 1
+            }
+            p[j] = c
+        }
+        i += 1
+    }
+}
+
+fn compose(mut p: Vec<u32>) {
+    let out: u64 = 0
+    // Position of the last starter in what has been kept, and the class of the last mark after it.
+    let starter = std.u64.MAX
+    let last: u8 = 0
+    for i in 0..p.len() {
+        let c = p[i]
+        let k = class_of(c)
+        if starter != std.u64.MAX && !is_surrogate(c) {
+            let blocked = out > starter + 1 && (last >= k || last == 0)
+            let s = p[starter]
+            if !blocked && !is_surrogate(s) {
+                if std.text.compose(std.text.Char(s), std.text.Char(c)) is .Some(both) {
+                    let whole: u32 = both
+                    p[starter] = whole
+                    continue
+                }
+            }
+        }
+        if k == 0 { starter = out }
+        last = k
+        p[out] = c
+        out += 1
+    }
+    p.truncate(out)
+}

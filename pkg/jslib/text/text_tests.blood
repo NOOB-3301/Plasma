@@ -1,0 +1,62 @@
+namespace jslib.text
+
+priv fn plain(t: Option<Text>) -> str {
+    match t {
+        .None => "same",
+        .Some(.Latin1(b)) => std.text.from_windows_1252(b),
+        .Some(.Utf16(w)) => {
+            let out: str = ""
+            let i: u64 = 0
+            while i < w.len() {
+                let c = jslib.code_point_at<u16>(w.view_of(), i)
+                out.push_scalar(c)
+                i += if c >= 0x10000 { 2 } else { 1 }
+            }
+            out
+        },
+    }
+}
+
+priv fn upper(s: str) -> str { plain(to_upper(.Utf16(jslib.units_of(s)))) }
+
+priv fn lower(s: str) -> str { plain(to_lower(.Utf16(jslib.units_of(s)))) }
+
+priv fn norm(s: str, f: Form) -> str { plain(normalize(.Utf16(jslib.units_of(s)), f)) }
+
+test "case mapping" {
+    assert upper("stra\u{df}e") == "STRASSE" && upper("ABC") == "same" && upper("\u{ff}\u{b5}") == "\u{178}\u{39c}"
+    assert upper("\u{fb03}") == "FFI" && upper("\u{1f80}") == "\u{1f08}\u{399}" && upper("\u{10428}") == "\u{10400}"
+    assert lower("\u{130}") == "i\u{307}" && lower("\u{39f}\u{394}\u{3a5}\u{3a3}\u{3a3}\u{395}\u{3a5}\u{3a3}") == "\u{3bf}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c2}"
+    assert lower("\u{3a3}") == "\u{3c3}" && lower("A\u{3a3}.") == "a\u{3c2}." && lower("A\u{3a3}.B") == "a\u{3c3}.b"
+    assert plain(to_upper(.Latin1([0x61, 0xe9]))) == "A\u{c9}" && plain(to_upper(.Latin1([0x61, 0xdf]))) == "ASS"
+    assert plain(to_lower(.Latin1([0xc9, 0xd7]))) == "\u{e9}\u{d7}" && plain(to_upper(.Latin1([0xff]))) == "\u{178}"
+}
+
+test "normalization" {
+    assert norm("e\u{301}", .Nfc) == "\u{e9}" && norm("\u{e9}", .Nfd) == "e\u{301}" && norm("\u{e9}", .Nfc) == "same"
+    assert norm("\u{fb01}", .Nfkc) == "fi" && norm("\u{fb01}", .Nfc) == "same" && norm("\u{ac01}", .Nfd) == "\u{1100}\u{1161}\u{11a8}"
+    assert norm("\u{1100}\u{1161}\u{11a8}", .Nfc) == "\u{ac01}" && norm("a\u{315}\u{300}\u{5ae}\u{300}b", .Nfc) == "\u{e0}\u{5ae}\u{300}\u{315}b"
+    assert norm("\u{ff21}\u{2460}", .Nfkd) == "A1" && norm("\u{1e9b}\u{323}", .Nfkc) == "\u{1e69}" && norm("\u{212b}", .Nfc) == "\u{c5}"
+    assert Form.parse("nfc") is .None
+}
+
+test "surrogates" {
+    assert is_well_formed([0x61, 0xd83d, 0xde00]) && !is_well_formed([0xd83d]) && !is_well_formed([0xde00, 0xd83d])
+    assert to_well_formed([0xde00, 0xd83d, 0xde00, 0xd83d]) == [0xfffd, 0xd83d, 0xde00, 0xfffd]
+}
+
+test "URI escapes" {
+    assert encode_uri(.Utf16(jslib.units_of("a b/\u{e9}\u{1f600}'")), false)?.to_str()? == "a%20b%2F%C3%A9%F0%9F%98%80'"
+    assert encode_uri(.Latin1("a b/?#&"), true)?.to_str()? == "a%20b/?#&" && (try encode_uri(.Utf16([0xd800]), false)) is .Err(_)
+    assert plain(.Some(decode_uri(.Latin1("%E2%82%AC%2F"), false)?)) == "\u{20ac}/" && plain(.Some(decode_uri(.Latin1("%2f%41"), true)?)) == "%2fA"
+    for bad in ["%", "%4", "%zz", "%80", "%C0%80", "%E0%80%80", "%ED%A0%80", "%F5%80%80%80", "%C3", "%C3a"] {
+        assert (try decode_uri(.Latin1(bad), false)) is .Err(_)
+    }
+    assert escape(.Utf16([0x20ac, 0xe9, 0x40])).to_str()? == "%u20AC%E9@" && plain(.Some(unescape(.Latin1("%u20AC%41%u12%")))) == "\u{20ac}A%u12%"
+}
+
+test "atob and btoa" {
+    assert (btoa(.Latin1("hello")) ?? []).to_str()? == "aGVsbG8=" && btoa(.Utf16([256])) is .None && (btoa(.Latin1("")) ?? [1]).len() == 0
+    assert (atob(.Latin1(" aGVs bG8\n")) ?? []).to_str()? == "hello" && (atob(.Latin1("aGVsbG8=")) ?? []).to_str()? == "hello"
+    for bad in ["a", "a===", "aGVsbG8==", "=", "ab=c", "a-b_", "aaaa="] { assert atob(.Latin1(bad)) is .None }
+}
