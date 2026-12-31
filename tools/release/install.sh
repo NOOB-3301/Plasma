@@ -31,6 +31,9 @@ if [ -d "$here/npm/plasma-e2e" ]; then
   mkdir -p "$home/npm"
   rm -rf "$home/npm/plasma-e2e"
   cp -R "$here/npm/plasma-e2e" "$home/npm/plasma-e2e"
+  # The package looks for the program in its own bin/ before PATH.
+  mkdir -p "$home/npm/plasma-e2e/bin"
+  ln -sf "$home/bin/plasma" "$home/npm/plasma-e2e/bin/plasma"
   echo "e2e:     $home/npm/plasma-e2e (npm i -D $home/npm/plasma-e2e)"
 fi
 

@@ -4,9 +4,9 @@ set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/table.blood)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-# A package without its built files is no use to anyone, so build it here when its tools are there.
+# Built with the compiler of testapp/shop (`npm ci` there first).
 e2e=npm/plasma-e2e
-if [ -f $e2e/package.json ] && [ ! -f $e2e/dist/index.js ]; then (cd $e2e && npm install --no-audit --no-fund >/dev/null && npm run build >/dev/null); fi
+if [ -f $e2e/package.json ] && [ ! -f $e2e/dist/index.js ]; then (cd $e2e && npm run build >/dev/null) || echo "plasma-e2e did not build"; fi
 
 stage() { # program, platform, what was tested
   rm -rf "$tmp/plasma"; mkdir -p "$tmp/plasma/skill"

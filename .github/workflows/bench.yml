@@ -35,8 +35,8 @@ jobs:
         run: dist/plasma-linux-x64 selftest
       - name: Install the apps, the e2e package and Chromium
         run: |
-          (cd npm/plasma-e2e && npm install --no-audit --no-fund && npm run build)
           (cd testapp/shop && npm ci && npm run build)
+          (cd npm/plasma-e2e && npm run build)
           (cd bench && npm ci && npx playwright install --with-deps chromium)
       - name: Example commands of the skill
         run: tools/check-skill.sh
@@ -107,8 +107,8 @@ jobs:
         run: dist/plasma-darwin-arm64 selftest
       - name: Install the apps, the e2e package and Chromium
         run: |
-          (cd npm/plasma-e2e && npm install --no-audit --no-fund && npm run build)
           (cd testapp/shop && npm ci && npm run build)
+          (cd npm/plasma-e2e && npm run build)
           (cd bench && npm ci && npx playwright install chromium)
       - name: Example commands of the skill
         run: tools/check-skill.sh

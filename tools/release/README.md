@@ -14,7 +14,7 @@ Then, in Claude Code: "use the plasma browser to test my app on localhost:3000".
     plasma check text Saved
     plasma help
 
-For e2e tests: `npm i -D ~/.plasma/npm/plasma-e2e` in your project; the skill shows the config.
+For e2e tests, `npm i -D ~/.plasma/npm/plasma-e2e` in your project; its README and the skill show the config.
 
 ## Know before you rely on it
 

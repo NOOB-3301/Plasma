@@ -84,16 +84,18 @@ Use `--session <name>` for work that runs side by side.
 
 ## e2e tests
 
-`npm i -D ~/.plasma/npm/plasma-e2e`, then in `e2e.config.ts`:
+`npm i -D e2e@0.27.0-beta.2 @e2e-dev/web@0.18.0-beta.2 ~/.plasma/npm/plasma-e2e`, then in `e2e.config.ts`:
 
 ```ts
 import { defineConfig, server } from "e2e";
 import { plasma } from "plasma-e2e";
 export default defineConfig({
-  services: { app: server({ executable: "npm", args: ["run", "dev"], readyPath: "/" }) },
+  tests: ["e2e/**/*.e2e.ts"],
+  services: { app: server({ executable: "npm", args: ({ port }) => ["run", "dev", "--", "--port", String(port)], readyPath: "/" }) },
   targets: [{ name: "plasma", engine: plasma({ app: { service: "app" } }) }],
 });
 ```
 
 Run `npx e2e run --target plasma`. Explore with the commands above first, then write the test with the same names.
-Keep a `chromium` target for cases that end in `unsupported`.
+Tests import `test` from `@e2e-dev/web`; what the package can't do is in its README.
+`UNSUPPORTED_CAPABILITY` is the `unsupported` of a test: run that one on a `chromium` target.
