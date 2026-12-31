@@ -148,7 +148,7 @@ fn Rt.helper_with_count(mut rt: Rt, a: Args, kind: u64, name: str) -> u64 {
     let x: u64 = rt.to_number(rt.arg(a, 0))
     if x == EXC { rt.close_quiet(a.this); return EXC }
     let n: f64 = f64_of(x)
-    if n != n || n.trunc() < 0.0 { return rt.bad_argument(a.this, "${rt.describe(rt.arg(a, 0))} must be positive", true) }
+    if n != n || n.trunc() < 0.0 || n > 9007199254740991.0 && n < std.f64.INFINITY { return rt.bad_argument(a.this, "${rt.describe(rt.arg(a, 0))} must be positive", true) }
     let next: u64 = rt.get(a.this, A_next)
     if next == EXC { EXC } else { rt.new_helper(kind, a.this, next, num(n.trunc())) }
 }
@@ -262,7 +262,8 @@ fn helper_return(mut rt: Rt, a: Args) -> u64 {
     let st: u64 = rt.heap[c + H_STATE]
     if st == 1 { return rt.throw_type("Generator is already running") }
     if st != 2 {
-        rt.heap[c + H_STATE] = 1
+        // One that never started counts as finished already.
+        rt.heap[c + H_STATE] = if st == 0 { 2 } else { 1 }
         let ok: u64 = TRUE
         if rt.heap[c + H_INNER] != UNDEF {
             ok = rt.close_plain(rt.heap[c + H_INNER])

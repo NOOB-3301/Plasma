@@ -14,7 +14,10 @@ pub const MAX_INDEX: u64 = 0x7FFF_FFFF
 @inline(always)
 pub fn Rt.elems(rt: Rt, o: u64) -> u64 { rt.heap[o + 1] >> 32 }
 @inline(always)
-fn Rt.set_elems(mut rt: Rt, o: u64, cell: u64) { rt.heap[o + 1] = (rt.heap[o + 1] & 0xFFFF_FFFF) | (cell << 32) }
+fn Rt.set_elems(mut rt: Rt, o: u64, cell: u64) {
+    rt.heap[o + 1] = (rt.heap[o + 1] & 0xFFFF_FFFF) | (cell << 32)
+    if rt.has_flag(o, F_PROTO) { rt.proto_elems = true }
+}
 
 /// Own element `i`: a value, an accessor cell, or HOLE.
 @inline
@@ -137,7 +140,7 @@ pub fn Rt.put_elem(mut rt: Rt, o: u64, i: u64, v: u64) {
         let c: u64 = rt.elems(o)
         let cap: u64 = if c == 0 { 0 } else { rt.heap[c] & 0xFFFF_FFFF }
         if i < cap { rt.heap[c + 1 + i] = v }
-        else if i < DENSE_FREE || i < cap * 4 {
+        else if i < DENSE_FREE || i < cap + (cap >> 1) {
             c = rt.reserve_elems(o, if i < cap * 2 { cap * 2 } else { i + (i >> 2) + 3 })
             rt.heap[c + 1 + i] = v
         } else { rt.make_sparse(o); rt.sparse_put(o, i, v, WEC) }

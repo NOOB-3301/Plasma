@@ -206,6 +206,7 @@ pub fn Rt.become_proto(mut rt: Rt, o: u64) {
     if rt.has_flag(o, F_PROTO) { return }
     if rt.kind(o) == K_FUNC && rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
     rt.set_flag(o, F_PROTO)
+    if rt.elems(o) != 0 { rt.proto_elems = true }
     rt.to_dict(o)
     rt.epoch += 1
 }

@@ -133,7 +133,7 @@ fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
             let nb: u64 = a + 4
             let argc: u64 = (w >> 32) & 0xFFFF
             if (w & 0xFF) == B_CALLEVALS { argc = rt.spread_window(nb); if argc == std.u64.MAX { return NONE } }
-            v = if rt.is_kind(rt.stack[nb - 1], K_NATIVE) && rt.heap[ref_of(rt.stack[nb - 1]) + 2].to_u32() == rt.eval_native { rt.direct_eval(if argc == 0 { UNDEF } else { rt.stack[nb + 1] }, rt.code[pc], rt.code[pc + 1], base) } else { rt.call_window(nb, argc, UNDEF) }
+            v = if rt.is_native(rt.stack[nb - 1], rt.eval_native) { rt.direct_eval(if argc == 0 { UNDEF } else { rt.stack[nb + 1] }, rt.code[pc], rt.code[pc + 1], base) } else { rt.call_window(nb, argc, UNDEF) }
             if v == EXC { return NONE }
             rt.stack[c] = v
             store = false

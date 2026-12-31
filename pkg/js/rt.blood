@@ -202,6 +202,8 @@ pub struct Rt {
     pub regexes: Vec<jslib.regex.Regex> = []
     pub regex_ids: Map<str, u32> = Map.new() // by "flags/source"
     pub matcher: jslib.regex.Matcher = jslib.regex.Matcher.new()
+    pub map_set: u32 = 0           // numbers of the original Map.prototype.set and Set.prototype.add
+    pub set_add: u32 = 0
     pub eval_native: u32 = 0       // number of the original `eval`, which direct calls are recognized by
     // Limits
     pub depth: u64 = 0             // nested `run` calls on the machine stack

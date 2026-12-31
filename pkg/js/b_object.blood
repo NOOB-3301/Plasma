@@ -457,7 +457,8 @@ fn Rt.setup_roots(mut rt: Rt) {
 }
 
 fn throw_restricted(mut rt: Rt, a: Args) -> u64 {
-    let _: Args = a
+    // Old code reads `f.caller` of a sloppy function and expects null.
+    if rt.is_kind(a.this, K_FUNC) && (rt.fns[rt.fn_of(ref_of(a.this))].flags & (FN_STRICT | FN_METHOD | FN_ARROW | FN_GEN | FN_ASYNC)) == 0 { return NULL }
     rt.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
 }
 
@@ -697,8 +698,10 @@ fn error_init(mut rt: Rt, c: u64, p: u64) {
     rt.error_names(c, p)
     rt.method(p, "toString", 0, error_to_string)
     rt.method(c, "captureStackTrace", 2, error_capture)
+    rt.method(c, "isError", 1, error_is_error)
     rt.def(c, A_stackTraceLimit, int(10), WEC)
 }
+fn error_is_error(mut rt: Rt, a: Args) -> u64 { bool(rt.is_kind(rt.arg(a, 0), K_ERROR)) }
 fn native_error_init(mut rt: Rt, c: u64, p: u64) { rt.error_names(c, p) }
 fn Rt.error_names(mut rt: Rt, c: u64, p: u64) {
     let k: u32 = rt.natives[rt.heap[c + 2]].name

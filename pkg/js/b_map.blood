@@ -41,6 +41,8 @@ fn weakmap_members(mut rt: Rt, o: u64) {
         .{ name: "get", f: weakmap_get, len: 1 },
         .{ name: "has", f: weakmap_has, len: 1 },
         .{ name: "set", f: weakmap_set, len: 2 },
+        .{ name: "getOrInsert", f: weakmap_get_or_insert, len: 2 },
+        .{ name: "getOrInsertComputed", f: weakmap_get_or_insert_computed, len: 2 },
     ])
 }
 fn weakset_members(mut rt: Rt, o: u64) {
@@ -53,6 +55,7 @@ fn weakset_members(mut rt: Rt, o: u64) {
 
 fn map_init(mut rt: Rt, c: u64, p: u64) {
     map_members(mut rt, p)
+    rt.map_set = rt.native_number(p, "set")
     let e: u64 = rt.get(OBJ0 | p, A_entries)
     rt.def(p, SYM_iterator, e, WC)
     rt.method(p, "getOrInsertComputed", 2, map_get_or_insert_computed)
@@ -62,6 +65,7 @@ fn map_init(mut rt: Rt, c: u64, p: u64) {
 }
 fn set_init(mut rt: Rt, c: u64, p: u64) {
     set_members(mut rt, p)
+    rt.set_add = rt.native_number(p, "add")
     let v: u64 = rt.get(OBJ0 | p, A_values)
     rt.def(p, A_keys, v, WC)
     rt.def(p, SYM_iterator, v, WC)
@@ -85,8 +89,8 @@ fn Rt.make_collection(mut rt: Rt, a: Args, class: u32, kind: u64, adder: u32) ->
     let add: u64 = rt.get(m, adder)
     if add == EXC { return EXC }
     if !rt.is_callable(add) { return rt.throw_type("'${rt.describe(add)}' returned for property '${rt.key_text(adder)}' of object '${rt.describe(m)}' is not a function") }
-    let own: u64 = rt.get(OBJ0 | rt.proto(class), adder)
-    let plain: bool = add == own && (kind == K_MAP || kind == K_SET)
+    // The original `set` or `add` can be left out: nobody sees the call.
+    let plain: bool = rt.is_kind(add, K_NATIVE) && (kind == K_MAP && rt.is_native(add, rt.map_set) || kind == K_SET && rt.is_native(add, rt.set_add))
     let pairs: bool = kind == K_MAP || kind == K_WEAKMAP
     rt.root(add)
     let r: u64 = rt.iterate(src) { rt, x =>
@@ -352,6 +356,29 @@ fn weakmap_set(mut rt: Rt, a: Args) -> u64 {
     if !rt.weak_ok(rt.arg(a, 0)) { return rt.throw_type("Invalid value used as weak map key") }
     rt.map_put(m, rt.arg(a, 0), rt.arg(a, 1))
     a.this
+}
+fn weakmap_get_or_insert(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.getOrInsert")
+    if m == 0 { return EXC }
+    if !rt.weak_ok(rt.arg(a, 0)) { return rt.throw_type("Invalid value used as weak map key") }
+    let at: u64 = rt.map_find(m, rt.arg(a, 0))
+    if at != 0 { return rt.heap[at + 1] }
+    rt.map_put(m, rt.arg(a, 0), rt.arg(a, 1))
+    rt.arg(a, 1)
+}
+fn weakmap_get_or_insert_computed(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.getOrInsertComputed")
+    if m == 0 { return EXC }
+    let k: u64 = rt.arg(a, 0)
+    if !rt.weak_ok(k) { return rt.throw_type("Invalid value used as weak map key") }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    let at: u64 = rt.map_find(m, k)
+    if at != 0 { return rt.heap[at + 1] }
+    let v: u64 = rt.call(f, UNDEF, [k])
+    if v == EXC { return EXC }
+    rt.map_put(m, k, v)
+    v
 }
 fn weakmap_has(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.has"); if m == 0 { EXC } else { bool(rt.map_find(m, rt.arg(a, 0)) != 0) } }
 fn weakmap_delete(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.delete"); if m == 0 { EXC } else { bool(rt.map_delete(m, rt.arg(a, 0))) } }

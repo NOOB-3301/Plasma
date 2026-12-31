@@ -118,10 +118,20 @@ fn Rt.throw_class_call(mut rt: Rt, f: u64) -> u64 {
     rt.throw_type("Class constructor $s cannot be invoked without 'new'")
 }
 
+/// Runs a native function and releases what it rooted.
+@inline
+fn Rt.run_native(mut rt: Rt, n: u64, a: Args) -> u64 {
+    let mark: u64 = rt.roots.len()
+    let f = rt.natives[n].f
+    let v: u64 = f(mut rt, a)
+    if rt.roots.len() != mark { rt.roots.truncate(mark) }
+    v
+}
+
 /// Calls a callable that isn't a compiled function.
 fn Rt.call_object(mut rt: Rt, o: u64, a: Args) -> u64 {
     let kind: u64 = rt.kind(o)
-    if kind == K_NATIVE { let f = rt.natives[rt.heap[o + 2]].f; return f(mut rt, a) }
+    if kind == K_NATIVE { return rt.run_native(rt.heap[o + 2], a) }
     if kind == K_BOUND {
         let c: u64 = ref_of(rt.heap[o + 4])
         let args: Vec<u64> = []

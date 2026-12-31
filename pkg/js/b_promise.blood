@@ -189,8 +189,7 @@ fn promise_try(mut rt: Rt, a: Args) -> u64 {
     let args: Vec<u64> = rt.args_vec(a, 1)
     let r: u64 = rt.call(rt.arg(a, 0), UNDEF, args)
     if r == EXC { return rt.cap_reject(cap) }
-    if rt.call(rt.heap[ref_of(cap) + 2], UNDEF, [r]) == EXC { return EXC }
-    rt.heap[ref_of(cap) + 1]
+    rt.promise_resolve_with(a.this, r)
 }
 
 // ---- Combinators. Their element functions share a K_VALUES cell: [1] values array, [2] left (int),

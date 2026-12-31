@@ -152,7 +152,7 @@ fn Rt.iter_return(mut rt: Rt, a: u64) -> u64 {
 }
 
 /// Walks any iterable from Blood. `f` gets each value and answers false to stop early, with `rt.exc` left alone
-/// for a plain stop. TRUE, or EXC when the iterable or `f` (by answering false after a throw) failed.
+/// for a plain stop. What `f` roots is released after each value. TRUE, or EXC when the iterable or `f` (by answering false after a throw) failed.
 pub fn Rt.iterate(mut rt: Rt, v: u64, f: (mut Rt, u64) -> u64) -> u64 {
     let a: u64 = rt.top
     if a + 72 > rt.stack.len() { if !rt.grow_stack(a + 72) { return EXC } }
@@ -166,7 +166,9 @@ pub fn Rt.iterate(mut rt: Rt, v: u64, f: (mut Rt, u64) -> u64) -> u64 {
         if x == ABSENT { break }
         if x == EXC { r = EXC; break }
         rt.stack[a + 2] = x
+        let mark: u64 = rt.roots.len()
         let g: u64 = f(mut rt, x)
+        rt.roots.truncate(mark)
         if g == EXC { rt.iter_close_quiet(a); r = EXC; break }
         if g == FALSE { r = rt.iter_close(a); break }
     }

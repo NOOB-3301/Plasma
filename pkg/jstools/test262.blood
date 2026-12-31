@@ -7,11 +7,12 @@
 namespace jstools.test262
 
 /// Features the engine leaves out by design; their tests don't count.
-const SKIPPED: [str; 17] = [
+const SKIPPED: [str; 23] = [
     "decorators", "source-phase-imports", "source-phase-imports-module-source", "import-defer",
     "explicit-resource-management", "import-text", "import-bytes", "Temporal", "ShadowRealm", "Atomics",
     "SharedArrayBuffer", "IsHTMLDDA", "cross-realm", "tail-call-optimization", "Atomics.waitAsync", "immutable-arraybuffer",
-    "nonextensible-applies-to-private",
+    "nonextensible-applies-to-private", "iterator-chunking", "iterator-join", "iterator-includes", "await-dictionary",
+    "joint-iteration", "error-stack-accessor",
 ]
 const CHUNK: u64 = 400
 

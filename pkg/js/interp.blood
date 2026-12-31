@@ -370,8 +370,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                                     }
                                 }
                             }
-                            let g = rt.natives[id].f
-                            let v: u64 = g(mut rt, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
+                            let v: u64 = rt.run_native(id, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
                             if v == EXC { break }
                             rt.stack[c] = v
                             continue

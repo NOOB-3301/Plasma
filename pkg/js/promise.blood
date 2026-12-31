@@ -176,7 +176,7 @@ fn Rt.run_job(mut rt: Rt, j: Job) {
         }
         JOB_THENABLE => {
             // A plain promise with an untouched `then` needs no resolving functions.
-            if rt.is_kind(j.b, K_PROMISE) && j.c == rt.intrinsic(I_PROMISE_THEN) { rt.react(j.b, R_PROMISE, UNDEF, UNDEF, j.a); return }
+            if rt.is_kind(j.b, K_PROMISE) && j.c == rt.intrinsic(I_PROMISE_THEN) && rt.get(j.b, A_constructor) == (OBJ0 | rt.ctor(C_PROMISE)) { rt.react(j.b, R_PROMISE, UNDEF, UNDEF, j.a); return }
             let (f, g): (u64, u64) = rt.resolving(j.a)
             rt.root(g)
             if rt.call(j.c, j.b, [f, g]) == EXC && !rt.stopped {

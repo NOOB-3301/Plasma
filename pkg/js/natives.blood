@@ -149,6 +149,15 @@ pub fn Rt.lazy_value(mut rt: Rt, o: u64, name: str, f: fn(mut Rt, Args) -> u64, 
 /// Sets `o[Symbol.toStringTag]`.
 pub fn Rt.tag(mut rt: Rt, o: u64, name: str) { let v: u64 = rt.str(name); rt.def(o, SYM_toStringTag, v, C) }
 
+/// The number of a method just added with `members`, to recognize the original later with `is_native`.
+pub fn Rt.native_number(mut rt: Rt, o: u64, name: str) -> u32 {
+    let k: u32 = rt.atom(name)
+    (rt.heap[rt.slot_at(o, rt.find(rt.shape_of(o), k))] & LAZY_MASK).to_u32()
+}
+/// Is `v` the built-in function with this number?
+@inline
+pub fn Rt.is_native(rt: Rt, v: u64, n: u32) -> bool { rt.is_kind(v, K_NATIVE) && rt.heap[ref_of(v) + 2].to_u32() == n }
+
 /// Replaces a LAZY marker in slot `i` by its value.
 @inline(never)
 fn Rt.materialize(mut rt: Rt, o: u64, i: u32) -> u64 {
@@ -159,8 +168,7 @@ fn Rt.materialize(mut rt: Rt, o: u64, i: u32) -> u64 {
         LAZY_CLASS => { let c: u64 = rt.ctor(n); OBJ0 | c }
         LAZY_STACK => rt.stack_text(o)
         _ => {
-            let f = rt.natives[n].f
-            f(mut rt, Args { base: rt.top.to_u32(), n: 0, this: OBJ0 | o })
+            rt.run_native(n.to_u64(), Args { base: rt.top.to_u32(), n: 0, this: OBJ0 | o })
         }
     }
     let at: u64 = rt.slot_at(o, i)

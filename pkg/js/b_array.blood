@@ -822,6 +822,7 @@ fn array_sort(mut rt: Rt, a: Args) -> u64 {
     let mark: u64 = rt.root_mark()
     let n: u64 = 0
     for i in 0..l.n { let v: u64 = rt.get_present(l.o, i); if v == EXC { return EXC }; if v != HOLE { rt.root(v); n += 1 } }
+    if n == 1 && l.n == 1 { return l.o }
     if !rt.sort_roots(mark, n, f) { return EXC }
     for i in 0..n { if rt.put_at(l.o, i, rt.roots[mark + i]) == EXC { return EXC } }
     for i in n..l.n { let v: u64 = rt.get_present(l.o, i); if v == EXC { return EXC }; if v != HOLE && rt.delete_at(l.o, i) == EXC { return EXC } }

@@ -98,8 +98,7 @@ pub fn Rt.get_from(mut rt: Rt, start: u64, k: u32, recv: u64) -> u64 {
 pub fn Rt.call_getter(mut rt: Rt, g: u64, recv: u64) -> u64 {
     if g == UNDEF { return UNDEF }
     if !is_obj(g) {
-        let f = rt.natives[g & LAZY_MASK].f
-        return f(mut rt, Args { base: rt.top.to_u32(), n: 0, this: recv })
+        return rt.run_native(g & LAZY_MASK, Args { base: rt.top.to_u32(), n: 0, this: recv })
     }
     rt.call(g, recv, [])
 }
@@ -422,7 +421,8 @@ fn attrs_given(d: Desc) -> u32 {
 
 /// `length` of an array: ArraySetLength.
 fn Rt.define_length(mut rt: Rt, o: u64, d: Desc) -> u64 {
-    if (d.has & (D_GET | D_SET)) != 0 || (d.has & D_CONF) != 0 && (d.attrs & C) != 0 || (d.has & D_ENUM) != 0 && (d.attrs & E) != 0 { return FALSE }
+    let refused: bool = (d.has & (D_GET | D_SET)) != 0 || (d.has & D_CONF) != 0 && (d.attrs & C) != 0 || (d.has & D_ENUM) != 0 && (d.attrs & E) != 0
+    if refused && (d.has & D_VALUE) == 0 { return FALSE }
     if (d.has & D_VALUE) != 0 {
         let n: u64 = 0
         if is_int(d.value) && as_int(d.value) >= 0 { n = as_int(d.value).to_u64() } else {
@@ -433,7 +433,7 @@ fn Rt.define_length(mut rt: Rt, o: u64, d: Desc) -> u64 {
             if f == EXC { return EXC }
             if n.to_f64() != f64_of(f) { return rt.throw_range("Invalid array length") }
         }
-        if rt.has_flag(o, F_LEN_RO) && n != rt.array_len(o) { return FALSE }
+        if refused || rt.has_flag(o, F_LEN_RO) && n != rt.array_len(o) { return FALSE }
         if (d.has & D_WRITABLE) != 0 && (d.attrs & W) != 0 && rt.has_flag(o, F_LEN_RO) { return FALSE }
         let ok: bool = rt.set_array_len(o, n)
         if (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 { rt.set_flag(o, F_LEN_RO) }
@@ -495,8 +495,11 @@ pub fn Rt.delete(mut rt: Rt, o: u64, k: u32) -> u64 {
 pub fn Rt.own_keys(mut rt: Rt, o: u64) -> Option<Vec<u32>> {
     if rt.kind(o) == K_PROXY { return rt.proxy_keys(o) }
     let out: Vec<u32> = if rt.has_flag(o, F_EXOTIC) { rt.exotic_keys(o) } else { [] }
+    // A string object's `length` comes after its other elements.
+    let last: bool = out.len() > 0 && out[out.len() - 1] == A_length
+    if last { out.truncate(out.len() - 1) }
     for i in rt.elem_keys(o) { out.push(i | INDEX) }
-    if rt.kind(o) == K_ARRAY { out.push(A_length) }
+    if last || rt.kind(o) == K_ARRAY { out.push(A_length) }
     if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
     let s: Shape = rt.shapes[rt.shape_of(o)]
     let odd: bool = false
