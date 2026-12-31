@@ -1,0 +1,21 @@
+/// The machine's time zone.
+namespace agent.driver
+
+/// The zone that TZ names, else the machine's own; UTC when its file can't be read.
+fn local_zone() -> jslib.date.Zone needs { Io } {
+    let name: str = "UTC"
+    let path: str = "/etc/localtime"
+    if std.sys.Env.var_non_empty("TZ") is .Some(t) {
+        let .Some(c) = jslib.date.canonical_zone(t) else { return jslib.date.Zone.utc() }
+        if jslib.date.Zone.built_in(c) is .Some(z) { return z.clone() }
+        path = "/usr/share/zoneinfo/${jslib.date.zone_file(c) ?? c}"
+        name = c
+    } else {
+        // The link's target names the zone: ../usr/share/zoneinfo/Asia/Kolkata
+        let link: str = std.sys.Fs.read_link(path) catch { _ => "" }
+        let at: u64 = link.find("zoneinfo/") ?? link.len()
+        if at < link.len() { if jslib.date.canonical_zone(link[at + 9..]) is .Some(c) { name = c.clone() } }
+    }
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { _ => return jslib.date.Zone.utc() }
+    if jslib.date.Zone.from_tzif(name, data) is .Some(z) { z.clone() } else { jslib.date.Zone.utc() }
+}
