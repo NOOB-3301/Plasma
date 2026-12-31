@@ -1,0 +1,22 @@
+[
+  { "id": "covered-button", "says": "an invisible layer lies over Save product", "test": "creates a product with every kind of field", "layout": true },
+  { "id": "wrong-total", "says": "an order's total leaves out shipping", "test": "the total is the items plus shipping" },
+  { "id": "disabled-submit", "says": "Save product never becomes enabled", "test": "creates a product with every kind of field" },
+  { "id": "missing-label", "says": "the row menu's icon button has no accessible name", "test": "refunds an order from the row menu" },
+  { "id": "no-toast", "says": "success messages never show", "test": "refunds an order from the row menu" },
+  { "id": "wrong-route", "says": "saving a product goes to the orders list", "test": "creates a product with every kind of field" },
+  { "id": "stale-list", "says": "a deleted order stays in the list", "test": "deletes an order after asking, and the list forgets it" },
+  { "id": "double-submit", "says": "a double click saves the product twice", "test": "a double click saves one product" },
+  { "id": "off-screen", "says": "Export is placed far outside the page", "test": "exports the list", "layout": true },
+  { "id": "skip-validation", "says": "a negative price is accepted", "test": "refuses a price that is not above zero" },
+  { "id": "console-error", "says": "the order page writes an error to the console", "test": "shows an order without writing errors to the console" },
+  { "id": "swallowed-error", "says": "a failed request shows nothing", "test": "a failed request shows its error" },
+  { "id": "wrong-sort", "says": "totals are sorted as text", "test": "sorts by total as numbers, both ways" },
+  { "id": "page-off-by-one", "says": "page 2 repeats the last row of page 1", "test": "pages follow each other without a gap or an overlap" },
+  { "id": "upload-name", "says": "an uploaded picture loses its file name", "test": "uploads a picture with a preview and keeps its name" },
+  { "id": "escape-dialog", "says": "Escape doesn't close the delete question", "test": "Escape closes the delete question and keeps the order" },
+  { "id": "focus-lost", "says": "closing a dialog doesn't give focus back", "test": "adds a note in the dialog, which keeps focus inside and gives it back" },
+  { "id": "currency-format", "says": "amounts lack separators and trailing zeros", "test": "lists twenty orders with dates and amounts" },
+  { "id": "hidden-error", "says": "validation messages are in the page but hidden", "test": "shows what is wrong next to each field and saves nothing" },
+  { "id": "broken-back", "says": "opening an order replaces the list in the history", "test": "back returns from an order to the list, forward to the order" }
+]
