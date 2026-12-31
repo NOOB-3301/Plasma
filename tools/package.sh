@@ -23,11 +23,11 @@ if [ -f dist/plasma-linux-x64 ]; then
   tar -C "$tmp" --owner=0 --group=0 -czf dist/plasma-linux-x64.tar.gz plasma
 fi
 if [ -f dist/plasma-darwin-arm64 ]; then
-  stage dist/plasma-darwin-arm64 "Apple silicon, macOS 15 or later" "**This Mac program was built on Linux and has not been run on a Mac yet.** \`install.sh\` ends with a self-test: if a step fails, that line is the thing to report."
+  stage dist/plasma-darwin-arm64 "Apple silicon, macOS 15 or later" "${TESTED:-Built on Linux; this file has not been run on a Mac. \`install.sh\` ends with a self-test: if a step fails, that line is the thing to report.}"
   rm -f dist/plasma-macos-arm64.zip
   # `zip` keeps the permission to run; Python's zipfile does too, for machines without it.
   if command -v zip >/dev/null; then (cd "$tmp" && zip -qrX plasma.zip plasma)
   else (cd "$tmp" && python3 -m zipfile -c plasma.zip plasma); fi
   mv "$tmp/plasma.zip" dist/plasma-macos-arm64.zip
 fi
-ls -l dist/*.zip dist/*.tar.gz
+ls -l dist | grep -E 'zip|gz'

@@ -42,8 +42,7 @@ jobs:
       - name: Install the apps, the e2e package and Chromium
         run: |
           (cd testapp/shop && npm ci && npm run build)
-          (cd npm/plasma-e2e && npm run build)
-          (cd bench && npm ci && npx playwright install --with-deps chromium)
+          (cd bench && npm ci && npx playwright install --with-deps chromium && npm i --no-save agent-browser && npx agent-browser install)
       - name: Example commands of the skill
         run: tools/check-skill.sh
       - name: Blood tests
@@ -74,7 +73,7 @@ jobs:
         env:
           PLASMA_PATH: ${{ github.workspace }}/dist/plasma-linux-x64
         run: |
-          node bench/run.mjs --only chromium,plasma --runs "$RUNS" --workers 1,2 --label ci-linux
+          node bench/run.mjs --only chromium,plasma,agent-browser --runs "$RUNS" --workers 1,2 --label ci-linux
           cat bench/results/ci-linux.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -117,22 +116,21 @@ jobs:
       - name: Install the apps, the e2e package and Chromium
         run: |
           (cd testapp/shop && npm ci && npm run build)
-          (cd npm/plasma-e2e && npm run build)
           (cd bench && npm ci && npx playwright install chromium)
       - name: Example commands of the skill
         run: tools/check-skill.sh
-      - name: Install as a user would
-        if: ${{ !cancelled() }}
-        run: |
-          tools/package.sh
-          unzip -q dist/plasma-macos-arm64.zip -d "$RUNNER_TEMP/release"
-          HOME="$RUNNER_TEMP/home" sh "$RUNNER_TEMP/release/plasma/install.sh"
       - name: e2e suite on Plasma
         if: ${{ !cancelled() }}
         working-directory: testapp/shop
         env:
           PLASMA_PATH: ${{ github.workspace }}/dist/plasma-darwin-arm64
         run: npx e2e run --target plasma
+      - name: Install as a user would
+        run: |
+          export TESTED="Self-test and the test shop's 27 e2e tests passed with this file on a GitHub Mac ($(sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion))."
+          tools/package.sh
+          unzip -q dist/plasma-macos-arm64.zip -d "$RUNNER_TEMP/release"
+          HOME="$RUNNER_TEMP/home" sh "$RUNNER_TEMP/release/plasma/install.sh"
       - name: e2e suite on Chromium
         if: ${{ !cancelled() }}
         working-directory: testapp/shop

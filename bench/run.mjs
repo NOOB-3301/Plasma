@@ -4,7 +4,7 @@
 // Run it on a quiet machine: other work shows up as spread, and the load average is written down with the results.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { cpus, loadavg, release, tmpdir, totalmem } from "node:os";
+import { cpus, loadavg, release, tmpdir, totalmem, homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildPage } from "./js/page.mjs";
 import { startApps } from "./oracle/apps.mjs";
@@ -73,14 +73,48 @@ const BROWSERS = {
       } finally { await s.stop(); }
     },
   },
-  // SLOT agent-browser: Vercel's agent-browser. Fill in find() and start() (its command line around its own browser).
-  "agent-browser": { title: "agent-browser", find: async () => ({ missing: "slot, not measured" }) },
+  // Vercel's command line for agents: one command each time to a background process that drives its own Chrome.
+  "agent-browser": {
+    title: "agent-browser",
+    async find() {
+      const bin = join(root, "bench/node_modules/.bin/agent-browser"), pkg = join(root, "bench/node_modules/agent-browser"), chrome = join(homedir(), ".agent-browser/browsers");
+      if (!existsSync(bin)) return { missing: "not installed (`npm i --no-save agent-browser && npx agent-browser install` in bench/)" };
+      const native = readdirSync(join(pkg, "bin")).filter((f) => f.startsWith(`agent-browser-${process.platform}-${process.arch}`)).map((f) => join(pkg, "bin", f));
+      return { files: [...native, ...(existsSync(chrome) ? [chrome] : [])], bin: native[0] ?? bin, version: spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.trim() };
+    },
+    async start({ bin }) {
+      const session = `bench-${process.pid}-${++sessions}`;
+      const cmd = async (...words) => { const r = await run(bin, ["--session", session, ...words]); if (r.code !== 0) throw new Error(`${words.join(" ")}: ${r.out.trim().split("\n")[0]}`); return r.out; };
+      const others = new Set(pidsOf("agent-browser")); let any = false, pid;
+      return {
+        cmd, get pid() { return pid; }, stop: () => cmd("close"),
+        async open(url, same) { await cmd(...(any && !same ? ["tab", "new", url] : ["open", url])); any = true; pid ??= pidsOf("agent-browser").find((p) => !others.has(p)); },
+        blank: () => timed(() => cmd("tab", "new", "about:blank")),
+        async script(url) { await cmd("console", "--clear"); await cmd("open", url); await cmd("wait", "--fn", "/orders/.test(document.title)"); return cmd("console"); },
+      };
+    },
+    // The loop its own help teaches: open, snapshot, act on a reference, snapshot again.
+    async tokens(b, urls) {
+      const s = await b.start(await b.find()), out = [];
+      const say = async (...words) => { const text = await s.cmd(...words); out.push(count(`agent-browser ${words.join(" ")}`) + count(text)); return text; };
+      const ref = (text, re) => { const m = text.match(re); if (!m) throw new Error(`no ${re} in the snapshot`); return `@${m[1]}`; };
+      try {
+        await say("open", `${urls.shop}${PAGES[3][2]}`);
+        const first = await say("snapshot", "-i"), whole = count(await s.cmd("snapshot"));
+        await say("click", ref(first, /button "[^"]*1003[^"]*"[^\n]*?ref=(e\d+)/));
+        await say("click", ref(await say("snapshot", "-i"), /menuitem "Refund[^"]*"[^\n]*?ref=(e\d+)/));
+        const last = await say("snapshot");
+        return { firstLook: count(first), wholePage: whole, refund: out.reduce((a, b) => a + b), refundSteps: out, seen: /refunded/i.test(last) };
+      } finally { await s.stop(); }
+    },
+  },
   // SLOT lightpanda: speaks the DevTools protocol, so start() can be `chromium.connectOverCDP`; e2e through @e2e-dev/lightpanda.
   lightpanda: { title: "Lightpanda", find: async () => ({ missing: "slot, not measured" }) },
   // SLOT others: copy one of the above.
 };
 
 let sessions = 0;
+function pidsOf(text) { return spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" }).stdout.split("\n").filter((l) => l.includes(text) && !/ npm | sh -c | bench\/run\.mjs|--type=|chrome/.test(l)).map((l) => Number(l.trim().split(" ")[0])); }
 function pidOf(session) {
   const list = spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" }).stdout.split("\n");
   return Number(list.find((l) => l.includes(`serve --session ${session}`))?.trim().split(" ")[0]);
@@ -112,7 +146,7 @@ async function repeat(work, n = RUNS) { const out = []; for (let i = 0; i < n; i
 async function measure(name, b, urls) {
   const found = await b.find(), r = { title: b.title, version: found.version };
   if (found.missing) return { ...r, missing: found.missing };
-  r.disk = sizeOf(found.files);
+  r.disk = [found.files].flat().reduce((n, f) => n + sizeOf(f), 0);
   if (b.start) {
     r.firstPage = await repeat(async () => { let s; const t = await timed(async () => { s = await b.start(found); await s.open(`${urls.static}/index.html`); }); await s.stop(); return t; });
     r.load = {};
@@ -124,7 +158,7 @@ async function measure(name, b, urls) {
     const pick = (re) => stats(react.map((t) => Number(t.match(re)[1])));
     r.react = { first30: pick(/first 30 rows\s+([\d.]+)/), first1000: pick(/first 1000 rows\s+([\d.]+)/), update1000: pick(/([\d.]+) ms median/) };
     await s.stop();
-    if (b.tokens) r.tokens = await b.tokens(b, urls);
+    if (b.tokens) r.tokens = await b.tokens(b, urls).catch((e) => ({ failed: e.message.split("\n")[0] }));
     for (const count of [1, 10]) r[`memory${count}`] = await repeat(async () => {
       const m = await b.start(found);
       for (let i = 0; i < count; i++) await m.open(`${urls.shop}${PAGES[3][2]}`);
@@ -181,6 +215,8 @@ if (p?.disk) {
   md += ["## Plasma against its targets", "", "| | Target, under | Median | |", "|---|---|---|---|", hit("Program", p.disk, 10e6, mb), hit("Start to first page", p.firstPage.median, 10, ms), hit("Empty page", p.blank.median, 1, ms), hit("10 pages (shop orders)", p.memory10.median, 60e6, mb), hit("React, first 30 rows", p.react.first30.median, 5.9, ms), hit("React, re-render of 1,000 rows", p.react.update1000.median, 50, ms)].join("\n") + "\n\n";
   const t = p.tokens, aria = (v) => (typeof v === "number" ? `${v} tokens` : `could not be made here (${v.failed})`);
   md += `## Tokens\n\nCounted with the o200k tokenizer (Claude's own isn't public; the proportions carry over, the counts not exactly).\n\n- Orders page, first look: ${t.firstLook}; with nothing left out: ${t.wholePage}.\n- Open, refund an order, check it, commands included: ${t.refund} (${t.refundSteps.join(" + ")}).\n- Playwright's ARIA snapshot of the same page: ${aria(t.playwrightAria.ai)} in the mode made for agents, ${aria(t.playwrightAria.default)} in the plain one. Its own page script, run under jsdom rather than in Chromium.\n\n`;
+  const other = result.browsers["agent-browser"]?.tokens;
+  if (other) md += other.failed ? `- agent-browser: could not be counted (${other.failed}).\n\n` : `- agent-browser on the same task: first look (\`snapshot -i\`, controls only) ${other.firstLook}; whole page (\`snapshot\`) ${other.wholePage}; open, refund and see it done ${other.refund} (${other.refundSteps.join(" + ")})${other.seen ? "" : ", but the refund was not seen in its last snapshot"}.\n\n`;
   md += "Plasma's load times hold the start of a `plasma` command, and it waits until the page is at rest, not for the `load` event: the shop's pages have a 250 ms timer (a debounced search box) that it waits for.\n\n";
 }
 for (const b of list.filter((x) => x.missing)) md += `- ${b.title}: ${b.missing}\n`;

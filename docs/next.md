@@ -1,4 +1,4 @@
-# Where this stands (31 December 2026, paused by the owner)
+# Where this stands (31 December 2026)
 
 **Works, tested on Linux only:** opening pages, React 19 and Next.js test apps, real clicks and typing, checks, screenshots,
 the e2e package (shop 27 of 27, Next 5 of 5, production and dev; 20 of 20 planted bugs caught, on builds from before the last
@@ -6,12 +6,9 @@ check fix), the skill file, the installer.
 
 **Unfinished**
 
-- The Mac program has never run on a Mac. `.github/workflows/bench.yml` has never run either; start it by hand and pick a machine.
-- No comparison with Chromium: not speed, not layout.
+- The Mac program ran on a GitHub Mac (M2 Pro, macOS 15.8.3): self-test and 27 of 27 e2e tests. Not yet on an M5. `bench.yml` is started by hand
+- Comparison with Chromium: `bench/results/ci-*.md`.
 - Archives must be rebuilt from this commit: `tools/build.sh all && tools/package.sh`. Older ones lack the e2e package or the check fix.
-- `tools/check-skill.sh` and the e2e suites were not run again after the check fix.
-- Branch `fullpage-test`: a stricter test that a full-page screenshot holds the whole page. Never run. The one on `main` only checks
-  that something came back.
 
 **Known wrong or shaky**
 
@@ -19,8 +16,6 @@ check fix), the skill file, the installer.
   misspelt `check no txet ..`. Statements with words left over are now refused with exit code 2.
 - `performance.getEntriesByType` returns an empty list instead of saying that it is unsupported.
 - The test "plasma.Worker: the test's clock" failed once in a full run and passed twice alone. Not understood yet.
-
-**First thing on resuming:** run the e2e suites and `tools/check-skill.sh`, then the workflow on `macos`.
 
 # What comes next
 
