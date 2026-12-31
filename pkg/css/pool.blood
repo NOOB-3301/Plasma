@@ -1,0 +1,170 @@
+/// Lists and texts that computed styles point into, each stored once however many elements use it.
+namespace css
+
+/// Owner of everything a `Computed` names by index. Entry 0 of every table means "none".
+pub struct Pool {
+    pub texts: Vec<str> = [""]
+    pub fonts: Vec<Vec<str>> = [["Times New Roman"]]
+    pub shadow_lists: Vec<Vec<Shadow>> = [[]]
+    pub bg_lists: Vec<Vec<Background>> = [[]]
+    pub transforms: Vec<Vec<TransformOp>> = [[]]
+    pub contents: Vec<Vec<ContentItem>> = [[]]
+    pub grids: Vec<GridStyle> = [GridStyle {}]
+    pub maths: Vec<Vec<MathOp>> = [[]]
+    priv text_index: Map<str, u32> = Map.new()
+}
+
+/// One step of a length formula in postfix order. Lengths are resolved to px; percentages wait for layout.
+@derive(Copy, Eq, Show)
+pub enum MathOp {
+    Len(f32, f32)              // px + percent
+    Num(f32)
+    Add                        // two operands
+    Mul
+    Div
+    Min(u32)                   // that many operands
+    Max(u32)
+    Clamp
+    Fn(MathFn)                 // one operand
+    Fn2(MathFn)                // two operands
+}
+
+@derive(Copy, Eq, Show, std.Enum)
+@repr(u8)
+pub enum MathFn { Abs, Sign, Sin, Cos, Tan, Asin, Acos, Atan, Sqrt, Exp, Ln, Log, Pow, Atan2, Hypot, Mod, Rem, RoundNearest, RoundUp, RoundDown, RoundZero }
+
+pub fn Pool.new() -> Pool { Pool {} }
+/// The text for an index such as `Inherited.cursor` or `Computed.filter`; "" for 0.
+pub fn Pool.text(p: Pool, id: u32) -> view str { p.texts[id] }
+/// Family names in order of preference. Generic names (`serif`, `system-ui`) are lower case.
+pub fn Pool.font_list(p: Pool, id: u32) -> view Vec<str> { p.fonts[id] }
+pub fn Pool.shadows(p: Pool, id: u32) -> view Vec<Shadow> { p.shadow_lists[id] }
+/// Background layers, first is topmost.
+pub fn Pool.backgrounds(p: Pool, id: u32) -> view Vec<Background> { p.bg_lists[id] }
+pub fn Pool.transform(p: Pool, id: u32) -> view Vec<TransformOp> { p.transforms[id] }
+/// `content: ""` is one empty text, so it still makes a box.
+pub fn Pool.content(p: Pool, id: u32) -> view Vec<ContentItem> { p.contents[id] }
+/// Index 0 gives the initial grid properties.
+pub fn Pool.grid(p: Pool, id: u32) -> view GridStyle { p.grids[id] }
+
+/// A length in px, given what 100% is. `auto` and other keywords give 0, so test `kind` first where they matter.
+pub fn Pool.px(p: Pool, l: Len, reference: f32) -> f32 {
+    match l.kind {
+        .Px | .Calc | .Pct => l.px + l.pct * reference / 100.0
+        .Math => eval_math(p.maths[l.px.to_u32()], reference)
+        _ => 0.0
+    }
+}
+
+/// Does the length need a percentage base?
+pub fn Pool.has_pct(p: Pool, l: Len) -> bool {
+    match l.kind {
+        .Pct => true
+        .Calc => l.pct != 0.0
+        .Math => {
+            for op in p.maths[l.px.to_u32()] { if op is .Len(_, pct) && pct != 0.0 { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn Pool.intern(mut p: Pool, s: str) -> u32 {
+    if s.len() == 0 { return 0 }
+    if p.text_index.get_view_str(s) is .Some(i) { return i }
+    let id = p.texts.len().to_u32()
+    p.texts.push(s.clone())
+    p.text_index.insert(s.clone(), id)
+    id
+}
+
+/// Finds an equal entry or adds one. Tables stay short because styles repeat; the newest entries are tried first.
+priv fn put<T: std.Eq + std.Clone + std.Storable>(mut v: Vec<T>, move x: T) -> u32 {
+    let n = v.len()
+    let tried: u64 = 0
+    let i = n
+    while i > 0 && tried < 256 {
+        i -= 1
+        if v[i] == x { return i.to_u32() }
+        tried += 1
+    }
+    if n > 256 && v[0] == x { return 0 }
+    v.push(move x)
+    n.to_u32()
+}
+pub fn Pool.add_font(mut p: Pool, move x: Vec<str>) -> u32 { put(mut p.fonts, move x) }
+pub fn Pool.add_shadows(mut p: Pool, move x: Vec<Shadow>) -> u32 { put(mut p.shadow_lists, move x) }
+pub fn Pool.add_backgrounds(mut p: Pool, move x: Vec<Background>) -> u32 { put(mut p.bg_lists, move x) }
+pub fn Pool.add_transform(mut p: Pool, move x: Vec<TransformOp>) -> u32 { put(mut p.transforms, move x) }
+pub fn Pool.add_content(mut p: Pool, move x: Vec<ContentItem>) -> u32 { put(mut p.contents, move x) }
+pub fn Pool.add_grid(mut p: Pool, move x: GridStyle) -> u32 { put(mut p.grids, move x) }
+pub fn Pool.add_math(mut p: Pool, move x: Vec<MathOp>) -> Len {
+    Len { kind: .Math, px: put(mut p.maths, move x).to_f32() }
+}
+
+/// Runs a formula. A percentage is `reference / 100` px.
+pub fn eval_math(ops: [MathOp], reference: f32) -> f32 {
+    let st: [f64; 32] = [0.0f64; 32]
+    let n: u64 = 0
+    for op in ops {
+        match op {
+            .Len(px, pct) => { st[n] = px.to_f64() + pct.to_f64() * reference.to_f64() / 100.0; n += 1 }
+            .Num(x) => { st[n] = x.to_f64(); n += 1 }
+            .Add => { n -= 1; st[n - 1] = st[n - 1] + st[n] }
+            .Mul => { n -= 1; st[n - 1] = st[n - 1] * st[n] }
+            .Div => { n -= 1; st[n - 1] = st[n - 1] / st[n] }
+            .Min(k) => {
+                let base = n - k.to_u64()
+                for i in base + 1..n { if st[i] < st[base] || st[i].is_nan() { st[base] = st[i] } }
+                n = base + 1
+            }
+            .Max(k) => {
+                let base = n - k.to_u64()
+                for i in base + 1..n { if st[i] > st[base] || st[i].is_nan() { st[base] = st[i] } }
+                n = base + 1
+            }
+            .Clamp => {
+                n -= 2
+                let (lo, x, hi) = (st[n - 1], st[n], st[n + 1])
+                let r = if x < hi { x } else { hi }
+                st[n - 1] = if r > lo { r } else { lo }
+            }
+            .Fn(f) => { st[n - 1] = math1(f, st[n - 1]) }
+            .Fn2(f) => { n -= 1; st[n - 1] = math2(f, st[n - 1], st[n]) }
+        }
+    }
+    if n == 0 { 0.0 } else { st[0].to_f32() }
+}
+
+priv fn math1(f: MathFn, x: f64) -> f64 {
+    match f {
+        .Abs => if x < 0.0 { -x } else { x }
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+        .Sin => std.f64.sin(x)
+        .Cos => std.f64.cos(x)
+        .Tan => std.f64.tan(x)
+        .Asin => std.f64.asin(x)
+        .Acos => std.f64.acos(x)
+        .Atan => std.f64.atan(x)
+        .Sqrt => x.sqrt()
+        .Exp => std.f64.exp(x)
+        .Ln => std.f64.ln(x)
+        _ => x
+    }
+}
+
+priv fn math2(f: MathFn, a: f64, b: f64) -> f64 {
+    match f {
+        .Log => std.f64.ln(a) / std.f64.ln(b)
+        .Pow => std.f64.pow(a, b)
+        .Atan2 => std.f64.atan2(a, b)
+        .Hypot => (a * a + b * b).sqrt()
+        .Mod => { let r = a % b; if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r } }
+        .Rem => a % b
+        .RoundNearest => if b == 0.0 { std.f64.NAN } else { std.f64.floor(a / b + 0.5) * b }
+        .RoundUp => if b == 0.0 { std.f64.NAN } else { std.f64.ceil(a / b) * b }
+        .RoundDown => if b == 0.0 { std.f64.NAN } else { std.f64.floor(a / b) * b }
+        .RoundZero => if b == 0.0 { std.f64.NAN } else { std.f64.trunc(a / b) * b }
+        _ => a
+    }
+}

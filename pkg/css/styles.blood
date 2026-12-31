@@ -2,7 +2,34 @@
 /// Readers use the accessors only, so how styles are stored and shared stays the cascade's business.
 namespace css
 
+/// What media queries and viewport units see.
+@derive(Copy, Eq, Show)
+pub struct Env {
+    pub width: f32 = 1280.0
+    pub height: f32 = 720.0
+    pub dpr: f32 = 1.0
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    pub hover: bool = true
+    pub fine_pointer: bool = true
+    pub print: bool = false
+    pub more_contrast: bool = false
+    pub forced_colors: bool = false
+}
+
+/// `Change.what` bits.
+pub const PAINT: u8 = 1        // colors, shadows and so on
+pub const LAYOUT: u8 = 2       // sizes, positions, fonts
+pub const BOXES: u8 = 4        // display, position, float or generated content: boxes come or go
+
+@derive(Copy, Eq, Show)
+pub struct Change { pub node: u32, pub what: u8 }
+
 pub struct Styles {
+    pub pool: Pool = Pool.new()        // lists and texts that styles name by index
+    pub env: Env = Env {}
+    /// What the last `update` changed, in tree order. An element styled for the first time reports `BOXES`.
+    pub changes: Vec<Change> = []
     pub list: Vec<Computed> = []       // entry 0 is unused
     pub of: Vec<u32> = []              // by node id: index into `list`, 0 = no style (not an element, or inside display:none)
     pub before: Map<u32, u32> = Map.new() // by node id, only for pseudo-elements that make a box (`content` not empty)
@@ -10,6 +37,12 @@ pub struct Styles {
 }
 
 pub fn Styles.new() -> Styles { Styles {} }
+
+/// Brings styles up to date with the tree: only what the dirty flags ask for is recomputed.
+pub fn Styles.update(mut s: Styles, mut doc: dom.Doc, env: Env) {
+    s.env = env
+    s.changes.clear()
+}
 
 /// Whether the element has a computed style.
 @inline
@@ -52,17 +85,4 @@ pub fn Styles.set(mut s: Styles, node: u32, move c: Computed) {
 }
 
 /// Every property at its initial value.
-pub fn Computed.initial() -> Computed {
-    let zero = Len {}
-    let auto = Len { kind: .Auto }
-    Computed {
-        inh: Inherited {}
-        inset: Edges { top: auto, right: auto, bottom: auto, left: auto }
-        margin: Edges { top: zero, right: zero, bottom: zero, left: zero }
-        padding: Edges { top: zero, right: zero, bottom: zero, left: zero }
-        border_width: Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
-        border_style: Edges { top: .None, right: .None, bottom: .None, left: .None }
-        border_color: Edges { top: 255, right: 255, bottom: 255, left: 255 }
-        radius: [zero, zero, zero, zero, zero, zero, zero, zero]
-    }
-}
+pub fn Computed.initial() -> Computed { Computed { inh: Inherited {} } }

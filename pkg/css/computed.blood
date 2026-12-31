@@ -1,5 +1,9 @@
 /// The computed style of one element: what the cascade hands to layout, painting and
 /// `getComputedStyle`. Lengths are CSS pixels. Percentages, `auto` and `calc()` stay symbolic.
+///
+/// `Computed` is plain copyable data. What needs a list or text is a `u32` index into the `Pool` that
+/// owns it (`Styles.pool`): read it with `pool.shadows(c.box_shadow)`, `pool.grid(c.grid)` and so on.
+/// Index 0 is always "none", so `c.box_shadow != 0` asks whether there is any.
 namespace css
 
 /// A length that may depend on something only layout knows.
@@ -23,6 +27,7 @@ pub enum LenKind {
     FitContent
     Fr              // grid tracks only: px holds the factor
     Normal          // gap, line-height, letter-spacing: normal
+    Math            // min(), max(), clamp() that mix px and %: `Pool.px` resolves it
 }
 
 // 0xRRGGBBAA, not premultiplied.
@@ -36,30 +41,34 @@ pub struct Edges<T> {
     pub left: T
 }
 
-@derive(Copy, Eq, Show) @repr(u8) pub enum Display { None, Contents, Block, FlowRoot, Inline, InlineBlock, ListItem, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumnGroup, TableColumn, TableCaption }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Float { None, Left, Right }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Clear { None, Left, Right, Both }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Visibility { Visible, Hidden, Collapse }
-@derive(Copy, Eq, Show) @repr(u8) pub enum BoxSizing { ContentBox, BorderBox }
-@derive(Copy, Eq, Show) @repr(u8) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
-@derive(Copy, Eq, Show) @repr(u8) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+pub fn Edges.all<T: std.Copy>(x: T) -> Edges<T> { Edges { top: x, right: x, bottom: x, left: x } }
+
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Display { None, Contents, Block, FlowRoot, Inline, InlineBlock, ListItem, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumnGroup, TableColumn, TableCaption }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Float { None, Left, Right }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Clear { None, Left, Right, Both }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Visibility { Visible, Hidden, Collapse }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BoxSizing { ContentBox, BorderBox }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
 /// align-*, justify-*: one enum for all of them.
-@derive(Copy, Eq, Show) @repr(u8) pub enum Align { Auto, Normal, Start, End, FlexStart, FlexEnd, Center, Baseline, LastBaseline, Stretch, SpaceBetween, SpaceAround, SpaceEvenly, Left, Right, SelfStart, SelfEnd }
-@derive(Copy, Eq, Show) @repr(u8) pub enum TextAlign { Start, End, Left, Right, Center, Justify }
-@derive(Copy, Eq, Show) @repr(u8) pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine, BreakSpaces }
-@derive(Copy, Eq, Show) @repr(u8) pub enum WordBreak { Normal, BreakAll, KeepAll, BreakWord }
-@derive(Copy, Eq, Show) @repr(u8) pub enum OverflowWrap { Normal, BreakWord, Anywhere }
-@derive(Copy, Eq, Show) @repr(u8) pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
-@derive(Copy, Eq, Show) @repr(u8) pub enum TextOverflow { Clip, Ellipsis }
-@derive(Copy, Eq, Show) @repr(u8) pub enum BorderStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset }
-@derive(Copy, Eq, Show) @repr(u8) pub enum FontStyle { Normal, Italic, Oblique }
-@derive(Copy, Eq, Show) @repr(u8) pub enum VAlign { Baseline, Top, Middle, Bottom, TextTop, TextBottom, Sub, Super, Length }
-@derive(Copy, Eq, Show) @repr(u8) pub enum ListStyle { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, DisclosureOpen, DisclosureClosed }
-@derive(Copy, Eq, Show) @repr(u8) pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
-@derive(Copy, Eq, Show) @repr(u8) pub enum Direction { Ltr, Rtl }
-@derive(Copy, Eq, Show) @repr(u8) pub enum GridFlow { Row, Column, RowDense, ColumnDense }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Align { Auto, Normal, Start, End, FlexStart, FlexEnd, Center, Baseline, LastBaseline, Stretch, SpaceBetween, SpaceAround, SpaceEvenly, Left, Right, SelfStart, SelfEnd }
+/// `container-type`.
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum ContainerType { Normal, InlineSize, Size }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum TextAlign { Start, End, Left, Right, Center, Justify }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine, BreakSpaces }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum WordBreak { Normal, BreakAll, KeepAll, BreakWord }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum OverflowWrap { Normal, BreakWord, Anywhere }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum TextOverflow { Clip, Ellipsis }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BorderStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Auto, Wavy }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum FontStyle { Normal, Italic, Oblique }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum VAlign { Baseline, Top, Middle, Bottom, TextTop, TextBottom, Sub, Super, Length }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum ListStyle { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, DisclosureOpen, DisclosureClosed }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Direction { Ltr, Rtl }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum GridFlow { Row, Column, RowDense, ColumnDense }
 
 @derive(Eq)
 pub struct Track {
@@ -116,9 +125,9 @@ pub enum Image {
     Conic { from_deg: f32, x: Len, y: Len, stops: Vec<Stop> }
 }
 
-@derive(Copy, Eq, Show) @repr(u8) pub enum BgSize { Auto, Cover, Contain, Size }
-@derive(Copy, Eq, Show) @repr(u8) pub enum BgRepeat { Repeat, RepeatX, RepeatY, NoRepeat, Space, Round }
-@derive(Copy, Eq, Show) @repr(u8) pub enum BgBox { BorderBox, PaddingBox, ContentBox, Text }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BgSize { Auto, Cover, Contain, Size }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BgRepeat { Repeat, RepeatX, RepeatY, NoRepeat, Space, Round }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BgBox { BorderBox, PaddingBox, ContentBox, Text }
 
 @derive(Eq)
 pub struct Background {
@@ -146,15 +155,16 @@ pub enum TransformOp {
 @derive(Eq)
 pub enum ContentItem { Text(str), Attr(str), Image(str), Counter(str, ListStyle), OpenQuote, CloseQuote }
 
-/// Properties children take from their parent. Shared between elements by index (`Styles.inherited`).
-@derive(Eq)
+/// Properties children take from their parent.
+@derive(Copy, Eq)
 pub struct Inherited {
     pub color: u32 = 255
-    pub font_family: Vec<str> = []         // lower case, in order; generic names kept as written
+    pub font: u32 = 0                      // Pool.font_list: family names as written, in order
     pub font_size: f32 = 16.0
     pub font_weight: u32 = 400
     pub font_style: FontStyle = .Normal
-    pub font_features: str = ""
+    pub font_features: u32 = 0             // Pool.text of font-feature-settings, 0 = normal
+    pub font_variant: u32 = 0              // Pool.text of font-variant, 0 = normal
     pub line_height: Len = Len { kind: .Normal } // Px, or Pct of the font size for plain numbers
     pub letter_spacing: f32 = 0.0
     pub word_spacing: f32 = 0.0
@@ -169,23 +179,36 @@ pub struct Inherited {
     pub visibility: Visibility = .Visible
     pub list_style: ListStyle = .Disc
     pub list_inside: bool = false
-    pub list_image: str = ""
+    pub list_image: u32 = 0                // Pool.text: the URL
     pub border_collapse: bool = false
     pub border_spacing_x: f32 = 0.0
     pub border_spacing_y: f32 = 0.0
     pub caption_bottom: bool = false
-    pub cursor: str = "auto"
+    pub cursor: u32 = 0                    // Pool.text, 0 = auto
     pub pointer_events_none: bool = false
     pub user_select_none: bool = false
     pub fill: Option<u32> = .Some(255)   // SVG; None = `none`
     pub stroke: Option<u32> = .None
     pub stroke_width: f32 = 1.0
-    pub text_shadow: Vec<Shadow> = []
+    pub fill_opacity: f32 = 1.0
+    pub fill_evenodd: bool = false
+    pub stroke_opacity: f32 = 1.0
+    pub stroke_cap: u8 = 0                 // 0 butt, 1 round, 2 square
+    pub stroke_join: u8 = 0                // 0 miter, 1 round, 2 bevel
+    pub stroke_miter: f32 = 4.0
+    pub stroke_dash: u32 = 0               // Pool.text of stroke-dasharray
+    pub stroke_dash_offset: f32 = 0.0
+    pub text_anchor: u8 = 0                // 0 start, 1 middle, 2 end
+    pub text_shadow: u32 = 0               // Pool.shadows
+    pub text_balance: bool = false         // text-wrap: balance or pretty
+    pub vertical: bool = false             // writing-mode is not horizontal-tb
+    pub accent_color: Option<u32> = .None
+    pub caret_color: Option<u32> = .None
     pub color_scheme_dark: bool = false
 }
 
 /// One element's style.
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct Computed {
     pub inh: Inherited
     pub display: Display = .Inline
@@ -203,21 +226,22 @@ pub struct Computed {
     pub min_height: Len = Len { kind: .Auto }
     pub max_width: Len = Len { kind: .None }
     pub max_height: Len = Len { kind: .None }
-    pub aspect_ratio: Option<f32> = .None
-    pub inset: Edges<Len>
-    pub margin: Edges<Len>
-    pub padding: Edges<Len>
-    pub border_width: Edges<f32>           // used width: 0 when the style is none or hidden
-    pub border_style: Edges<BorderStyle>
-    pub border_color: Edges<u32>
-    pub radius: [Len; 8]                   // tl.x tl.y tr.x tr.y br.x br.y bl.x bl.y
+    pub aspect_ratio: Option<f32> = .None  // width / height
+    pub aspect_auto: bool = true           // `auto 16/9`: a replaced element's own ratio wins
+    pub inset: Edges<Len> = Edges.all(Len { kind: .Auto })
+    pub margin: Edges<Len> = Edges.all(Len { kind: .Px })
+    pub padding: Edges<Len> = Edges.all(Len { kind: .Px })
+    pub border_width: Edges<f32> = Edges.all(0.0f32)           // used width: 0 when the style is none or hidden
+    pub border_style: Edges<BorderStyle> = Edges.all(BorderStyle.None)
+    pub border_color: Edges<u32> = Edges.all(255u32)
+    pub radius: [Len; 8] = [Len {}; 8]                 // tl.x tl.y tr.x tr.y br.x br.y bl.x bl.y
     pub outline_width: f32 = 0.0
     pub outline_style: BorderStyle = .None
     pub outline_color: u32 = 255
     pub outline_offset: f32 = 0.0
     pub background_color: u32 = 0
-    pub backgrounds: Vec<Background> = []  // first is topmost
-    pub box_shadow: Vec<Shadow> = []
+    pub backgrounds: u32 = 0               // Pool.backgrounds
+    pub box_shadow: u32 = 0                // Pool.shadows
     pub flex_direction: FlexDirection = .Row
     pub flex_wrap: FlexWrap = .NoWrap
     pub flex_grow: f32 = 0.0
@@ -232,7 +256,7 @@ pub struct Computed {
     pub justify_content: Align = .Normal
     pub row_gap: Len = Len { kind: .Normal }
     pub column_gap: Len = Len { kind: .Normal }
-    pub grid: Option<Box<GridStyle>> = .None
+    pub grid: u32 = 0                      // Pool.grid
     pub vertical_align: VAlign = .Baseline
     pub vertical_align_len: Len = Len {}
     pub text_decoration_line: u8 = 0       // 1 underline, 2 overline, 4 line-through
@@ -245,14 +269,26 @@ pub struct Computed {
     pub object_x: Len = Len { kind: .Pct, pct: 50.0 }
     pub object_y: Len = Len { kind: .Pct, pct: 50.0 }
     pub table_fixed: bool = false
-    pub transform: Vec<TransformOp> = []
+    pub transform: u32 = 0                 // Pool.transform: translate, rotate, scale, then transform
     pub transform_x: Len = Len { kind: .Pct, pct: 50.0 }
     pub transform_y: Len = Len { kind: .Pct, pct: 50.0 }
     pub isolates: bool = false             // makes a stacking context for a reason not listed here (filter, will-change, contain, isolation)
+    pub contains_fixed: bool = false       // containing block of absolute and fixed boxes inside, for a reason other than position and transform
+    pub contain_size: bool = false         // contain: size or strict: contents don't size the box
+    pub container: ContainerType = .Normal
+    pub filter: u32 = 0                    // Pool.text; painting has to handle these four or say they are unsupported
+    pub backdrop_filter: u32 = 0
+    pub clip_path: u32 = 0
+    pub mask: u32 = 0                      // mask-image
+    pub blend: bool = false                // mix-blend-mode is not normal
+    pub appearance_none: bool = false
+    pub scrollbar_none: bool = false       // scrollbar-width: none
+    pub scrollbar_gutter: bool = false     // scrollbar-gutter: stable
     pub column_count: u32 = 0
-    pub content: Vec<ContentItem> = []     // ::before / ::after; empty = no box
+    pub column_width: Len = Len { kind: .Auto }
+    pub content: u32 = 0                   // Pool.content; for ::before and ::after 0 = no box
     pub scroll_smooth: bool = false
-    pub animation: bool = false            // has a running CSS animation or transition
+    pub animation: bool = false            // names a CSS animation or has a transition: see `Styles.motion`
 }
 
 @derive(Eq)

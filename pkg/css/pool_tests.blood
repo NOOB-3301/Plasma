@@ -1,0 +1,21 @@
+namespace css
+
+test "pool resolves lengths and formulas" {
+    let p = Pool.new()
+    assert p.px(Len { px: 5.0 }, 100.0) == 5.0
+    assert p.px(Len { kind: .Calc, px: -5.0, pct: 50.0 }, 200.0) == 95.0
+    let m = p.add_math([.Len(0.0, 100.0), .Len(640.0, 0.0), .Min(2)])
+    assert m.kind is .Math
+    assert p.px(m, 500.0) == 500.0
+    assert p.px(m, 900.0) == 640.0
+    assert p.has_pct(m)
+    let again = p.add_math([.Len(0.0, 100.0), .Len(640.0, 0.0), .Min(2)])
+    assert again == m
+}
+
+test "pool interns text" {
+    let p = Pool.new()
+    let a = p.intern("pointer")
+    assert a == 1 && p.intern("pointer") == 1 && p.intern("") == 0
+    assert p.text(a) == "pointer"
+}
