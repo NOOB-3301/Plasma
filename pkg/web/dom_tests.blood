@@ -128,7 +128,9 @@ test "input: a person's clicks and keys" {
         assert fill(mut rt, x_n, "12")
         dbg_same(value_of(mut kit, mut rt, "const r4 = [i.value, n.value, log.filter((x) => /change|input/.test(x)).join(' ')].join(); log = []; r4"), "hello,12,beforeinput:i=hello input:i=hello change:i input:n change:n")
         let sel: u32 = find(mut rt, "#s")
-        choose_options(mut rt, sel, [1])
+        let two: u32 = find(mut rt, "#s option:nth-child(2)")
+        assert sel != 0
+        choose_options(mut rt, sel, [two])
         dbg_same(value_of(mut kit, mut rt, "const r5 = s.value + ' ' + log.filter((x) => /change|input/.test(x)).join(' '); log = []; r5"), "2 input:s change:s")
         let a: u32 = find(mut rt, "#a")
         kit.click(mut rt, a)

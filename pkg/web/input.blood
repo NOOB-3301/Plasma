@@ -590,7 +590,7 @@ fn after_choice(mut rt: js.Rt, n: u32) {
     fire_with(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED)
     let _: bool = fire_with(mut rt, w, "change", EV_BUBBLES)
 }
-/// Chooses these options of a select, as a user does who opens it. Others are deselected.
+/// Chooses these `<option>` nodes of a select, as a user does who opens it. Others are deselected.
 pub fn choose_options(mut rt: js.Rt, n: u32, options: Vec<u32>) {
     let many: bool = rt.page.doc.has_attr(n, dom.names.MULTIPLE)
     if many { let o: u32 = rt.page.doc.next_option(n, 0); while o != 0 { if rt.page.doc.is_selected(o) && !options.contains(o) { rt.page.doc.set_selected(o, false) }; o = rt.page.doc.next_option(n, o) } }
