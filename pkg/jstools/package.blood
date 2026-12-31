@@ -1,0 +1,6 @@
+/// Programs for working on the JavaScript engine. Kept apart so that `js` itself needs no access to files.
+Package {
+    name: "jstools"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "js" }]
+}

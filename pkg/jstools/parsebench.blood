@@ -1,0 +1,34 @@
+/// Times the parser on JavaScript files.
+///
+///     blood run --release jstools.parsebench.main -- file.js ...
+namespace jstools.parsebench
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    for path in std.os.args() {
+        let src = std.sys.Fs.read_text(path) catch { std.Malformed { at } => "", _ => ? }
+        let opts = js.ast.ParseOptions { module: path.ends_with(".mjs") }
+        let best: u64 = std.u64.MAX
+        let lex_best: u64 = std.u64.MAX
+        let nodes: u64 = 0
+        let fns: u64 = 0
+        let err: str = ""
+        for _ in 0u64..15 {
+            let t0 = std.perf.now_ns()
+            let _ = js.parse.count_tokens(src).black_box()
+            let t1 = std.perf.now_ns()
+            let ast = js.parse.parse(src, opts) catch {
+                js.ast.SyntaxError { msg, pos } => {
+                    err = "$msg at $pos"
+                    js.ast.Ast {}
+                }
+            }
+            let t2 = std.perf.now_ns()
+            lex_best = std.num.min(lex_best, t1 - t0)
+            best = std.num.min(best, t2 - t1)
+            nodes = ast.nodes.len()
+            fns = ast.fns.len()
+        }
+        let n = src.len()
+        std.sys.Stdio.write_out("$path: $n bytes, $nodes nodes, $fns functions; tokens ${n * 1000 / lex_best} MB/s, parse and scopes ${best / 1000} us, ${n * 1000 / best} MB/s $err\n")?
+    }
+}

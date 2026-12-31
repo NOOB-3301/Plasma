@@ -656,3 +656,20 @@ priv fn lex_number(mut p: Parser, start: u64) fails { Stop } {
     p.t.end = i.to_u32()
     p.pos = i
 }
+
+/// Scans `src` without parsing it and answers how many tokens it saw before the end or an error. Regular
+/// expressions and templates scan as if they were operators, so this only serves to time the scanner.
+pub fn count_tokens(src: str) -> u64 {
+    let p = new_parser(src, js.ast.ParseOptions {})
+    let n: u64 = 0
+    while true {
+        lex(mut p) catch { Stop {} => {
+            let at: u64 = p.pos + 1
+            p.pos = if p.t.start.to_u64() >= at { p.t.start.to_u64() + 1 } else { at }
+            p.t.k = .Semi
+        } }
+        if p.t.k == .Eof { break }
+        n += 1
+    }
+    n
+}
