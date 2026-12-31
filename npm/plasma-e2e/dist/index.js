@@ -7,7 +7,6 @@ import { findProgram, Program } from "./program.js";
 export { findProgram } from "./program.js";
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const KINDS = ["tap", "doubleTap", "multiTap", "secondaryTap", "longPress", "fill", "clear", "press", "check", "uncheck", "focus", "blur", "hover", "scrollIntoView", "scrollTo", "selectOption", "setInputFiles", "setInputFilePayloads", "dragTo", "swipe"];
-const MODIFIERS = ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"];
 const lacks = (what) => new core.EngineError("UNSUPPORTED_CAPABILITY", `unsupported: ${what}`, { retryable: false });
 const wrong = (text) => new core.TestError("INVALID_ARGUMENT", text);
 export function plasma(options) {
@@ -204,7 +203,7 @@ class Client {
             },
             back: async (call) => { await this.ask("back", {}, call); },
             locate: (expr, call) => this.ask("locate", { expr }, call),
-            actions: { kinds: KINDS, modifiers: MODIFIERS },
+            actions: { kinds: KINDS, modifiers: true },
             perform: (ref, action, call) => this.act(ref, action, call),
             pointerActions: { kinds: ["tap"] },
             performAt: async (point, action, call) => { if (action.kind !== "tap")

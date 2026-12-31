@@ -13,7 +13,6 @@ export { findProgram } from "./program.ts";
 
 const VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const KINDS: ActionKind[] = ["tap", "doubleTap", "multiTap", "secondaryTap", "longPress", "fill", "clear", "press", "check", "uncheck", "focus", "blur", "hover", "scrollIntoView", "scrollTo", "selectOption", "setInputFiles", "setInputFilePayloads", "dragTo", "swipe"];
-const MODIFIERS = ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"];
 
 const lacks = (what: string) => new core.EngineError("UNSUPPORTED_CAPABILITY", `unsupported: ${what}`, { retryable: false });
 const wrong = (text: string) => new core.TestError("INVALID_ARGUMENT", text);
@@ -167,7 +166,7 @@ class Client {
       },
       back: async (call: EngineCall) => { await this.ask("back", {}, call); },
       locate: (expr: unknown, call: EngineCall): Promise<SemanticNode[]> => this.ask("locate", { expr }, call),
-      actions: { kinds: KINDS, modifiers: MODIFIERS },
+      actions: { kinds: KINDS, modifiers: true },
       perform: (ref: { id: string }, action: LocatorAction, call: EngineCall) => this.act(ref, action, call),
       pointerActions: { kinds: ["tap"] },
       performAt: async (point: { x: number; y: number }, action: { kind: string }, call: EngineCall) => { if (action.kind !== "tap") throw lacks(`${action.kind} at a point`); await this.ask("mouse", { do: "tap", x: point.x, y: point.y }, call); },
