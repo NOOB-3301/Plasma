@@ -1,0 +1,206 @@
+namespace jslib.regex
+
+/// Group offsets as `start,end;start,end`, or `N` for no match, checked in both string forms.
+priv fn run(pattern: str, flags: str, text: str, at: u64) -> str {
+    let re = compile(.Utf16(jslib.units_of(pattern)), Flags.parse(.Latin1(flags)) ?? Flags {}) catch { SyntaxError { message } => return "error: $message" }
+    let units = jslib.units_of(text)
+    let m = Matcher.new()
+    m.limit = 100_000
+    let wide = show(re, re.exec(.Utf16(units), at, re.flags.sticky, mut m), m)
+    let narrow: Vec<u8> = []
+    for c in units { if c < 256 { narrow.push(c.to_u8()) } }
+    if narrow.len() == units.len() {
+        let same = show(re, re.exec(.Latin1(narrow), at, re.flags.sticky, mut m), m)
+        if same != wide { return "latin1 $same, utf16 $wide" }
+    }
+    wide
+}
+
+priv fn show(re: Regex, got: Outcome, m: Matcher) -> str {
+    if got is .NotFound { return "N" }
+    if got is .TooLong { return "too long" }
+    let out: str = ""
+    for i in 0..re.captures {
+        if i > 0 { out.push(";") }
+        if m.start(i) is .Some(a) { out.push("$a,${m.end(i) ?? 0}") }
+    }
+    out
+}
+
+priv struct Case {
+    p: str
+    f: str
+    s: str
+    at: u64 = 0
+    want: str
+}
+
+priv fn check(cases: Vec<Case>) -> str {
+    let out: str = ""
+    for c in cases {
+        let got = run(c.p, c.f, c.s, c.at)
+        if got != c.want { out.push("/${c.p}/${c.f}: ${c.want} but got $got\n") }
+    }
+    out
+}
+
+test "matches agree with browsers" {
+    let bad = check([
+        Case { p: "(z)((a+)?(b+)?(c))*", f: "", s: "zaacbbbcac", want: "0,10;0,1;8,10;8,9;;9,10" },
+        Case { p: "(?=(a+))a*b\\1", f: "", s: "baaabac", want: "3,6;3,4" },
+        Case { p: "(.*?)a(?!(a+)b\\2c)\\2(.*)", f: "", s: "baaabaac", want: "0,8;0,2;;3,8" },
+        Case { p: "(a*)*", f: "", s: "b", want: "0,0;" },
+        Case { p: "(?:a*?)*?b", f: "", s: "aab", want: "0,3" },
+        Case { p: "(?<=\\$$)\\d+(\\.\\d*)?", f: "", s: "$$10.53", want: "1,6;3,6" },
+        Case { p: "(?<=([abc]+)([abc]+))$$", f: "", s: "abc", want: "3,3;0,1;1,3" },
+        Case { p: "(?<!abc)\\w\\w\\w", f: "", s: "abcdef", want: "0,3" },
+        Case { p: "\\bfoo\\b", f: "", s: "a foo b", want: "2,5" },
+        Case { p: "^\\s+|\\s+$$", f: "", s: "  ab  ", want: "0,2" },
+        Case { p: "(?<y>\\d{4})-(?<m>\\d\\d)", f: "", s: "on 2020-12", want: "3,10;3,7;8,10" },
+        Case { p: "[^]", f: "", s: "\n", want: "0,1" },
+        Case { p: "[]", f: "", s: "a", want: "N" },
+        Case { p: "(?:)", f: "", s: "abc", at: 2, want: "2,2" },
+        Case { p: "\\u{1F600}", f: "u", s: "x\u{1f600}", want: "1,3" },
+        Case { p: ".", f: "u", s: "\u{1f600}", want: "0,2" },
+        Case { p: "^.$$", f: "", s: "\u{1f600}", want: "N" },
+        Case { p: "[^a]", f: "u", s: "\u{1f600}", want: "0,2" },
+        Case { p: "\\w", f: "iu", s: "\u{17f}", want: "0,1" },
+        Case { p: "[^\\W]", f: "iu", s: "\u{212a}", want: "0,1" },
+        Case { p: "\u{df}", f: "i", s: "\u{1e9e}", want: "N" },
+        Case { p: "\u{df}", f: "iu", s: "\u{1e9e}", want: "0,1" },
+        Case { p: "\u{131}", f: "i", s: "I", want: "N" },
+        Case { p: "\u{3c3}", f: "i", s: "\u{3c2}", want: "0,1" },
+        Case { p: "[\u{e0}-\u{ff}]", f: "i", s: "\u{c0}", want: "0,1" },
+        Case { p: "\u{ff}", f: "i", s: "\u{178}", want: "0,1" },
+        Case { p: "\u{b5}", f: "i", s: "\u{3bc}", want: "0,1" },
+        Case { p: "K", f: "i", s: "\u{212a}", want: "N" },
+        Case { p: "K", f: "iu", s: "\u{212a}", want: "0,1" },
+        Case { p: "(a(?=b(c)))*", f: "", s: "abc", want: "0,1;0,1;2,3" },
+        Case { p: "(?:(a)|b)*", f: "", s: "ab", want: "0,2;" },
+        Case { p: "(a)|b\\1", f: "", s: "b", want: "0,1;" },
+        Case { p: "(?:(?=(a))a)+b", f: "", s: "aab", want: "0,3;1,2" },
+        Case { p: "x*?$$", f: "", s: "xx", want: "0,2" },
+        Case { p: "a{2,3}?", f: "", s: "aaaa", want: "0,2" },
+        Case { p: "(?:ab){2,3}", f: "", s: "ababababab", want: "0,6" },
+        Case { p: "(a{0,2}){3}b", f: "", s: "aaaaab", want: "0,6;4,5" },
+        Case { p: "((a|ab)(c|bcd))(d*)", f: "", s: "abcd", want: "0,4;0,4;0,1;1,4;4,4" },
+        Case { p: "\\p{Lu}+", f: "u", s: "abCDE", want: "2,5" },
+        Case { p: "\\p{Script=Greek}", f: "u", s: "a\u{3a9}", want: "1,2" },
+        Case { p: "\\p{scx=Deva}", f: "u", s: "\u{964}", want: "0,1" },
+        Case { p: "[\\p{L}--[a-z]]", f: "v", s: "aB", want: "1,2" },
+        Case { p: "[\\w&&\\d]", f: "v", s: "a1", want: "1,2" },
+        Case { p: "[\\q{abc|d|}]", f: "v", s: "abc", want: "0,3" },
+        Case { p: "[^\\q{a|b}]", f: "v", s: "c", want: "0,1" },
+        Case { p: "\\k<a>(?<a>x)", f: "", s: "x", want: "0,1;0,1" },
+        Case { p: "\\k<a", f: "", s: "k<a", want: "0,3" },
+        Case { p: "\\k", f: "", s: "k", want: "0,1" },
+        Case { p: "a{", f: "", s: "a{", want: "0,2" },
+        Case { p: "a{1", f: "", s: "a{1", want: "0,3" },
+        Case { p: "[a-\\d]", f: "", s: "-", want: "0,1" },
+        Case { p: "\\c1", f: "", s: "\\c1", want: "0,3" },
+        Case { p: "[\\c1]", f: "", s: "\u{11}", want: "0,1" },
+        Case { p: "[\\c]", f: "", s: "c", want: "0,1" },
+        Case { p: "\\cA", f: "", s: "\u{1}", want: "0,1" },
+        Case { p: "\\0", f: "", s: "\u{0}", want: "0,1" },
+        Case { p: "\\01", f: "", s: "\u{1}", want: "0,1" },
+        Case { p: "\\8", f: "", s: "8", want: "0,1" },
+        Case { p: "\\377", f: "", s: "\u{ff}", want: "0,1" },
+        Case { p: "\\400", f: "", s: " 0", want: "0,2" },
+        Case { p: "(?=a)*", f: "", s: "a", want: "0,0" },
+        Case { p: "[\\-]", f: "u", s: "-", want: "0,1" },
+        Case { p: "\\a", f: "", s: "a", want: "0,1" },
+        Case { p: "\\u{61}", f: "", s: "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", want: "0,61" },
+        Case { p: "\\u0061", f: "", s: "a", want: "0,1" },
+        Case { p: "\\u006", f: "", s: "u006", want: "0,4" },
+        Case { p: "\\x6", f: "", s: "x6", want: "0,2" },
+        Case { p: "(?:a|b|cd)+?d", f: "", s: "abcdd", want: "0,5" },
+        Case { p: "a|ab", f: "", s: "ab", want: "0,1" },
+        Case { p: "(?!)", f: "", s: "a", want: "N" },
+        Case { p: "^", f: "m", s: "a\nb", at: 1, want: "2,2" },
+        Case { p: "$$", f: "m", s: "a\nb", want: "1,1" },
+        Case { p: "(a*)(b*)\\2\\1", f: "", s: "aabbbaa", want: "0,2;0,1;1,1" },
+        Case { p: "\\bis\\b", f: "g", s: "this is", want: "5,7" },
+    ])
+    assert bad == ""
+}
+
+test "bad patterns get browsers' messages" {
+    let bad = check([
+        Case { p: "\\q{a}", f: "v", s: "", want: "error: Invalid escape" },
+        Case { p: "a**", f: "", s: "", want: "error: Nothing to repeat" },
+        Case { p: "{1}", f: "", s: "", want: "error: Nothing to repeat" },
+        Case { p: "x{2,1}", f: "", s: "", want: "error: numbers out of order in {} quantifier" },
+        Case { p: "(?", f: "", s: "", want: "error: Invalid group" },
+        Case { p: "(?a", f: "", s: "", want: "error: Invalid group" },
+        Case { p: "[b-a]", f: "", s: "", want: "error: Range out of order in character class" },
+        Case { p: "[a-\\d]", f: "u", s: "", want: "error: Invalid character class" },
+        Case { p: "\\01", f: "u", s: "", want: "error: Invalid decimal escape" },
+        Case { p: "(?=a)*", f: "u", s: "", want: "error: Invalid quantifier" },
+        Case { p: "(?<=a)*", f: "", s: "", want: "error: Invalid quantifier" },
+        Case { p: "\\-", f: "u", s: "", want: "error: Invalid escape" },
+    ])
+    assert bad == ""
+}
+
+test "case rules of the v flag and of modifiers" {
+    let bad = check([
+        Case { p: "\\p{ASCII}", f: "iv", s: "\u{17f}", want: "0,1" },
+        Case { p: "\\P{ASCII}", f: "iv", s: "\u{17f}", want: "N" },
+        Case { p: "[^\\p{ASCII}]", f: "iv", s: "\u{17f}", want: "N" },
+        Case { p: "[\\q{a}]", f: "iv", s: "A", want: "0,1" },
+        Case { p: "[\\q{Ab|x}--\\q{aB}]", f: "iv", s: "abX", want: "2,3" },
+        Case { p: "a|(?i:b|(?-i:c)|d)|g", f: "", s: "CD", want: "1,2" },
+        Case { p: "(?m-i:^a)", f: "i", s: "A\na", want: "2,3" },
+        Case { p: "\\ufb05", f: "iu", s: "\u{fb06}", want: "0,1" },
+    ])
+    assert bad == ""
+}
+
+test "duplicate group names in separate alternatives" {
+    let bad = check([
+        Case { p: "(?:(?<y>a)|(?<y>b))\\k<y>", f: "", s: "abb", want: "1,3;;1,2" },
+        Case { p: "(?<y>a)(?<y>b)", f: "", s: "", want: "error: Duplicate capture group name" },
+        Case { p: "(?:(?<y>a)|b)(?<y>b)", f: "", s: "", want: "error: Duplicate capture group name" },
+    ])
+    assert bad == ""
+    let re = compile(.Latin1("(?<y>a)|(?<y>b)(?<z>c)"), Flags {})?
+    assert re.names.len() == 2 && re.names[0].groups == [1, 2] && re.names[1].groups == [3] && re.captures == 4
+}
+
+test "runaway patterns stop, and big loops need no stack" {
+    assert run("(a*)*b", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0) == "too long"
+    let long = std.text.repeat("ab", 20000)
+    assert run("^(?:a|b)*$$", "", long, 0) == "0,40000"
+    assert run("(?:ab){20000}", "", long, 0) == "0,40000"
+    assert run("(?:ab){20001}", "", long, 0) == "N"
+    assert run(std.text.repeat("(", 2000), "", "", 0) == "error: Regular expression too large"
+    // Nested counts must not multiply the size of the program.
+    assert run("((((((((a{8}){8}){8}){8}){8}){8}){8}){8})", "", "a", 0) == "N"
+}
+
+test "flags" {
+    assert Flags.parse(.Latin1("dgimsuy")) is .Some(_)
+    assert Flags.parse(.Latin1("gg")) is .None && Flags.parse(.Latin1("uv")) is .None && Flags.parse(.Latin1("x")) is .None
+    let f = Flags.parse(.Latin1("gv")) ?? Flags {}
+    assert f.global && f.unicode_sets && !f.unicode
+}
+
+test "sticky and positions inside a surrogate pair" {
+    assert run("b", "y", "ab", 0) == "N" && run("b", "y", "ab", 1) == "1,2"
+    assert run("^b", "m", "a\nb", 2) == "2,3"
+    assert run(".", "u", "\u{1f600}", 1) == "0,2" && run(".", "", "\u{1f600}", 1) == "1,2"
+    assert run("a", "", "a", 1) == "N" && run("", "", "a", 2) == "N"
+}
+
+test "properties" {
+    let bad = check([
+        Case { p: "^\\p{Lu}\\p{Ll}+$$", f: "u", s: "\u{c9}t\u{e9}", want: "0,3" },
+        Case { p: "\\p{Script=Greek}", f: "u", s: "a\u{3b1}", want: "1,2" },
+        Case { p: "\\p{sc=Common}\\p{scx=Deva}", f: "u", s: "1\u{964}", want: "0,2" },
+        Case { p: "\\p{Emoji_Presentation}", f: "u", s: "1\u{1f600}", want: "1,3" },
+        Case { p: "^\\p{ID_Start}\\p{ID_Continue}*$$", f: "u", s: "a1_\u{e9}", want: "0,4" },
+        Case { p: "\\p{lu}", f: "u", s: "", want: "error: Invalid property name" },
+        Case { p: "[\\p{RGI_Emoji}]", f: "v", s: "", want: "error: unsupported: \\p{RGI_Emoji}" },
+    ])
+    assert bad == ""
+}

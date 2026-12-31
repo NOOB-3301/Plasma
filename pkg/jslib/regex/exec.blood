@@ -1,0 +1,611 @@
+/// The backtracking matcher.
+namespace jslib.regex
+
+/// Stack entries. `at` packs what to do in its top bits and a code offset or register below.
+@derive(Copy)
+struct Frame {
+    what: u32
+    a: u32
+    b: u32
+}
+
+const KIND: u32 = 0xe0000000
+const ARG: u32 = 0x1fffffff
+const TRY: u32 = 0x00000000        // go on at ARG from position a
+const RESTORE: u32 = 0x20000000    // register ARG was a
+const GIVE_BACK: u32 = 0x40000000  // a loop ending at ARG took a..b: retry with one fewer
+const GIVE_WIDE: u32 = 0x60000000  // the same, where one is a code point
+const TAKE_MORE: u32 = 0x80000000  // the lazy loop at ARG stopped at a and may still take b more
+
+/// Frames kept at most, 12 bytes each.
+const MAX_FRAMES: u64 = 40_000_000
+
+/// Working memory for matching, kept between matches so that they don't allocate. After a match
+/// `start` and `end` give the groups.
+pub struct Matcher {
+    priv regs: Vec<u32>
+    priv stack: Vec<Frame>
+    /// How many times a match may back up before it gives up with `Outcome.TooLong`.
+    pub limit: u64
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Found
+    NotFound
+    /// Gave up: the pattern backs up more than `Matcher.limit` allows on this text.
+    TooLong
+}
+
+pub fn Matcher.new() -> Matcher { Matcher { regs: [], stack: [], limit: 400_000_000 } }
+
+/// Where group `i` starts in the text, or `.None` if it took no part. Group 0 is the whole match.
+pub fn Matcher.start(m: Matcher, i: u32) -> Option<u64> { m.group(i * 2) }
+
+pub fn Matcher.end(m: Matcher, i: u32) -> Option<u64> { m.group(i * 2 + 1) }
+
+fn Matcher.group(m: Matcher, at: u32) -> Option<u64> {
+    let v = m.regs[at]
+    if v == NONE { .None } else { .Some(v.to_u64()) }
+}
+
+/// Finds the first match at or after `from`, or only at `from` when `sticky`.
+/// Under a unicode flag a `from` inside a surrogate pair means the start of the pair.
+pub fn Regex.exec(re: Regex, text: jslib.Subject, from: u64, sticky: bool, mut m: Matcher) -> Outcome {
+    match text {
+        .Latin1(s) => search(re, s, from, sticky, mut m),
+        .Utf16(s) => search(re, s, from, sticky, mut m),
+    }
+}
+
+/// A unit type that can look for a few values quickly.
+trait Scan {
+    /// First position in `from..to` holding one of the first `n` of `a`, `b`, `c`, or `to`.
+    fn find_few(s: [Self], from: u64, to: u64, n: u32, a: u32, b: u32, c: u32) -> u64
+    fn find_literal(s: [Self], from: u64, needle: [u16]) -> u64
+}
+
+impl Scan for u8 {
+    fn find_few(s: [u8], from: u64, to: u64, n: u32, a: u32, b: u32, c: u32) -> u64 {
+        // Values past Latin-1 can't occur: drop them.
+        if c > 255 && n == 3 { return Scan.find_few(s, from, to, 2, a, b, 0) }
+        if b > 255 && n >= 2 { return Scan.find_few(s, from, to, 1, a, 0, 0) }
+        if a > 255 { return to }
+        // Most stops are close: look a few bytes ahead before setting up a wide search.
+        let i = from
+        let near = if to - from > 16 { from + 16 } else { to }
+        while i < near {
+            let x = s[i].to_u32()
+            if x == a || (n > 1 && x == b) || (n > 2 && x == c) { return i }
+            i += 1
+        }
+        if i == to { return to }
+        match n {
+            1 => s.find_byte(i, to, a.to_u8()),
+            2 => s.find_byte2(i, to, a.to_u8(), b.to_u8()),
+            _ => s.find_byte3(i, to, a.to_u8(), b.to_u8(), c.to_u8()),
+        }
+    }
+
+    fn find_literal(s: [u8], from: u64, needle: [u16]) -> u64 {
+        for x in needle { if x > 255 { return s.len() } }
+        let last = needle.len() - 1
+        let i = from
+        let first = needle[0].to_u8()
+        while i + last < s.len() {
+            i = s.find_byte(i, s.len() - last, first)
+            if i + last >= s.len() { break }
+            let k = last
+            while k > 0 && s[i + k] == needle[k] { k -= 1 }
+            if k == 0 { return i }
+            i += 1
+        }
+        s.len()
+    }
+}
+
+impl Scan for u16 {
+    fn find_few(s: [u16], from: u64, to: u64, n: u32, a: u32, b: u32, c: u32) -> u64 {
+        let i = from
+        while i < to {
+            let x = s[i].to_u32()
+            if x == a || (n > 1 && x == b) || (n > 2 && x == c) { return i }
+            i += 1
+        }
+        to
+    }
+
+    fn find_literal(s: [u16], from: u64, needle: [u16]) -> u64 {
+        let last = needle.len() - 1
+        let i = from
+        let first = needle[0]
+        while i + last < s.len() {
+            if s[i] == first {
+                let k = last
+                while k > 0 && s[i + k] == needle[k] { k -= 1 }
+                if k == 0 { return i }
+            }
+            i += 1
+        }
+        s.len()
+    }
+}
+
+/// Whether set `t` of `tables` holds `c`.
+@inline
+fn in_table(tables: [u32], t: u32, c: u32) -> bool {
+    let at = t.to_u64()
+    if c < 256 { return (tables[at + (c >> 5).to_u64()] >> (c & 31)) & 1 == 1 }
+    let n = tables[at + 8].to_u64()
+    in_ranges(tables[at + 9..at + 9 + n], c)
+}
+
+/// The code point ending at `i` and where it starts.
+fn code_point_before<U: jslib.Unit + std.Copy>(s: [U], i: u64) -> (u32, u64) {
+    let d = s[i - 1].code()
+    if (d & 0xfffffc00) == 0xdc00 && i >= 2 {
+        let c = s[i - 2].code()
+        if (c & 0xfffffc00) == 0xd800 { return (((c - 0xd800) << 10) + (d - 0xdc00) + 0x10000, i - 2) }
+    }
+    (d, i - 1)
+}
+
+fn is_word<U: jslib.Unit + std.Copy>(s: [U], i: u64, folded: bool) -> bool {
+    let c = s[i].code()
+    let l = c | 32
+    (l >= 'a' && l <= 'z' && c < 128) || (c >= '0' && c <= '9') || c == '_' || (folded && (c == 0x17f || c == 0x212a))
+}
+
+fn search<U: Scan + jslib.Unit + std.Copy>(re: Regex, s: [U], from: u64, sticky: bool, mut m: Matcher) -> Outcome {
+    let regs = std.mem.take(mut m.regs)
+    let stack = std.mem.take(mut m.stack)
+    let n = re.registers.to_u64()
+    regs.clear()
+    regs.reserve(n)
+    for _ in 0..n { regs.push(NONE) }
+    let out = scan(re, s, from, sticky, mut regs, mut stack, m.limit)
+    m.regs = move regs
+    m.stack = move stack
+    out
+}
+
+fn scan<U: Scan + jslib.Unit + std.Copy>(
+    re: Regex, s: [U], from: u64, sticky: bool, mut regs: Vec<u32>, mut stack: Vec<Frame>, limit: u64,
+) -> Outcome {
+    let end = s.len()
+    let at = from
+    if at > end { return .NotFound }
+    let wide = re.flags.unicode || re.flags.unicode_sets
+    if wide && at > 0 && at < end && (s[at].code() & 0xfffffc00) == 0xdc00 && (s[at - 1].code() & 0xfffffc00) == 0xd800 { at -= 1 }
+    if sticky { return attempt(re, s, at, mut regs, mut stack, limit) }
+    let tables: [u32] = re.tables.view_of()
+    loop {
+        match re.prefilter {
+            .Anywhere => {},
+            .OnlyStart => if at > 0 { return .NotFound },
+            .Few { count, a, b, c } => {
+                at = Scan.find_few(s, at, end, count, a, b, c)
+                if at == end { return .NotFound }
+            },
+            .Literal { at: l, len } => {
+                at = Scan.find_literal(s, at, re.lits.view_of()[l.to_u64()..(l + len).to_u64()])
+                if at == end { return .NotFound }
+            },
+            .Set(t) => {
+                while at < end && !in_table(tables, t, s[at].code()) { at += 1 }
+                if at == end { return .NotFound }
+            },
+        }
+        let got = attempt(re, s, at, mut regs, mut stack, limit)
+        if got != .NotFound { return got }
+        if at >= end { return .NotFound }
+        at += if wide && jslib.code_point_at(s, at) >= 0x10000 { 2 } else { 1 }
+    }
+}
+
+/// Sets a register, noting its old value when something could still bring it back.
+@inline
+fn put(mut regs: [u32], mut stack: Vec<Frame>, r: u32, v: u32) {
+    if stack.len() > 0 { stack.push(Frame { what: RESTORE | r, a: regs[r], b: 0 }) }
+    regs[r] = v
+}
+
+/// Tries to match at `from` only. A failed attempt leaves every register unset.
+fn attempt<U: Scan + jslib.Unit + std.Copy>(re: Regex, s: [U], from: u64, mut regv: Vec<u32>, mut stack: Vec<Frame>, limit: u64) -> Outcome {
+    let code: [u32] = re.code.view_of()
+    let tables: [u32] = re.tables.view_of()
+    let regs = regv.view_of_mut()
+    let end = s.len()
+    let pc: u64 = 0
+    let pos = from
+    let steps: u64 = 0
+    // Registers changed while the stack was empty have no note to restore them from.
+    let dirty = false
+    stack.clear()
+    loop {
+        let ok = true
+        match code[pc] {
+            OP_CHAR => {
+                ok = pos < end && s[pos].code() == code[pc + 1]
+                pos += 1
+                pc += 2
+            },
+            OP_SET => {
+                ok = pos < end && in_table(tables, code[pc + 1], s[pos].code())
+                pos += 1
+                pc += 2
+            },
+            OP_SET_WIDE => {
+                if pos < end {
+                    let c = jslib.code_point_at(s, pos)
+                    ok = in_table(tables, code[pc + 1], c)
+                    pos += if c >= 0x10000 { 2 } else { 1 }
+                } else {
+                    ok = false
+                }
+                pc += 2
+            },
+            OP_LIT => {
+                let n = code[pc + 1].to_u64()
+                let at = code[pc + 2].to_u64()
+                if end < pos || end - pos < n {
+                    ok = false
+                } else {
+                    let want = re.lits.view_of()[at..at + n]
+                    let i: u64 = 0
+                    while i < n && s[pos + i].code() == want[i].to_u32() { i += 1 }
+                    ok = i == n
+                }
+                pos += n
+                pc += 3
+            },
+            OP_CHAR_BACK => {
+                ok = pos > 0 && s[pos - 1].code() == code[pc + 1]
+                if ok { pos -= 1 }
+                pc += 2
+            },
+            OP_SET_BACK => {
+                ok = pos > 0 && in_table(tables, code[pc + 1], s[pos - 1].code())
+                if ok { pos -= 1 }
+                pc += 2
+            },
+            OP_SET_WIDE_BACK => {
+                if pos > 0 {
+                    let (c, at) = code_point_before(s, pos)
+                    ok = in_table(tables, code[pc + 1], c)
+                    pos = at
+                } else {
+                    ok = false
+                }
+                pc += 2
+            },
+            OP_SPLIT => {
+                stack.push(Frame { what: TRY | code[pc + 1], a: pos.to_u32(), b: 0 })
+                pc += 2
+            },
+            OP_SPLIT_LAZY => {
+                stack.push(Frame { what: TRY | (pc + 2).to_u32(), a: pos.to_u32(), b: 0 })
+                pc = code[pc + 1].to_u64()
+            },
+            OP_JUMP => pc = code[pc + 1].to_u64(),
+            OP_GUARD => {
+                pc = if pos < end && in_table(tables, code[pc + 1], s[pos].code()) { pc + 3 } else { code[pc + 2].to_u64() }
+            },
+            OP_GUARD_WIDE => {
+                pc = if pos < end && in_table(tables, code[pc + 1], jslib.code_point_at(s, pos)) { pc + 3 } else { code[pc + 2].to_u64() }
+            },
+            OP_GUARD_CHAR => pc = if pos < end && s[pos].code() == code[pc + 1] { pc + 3 } else { code[pc + 2].to_u64() },
+            OP_SAVE => {
+                dirty = dirty || stack.len() == 0
+                put(mut regs, mut stack, code[pc + 1], pos.to_u32())
+                pc += 2
+            },
+            OP_CLEAR => {
+                for r in code[pc + 1]..code[pc + 2] { if regs[r] != NONE { put(mut regs, mut stack, r, NONE) } }
+                pc += 3
+            },
+            OP_LOOP | OP_LOOP_ALL => {
+                let t = code[pc + 1]
+                let min = code[pc + 2].to_u64()
+                let max = code[pc + 3].to_u64()
+                let all = code[pc] == OP_LOOP_ALL
+                let stop = if end - pos > max { pos + max } else { end }
+                let i = pos
+                while i < stop && in_table(tables, t, s[i].code()) { i += 1 }
+                pc += 4
+                if i - pos < min {
+                    ok = false
+                } else {
+                    if !all && i - pos > min { stack.push(Frame { what: GIVE_BACK | pc.to_u32(), a: (pos + min).to_u32(), b: i.to_u32() }) }
+                    pos = i
+                }
+            },
+            OP_LOOP_UNTIL => {
+                let min = code[pc + 5].to_u64()
+                let max = code[pc + 6].to_u64()
+                let all = code[pc + 7] == 1
+                let stop = if end - pos > max { pos + max } else { end }
+                let i = Scan.find_few(s, pos, stop, code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4])
+                pc += 8
+                if i - pos < min {
+                    ok = false
+                } else {
+                    if !all && i - pos > min { stack.push(Frame { what: GIVE_BACK | pc.to_u32(), a: (pos + min).to_u32(), b: i.to_u32() }) }
+                    pos = i
+                }
+            },
+            OP_LOOP_LAZY => {
+                let min = code[pc + 2].to_u64()
+                let max = code[pc + 3]
+                let i: u64 = 0
+                while i < min && pos < end && in_table(tables, code[pc + 1], s[pos].code()) {
+                    pos += 1
+                    i += 1
+                }
+                ok = i == min
+                let left = if max == FOREVER { FOREVER } else { max - code[pc + 2] }
+                if ok && left > 0 { stack.push(Frame { what: TAKE_MORE | pc.to_u32(), a: pos.to_u32(), b: left }) }
+                pc += 4
+            },
+            OP_LOOP_WIDE | OP_LOOP_WIDE_ALL => {
+                let max = code[pc + 3].to_u64()
+                let min = code[pc + 2].to_u64()
+                let all = code[pc] == OP_LOOP_WIDE_ALL
+                let count: u64 = 0
+                let floor = pos
+                let i = pos
+                while i < end && count < max {
+                    if count == min { floor = i }
+                    let c = jslib.code_point_at(s, i)
+                    if !in_table(tables, code[pc + 1], c) { break }
+                    i += if c >= 0x10000 { 2 } else { 1 }
+                    count += 1
+                }
+                if count == min { floor = i }
+                pc += 4
+                if count < min {
+                    ok = false
+                } else {
+                    if !all && i > floor { stack.push(Frame { what: GIVE_WIDE | pc.to_u32(), a: floor.to_u32(), b: i.to_u32() }) }
+                    pos = i
+                }
+            },
+            OP_LOOP_WIDE_LAZY => {
+                let min = code[pc + 2].to_u64()
+                let max = code[pc + 3]
+                let i: u64 = 0
+                while i < min && pos < end {
+                    let c = jslib.code_point_at(s, pos)
+                    if !in_table(tables, code[pc + 1], c) { break }
+                    pos += if c >= 0x10000 { 2 } else { 1 }
+                    i += 1
+                }
+                ok = i == min
+                let left = if max == FOREVER { FOREVER } else { max - code[pc + 2] }
+                if ok && left > 0 { stack.push(Frame { what: TAKE_MORE | pc.to_u32(), a: pos.to_u32(), b: left }) }
+                pc += 4
+            },
+            OP_ZERO => {
+                dirty = dirty || stack.len() == 0
+                put(mut regs, mut stack, code[pc + 1], 0)
+                pc += 2
+            },
+            OP_COUNT => {
+                let r = code[pc + 1]
+                let n = regs[r]
+                let exit = code[pc + 5]
+                let body = pc + 6
+                if n >= code[pc + 2] {
+                    if n >= code[pc + 3] && code[pc + 3] != FOREVER {
+                        pc = exit.to_u64()
+                        continue
+                    }
+                    if code[pc + 4] == 1 {
+                        // Lazy: leaving comes first; coming back here means taking one more turn.
+                        stack.push(Frame { what: TRY | (code.len() - 1).to_u32(), a: pos.to_u32(), b: pc.to_u32() + 1 })
+                        pc = exit.to_u64()
+                        continue
+                    }
+                    stack.push(Frame { what: TRY | exit, a: pos.to_u32(), b: 0 })
+                }
+                if n < HUGE { put(mut regs, mut stack, r, n + 1) }
+                pc = body
+            },
+            OP_MOVED => {
+                let counted = code[pc + 2] == NONE || regs[code[pc + 2]] > code[pc + 3]
+                ok = !(counted && regs[code[pc + 1]] == pos.to_u32())
+                pc += 4
+            },
+            OP_START => {
+                ok = pos == 0
+                pc += 1
+            },
+            OP_START_LINE => {
+                ok = pos == 0 || is_line_end(s[pos - 1].code())
+                pc += 1
+            },
+            OP_END => {
+                ok = pos == end
+                pc += 1
+            },
+            OP_END_LINE => {
+                ok = pos == end || is_line_end(s[pos].code())
+                pc += 1
+            },
+            OP_WORD => {
+                let folded = code[pc + 2] == 1
+                let a = pos > 0 && is_word(s, pos - 1, folded)
+                let b = pos < end && is_word(s, pos, folded)
+                ok = (a != b) == (code[pc + 1] == 0)
+                pc += 3
+            },
+            OP_BACK_REF => {
+                let flags = code[pc + 1]
+                let n = code[pc + 2].to_u64()
+                for i in 0..n {
+                    let g = code[pc + 3 + i] * 2
+                    if regs[g] == NONE || regs[g + 1] == NONE { continue }
+                    let a = regs[g].to_u64()
+                    let len = regs[g + 1].to_u64() - a
+                    let fold = flags & 1 == 1
+                    let wide = re.flags.unicode || re.flags.unicode_sets
+                    if flags & 2 == 0 {
+                        ok = end - pos >= len && same_text(s, a, pos, len, fold, wide)
+                        if ok { pos += len }
+                    } else {
+                        ok = pos >= len && same_text(s, a, pos - len, len, fold, wide)
+                        if ok { pos -= len }
+                    }
+                    break
+                }
+                pc += 3 + n
+            },
+            OP_LOOK => {
+                dirty = dirty || stack.len() == 0
+                let r = code[pc + 1]
+                put(mut regs, mut stack, r, stack.len().to_u32())
+                put(mut regs, mut stack, r + 1, pos.to_u32())
+                // The notes just made belong to the outside.
+                regs[r] = stack.len().to_u32()
+                pc += 2
+            },
+            OP_LOOK_DONE => {
+                let r = code[pc + 1]
+                // Forget the ways to retry the inside, but keep the notes that undo its captures.
+                let to = regs[r].to_u64()
+                for i in to..stack.len() {
+                    if stack[i].what & KIND == RESTORE {
+                        stack[to] = stack[i]
+                        to += 1
+                    }
+                }
+                stack.truncate(to)
+                pos = regs[r + 1].to_u64()
+                pc += 2
+            },
+            OP_NOT => {
+                dirty = dirty || stack.len() == 0
+                let r = code[pc + 1]
+                put(mut regs, mut stack, r, 0)
+                regs[r] = stack.len().to_u32()
+                stack.push(Frame { what: TRY | code[pc + 2], a: pos.to_u32(), b: 0 })
+                pc += 3
+            },
+            OP_NOT_DONE => {
+                let to = regs[code[pc + 1]].to_u64()
+                while stack.len() > to {
+                    let f = stack[stack.len() - 1]
+                    if f.what & KIND == RESTORE { regs[f.what & ARG] = f.a }
+                    stack.truncate(stack.len() - 1)
+                }
+                ok = false
+            },
+            _ => {
+                regs[0] = from.to_u32()
+                regs[1] = pos.to_u32()
+                return .Found
+            },
+        }
+        if ok { continue }
+        // Back up to the last place with something left to try.
+        loop {
+            let n = stack.len()
+            if n == 0 {
+                if dirty { for i in 0..regs.len() { regs[i] = NONE } }
+                return .NotFound
+            }
+            let f = stack[n - 1]
+            let arg = f.what & ARG
+            let kind = f.what & KIND
+            if kind == RESTORE {
+                regs[arg] = f.a
+                stack.truncate(n - 1)
+                continue
+            }
+            steps += 1
+            if steps > limit || n > MAX_FRAMES { return .TooLong }
+            pc = arg.to_u64()
+            if kind == TRY {
+                stack.truncate(n - 1)
+                pos = f.a.to_u64()
+                if f.b != 0 {
+                    // One more turn of a lazy counted loop.
+                    pc = (f.b - 1).to_u64()
+                    let r = code[pc + 1]
+                    if regs[r] < HUGE { put(mut regs, mut stack, r, regs[r] + 1) }
+                    dirty = dirty || stack.len() == 0
+                    pc += 6
+                }
+                break
+            }
+            if kind == GIVE_BACK {
+                let i = f.b.to_u64() - 1
+                let floor = f.a.to_u64()
+                // When a plain character must follow, go straight to one.
+                if code[pc] == OP_CHAR || code[pc] == OP_LIT {
+                    let want = if code[pc] == OP_CHAR { code[pc + 1] } else { re.lits[code[pc + 2]].to_u32() }
+                    while i > floor && s[i].code() != want { i -= 1 }
+                }
+                if i <= floor { stack.truncate(n - 1) } else { stack[n - 1].b = i.to_u32() }
+                pos = i
+                break
+            }
+            if kind == GIVE_WIDE {
+                let i = f.b.to_u64()
+                let floor = f.a.to_u64()
+                i = if i - 1 > floor { code_point_before(s, i).1 } else { i - 1 }
+                if i <= floor { stack.truncate(n - 1) } else { stack[n - 1].b = i.to_u32() }
+                pos = i
+                break
+            }
+            // TAKE_MORE
+            pos = f.a.to_u64()
+            let c: u32 = 0
+            let hit = pos < end
+            if hit {
+                c = if code[pc] == OP_LOOP_LAZY { s[pos].code() } else { jslib.code_point_at(s, pos) }
+                hit = in_table(tables, code[pc + 1], c)
+            }
+            if !hit {
+                stack.truncate(n - 1)
+                continue
+            }
+            pos += if c >= 0x10000 { 2 } else { 1 }
+            let left = if f.b == FOREVER { FOREVER } else { f.b - 1 }
+            if left == 0 {
+                stack.truncate(n - 1)
+            } else {
+                stack[n - 1] = Frame { what: f.what, a: pos.to_u32(), b: left }
+            }
+            pc += 4
+            break
+        }
+    }
+}
+
+fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+fn same_text<U: jslib.Unit + std.Copy>(s: [U], a: u64, b: u64, len: u64, fold: bool, wide: bool) -> bool {
+    let i: u64 = 0
+    while i < len {
+        let x = s[a + i].code()
+        let y = s[b + i].code()
+        if x != y {
+            if !fold { return false }
+            if wide {
+                x = jslib.code_point_at(s, a + i)
+                y = jslib.code_point_at(s, b + i)
+                // A pair that differs only in its second unit is reached from the first.
+            }
+            if canonicalize(x, wide) != canonicalize(y, wide) { return false }
+            if x >= 0x10000 { i += 1 }
+        } else if fold && wide && (x & 0xfffffc00) == 0xd800 {
+            let x2 = jslib.code_point_at(s, a + i)
+            let y2 = jslib.code_point_at(s, b + i)
+            if canonicalize(x2, true) != canonicalize(y2, true) { return false }
+            if x2 >= 0x10000 { i += 1 }
+        }
+        i += 1
+    }
+    true
+}

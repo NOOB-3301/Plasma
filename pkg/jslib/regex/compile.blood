@@ -1,0 +1,672 @@
+/// Syntax tree to a compact program for the matcher in `exec.blood`.
+namespace jslib.regex
+
+// Each operation is one word, then its operands. `set` operands are offsets into `tables`, where a
+// set is 8 words of bitmap for characters under 256, a count, then sorted `[start, end)` pairs.
+const OP_MATCH: u32 = 0
+const OP_CHAR: u32 = 1          // c
+const OP_SET: u32 = 2           // set: one unit
+const OP_SET_WIDE: u32 = 3      // set: one code point
+const OP_LIT: u32 = 4           // count, offset into lits
+const OP_CHAR_BACK: u32 = 5     // the same three, reading leftwards for lookbehind
+const OP_SET_BACK: u32 = 6
+const OP_SET_WIDE_BACK: u32 = 7
+const OP_SPLIT: u32 = 8         // other: go on, and try `other` if that fails
+const OP_SPLIT_LAZY: u32 = 9    // other: try `other` first
+const OP_JUMP: u32 = 10         // to
+const OP_GUARD: u32 = 11        // set, to: jump unless the next unit is in the set
+const OP_GUARD_WIDE: u32 = 12
+const OP_GUARD_CHAR: u32 = 13   // c, to
+const OP_SAVE: u32 = 14         // register: position
+const OP_CLEAR: u32 = 15        // from, to: forget registers
+const OP_LOOP: u32 = 16         // set, min, max: repeat one unit, giving back on failure
+const OP_LOOP_ALL: u32 = 17     // the same, never giving back
+const OP_LOOP_LAZY: u32 = 18
+const OP_LOOP_WIDE: u32 = 19    // the same three for code points
+const OP_LOOP_WIDE_ALL: u32 = 20
+const OP_LOOP_WIDE_LAZY: u32 = 21
+const OP_ZERO: u32 = 22         // register
+const OP_COUNT: u32 = 23        // register, min, max, lazy, exit: head of a counted loop
+const OP_MOVED: u32 = 24        // position register, count register or NONE, min: fail on an empty turn
+const OP_START: u32 = 25
+const OP_START_LINE: u32 = 26
+const OP_END: u32 = 27
+const OP_END_LINE: u32 = 28
+const OP_WORD: u32 = 29         // negate, folded
+const OP_BACK_REF: u32 = 30     // flags (1 fold, 2 leftwards), count, groups...
+const OP_LOOK: u32 = 31         // register
+const OP_LOOK_DONE: u32 = 32
+const OP_NOT: u32 = 33          // register, to: where to go on when the inside fails
+const OP_NOT_DONE: u32 = 34
+const OP_LOOP_UNTIL: u32 = 35   // count, 3 stop units, min, max, all: like LOOP over everything but the stops
+
+const NONE: u32 = 0xffffffff
+
+/// How to skip to places where a match could begin.
+@derive(Copy, Eq)
+enum Prefilter {
+    Anywhere
+    /// Only at the beginning of the text.
+    OnlyStart
+    /// A literal in `lits`.
+    Literal { at: u32, len: u32 }
+    /// One of up to three units.
+    Few { count: u32, a: u32, b: u32, c: u32 }
+    Set(u32)
+}
+
+/// A compiled pattern. Immutable: share it and give each caller its own `Matcher`.
+pub struct Regex {
+    priv code: Vec<u32>
+    priv tables: Vec<u32>
+    priv lits: Vec<u16>
+    priv registers: u32
+    priv prefilter: Prefilter
+    pub flags: Flags
+    /// Groups including the whole match, so at least 1.
+    pub captures: u32
+    pub names: Vec<GroupName>
+}
+
+/// What the next character must be for the rest of the pattern to match.
+struct First {
+    set: CharSet
+    /// Could also match at the end of the text.
+    end: bool
+    /// Nothing known.
+    any: bool
+    /// The rest matches whatever follows.
+    done: bool
+}
+
+fn First.unknown() -> First { First { set: CharSet.new(), end: true, any: true, done: false } }
+
+fn First.nothing() -> First { First { set: CharSet.new(), end: false, any: false, done: false } }
+
+fn First.of(move set: CharSet) -> First { First { set, end: false, any: false, done: false } }
+
+fn First.same(f: First) -> First { First { set: CharSet { r: f.set.r.clone() }, end: f.end, any: f.any, done: f.done } }
+
+fn First.join(mut a: First, b: First) {
+    a.end = a.end || b.end
+    a.done = a.done || b.done
+    a.any = a.any || b.any
+    if a.any { a.set = CharSet.new() } else { a.set.union(b.set) }
+}
+
+/// Takes back `done` when something in between might still fail.
+fn First.doubt(mut f: First) {
+    if f.done { f = First.unknown() }
+}
+
+/// Whether a match that starts with `a` rules out one that starts with `b`.
+fn First.excludes(a: First, b: First) -> bool { !a.any && !a.end && !b.any && !b.done && a.set.disjoint(b.set) }
+
+struct Compiler {
+    nodes: Vec<Node>
+    kids: Vec<u32>
+    sets: Vec<CharSet>
+    code: Vec<u32>
+    tables: Vec<u32>
+    lits: Vec<u16>
+    unicode: bool
+    registers: u32
+    /// Table offsets already made for `sets`.
+    made: Vec<u32>
+}
+
+fn Compiler.emit(mut c: Compiler, words: [u32]) {
+    for w in words { c.code.push(w) }
+}
+
+fn Compiler.here(c: Compiler) -> u32 { c.code.len().to_u32() }
+
+fn Compiler.register(mut c: Compiler) -> u32 {
+    c.registers += 1
+    c.registers - 1
+}
+
+fn Compiler.table(mut c: Compiler, s: CharSet) -> u32 {
+    let at = c.tables.len()
+    for _ in 0..8 { c.tables.push(0) }
+    c.tables.push(s.r.len().to_u32())
+    let i: u64 = 0
+    while i < s.r.len() {
+        let hi = if s.r[i + 1] < 256 { s.r[i + 1] } else { 256 }
+        for x in s.r[i]..hi { c.tables[at + (x >> 5).to_u64()] |= 1u32 << (x & 31) }
+        i += 2
+    }
+    c.tables.append_copy(s.r)
+    at.to_u32()
+}
+
+fn Compiler.node_table(mut c: Compiler, set: u32) -> u32 {
+    if c.made[set] == NONE {
+        let s = CharSet { r: c.sets[set].r.clone() }
+        let at = c.table(s)
+        c.made[set] = at
+    }
+    c.made[set]
+}
+
+/// Whether matching a set needs whole code points: it does when the set can take one half of a
+/// surrogate pair by mistake, or holds characters past the first plane.
+fn Compiler.is_wide(c: Compiler, s: CharSet) -> bool {
+    if !c.unicode { return false }
+    let n = s.r.len()
+    if n > 0 && s.r[n - 1] > 0x10000 { return true }
+    let halves = CharSet { r: [0xd800, 0xe000] }
+    !s.disjoint(halves)
+}
+
+fn Compiler.nullable(c: Compiler, n: u32) -> bool {
+    match c.nodes[n] {
+        .Char(_) | .Set(_) => false,
+        .Seq { first, count } => {
+            for i in first..first + count { if !c.nullable(c.kids[i]) { return false } }
+            true
+        },
+        .Alt { first, count } => {
+            for i in first..first + count { if c.nullable(c.kids[i]) { return true } }
+            false
+        },
+        .Group { body, .. } => c.nullable(body),
+        .Repeat { body, min, .. } => min == 0 || c.nullable(body),
+        _ => true,
+    }
+}
+
+/// What must come next for node `n` followed by something starting with `rest`.
+fn Compiler.first(c: Compiler, n: u32, rest: First) -> First {
+    match c.nodes[n] {
+        .Empty => rest.same(),
+        .Char(ch) => First.of(CharSet.one(ch)),
+        .Set(i) => First.of(CharSet { r: c.sets[i].r.clone() }),
+        .Seq { first, count } => {
+            let f = rest.same()
+            let i = first + count
+            while i > first {
+                i -= 1
+                f = c.first(c.kids[i], f)
+            }
+            f
+        },
+        .Alt { first, count } => {
+            let f = First.nothing()
+            for i in first..first + count { f.join(c.first(c.kids[i], rest)) }
+            f
+        },
+        .Group { body, .. } => c.first(body, rest),
+        .Repeat { body, min, max, .. } => {
+            if max == 0 { return rest.same() }
+            let f = c.first(body, First.nothing())
+            if min == 0 {
+                f.join(rest)
+            } else if c.nullable(body) {
+                f.join(rest)
+                f.doubt()
+            }
+            f
+        },
+        .BackRef { .. } => First.unknown(),
+        .End { lines } => First { set: if lines { line_ends() } else { CharSet.new() }, end: true, any: false, done: false },
+        // Checks that take nothing: what follows still has to match here.
+        _ => {
+            let f = rest.same()
+            f.doubt()
+            f
+        },
+    }
+}
+
+/// Jumps to a place filled in later, unless the next character is in `f`. Gives the operand to
+/// patch, or `.None` when no test is worth making.
+fn Compiler.guard(mut c: Compiler, f: First) -> Option<u32> {
+    if f.any || f.end || f.done { return .None }
+    let wide = c.is_wide(f.set)
+    if !wide && f.set.single() is .Some(ch) {
+        c.emit([OP_GUARD_CHAR, ch, 0])
+    } else {
+        let t = c.table(f.set)
+        c.emit([if wide { OP_GUARD_WIDE } else { OP_GUARD }, t, 0])
+    }
+    .Some(c.here() - 1)
+}
+
+/// Emits code for node `n`; `rest` is what can follow it. `back` reads leftwards.
+fn Compiler.gen(mut c: Compiler, n: u32, rest: First, back: bool) {
+    match c.nodes[n] {
+        .Empty => {},
+        .Char(ch) => c.gen_char(ch, back),
+        .Set(i) => {
+            let t = c.node_table(i)
+            let wide = c.is_wide(c.sets[i])
+            let op = if back { if wide { OP_SET_WIDE_BACK } else { OP_SET_BACK } } else if wide { OP_SET_WIDE } else { OP_SET }
+            c.emit([op, t])
+        },
+        .Seq { first, count } => c.gen_seq(first, count, rest, back),
+        .Alt { first, count } => c.gen_alt(first, count, rest, back),
+        .Group { cap, body } => {
+            c.emit([OP_SAVE, cap * 2 + if back { 1 } else { 0 }])
+            c.gen(body, rest, back)
+            c.emit([OP_SAVE, cap * 2 + if back { 0 } else { 1 }])
+        },
+        .Look { behind, negate, body } => {
+            let r = c.register()
+            c.registers += 1
+            // Inside, success means stopping, so the end is as good as the end of the pattern.
+            let end = First { set: CharSet.new(), end: true, any: false, done: true }
+            let inner = if behind { First.unknown() } else { end }
+            if negate {
+                c.emit([OP_NOT, r, 0])
+                let patch = c.here() - 1
+                c.gen(body, inner, behind)
+                c.emit([OP_NOT_DONE, r])
+                c.code[patch] = c.here()
+            } else {
+                c.emit([OP_LOOK, r])
+                c.gen(body, inner, behind)
+                c.emit([OP_LOOK_DONE, r])
+            }
+        },
+        .BackRef { first, count, fold } => {
+            c.emit([OP_BACK_REF, if fold { 1 } else { 0 } | if back { 2 } else { 0 }, count])
+            for i in first..first + count { c.code.push(c.kids[i]) }
+        },
+        .Repeat { body, min, max, greedy, cap_lo, cap_hi } => c.gen_repeat(body, min, max, greedy, (cap_lo, cap_hi), rest, back),
+        .Start { lines } => c.code.push(if lines { OP_START_LINE } else { OP_START }),
+        .End { lines } => c.code.push(if lines { OP_END_LINE } else { OP_END }),
+        .Word { negate, folded } => c.emit([OP_WORD, if negate { 1 } else { 0 }, if folded { 1 } else { 0 }]),
+    }
+}
+
+fn Compiler.gen_char(mut c: Compiler, ch: u32, back: bool) {
+    if c.unicode && ch >= 0xd800 && ch < 0xe000 {
+        // A lone surrogate must not match half of a pair.
+        let t = c.table(CharSet.one(ch))
+        c.emit([if back { OP_SET_WIDE_BACK } else { OP_SET_WIDE }, t])
+    } else if ch < 0x10000 {
+        c.emit([if back { OP_CHAR_BACK } else { OP_CHAR }, ch])
+    } else {
+        let units: Vec<u16> = []
+        jslib.push_code_point(mut units, ch)
+        let a = units[0].to_u32()
+        let b = units[1].to_u32()
+        if back { c.emit([OP_CHAR_BACK, b, OP_CHAR_BACK, a]) } else { c.emit([OP_CHAR, a, OP_CHAR, b]) }
+    }
+}
+
+/// The character of a node that a literal run can hold.
+fn Compiler.literal(c: Compiler, n: u32) -> Option<u32> {
+    match c.nodes[n] {
+        .Char(ch) => if c.unicode && ch >= 0xd800 && ch < 0xe000 { .None } else { .Some(ch) },
+        _ => .None,
+    }
+}
+
+fn Compiler.gen_seq(mut c: Compiler, first: u32, count: u32, rest: First, back: bool) {
+    if back {
+        let i = first + count
+        while i > first {
+            i -= 1
+            c.gen(c.kids[i], First.unknown(), true)
+        }
+        return
+    }
+    // What follows each kid, worked out from the right.
+    let after = Vec.with_capacity<First>(count.to_u64())
+    let f = rest.same()
+    let i = count
+    while i > 0 {
+        i -= 1
+        after.push(f.same())
+        f = c.first(c.kids[first + i], f)
+    }
+    i = 0
+    while i < count {
+        let run: u32 = 0
+        while i + run < count && c.literal(c.kids[first + i + run]) is .Some(_) { run += 1 }
+        if run > 1 {
+            let at = c.lits.len()
+            for k in i..i + run { if c.literal(c.kids[first + k]) is .Some(ch) { jslib.push_code_point(mut c.lits, ch) } }
+            c.emit([OP_LIT, (c.lits.len() - at).to_u32(), at.to_u32()])
+            i += run
+        } else {
+            c.gen(c.kids[first + i], after[(count - 1 - i).to_u64()], false)
+            i += 1
+        }
+    }
+}
+
+fn Compiler.gen_alt(mut c: Compiler, first: u32, count: u32, rest: First, back: bool) {
+    let others = Vec.with_capacity<First>(count.to_u64())
+    let mine = Vec.with_capacity<First>(count.to_u64())
+    let sum = First.nothing()
+    let i = count
+    while i > 0 {
+        i -= 1
+        others.push(sum.same())
+        let f = if back { First.unknown() } else { c.first(c.kids[first + i], rest) }
+        sum.join(f)
+        mine.push(f)
+    }
+    let ends: Vec<u32> = []
+    i = 0
+    while i < count {
+        let k = (count - 1 - i).to_u64()
+        let arm = c.kids[first + i]
+        if i + 1 == count {
+            c.gen(arm, rest, back)
+        } else {
+            let skip = c.guard(mine[k])
+            let split: u32 = 0
+            if skip is .None || !mine[k].excludes(others[k]) {
+                c.emit([OP_SPLIT, 0])
+                split = c.here() - 1
+            }
+            c.gen(arm, rest, back)
+            c.emit([OP_JUMP, 0])
+            ends.push(c.here() - 1)
+            if skip is .Some(at) { c.code[at] = c.here() }
+            if split != 0 { c.code[split] = c.here() }
+        }
+        i += 1
+    }
+    for at in ends { c.code[at] = c.here() }
+}
+
+/// A loop over one character needs no turn of the machine for each.
+fn Compiler.gen_simple_loop(mut c: Compiler, set: CharSet, t: u32, min: u32, max: u32, greedy: bool, rest: First) {
+    let wide = c.is_wide(set)
+    let all = greedy && (rest.done || First.of(CharSet { r: set.r.clone() }).excludes(rest))
+    if !wide && greedy {
+        // Everything but a few characters, as in `.*` and `[^"]*`, is a search for the few.
+        let stops = CharSet { r: [0, if c.unicode { END } else { 0x10000 }] }
+        stops = combine(stops, set, .Minus)
+        let count: u32 = 0
+        let found: [u32; 3] = [0, 0, 0]
+        let i: u64 = 0
+        while i < stops.r.len() {
+            for x in stops.r[i]..stops.r[i + 1] {
+                if count < 3 { found[count] = x }
+                count += 1
+                if count > 4 { break }
+            }
+            i += 2
+        }
+        if count >= 1 && count <= 3 {
+            c.emit([OP_LOOP_UNTIL, count, found[0], found[1], found[2], min, max, if all { 1 } else { 0 }])
+            return
+        }
+    }
+    let op = if wide {
+        if !greedy { OP_LOOP_WIDE_LAZY } else if all { OP_LOOP_WIDE_ALL } else { OP_LOOP_WIDE }
+    } else if !greedy {
+        OP_LOOP_LAZY
+    } else if all {
+        OP_LOOP_ALL
+    } else {
+        OP_LOOP
+    }
+    c.emit([op, t, min, max])
+}
+
+fn Compiler.gen_repeat(mut c: Compiler, body: u32, min: u32, max: u32, greedy: bool, caps: (u32, u32), rest: First, back: bool) {
+    if max == 0 { return }
+    if min == 1 && max == 1 { return c.gen(body, rest, back) }
+    if !back {
+        match c.nodes[body] {
+            .Set(i) => {
+                let t = c.node_table(i)
+                let set = CharSet { r: c.sets[i].r.clone() }
+                return c.gen_simple_loop(set, t, min, max, greedy, rest)
+            },
+            .Char(ch) => {
+                if ch < 0x10000 {
+                    let set = CharSet.one(ch)
+                    let t = c.table(set)
+                    return c.gen_simple_loop(set, t, min, max, greedy, rest)
+                }
+            },
+            _ => {},
+        }
+    }
+    let nullable = c.nullable(body)
+    let start = if back { First.unknown() } else { c.first(body, First.nothing()) }
+    if nullable { start = First.unknown() }
+    // What can follow one turn: another turn, or what comes after the loop.
+    let after = if back { First.unknown() } else { start.same() }
+    after.join(rest)
+    after.doubt()
+    let sure = !nullable && start.excludes(rest)
+    if min == 1 && max == FOREVER && !nullable {
+        let head = c.here()
+        c.gen_turn(body, caps, after, back)
+        let skip = c.guard(start)
+        let split: u32 = 0
+        if !sure {
+            c.emit([if greedy { OP_SPLIT } else { OP_SPLIT_LAZY }, 0])
+            split = c.here() - 1
+        }
+        c.emit([OP_JUMP, head])
+        if skip is .Some(at) { c.code[at] = c.here() }
+        if split != 0 { c.code[split] = c.here() }
+        return
+    }
+    if c.writes_out(body, min, max) {
+        for _ in 0..min { c.gen_turn(body, caps, after, back) }
+        c.gen_optional(body, max, min, greedy, caps, rest, after, start, sure, nullable, back)
+        return
+    }
+    let count = c.register()
+    let mark = c.register()
+    c.emit([OP_ZERO, count])
+    let head = c.here()
+    c.emit([OP_COUNT, count, min, max, if greedy { 0 } else { 1 }, 0])
+    let exit = c.here() - 1
+    if nullable { c.emit([OP_SAVE, mark]) }
+    c.gen_turn(body, caps, after, back)
+    if nullable { c.emit([OP_MOVED, mark, count, min]) }
+    c.emit([OP_JUMP, head])
+    c.code[exit] = c.here()
+}
+
+/// Whether a loop is written out turn by turn. Otherwise it counts turns in a register.
+fn Compiler.writes_out(c: Compiler, body: u32, min: u32, max: u32) -> bool {
+    if max == FOREVER && min == 0 { return true }
+    let turns = if max == FOREVER { min.to_u64() + 1 } else { max.to_u64() }
+    turns == 1 || (turns <= 16 && turns * c.cost(body) <= 200)
+}
+
+/// Roughly how many words a node compiles to.
+fn Compiler.cost(c: Compiler, n: u32) -> u64 {
+    match c.nodes[n] {
+        .Seq { first, count } | .Alt { first, count } => {
+            let sum: u64 = 0
+            for i in first..first + count { sum += c.cost(c.kids[i]) + 2 }
+            sum
+        },
+        .Group { body, .. } | .Look { body, .. } => c.cost(body) + 4,
+        .Repeat { body, min, max, .. } => {
+            let one = c.cost(body) + 4
+            if min != 0 && c.writes_out(body, min, max) { one * (if max == FOREVER { min } else { max }).to_u64() } else { one + 8 }
+        },
+        _ => 2,
+    }
+}
+
+/// One turn of a loop: captures inside start out unset.
+fn Compiler.gen_turn(mut c: Compiler, body: u32, caps: (u32, u32), after: First, back: bool) {
+    if caps.0 < caps.1 { c.emit([OP_CLEAR, caps.0 * 2, caps.1 * 2]) }
+    c.gen(body, after, back)
+}
+
+/// The turns past the minimum. An empty one counts as a failure, so that `(a*)*` ends.
+fn Compiler.gen_optional(
+    mut c: Compiler, body: u32, max: u32, min: u32, greedy: bool, caps: (u32, u32), rest: First, after: First, start: First,
+    sure: bool, nullable: bool, back: bool,
+) {
+    let exits: Vec<u32> = []
+    let turns = if max == FOREVER { 1 } else { max - min }
+    let head = c.here()
+    for i in 0..turns {
+        if c.guard(start) is .Some(at) { exits.push(at) }
+        if !sure {
+            c.emit([if greedy { OP_SPLIT } else { OP_SPLIT_LAZY }, 0])
+            exits.push(c.here() - 1)
+        }
+        let mark: u32 = 0
+        if nullable {
+            mark = c.register()
+            c.emit([OP_SAVE, mark])
+        }
+        let last = max != FOREVER && i + 1 == turns
+        c.gen_turn(body, caps, if last { rest } else { after }, back)
+        if nullable { c.emit([OP_MOVED, mark, NONE, 0]) }
+        if max == FOREVER { c.emit([OP_JUMP, head]) }
+    }
+    for at in exits { c.code[at] = c.here() }
+}
+
+/// Characters every match must begin with. False means the literal ends here.
+fn Compiler.prefix(c: Compiler, n: u32, mut out: Vec<u32>) -> bool {
+    match c.nodes[n] {
+        .Empty => true,
+        .Seq { first, count } => {
+            for i in first..first + count { if !c.prefix(c.kids[i], mut out) { return false } }
+            true
+        },
+        .Group { body, .. } => c.prefix(body, mut out),
+        _ => {
+            let .Some(ch) = c.literal(n) else { return false }
+            out.push(ch)
+            true
+        },
+    }
+}
+
+/// Whether every match must begin with `^`.
+fn Compiler.anchored(c: Compiler, n: u32) -> bool {
+    match c.nodes[n] {
+        .Start { lines } => !lines,
+        .Seq { first, .. } => c.anchored(c.kids[first]),
+        .Alt { first, count } => {
+            for i in first..first + count { if !c.anchored(c.kids[i]) { return false } }
+            true
+        },
+        .Group { body, .. } => c.anchored(body),
+        _ => false,
+    }
+}
+
+fn Compiler.make_prefilter(mut c: Compiler, root: u32) -> Prefilter {
+    if c.anchored(root) { return .OnlyStart }
+    let chars: Vec<u32> = []
+    let _whole = c.prefix(root, mut chars)
+    if chars.len() > 0 {
+        let at = c.lits.len()
+        for ch in chars { jslib.push_code_point(mut c.lits, ch) }
+        let len = c.lits.len() - at
+        if len == 1 { return .Few { count: 1, a: c.lits[at].to_u32(), b: 0, c: 0 } }
+        return .Literal { at: at.to_u32(), len: len.to_u32() }
+    }
+    let f = c.first(root, First.unknown())
+    if f.any || f.end || f.done { return .Anywhere }
+    if c.is_wide(f.set) {
+        // Units, not code points, are scanned: any leading surrogate might start a member.
+        let units = combine(f.set, CharSet { r: [0, 0x10000] }, .And)
+        units.union(CharSet { r: [0xd800, 0xe000] })
+        f.set = units
+    }
+    let few: [u32; 3] = [0, 0, 0]
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < f.set.r.len() && count <= 3 {
+        for x in f.set.r[i]..f.set.r[i + 1] {
+            if count < 3 { few[count] = x }
+            count += 1
+            if count > 3 { break }
+        }
+        i += 2
+    }
+    if count == 0 { return .Anywhere }
+    if count <= 3 { return .Few { count, a: few[0], b: few[1], c: few[2] } }
+    // A set of nearly everything would test each place twice for nothing.
+    let t = c.table(f.set)
+    .Set(t)
+}
+
+/// The flag letters after the last slash.
+@derive(Copy, Eq)
+pub struct Flags {
+    pub has_indices: bool = false
+    pub global: bool = false
+    pub ignore_case: bool = false
+    pub multiline: bool = false
+    pub dot_all: bool = false
+    pub unicode: bool = false
+    pub unicode_sets: bool = false
+    pub sticky: bool = false
+}
+
+/// Reads flag letters; `.None` for an unknown or repeated one, or `u` with `v`.
+pub fn Flags.parse(s: jslib.Subject) -> Option<Flags> {
+    let f = Flags {}
+    for i in 0..s.len() {
+        let c = match s {
+            .Latin1(b) => b[i].to_u32(),
+            .Utf16(w) => w[i].to_u32(),
+        }
+        let old = match c {
+            'd' => std.mem.replace(mut f.has_indices, true),
+            'g' => std.mem.replace(mut f.global, true),
+            'i' => std.mem.replace(mut f.ignore_case, true),
+            'm' => std.mem.replace(mut f.multiline, true),
+            's' => std.mem.replace(mut f.dot_all, true),
+            'u' => std.mem.replace(mut f.unicode, true),
+            'v' => std.mem.replace(mut f.unicode_sets, true),
+            'y' => std.mem.replace(mut f.sticky, true),
+            _ => true,
+        }
+        if old { return .None }
+    }
+    if f.unicode && f.unicode_sets { .None } else { .Some(f) }
+}
+
+/// Compiles a pattern. Callers cache the result: it costs far more than most matches.
+pub fn compile(pattern: jslib.Subject, flags: Flags) -> Regex fails { SyntaxError } {
+    let p: Vec<u16> = match pattern {
+        .Latin1(b) => {
+            let v = Vec.with_capacity<u16>(b.len())
+            for x in b { v.push(x.to_u16()) }
+            v
+        },
+        .Utf16(w) => w.to_vec(),
+    }
+    let unicode = flags.unicode || flags.unicode_sets
+    let parser = Parser {
+        p, unicode, sets_mode: flags.unicode_sets, fold: flags.ignore_case, lines: flags.multiline, dot_all: flags.dot_all,
+        nodes: [], kids: [], sets: [], names: [], name_paths: [], path: [], pending: [],
+    }
+    let root = parser.parse()?
+    let captures = parser.captures
+    let c = Compiler {
+        nodes: std.mem.take(mut parser.nodes), kids: std.mem.take(mut parser.kids), sets: std.mem.take(mut parser.sets),
+        code: [], tables: [], lits: [], unicode, registers: captures * 2, made: [],
+    }
+    c.made = Vec.filled(c.sets.len(), NONE)
+    let end = First { set: CharSet.new(), end: true, any: false, done: true }
+    c.gen(root, end, false)
+    c.emit([OP_MATCH])
+    if c.code.len() > 4_000_000 { return bad("Regular expression too large")? }
+    let prefilter = c.make_prefilter(root)
+    Regex {
+        code: std.mem.take(mut c.code), tables: std.mem.take(mut c.tables), lits: std.mem.take(mut c.lits),
+        registers: c.registers, prefilter, flags, captures, names: std.mem.take(mut parser.names),
+    }
+}
+
+/// The text of the error `new RegExp(source, flags)` throws.
+pub fn SyntaxError.describe(e: SyntaxError, source: str, flags: str) -> str {
+    "Invalid regular expression: /$source/$flags: ${e.message}"
+}

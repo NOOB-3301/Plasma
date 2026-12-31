@@ -1,0 +1,19 @@
+namespace jslib.text
+
+/// Whether the full uppercase of `c` is more than one character, as for `ß`.
+pub fn upper_is_many(c: u32) -> bool { upper_many(c).1 > 0 }
+
+/// Where in UPPER_MANY the UTF-8 text of a several-character uppercase is, and its length or 0.
+fn upper_many(c: u32) -> (u64, u64) {
+    let at: u64 = 0
+    let k: u32 = 0
+    while at < UPPER_MANY.len() {
+        k += jslib.read_varint(UPPER_MANY, mut at)
+        let n = UPPER_MANY[at].to_u64()
+        at += 1
+        if k == c { return (at, n) }
+        if k > c { break }
+        at += n
+    }
+    (0, 0)
+}

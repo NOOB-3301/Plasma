@@ -1,0 +1,73 @@
+/// Pure algorithms behind JavaScript's built-ins: regular expressions, numbers, big integers, dates,
+/// locale formats and Unicode text. Nothing here knows about the engine's heap.
+namespace jslib
+
+/// One element of a string's storage: a Latin-1 byte or a UTF-16 unit. Code written over it is
+/// compiled twice, once for each, so the common one-byte strings pay nothing for the other kind.
+pub trait Unit {
+    fn code(x: Self) -> u32
+}
+
+impl Unit for u8 {
+    @inline(always)
+    fn code(x: u8) -> u32 { x.to_u32() }
+}
+
+impl Unit for u16 {
+    @inline(always)
+    fn code(x: u16) -> u32 { x.to_u32() }
+}
+
+/// A borrowed JavaScript string.
+pub enum Subject {
+    Latin1([u8])
+    Utf16([u16])
+}
+
+pub fn Subject.len(s: Subject) -> u64 {
+    match s {
+        .Latin1(b) => b.len(),
+        .Utf16(w) => w.len(),
+    }
+}
+
+/// The code point at `i`: a surrogate pair counts as one, a lone surrogate as itself.
+@inline
+pub fn code_point_at<U: Unit + std.Copy>(s: [U], i: u64) -> u32 {
+    let c = s[i].code()
+    if (c & 0xfffffc00) == 0xd800 && i + 1 < s.len() {
+        let d = s[i + 1].code()
+        if (d & 0xfffffc00) == 0xdc00 { return ((c - 0xd800) << 10) + (d - 0xdc00) + 0x10000 }
+    }
+    c
+}
+
+/// Appends a code point as one or two UTF-16 units.
+pub fn push_code_point(mut out: Vec<u16>, c: u32) {
+    if c < 0x10000 {
+        out.push(c.to_u16())
+    } else {
+        let v = c - 0x10000
+        out.push((0xd800 + (v >> 10)).to_u16())
+        out.push((0xdc00 + (v & 0x3ff)).to_u16())
+    }
+}
+
+/// UTF-16 units of UTF-8 text.
+pub fn units_of(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len())
+    for c in s.chars() { push_code_point(mut out, c) }
+    out
+}
+
+pub fn read_varint(d: [u8], mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let b = d[at].to_u32()
+        at += 1
+        v |= (b & 127) << shift
+        if b < 128 { break v }
+        shift += 7
+    }
+}

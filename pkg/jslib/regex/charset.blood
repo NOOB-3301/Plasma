@@ -1,0 +1,359 @@
+/// Sets of code points, and the Unicode properties and case rules that build them.
+namespace jslib.regex
+
+const END: u32 = 0x110000
+
+/// Sorted, separate ranges stored flat: `[start, end)` pairs.
+struct CharSet {
+    r: Vec<u32>
+}
+
+fn CharSet.new() -> CharSet { CharSet { r: [] } }
+
+fn CharSet.all() -> CharSet { CharSet { r: [0, END] } }
+
+fn CharSet.one(c: u32) -> CharSet { CharSet { r: [c, c + 1] } }
+
+fn CharSet.is_empty(s: CharSet) -> bool { s.r.len() == 0 }
+
+/// The only member, if there is just one.
+fn CharSet.single(s: CharSet) -> Option<u32> {
+    if s.r.len() == 2 && s.r[1] == s.r[0] + 1 { .Some(s.r[0]) } else { .None }
+}
+
+fn CharSet.has(s: CharSet, c: u32) -> bool { in_ranges(s.r.view_of(), c) }
+
+/// Whether `c` is in a flat list of sorted `[start, end)` pairs.
+fn in_ranges(r: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = r.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    (lo & 1) == 1
+}
+
+/// Adds `[a, b)`. In-order additions are cheap; any other order costs a merge.
+fn CharSet.add(mut s: CharSet, a: u32, b: u32) {
+    if a >= b { return }
+    let n = s.r.len()
+    if n == 0 || a > s.r[n - 1] {
+        s.r.push(a)
+        s.r.push(b)
+    } else if a >= s.r[n - 2] {
+        if b > s.r[n - 1] { s.r[n - 1] = b }
+    } else {
+        let one = CharSet { r: [a, b] }
+        s = combine(s, one, .Or)
+    }
+}
+
+@derive(Copy, Eq)
+enum SetOp {
+    Or
+    And
+    Minus
+}
+
+/// Walks both boundary lists together.
+fn combine(a: CharSet, b: CharSet, op: SetOp) -> CharSet {
+    let out = Vec.with_capacity<u32>(a.r.len() + b.r.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    let on = false
+    while i < a.r.len() || j < b.r.len() {
+        let x = if i < a.r.len() { a.r[i] } else { std.u32.MAX }
+        let y = if j < b.r.len() { b.r[j] } else { std.u32.MAX }
+        let at = if x < y { x } else { y }
+        if x == at { i += 1 }
+        if y == at { j += 1 }
+        let ia = (i & 1) == 1
+        let ib = (j & 1) == 1
+        let now = match op {
+            .Or => ia || ib,
+            .And => ia && ib,
+            .Minus => ia && !ib,
+        }
+        if now != on {
+            out.push(at)
+            on = now
+        }
+    }
+    CharSet { r: out }
+}
+
+fn CharSet.union(mut s: CharSet, o: CharSet) {
+    if s.r.len() == 0 {
+        s = CharSet { r: o.r.clone() }
+    } else if o.r.len() > 0 {
+        s = combine(s, o, .Or)
+    }
+}
+
+fn CharSet.invert(s: CharSet) -> CharSet { combine(CharSet.all(), s, .Minus) }
+
+fn CharSet.disjoint(a: CharSet, b: CharSet) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.r.len() && j < b.r.len() {
+        if a.r[i + 1] <= b.r[j] {
+            i += 2
+        } else if b.r[j + 1] <= a.r[i] {
+            j += 2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn digits() -> CharSet { CharSet { r: [0x30, 0x3a] } }
+
+fn spaces() -> CharSet {
+    CharSet {
+        r: [9, 14, 32, 33, 0xa0, 0xa1, 0x1680, 0x1681, 0x2000, 0x200b, 0x2028, 0x202a, 0x202f, 0x2030, 0x205f, 0x2060,
+            0x3000, 0x3001, 0xfeff, 0xff00],
+    }
+}
+
+/// `\w`. With both `i` and a unicode flag it also holds the two characters that fold to `s` and `k`.
+fn word_chars(folded: bool) -> CharSet {
+    let s = CharSet { r: [0x30, 0x3a, 0x41, 0x5b, 0x5f, 0x60, 0x61, 0x7b] }
+    if folded {
+        s.add(0x17f, 0x180)
+        s.add(0x212a, 0x212b)
+    }
+    s
+}
+
+/// Everything but line terminators: what `.` matches without the `s` flag.
+fn not_line_ends() -> CharSet { CharSet { r: [0, 10, 11, 13, 14, 0x2028, 0x202a, END] } }
+
+fn line_ends() -> CharSet { not_line_ends().invert() }
+
+// ---- Unicode properties
+
+/// Position of `name` in a table of space-separated entries with `=`-separated aliases.
+fn find_name(table: str, name: str) -> Option<u32> {
+    let entry: u32 = 0
+    let b: [u8] = table
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { ' ' }
+        if c == ' ' || c == '=' {
+            if i - start == name.len() && b[start..i].eq(name) { return .Some(entry) }
+            start = i + 1
+            if c == ' ' { entry += 1 }
+        }
+    }
+    .None
+}
+
+fn category_run(mut at: u64) -> (u32, u32) {
+    let b = CATEGORY_RUNS[at].to_u32()
+    at += 1
+    let n = b >> 5
+    if n == 0 { n = jslib.read_varint(CATEGORY_RUNS, mut at) }
+    (b & 31, n)
+}
+
+/// Letters of a category group: `L` is every category starting with it.
+fn category(name: str) -> Option<CharSet> {
+    let group = match name {
+        "L" | "Letter" => "L",
+        "M" | "Mark" | "Combining_Mark" => "M",
+        "N" | "Number" => "N",
+        "P" | "Punctuation" | "punct" => "P",
+        "S" | "Symbol" => "S",
+        "Z" | "Separator" => "Z",
+        "C" | "Other" => "C",
+        "LC" | "Cased_Letter" => "LC",
+        _ => "",
+    }
+    // One bit for each category wanted.
+    let want: u32 = 0
+    if group == "" {
+        let .Some(i) = find_name(CATEGORY_NAMES, name) else { return .None }
+        want = 1u32 << i
+    } else {
+        let i: u32 = 0
+        for entry in CATEGORY_NAMES.split(" ") {
+            for alias in entry.split("=") {
+                let hit = if group == "LC" { alias == "Lu" || alias == "Ll" || alias == "Lt" } else { alias.len() == 2 && alias.starts_with(group) }
+                if hit { want |= 1u32 << i }
+            }
+            i += 1
+        }
+    }
+    let out = CharSet.new()
+    let at: u64 = 0
+    let c: u32 = 0
+    while c < END {
+        let (cat, n) = category_run(mut at)
+        if (want >> cat) & 1 == 1 { out.add(c, c + n) }
+        c += n
+    }
+    .Some(out)
+}
+
+fn script(name: str, extensions: bool) -> Option<CharSet> {
+    let .Some(want) = find_name(SCRIPT_NAMES, name) else { return .None }
+    let out = CharSet.new()
+    let at: u64 = 0
+    let c: u32 = 0
+    while c < END {
+        let id = SCRIPT_RUNS[at].to_u32()
+        at += 1
+        let n = jslib.read_varint(SCRIPT_RUNS, mut at)
+        if id == want { out.add(c, c + n) }
+        c += n
+    }
+    if !extensions { return .Some(out) }
+    let listed = CharSet.new()
+    let mine = CharSet.new()
+    at = 0
+    c = 0
+    while at < SCRIPT_EXTRA.len() {
+        c += jslib.read_varint(SCRIPT_EXTRA, mut at)
+        let n = jslib.read_varint(SCRIPT_EXTRA, mut at)
+        let count = SCRIPT_EXTRA[at].to_u64()
+        at += 1
+        listed.add(c, c + n)
+        for i in at..at + count { if SCRIPT_EXTRA[i].to_u32() == want { mine.add(c, c + n) } }
+        at += count
+        c += n
+    }
+    let kept = combine(out, listed, .Minus)
+    kept.union(mine)
+    .Some(kept)
+}
+
+fn binary_property(name: str) -> Option<CharSet> {
+    match name {
+        "Any" => return .Some(CharSet.all()),
+        "ASCII" => return .Some(CharSet { r: [0, 128] }),
+        _ => {},
+    }
+    let .Some(id) = find_name(BINARY_NAMES, name) else { return .None }
+    let out = CharSet.new()
+    let at = BINARY_AT[id].to_u64()
+    let end = BINARY_AT[id + 1].to_u64()
+    let c: u32 = 0
+    while at < end {
+        c += jslib.read_varint(BINARY_RUNS, mut at)
+        let n = jslib.read_varint(BINARY_RUNS, mut at)
+        out.add(c, c + n)
+        c += n
+    }
+    .Some(out)
+}
+
+/// The set for the text between the braces of `\p{...}`, or `.None` for a name that isn't one.
+fn property(text: str) -> Option<CharSet> {
+    let eq = text.find("=") catch { NotFound => return category_or_binary(text) }
+    let key = text[..eq]
+    let value = text[eq + 1..]
+    match key {
+        "General_Category" | "gc" => category(value),
+        "Script" | "sc" => script(value, false),
+        "Script_Extensions" | "scx" => script(value, true),
+        _ => .None,
+    }
+}
+
+fn category_or_binary(name: str) -> Option<CharSet> {
+    if category(name) is .Some(s) { return .Some(s) }
+    binary_property(name)
+}
+
+/// Whether `name` is one of the properties of strings that only the `v` flag allows.
+fn is_string_property(name: str) -> bool {
+    match name {
+        "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Modifier_Sequence" | "RGI_Flag_Sequence" => true,
+        "RGI_Emoji_Modifier_Sequence" | "RGI_Emoji_Flag_Sequence" | "RGI_Emoji_Tag_Sequence" => true,
+        "RGI_Emoji_ZWJ_Sequence" | "RGI_Emoji" => true,
+        _ => false,
+    }
+}
+
+// ---- Case
+
+/// What the specification calls Canonicalize, for the `i` flag. Only equality of results matters.
+/// Without a unicode flag it is the uppercase form, unless that is several characters or leaves
+/// ASCII; with one it is simple case folding.
+fn canonicalize(c: u32, unicode: bool) -> u32 {
+    if c < 128 {
+        if unicode { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+        return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    if c >= 0xd800 && c < 0xe000 { return c }
+    if unicode {
+        // Simple folding is the lowercase of the uppercase, but for the dotted and dotless i and
+        // three characters that fold to a twin.
+        match c {
+            0x130 | 0x131 => return c,
+            0x1fd3 => return 0x390,
+            0x1fe3 => return 0x3b0,
+            0xfb05 => return 0xfb06,
+            _ => {},
+        }
+        return std.text.lower_char(std.text.Char(std.text.upper_char(std.text.Char(c))))
+    }
+    if c >= 0x10000 { return c }
+    let up: u32 = std.text.upper_char(std.text.Char(c))
+    if up == c { return c }
+    if up < 128 || up >= 0x10000 || jslib.text.upper_is_many(c) { return c }
+    up
+}
+
+/// Adds every character that Canonicalize makes equal to a member.
+fn close_over_case(mut s: CharSet, unicode: bool) {
+    // ASCII letters answer for themselves; only the unicode rule ties two others to them.
+    let extra = CharSet.new()
+    for up in 0x41u32..0x5b {
+        if s.has(up) { extra.add(up + 32, up + 33) }
+        if s.has(up + 32) { extra.add(up, up + 1) }
+    }
+    if unicode {
+        if s.has('s') || s.has('S') || s.has(0x17f) {
+            extra.add('S', 'T')
+            extra.add('s', 't')
+            extra.add(0x17f, 0x180)
+        }
+        if s.has('k') || s.has('K') || s.has(0x212a) {
+            extra.add('K', 'L')
+            extra.add('k', 'l')
+            extra.add(0x212a, 0x212b)
+        }
+    }
+    let n = s.r.len()
+    if n > 0 && s.r[n - 1] > 128 && !(n == 2 && s.r[0] == 0 && s.r[1] == END) {
+        let .Some(cased) = binary_property("CWCM") else { return }
+        let high = CharSet { r: [128, if unicode { END } else { 0x10000 }] }
+        let members = combine(combine(s, cased, .And), high, .And)
+        if !members.is_empty() { extra.union(partners(members, cased, unicode)) }
+    }
+    s.union(extra)
+}
+
+/// Every cased character whose canonical form is that of one in `members`.
+fn partners(members: CharSet, cased: CharSet, unicode: bool) -> CharSet {
+    let keys: Vec<u32> = []
+    let i: u64 = 0
+    while i < members.r.len() {
+        for c in members.r[i]..members.r[i + 1] { keys.push(canonicalize(c, unicode)) }
+        i += 2
+    }
+    keys.sort_unstable()
+    let out = CharSet.new()
+    i = 0
+    while i < cased.r.len() {
+        for c in cased.r[i]..cased.r[i + 1] {
+            let k = canonicalize(c, unicode)
+            if (try keys.binary_search(k)) is .Ok(_) { out.add(c, c + 1) }
+        }
+        i += 2
+    }
+    out
+}
