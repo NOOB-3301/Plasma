@@ -108,6 +108,21 @@ const BROWSERS = {
       } finally { await s.stop(); }
     },
   },
+  // Speaks the DevTools protocol. BLOOD_BROWSER names the program.
+  "blood-browser": {
+    title: "Blood Browser",
+    async find() { const bin = process.env.BLOOD_BROWSER; return bin ? { files: bin, bin, version: spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.trim() } : { missing: "BLOOD_BROWSER is not set" }; },
+    async start({ bin }) {
+      const { chromium } = await import("playwright"), port = 9400 + (++sessions % 200);
+      const child = spawn(bin, ["serve", "--cdp", "--port", String(port)], { stdio: "ignore", env: { ...process.env, BLOOD_BROWSER_TOKEN: "" } });
+      for (let i = 0; ; i++) { try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch (e) { if (i > 1000) throw e; await new Promise((r) => setTimeout(r, 2)); } }
+      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`), context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      return { pid: child.pid, stop: async () => { const gone = new Promise((r) => child.once("exit", r)); await browser.close().catch(() => {}); child.kill(); await gone; },
+        open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
+        blank: () => timed(() => context.newPage()),
+        script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); } };
+    },
+  },
   // SLOT lightpanda: speaks the DevTools protocol, so start() can be `chromium.connectOverCDP`; e2e through @e2e-dev/lightpanda.
   lightpanda: { title: "Lightpanda", find: async () => ({ missing: "slot, not measured" }) },
   // SLOT others: copy one of the above.
@@ -130,8 +145,16 @@ const run = (cmd, args, opts = {}) => new Promise((done) => {
 const timed = async (work) => { const t = performance.now(); await work(); return performance.now() - t; };
 const stats = (list) => { const s = [...list].sort((a, b) => a - b), m = s.length >> 1; return { median: s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2, min: s[0], max: s.at(-1), runs: list }; };
 const sizeOf = (path) => { const s = statSync(path); return s.isDirectory() ? readdirSync(path).reduce((n, f) => n + sizeOf(join(path, f)), 0) : s.size; };
-/** Memory of a process and all below it: shared pages are divided among those who share them (PSS). Linux only. */
+/** Memory of a process and all below it: shared pages are divided among those who share them (PSS). On a Mac: the
+ * footprints that Activity Monitor shows, added up. */
 export function pss(pid) {
+  if (process.platform === "darwin") {
+    const rows = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8" }).stdout.trim().split("\n").map((l) => l.trim().split(/\s+/).map(Number)), all = [pid];
+    for (let i = 0; i < all.length; i++) for (const [p, up] of rows) if (up === all[i]) all.push(p);
+    let sum = 0;
+    for (const p of all) { const m = spawnSync("footprint", [String(p)], { encoding: "utf8" }).stdout.match(/Footprint: ([\d.]+) (KB|MB|GB)/); if (m) sum += m[1] * { KB: 2 ** 10, MB: 2 ** 20, GB: 2 ** 30 }[m[2]]; }
+    return sum || null;
+  }
   if (process.platform !== "linux") return null;
   const parents = new Map();
   for (const p of readdirSync("/proc")) if (/^\d+$/.test(p)) try { parents.set(Number(p), Number(readFileSync(`/proc/${p}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[1])); } catch {}
