@@ -1,0 +1,183 @@
+/// Rows of color for gradients and pictures.
+namespace raster
+
+/// Works out a gradient's color ramp once per paint.
+priv fn make_ramp(g: Gradient) -> Ramp {
+    let n = g.stops.len()
+    if n == 0 { return Ramp { px: [0, 0] } }
+    let t0 = g.stops[0].at
+    let t1 = g.stops[n - 1].at
+    let hard = false
+    let opaque = true
+    for i in 0u64..n {
+        if i > 0 && g.stops[i].at - g.stops[i - 1].at < 0.01 { hard = true }
+        if g.stops[i].color & 255 != 255 { opaque = false }
+    }
+    let size: u64 = if hard || g.repeating { 4096 } else { 1024 }
+    if !(t1 > t0) { return Ramp { t0, t1: t0, px: [premul(g.stops[0].color), premul(g.stops[n - 1].color)], opaque } }
+    let px: Vec<u32> = Vec.with_capacity(size)
+    let k: u64 = 0
+    for i in 0u64..size {
+        let t = t0 + (t1 - t0) * (i.to_f32() + 0.5) / size.to_f32()
+        while k + 2 < n && t >= g.stops[k + 1].at { k += 1 }
+        let a = g.stops[k]
+        let b = if k + 1 < n { g.stops[k + 1] } else { a }
+        let w = if b.at > a.at { std.f32.clamp((t - a.at) / (b.at - a.at), 0.0, 1.0) } else { 1.0 }
+        px.push(mix(a.color, b.color, w))
+    }
+    Ramp { t0, t1, px: move px, opaque }
+}
+
+// Between two colors, premultiplied, as CSS mixes them.
+priv fn mix(a: u32, b: u32, w: f32) -> u32 {
+    let aa = (a & 255).to_f32() / 255.0
+    let ba = (b & 255).to_f32() / 255.0
+    let alpha = (a & 255).to_f32() * (1.0 - w) + (b & 255).to_f32() * w
+    let out = (alpha + 0.5).to_u32() << 24
+    for i in 0u32..3 {
+        let x = ((a >> (24 - i * 8)) & 255).to_f32() * aa
+        let y = ((b >> (24 - i * 8)) & 255).to_f32() * ba
+        out = out | ((x * (1.0 - w) + y * w + 0.5).to_u32() << (i * 8))
+    }
+    out
+}
+
+pub fn Painter.ramp(mut p: Painter, list: DisplayList, g: u32) {
+    let i = g.to_u64()
+    while p.shapes.len() <= i {
+        p.shapes.push(.Linear { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+        p.loops.push(false)
+    }
+    if p.ramps[i] is .None {
+        p.ramps[i] = .Some(make_ramp(list.gradients[i]))
+        p.shapes[i] = list.gradients[i].kind
+        p.loops[i] = list.gradients[i].repeating
+    }
+}
+
+@inline
+priv fn wrap(v: f32, step: f32) -> f32 { v - (v / step).floor() * step }
+
+@inline
+priv fn ramp_at(r: Ramp, t: f32, repeating: bool) -> u32 {
+    let n = r.px.len()
+    if !(r.t1 > r.t0) { return if t < r.t0 { r.px[0] } else { r.px[n - 1] } }
+    let u = (t - r.t0) / (r.t1 - r.t0)
+    if repeating { u = u - u.floor() }
+    let i = (u * n.to_f32()).to_i32()
+    r.px[if i < 0 { 0 } else if i >= n.to_i32() { n - 1 } else { i.to_u64() }]
+}
+
+priv fn shade_row(ramp: Ramp, kind: GradientKind, repeating: bool, inv: Mat, step_x: f32, step_y: f32, w: f32, h: f32, alpha: u32, y: i32, x0: i32, at: u64, n: u64, mut row: Vec<u32>) {
+    let py = y.to_f32() + 0.5
+    let tiled = w > 0.0
+    if !tiled && (kind is .Linear { .. }) {
+        let .Linear { x0: ax, y0: ay, x1: bx, y1: by } = kind else { return }
+        let dx = bx - ax
+        let dy = by - ay
+        let len = dx * dx + dy * dy
+        let k = if len > 0.0 { 1.0 / len } else { 0.0 }
+        let (ux, uy) = inv.apply(x0.to_f32() + 0.5, py)
+        let t = ((ux - ax) * dx + (uy - ay) * dy) * k
+        let dt = (inv.a * dx + inv.b * dy) * k
+        if len <= 0.0 { t = ramp.t1 }
+        if dt == 0.0 {
+            let c = fade(ramp_at(ramp, t, repeating), alpha)
+            for i in 0u64..n { row[at + i] = c }
+            return
+        }
+        for i in 0u64..n { row[at + i] = ramp_at(ramp, t + dt * i.to_f32(), repeating) }
+    } else {
+        for i in 0u64..n {
+            let (ux, uy) = inv.apply(x0.to_f32() + i.to_f32() + 0.5, py)
+            if tiled {
+                if step_x > 0.0 { ux = wrap(ux, step_x) }
+                if step_y > 0.0 { uy = wrap(uy, step_y) }
+                if ux < 0.0 || uy < 0.0 || ux >= w || uy >= h {
+                    row[at + i] = 0
+                    continue
+                }
+            }
+            let t: f32 = match kind {
+                .Linear { x0: ax, y0: ay, x1: bx, y1: by } => {
+                    let dx = bx - ax
+                    let dy = by - ay
+                    let len = dx * dx + dy * dy
+                    if len > 0.0 { ((ux - ax) * dx + (uy - ay) * dy) / len } else { ramp.t1 }
+                },
+                .Radial { cx, cy, rx, ry } => {
+                    let a = if rx > 0.0 { (ux - cx) / rx } else { 1.0e6 }
+                    let b = if ry > 0.0 { (uy - cy) / ry } else { 1.0e6 }
+                    (a * a + b * b).sqrt()
+                },
+                .Conic { cx, cy, from_deg } => {
+                    let a = (ux - cx).to_f64().atan2((cy - uy).to_f64()).to_f32() / 6.2831855 - from_deg / 360.0
+                    a - a.floor()
+                },
+            }
+            row[at + i] = ramp_at(ramp, t, repeating)
+        }
+    }
+    if alpha != 255 { for i in 0u64..n { row[at + i] = fade(row[at + i], alpha) } }
+}
+
+priv fn blit_row(s: Scaled, left: i32, top: i32, step_x: f32, step_y: f32, alpha: u32, y: i32, x0: i32, at: u64, n: u64, mut row: Vec<u32>) {
+    let v = (y - top).to_i64()
+    if step_y > 0.0 { v = wrap((y - top).to_f32() + 0.5, step_y).to_i64() }
+    if v < 0 || v >= s.h.to_i64() {
+        for i in 0u64..n { row[at + i] = 0 }
+        return
+    }
+    let from = v.to_u64() * s.w
+    let w = s.w.to_i64()
+    if step_x > 0.0 {
+        for i in 0u64..n {
+            let u = wrap((x0 - left).to_f32() + i.to_f32() + 0.5, step_x).to_i64()
+            row[at + i] = if u < w { s.px[from + u.to_u64()] } else { 0 }
+        }
+    } else {
+        for i in 0u64..n {
+            let u = (x0 - left).to_i64() + i.to_i64()
+            row[at + i] = if u >= 0 && u < w { s.px[from + u.to_u64()] } else { 0 }
+        }
+    }
+    if alpha != 255 { for i in 0u64..n { row[at + i] = fade(row[at + i], alpha) } }
+}
+
+priv fn sample_row(s: Pixels, inv: Mat, step_x: f32, step_y: f32, w: f32, h: f32, smooth: bool, alpha: u32, y: i32, x0: i32, at: u64, n: u64, mut row: Vec<u32>) {
+    let sw = s.w.to_i32()
+    let sh = s.h.to_i32()
+    for i in 0u64..n {
+        let (u, v) = inv.apply(x0.to_f32() + i.to_f32() + 0.5, y.to_f32() + 0.5)
+        if step_x > 0.0 { u = wrap(u, step_x) }
+        if step_y > 0.0 { v = wrap(v, step_y) }
+        if u < 0.0 || v < 0.0 || u >= w || v >= h {
+            row[at + i] = 0
+            continue
+        }
+        if !smooth {
+            row[at + i] = s.px[v.to_u64() * s.w.to_u64() + u.to_u64()]
+            continue
+        }
+        let fx = (u - 0.5).floor()
+        let fy = (v - 0.5).floor()
+        let kx = ((u - 0.5 - fx) * 256.0).to_u32()
+        let ky = ((v - 0.5 - fy) * 256.0).to_u32()
+        let ax = std.num.clamp(fx.to_i32(), 0, sw - 1).to_u64()
+        let bx = std.num.clamp(fx.to_i32() + 1, 0, sw - 1).to_u64()
+        let ay = std.num.clamp(fy.to_i32(), 0, sh - 1).to_u64() * s.w.to_u64()
+        let by = std.num.clamp(fy.to_i32() + 1, 0, sh - 1).to_u64() * s.w.to_u64()
+        row[at + i] = lerp(lerp(s.px[ay + ax], s.px[ay + bx], kx), lerp(s.px[by + ax], s.px[by + bx], kx), ky)
+    }
+    if alpha != 255 { for i in 0u64..n { row[at + i] = fade(row[at + i], alpha) } }
+}
+
+// `k` of 256 parts of the way from `a` to `b`.
+@inline
+@overflow(wrap)
+priv fn lerp(a: u32, b: u32, k: u32) -> u32 {
+    let j = 256 - k
+    let rb = (((a & 0x00FF00FF) * j + (b & 0x00FF00FF) * k + 0x00800080) >> 8) & 0x00FF00FF
+    let ga = (((a >> 8) & 0x00FF00FF) * j + ((b >> 8) & 0x00FF00FF) * k + 0x00800080) & 0xFF00FF00
+    rb | ga
+}

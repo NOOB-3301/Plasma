@@ -1,0 +1,585 @@
+/// Borders, shadows, text and the lines on text.
+namespace raster
+
+// ---- Borders ----
+
+pub fn Painter.border(mut p: Painter, r: Rect, radii: [f32; 8], b: Border) {
+    let round = is_round(radii)
+    let same = b.color[0] == b.color[1] && b.color[1] == b.color[2] && b.color[2] == b.color[3]
+    let solid = true
+    let any = false
+    let equal = true
+    for i in 0u64..4 {
+        if b.width[i] > 0.0 {
+            any = true
+            if !(b.style[i] is .Solid) { solid = false }
+        }
+        if b.width[i] != b.width[0] || b.style[i] != b.style[0] { equal = false }
+    }
+    if !any { return }
+    let none: Vec<Pixels> = []
+    if solid && !round && p.mat.is_upright() && (same || few_sides(b.width)) {
+        // Four bars. The corners belong to the top and bottom ones.
+        let o = snap(p.mat, r)
+        let i = Area {
+            x0: o.x0 + bar(b.width[3], p.mat.a), y0: o.y0 + bar(b.width[0], p.mat.d),
+            x1: o.x1 - bar(b.width[1], p.mat.a), y1: o.y1 - bar(b.width[2], p.mat.d),
+        }
+        if i.x1 < i.x0 || i.y1 < i.y0 {
+            p.flat(o, .Solid(premul(b.color[0])), none)
+            return
+        }
+        p.flat(Area { y1: i.y0, ..o }, .Solid(premul(b.color[0])), none)
+        p.flat(Area { y0: i.y1, ..o }, .Solid(premul(b.color[2])), none)
+        p.flat(Area { x1: i.x0, y0: i.y0, y1: i.y1, ..o }, .Solid(premul(b.color[3])), none)
+        p.flat(Area { x0: i.x1, y0: i.y0, y1: i.y1, ..o }, .Solid(premul(b.color[1])), none)
+        return
+    }
+    // From here on in device pixels when upright, so the outside edge matches the background's.
+    let saved = p.mat
+    let r = r
+    let radii = radii
+    let w = b.width
+    if saved.is_upright() {
+        let o = snap(saved, r)
+        r = Rect { x: o.x0.to_f32(), y: o.y0.to_f32(), w: (o.x1 - o.x0).to_f32(), h: (o.y1 - o.y0).to_f32() }
+        radii = fit_radii(r.w, r.h, scale_radii(radii, saved))
+        w = [bar(w[0], saved.d).to_f32(), bar(w[1], saved.a).to_f32(), bar(w[2], saved.d).to_f32(), bar(w[3], saved.a).to_f32()]
+        p.mat = Mat {}
+    }
+    let zoom = p.mat.size()
+    if same && solid {
+        let ring = Path {}
+        ring_path(mut ring, r, radii, [0.0, 0.0, 0.0, 0.0], w)
+        p.solid_path(ring, true, b.color[0])
+    } else {
+        for side in 0u64..4 {
+            if !(w[side] > 0.0) || b.color[side] & 255 == 0 { continue }
+            // Equal sides all round are one figure; otherwise each shows only in its own quarter.
+            let whole = equal && same && !(b.style[side] is .Groove | .Ridge | .Inset | .Outset)
+            if whole && side > 0 { break }
+            if !whole { p.push_clip_path(side_path(r, w, side), false) }
+            p.border_side(r, radii, w, b.style[side], b.color[side], side, round, zoom)
+            if !whole { if (try p.clips.pop()).ok() is .Some(c) { p.clip = c } }
+        }
+    }
+    p.mat = saved
+}
+
+@inline
+priv fn bar(w: f32, k: f32) -> i32 { if w > 0.0 { std.num.max((w * k + 0.01).floor().to_i32(), 1) } else { 0 } }
+
+// At most one of each pair of touching sides is there, so no corner shows two colors.
+priv fn few_sides(w: [f32; 4]) -> bool { !((w[0] > 0.0 || w[2] > 0.0) && (w[1] > 0.0 || w[3] > 0.0)) }
+
+// The box shrunk by `k` on each side, with its corners.
+priv fn inner(r: Rect, radii: [f32; 8], k: [f32; 4]) -> (Rect, [f32; 8]) {
+    let o = Rect { x: r.x + k[3], y: r.y + k[0], w: std.f32.max(r.w - k[1] - k[3], 0.0), h: std.f32.max(r.h - k[0] - k[2], 0.0) }
+    let c = radii
+    for (i, a, b) in [(0u64, 3u64, 0u64), (2, 1, 0), (4, 1, 2), (6, 3, 2)] {
+        c[i] = std.f32.max(c[i] - k[a], 0.0)
+        c[i + 1] = std.f32.max(c[i + 1] - k[b], 0.0)
+        if c[i] == 0.0 || c[i + 1] == 0.0 {
+            c[i] = 0.0
+            c[i + 1] = 0.0
+        }
+    }
+    (o, c)
+}
+
+// The band between two insets, for the evenodd rule.
+priv fn ring_path(mut out: Path, r: Rect, radii: [f32; 8], from: [f32; 4], to: [f32; 4]) {
+    let (a, ar) = inner(r, radii, from)
+    let (b, br) = inner(r, radii, to)
+    out.round_rect(a.x, a.y, a.w, a.h, ar)
+    if b.w > 0.0 && b.h > 0.0 { out.round_rect(b.x, b.y, b.w, b.h, br) }
+}
+
+// The quarter of the box a side's border lies in: cut along the corners' diagonals.
+priv fn side_path(r: Rect, w: [f32; 4], side: u64) -> Path {
+    let x1 = r.x + r.w
+    let y1 = r.y + r.h
+    // Along each diagonal to the inner corner, and on to the middle of the box for round corners.
+    let k = std.f32.min(r.w, r.h) / 2.0
+    let tl = std.f32.max(far(k, w[3], w[0]), 1.0)
+    let tr = std.f32.max(far(k, w[1], w[0]), 1.0)
+    let br = std.f32.max(far(k, w[1], w[2]), 1.0)
+    let bl = std.f32.max(far(k, w[3], w[2]), 1.0)
+    let p = Path {}
+    let go = [
+        (r.x, r.y, r.x + w[3] * tl, r.y + w[0] * tl),
+        (x1, r.y, x1 - w[1] * tr, r.y + w[0] * tr),
+        (x1, y1, x1 - w[1] * br, y1 - w[2] * br),
+        (r.x, y1, r.x + w[3] * bl, y1 - w[2] * bl),
+    ]
+    let a = go[side]
+    let b = go[(side + 1) % 4]
+    p.move_to(a.0, a.1)
+    p.line_to(b.0, b.1)
+    p.line_to(b.2, b.3)
+    p.line_to(a.2, a.3)
+    p.close()
+    p
+}
+
+@inline
+priv fn far(k: f32, a: f32, b: f32) -> f32 { if a + b > 0.0 { k * 2.0 / (a + b) } else { 0.0 } }
+
+@inline
+priv fn times(w: [f32; 4], k: f32) -> [f32; 4] { [w[0] * k, w[1] * k, w[2] * k, w[3] * k] }
+
+priv fn Painter.border_side(mut p: Painter, r: Rect, radii: [f32; 8], w: [f32; 4], style: LineStyle, color: u32, side: u64, round: bool, zoom: f32) {
+    let band = Path {}
+    let zero: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    match style {
+        .Double if w[side] >= 3.0 => {
+            ring_path(mut band, r, radii, zero, times(w, 1.0 / 3.0))
+            p.solid_path(band, true, color)
+            let second = Path {}
+            ring_path(mut second, r, radii, times(w, 2.0 / 3.0), w)
+            p.solid_path(second, true, color)
+        },
+        .Groove | .Ridge => {
+            let first = (side == 0 || side == 3) == (style is .Groove)
+            ring_path(mut band, r, radii, zero, times(w, 0.5))
+            p.solid_path(band, true, if first { darker(color) } else { color })
+            let second = Path {}
+            ring_path(mut second, r, radii, times(w, 0.5), w)
+            p.solid_path(second, true, if first { color } else { darker(color) })
+        },
+        .Inset | .Outset => {
+            ring_path(mut band, r, radii, zero, w)
+            p.solid_path(band, true, if (side == 0 || side == 3) == (style is .Inset) { darker(color) } else { color })
+        },
+        .Dashed | .Dotted => {
+            let (c, cr) = inner(r, radii, times(w, 0.5))
+            let t = w[side]
+            let line = Path {}
+            if round {
+                line.round_rect(c.x, c.y, c.w, c.h, cr)
+                ring_path(mut band, r, radii, zero, w)
+                p.push_clip_path(band, true)
+                p.dashes(line, around(line, zoom), t, style, true, color, zoom)
+                if (try p.clips.pop()).ok() is .Some(old) { p.clip = old }
+                return
+            }
+            // Square corners: each side runs from edge to edge of the box.
+            let all: Vec<u64> = if w[0] == w[1] && w[1] == w[2] && w[2] == w[3] { [0, 1, 2, 3] } else { [side] }
+            for s in all {
+                let line = Path {}
+                if s % 2 == 0 {
+                    let y = if s == 0 { c.y } else { c.y + c.h }
+                    line.move_to(r.x, y)
+                    line.line_to(r.x + r.w, y)
+                } else {
+                    let x = if s == 3 { c.x } else { c.x + c.w }
+                    line.move_to(x, r.y)
+                    line.line_to(x, r.y + r.h)
+                }
+                p.dashes(line, if s % 2 == 0 { r.w } else { r.h }, t, style, false, color, zoom)
+            }
+        },
+        _ => {
+            ring_path(mut band, r, radii, zero, w)
+            p.solid_path(band, true, color)
+        },
+    }
+}
+
+priv fn around(p: Path, zoom: f32) -> f32 {
+    let sum: f32 = 0.0
+    for q in flatten(p, zoom) {
+        let n = q.x.len()
+        for i in 0u64..n {
+            let j = (i + 1) % n
+            let dx = q.x[j] - q.x[i]
+            let dy = q.y[j] - q.y[i]
+            sum += (dx * dx + dy * dy).sqrt()
+        }
+    }
+    sum
+}
+
+// Dash and gap lengths as Chromium picks them, stretched so that a whole number fits.
+priv fn Painter.dashes(mut p: Painter, line: Path, len: f32, thick: f32, style: LineStyle, closed: bool, color: u32, zoom: f32) {
+    let dots = (style is .Dotted) && thick * zoom > 3.0
+    let dash = if dots { 0.0 } else if style is .Dotted { thick } else if thick * zoom >= 3.0 { thick * 2.0 } else { thick * 3.0 }
+    let gap = if dots { thick * 2.0 } else if style is .Dotted { thick } else if thick * zoom >= 3.0 { thick } else { thick * 2.0 }
+    let offset: f32 = 0.0
+    let room = if closed { len } else { len + gap }
+    if dots && !closed {
+        // Whole dots at both ends.
+        room = len - thick + gap
+        offset = 0.0 - thick / 2.0
+    }
+    let few = (room / (dash + gap)).floor()
+    if few >= 1.0 {
+        let used = if dots && !closed { len - thick } else { len }
+        let gaps = if closed { few } else { few - 1.0 }
+        let wide_gap = if gaps > 0.0 { (used - few * dash) / gaps } else { gap }
+        let tight = (used - (few + 1.0) * dash) / (if closed { few + 1.0 } else { few })
+        gap = if tight <= 0.0 || (wide_gap - gap).abs() < (tight - gap).abs() { wide_gap } else { tight }
+    }
+    let pen = Pencil { width: thick, cap: if dots { .Round } else { .Butt }, dashes: [if dots { 0.001 } else { dash }, gap], offset }
+    p.solid_path(stroke(line, pen, zoom), false, color)
+}
+
+priv fn darker(c: u32) -> u32 {
+    let r = (c >> 24) & 255
+    let g = (c >> 16) & 255
+    let b = (c >> 8) & 255
+    // Black has nothing darker, so the other side gets lighter instead.
+    if r + g + b == 0 { return 0x4C4C4C00 | (c & 255) }
+    ((r * 2 / 3) << 24) | ((g * 2 / 3) << 16) | ((b * 2 / 3) << 8) | (c & 255)
+}
+
+// ---- Shadows ----
+
+pub fn Painter.shadow(mut p: Painter, r: Rect, radii: [f32; 8], dx: f32, dy: f32, blur: f32, spread: f32, color: u32, inset: bool) {
+    if color >> 24 == 0 { return }
+    if !p.mat.is_upright() {
+        // Turned boxes are rare with shadows: draw the shape softly without cutting out the box.
+        if inset {
+            p.note("inset shadow in a rotated box")
+            return
+        }
+        let shape = Path {}
+        shape.round_rect(r.x + dx - spread, r.y + dy - spread, r.w + spread * 2.0, r.h + spread * 2.0, spread_radii(radii, spread))
+        p.soft_path(shape, blur / 2.0 * p.mat.size(), color)
+        return
+    }
+    let m = p.mat
+    let box = snap(m, r)
+    let corner = scale_radii(radii, m)
+    let k = if inset { 0.0 - spread } else { spread }
+    let s = snap(m, Rect { x: r.x + dx - k, y: r.y + dy - k, w: std.f32.max(r.w + k * 2.0, 0.0), h: std.f32.max(r.h + k * 2.0, 0.0) })
+    let w = (s.x1 - s.x0).to_u64()
+    let h = (s.y1 - s.y0).to_u64()
+    let sigma = blur / 2.0 * m.a
+    let e = blur_reach(sigma)
+    let sr = if w > 0 && h > 0 { fit_radii(w.to_f32(), h.to_f32(), scale_radii(if inset { shrink_radii(radii, spread) } else { spread_radii(radii, spread) }, m)) } else { NO_RADII }
+    let slot = p.soft_box(w, h, sr, sigma, e)
+    let area = (if inset { box } else { Area { x0: s.x0 - e, y0: s.y0 - e, x1: s.x1 + e, y1: s.y1 + e } }).cut(p.clip.area)
+    if area.is_empty() { return }
+    let bw = (box.x1 - box.x0).to_f32()
+    let bh = (box.y1 - box.y0).to_f32()
+    let round = is_round(corner)
+    let fit = fit_radii(bw, bh, corner)
+    let top = box.y0 + std.f32.max(fit[1], fit[3]).ceil().to_i32()
+    let low = box.y1 - std.f32.max(fit[5], fit[7]).ceil().to_i32()
+    let shape = Path {}
+    if round { shape.round_rect(box.x0.to_f32(), box.y0.to_f32(), bw, bh, fit) }
+    let base = area.x0
+    let n = (area.x1 - area.x0).to_u64()
+    for y in area.y0..area.y1 {
+        p.soft_row(slot, y - s.y0, area.x0 - s.x0, w, h, e, n)
+        if inset { for i in 0u64..n { p.cov[i] = 255 - p.cov[i] } }
+        let edge = round && y >= box.y0 && y < box.y1 && (y < top || y >= low)
+        if edge {
+            p.fill.start(Area { x0: area.x0, x1: area.x1, y0: y, y1: y + 1 })
+            p.fill.add(shape, Mat {})
+            let (from, to) = p.fill.row(0, false, mut p.cov2)
+            if inset {
+                for i in 0u64..n { p.cov[i] = if i >= from && i < to { div255(p.cov[i].to_u32() * p.cov2[i].to_u32()).to_u8() } else { 0 } }
+            } else { for i in from..to { p.cov[i] = div255(p.cov[i].to_u32() * (255 - p.cov2[i].to_u32())).to_u8() } }
+            p.span(y, area.x0, area.x1, true, base, .Solid(color))
+        } else if inset || y < box.y0 || y >= box.y1 { p.span(y, area.x0, area.x1, true, base, .Solid(color)) } else {
+            // Nothing shows under the box itself.
+            p.span(y, area.x0, std.num.min(area.x1, box.x0), true, base, .Solid(color))
+            p.span(y, std.num.max(area.x0, box.x1), area.x1, true, base, .Solid(color))
+        }
+    }
+}
+
+// CSS grows a corner with the spread, less so for small radii.
+priv fn spread_radii(radii: [f32; 8], spread: f32) -> [f32; 8] {
+    if spread < 0.0 { return shrink_radii(radii, 0.0 - spread) }
+    let r = radii
+    for i in 0u64..8 {
+        if r[i] <= 0.0 { continue }
+        let q = if spread > 0.0 { r[i] / spread } else { 1.0 }
+        r[i] += if q >= 1.0 { spread } else { spread * (1.0 + (q - 1.0) * (q - 1.0) * (q - 1.0)) }
+    }
+    r
+}
+
+priv fn shrink_radii(radii: [f32; 8], by: f32) -> [f32; 8] {
+    let r = radii
+    for i in 0u64..8 { r[i] = std.f32.max(r[i] - by, 0.0) }
+    r
+}
+
+// A blurred box with a plain middle left out: only its corners are worked out, and kept.
+priv fn Painter.soft_box(mut p: Painter, w: u64, h: u64, r: [f32; 8], sigma: f32, e: i32) -> u64 {
+    let (cw, ch) = soft_size(w, h, r, e)
+    let key: [u32; 12] = [cw.to_u32(), ch.to_u32(), sigma.to_bits(), e.to_u32(), 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 { key[4 + i] = r[i].to_bits() }
+    for i in 0u64..p.blurred.len() { if p.blurred[i].key == key { return i } }
+    if p.blurred.len() >= 64 { p.blurred.clear() }
+    let a = Area { x0: 0 - e, y0: 0 - e, x1: cw.to_i32() + e, y1: ch.to_i32() + e }
+    let shape = Path {}
+    if cw > 0 && ch > 0 { shape.round_rect(0.0, 0.0, cw.to_f32(), ch.to_f32(), r) }
+    p.fill.start(a)
+    p.fill.add(shape, Mat {})
+    let mw = p.fill.w
+    let mh = p.fill.h
+    let m: Vec<u8> = Vec.filled(mw * mh, 0)
+    let line: Vec<u8> = Vec.filled(mw, 0)
+    for y in 0u64..mh {
+        let (from, to) = p.fill.row(y, false, mut line)
+        for x in from..to { m[y * mw + x] = line[x] }
+    }
+    blur_mask(mut m, mw, mh, sigma)
+    p.blurred.push(Blurred { key, w: mw, h: mh, a: move m })
+    p.blurred.len() - 1
+}
+
+// The size of the smallest box with the same corners and at least one plain row and column.
+priv fn soft_size(w: u64, h: u64, r: [f32; 8], e: i32) -> (u64, u64) {
+    let x = std.f32.max(std.f32.max(r[0], r[2]), std.f32.max(r[4], r[6])).ceil().to_u64() + e.to_u64()
+    let y = std.f32.max(std.f32.max(r[1], r[3]), std.f32.max(r[5], r[7])).ceil().to_u64() + e.to_u64()
+    (std.num.min(w, x * 2 + 1), std.num.min(h, y * 2 + 1))
+}
+
+// Row `y` of the blurred box, from `x`, stretched to its real size, into `cov`.
+priv fn Painter.soft_row(mut p: Painter, slot: u64, y: i32, x: i32, w: u64, h: u64, e: i32, n: u64) {
+    let b: view Blurred = p.blurred[slot]
+    let v = squeeze(y + e, h.to_i32() + e * 2, b.h.to_i32())
+    if v < 0 {
+        for i in 0u64..n { p.cov[i] = 0 }
+        return
+    }
+    let row: [u8] = b.a.view_of()[v.to_u64() * b.w..(v.to_u64() + 1) * b.w]
+    let full = w.to_i32() + e * 2
+    for i in 0u64..n {
+        let u = squeeze(x + e + i.to_i32(), full, b.w.to_i32())
+        p.cov[i] = if u < 0 { 0 } else { row[u.to_u64()] }
+    }
+}
+
+// Position `i` of `full` in a copy whose middle was cut down to `size`; -1 outside.
+@inline
+priv fn squeeze(i: i32, full: i32, size: i32) -> i32 {
+    if i < 0 || i >= full { return -1 }
+    if i <= size / 2 { return i }
+    let back = full - 1 - i
+    if back < size / 2 { size - 1 - back } else { size / 2 }
+}
+
+// Any shape, blurred, for the few cases a box won't do.
+priv fn Painter.soft_path(mut p: Painter, shape: Path, sigma: f32, color: u32) {
+    let e = blur_reach(sigma)
+    let c = p.clip
+    p.clip = Clip { area: Area { x0: c.area.x0 - e, y0: c.area.y0 - e, x1: c.area.x1 + e, y1: c.area.y1 + e }, mask: NONE }
+    let need = (p.clip.area.x1 - p.clip.area.x0).to_u64()
+    p.start_path(shape, p.mat)
+    let a = p.fill.area
+    p.clip = c
+    if a.is_empty() { return }
+    let big = Area { x0: a.x0 - e, y0: a.y0 - e, x1: a.x1 + e, y1: a.y1 + e }
+    let w = (big.x1 - big.x0).to_u64()
+    let h = (big.y1 - big.y0).to_u64()
+    let m: Vec<u8> = Vec.filled(w * h, 0)
+    let line: Vec<u8> = Vec.filled(need, 0)
+    for y in 0u64..p.fill.h {
+        let (from, to) = p.fill.row(y, false, mut line)
+        for x in from..to { m[(y + e.to_u64()) * w + e.to_u64() + x] = line[x] }
+    }
+    blur_mask(mut m, w, h, sigma)
+    let seen = big.cut(c.area)
+    if seen.is_empty() { return }
+    for y in seen.y0..seen.y1 {
+        let at = (y - big.y0).to_u64() * w + (seen.x0 - big.x0).to_u64()
+        for i in 0u64..(seen.x1 - seen.x0).to_u64() { p.cov[i] = m[at + i] }
+        p.span(y, seen.x0, seen.x1, true, seen.x0, .Solid(color))
+    }
+}
+
+// ---- Text ----
+
+pub fn Painter.glyph_run(mut p: Painter, run: [Glyph], mut fonts: Fonts, x: f32, y: f32, color: u32) {
+    if color >> 24 == 0 { return }
+    let none: Vec<Pixels> = []
+    let zoom = p.mat.a
+    if !p.mat.is_upright() || p.mat.a != p.mat.d {
+        let shape = Path {}
+        for g in run { p.glyph_path(g, mut fonts, x, y, mut shape) }
+        p.start_path(shape, p.mat)
+        p.pour(false, .Solid(color), none)
+        return
+    }
+    let z = NONE
+    for i in 0u64..p.zooms.len() { if p.zooms[i] == zoom { z = i.to_u32() } }
+    if z == NONE {
+        if p.zooms.len() >= 256 {
+            p.zooms.clear()
+            p.glyphs = Map.new()
+            p.atlas.clear()
+        }
+        z = p.zooms.len().to_u32()
+        p.zooms.push(zoom)
+    }
+    let (ox, oy) = p.mat.apply(x, y)
+    let clip = p.clip.area
+    for g in run {
+        if g.face == NONE || (g.id == 0 && g.adv > 0.0) || fonts.faces[fonts.insts[g.face.to_u64()].face.to_u64()].color {
+            if g.adv > 0.0 { p.missing_box(g, x, y, fonts, color) }
+            continue
+        }
+        // Glyphs are drawn at quarter pixels across and whole pixels down.
+        let px = ox + g.x * zoom + 0.125
+        let left = px.floor()
+        let sub = ((px - left) * 4.0).to_u64()
+        let line = (oy - g.y * zoom + 0.5).floor()
+        if px > clip.x1.to_f32() + 1000.0 || px < clip.x0.to_f32() - 2000.0 { continue }
+        let key = (g.face.to_u64() << 34) | (z.to_u64() << 26) | (g.id.to_u64() << 2) | sub
+        let b = if p.glyphs.get_cloned(key) is .Some(b) { b } else { p.draw_glyph(g, mut fonts, zoom, sub, key) }
+        if b.w == 0 { continue }
+        let a = Area { x0: left.to_i32() + b.x, y0: line.to_i32() + b.y, x1: left.to_i32() + b.x + b.w.to_i32(), y1: line.to_i32() + b.y + b.h.to_i32() }
+        let s = a.cut(clip)
+        if s.is_empty() { continue }
+        let n = (s.x1 - s.x0).to_u64()
+        for row in s.y0..s.y1 {
+            let at = b.at + (row - a.y0).to_u64() * b.w.to_u64() + (s.x0 - a.x0).to_u64()
+            if p.clip.mask == NONE {
+                let d = (row - p.canvas.y).to_u64() * p.canvas.w + (s.x0 - p.canvas.x).to_u64()
+                fill_masked(mut p.canvas.px.slice_mut(d, d + n), p.atlas.view_of()[at..at + n], color)
+            } else {
+                for i in 0u64..n { p.cov[i] = p.atlas[at + i] }
+                p.span(row, s.x0, s.x1, true, s.x0, .Solid(color))
+            }
+        }
+    }
+}
+
+// What browsers show for a character no font has.
+priv fn Painter.missing_box(mut p: Painter, g: Glyph, x: f32, y: f32, fonts: Fonts, color: u32) {
+    let size = if g.face == NONE { g.adv * 2.0 } else { fonts.insts[g.face.to_u64()].size }
+    let h = size * 0.7
+    let w = std.f32.max(g.adv - size * 0.16, 2.0)
+    let line = std.f32.max(size / 16.0, 1.0)
+    let c = Path {}
+    let left = x + g.x + size * 0.08
+    c.rect(left, y - h, w, h)
+    c.rect(left + line, y - h + line, w - line * 2.0, h - line * 2.0)
+    let none: Vec<Pixels> = []
+    p.start_path(c, p.mat)
+    p.pour(true, .Solid(color), none)
+}
+
+// How much a missing bold face thickens strokes, as Skia does it: 1/24 em small, 1/32 em large.
+priv fn extra_weight(size: f32) -> f32 {
+    let t = std.f32.clamp((size - 9.0) / 27.0, 0.0, 1.0)
+    size * (1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * t)
+}
+
+priv fn inst_mat(n: Inst, upem: f32, zoom: f32) -> Mat {
+    let k = n.size * zoom / upem
+    Mat { a: k, d: 0.0 - k, c: if n.slant { k * 0.25 } else { 0.0 } }
+}
+
+/// Adds a glyph's outline in CSS pixels, for text that is turned, stretched or used as a clip.
+pub fn Painter.glyph_path(mut p: Painter, g: Glyph, mut fonts: Fonts, x: f32, y: f32, mut out: Path) {
+    if g.face == NONE { return }
+    let n: view Inst = fonts.insts[g.face.to_u64()]
+    let f: view Face = fonts.faces[n.face.to_u64()]
+    let m = inst_mat(n, f.upem, 1.0)
+    m.e = x + g.x
+    m.f = y - g.y
+    if !f.outline(g.id, n.coords, m, mut out) && !f.color { p.note("glyph outline format") }
+    if n.bold {
+        let thin = Path {}
+        let _ = f.outline(g.id, n.coords, m, mut thin)
+        out.append(stroke(thin, Pencil { width: extra_weight(n.size) }, p.mat.size()), Mat {})
+    }
+}
+
+priv fn Painter.draw_glyph(mut p: Painter, g: Glyph, mut fonts: Fonts, zoom: f32, sub: u64, key: u64) -> GlyphBox {
+    let n: view Inst = fonts.insts[g.face.to_u64()]
+    let f: view Face = fonts.faces[n.face.to_u64()]
+    let m = inst_mat(n, f.upem, zoom)
+    m.e = sub.to_f32() / 4.0
+    let shape = Path {}
+    if !f.outline(g.id, n.coords, m, mut shape) { p.note(if f.outlines { "glyph outline format" } else { "text painted before its font's outlines were loaded" }) }
+    let bold = Path {}
+    if n.bold && !shape.is_empty() { bold = stroke(shape, Pencil { width: extra_weight(n.size * zoom), join: .Round }, 1.0) }
+    let (x0, y0, x1, y1) = shape.bounds()
+    let e: f32 = if n.bold { extra_weight(n.size * zoom) } else { 0.0 }
+    let a = Area.around(x0 - e, y0 - e, x1 + e, y1 + e)
+    let b = GlyphBox { x: a.x0, y: a.y0, w: 0, h: 0, at: p.atlas.len() }
+    if !shape.is_empty() && !a.is_empty() && a.x1 - a.x0 < 4000 && a.y1 - a.y0 < 4000 {
+        b.w = (a.x1 - a.x0).to_u32()
+        b.h = (a.y1 - a.y0).to_u32()
+        let w = b.w.to_u64()
+        p.atlas.resize_u8(b.at + w * b.h.to_u64(), 0)
+        let line: Vec<u8> = Vec.filled(w, 0)
+        for pass in [shape, bold] {
+            if pass.is_empty() { continue }
+            p.fill.start(a)
+            p.fill.add(pass, Mat {})
+            for y in 0u64..p.fill.h {
+                let (from, to) = p.fill.row(y, false, mut line)
+                for x in from..to {
+                    let at = b.at + y * w + x
+                    if line[x] > p.atlas[at] { p.atlas[at] = line[x] }
+                }
+            }
+        }
+    }
+    p.glyphs.insert(key, b)
+    b
+}
+
+// ---- Lines on text ----
+
+pub fn Painter.line(mut p: Painter, x: f32, y: f32, w: f32, thick: f32, style: LineStyle, color: u32) {
+    if color & 255 == 0 || !(w > 0.0) { return }
+    let none: Vec<Pixels> = []
+    let zoom = p.mat.size()
+    let t = std.f32.max((thick * zoom + 0.5).floor(), 1.0) / zoom
+    match style {
+        .Dashed | .Dotted => {
+            let l = Path {}
+            l.move_to(x, y + t / 2.0)
+            l.line_to(x + w, y + t / 2.0)
+            p.dashes(l, w, t, style, false, color, zoom)
+        },
+        .Wavy => {
+            // One wave is 4 thicknesses long and swings one and a half each way, at least 2px.
+            let step = std.f32.max(t * 2.0, 2.0)
+            let swing = std.f32.max(t * 1.5, 1.5)
+            let l = Path {}
+            let mid = y + swing
+            l.move_to(x, mid)
+            let i: u64 = 0
+            while i.to_f32() * step < w && i < 20_000 {
+                let a = x + i.to_f32() * step
+                l.quad_to(a + step / 2.0, if i % 2 == 0 { mid - swing * 2.0 } else { mid + swing * 2.0 }, a + step, mid)
+                i += 1
+            }
+            p.clips.push(p.clip)
+            p.clip.area = p.clip.area.cut(box_area(p.mat, Rect { x, y: y - swing * 2.0, w, h: swing * 6.0 }))
+            p.solid_path(stroke(l, Pencil { width: t }, zoom), false, color)
+            if (try p.clips.pop()).ok() is .Some(c) { p.clip = c }
+        },
+        .Double => {
+            p.line(x, y, w, thick, .Solid, color)
+            p.line(x, y + t * 2.0, w, thick, .Solid, color)
+        },
+        _ => {
+            if p.mat.is_upright() {
+                // Its place down the page is whole pixels; its ends are where the text ends.
+                let (x0, y0) = p.mat.apply(x, y)
+                let (x1, _) = p.mat.apply(x + w, y)
+                let l = Path {}
+                l.rect(x0, (y0 + 0.5).floor(), x1 - x0, t * zoom)
+                p.start_path(l, Mat {})
+            } else {
+                let l = Path {}
+                l.rect(x, y, w, t)
+                p.start_path(l, p.mat)
+            }
+            p.pour(false, .Solid(premul(color)), none)
+        },
+    }
+}

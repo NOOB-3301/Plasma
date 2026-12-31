@@ -138,6 +138,7 @@ pub struct Face {
     cff_info: CffInfo = CffInfo {}
     pub outlines: bool = false
     plan: ShapePlan = ShapePlan {}
+    kinds: Vec<u8> = []
 }
 
 pub struct BadFont { pub why: str }
@@ -207,6 +208,7 @@ pub fn Face.build(mut t: Tables) -> Face fails { BadFont } {
         let g = cmap_find(f, c)
         f.ascii.push(g.to_u16())
     }
+    f.kinds = glyph_kinds(f)
     f.plan = ShapePlan.new(f)
     f
 }

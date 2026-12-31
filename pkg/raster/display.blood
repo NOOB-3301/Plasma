@@ -1,0 +1,240 @@
+/// The display list: what to draw, in order, in CSS pixels. Layout writes it, `Painter` draws it.
+namespace raster
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show) @repr(u8) pub enum LineStyle { Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Wavy }
+
+/// Top, right, bottom, left. A side with width 0 isn't drawn.
+@derive(Copy)
+pub struct Border {
+    pub width: [f32; 4]
+    pub color: [u32; 4]
+    pub style: [LineStyle; 4] = [.Solid, .Solid, .Solid, .Solid]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stop {
+    pub at: f32                  // 0..1 along the gradient; repeating ones may lie outside
+    pub color: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradientKind {
+    /// From one point to another.
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32 }
+    /// Stop 1 is on the ellipse around `cx, cy`.
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32 }
+    /// Clockwise turns from `from_deg`, 0 pointing up.
+    Conic { cx: f32, cy: f32, from_deg: f32 }
+}
+
+/// Positions are in the space of the tile (or, for paths, of the path).
+pub struct Gradient {
+    pub kind: GradientKind
+    pub stops: Vec<Stop>
+    pub repeating: bool = false
+    pub mat: Mat = Mat {}        // applied to the gradient's own space (SVG `gradientTransform`)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    Color(u32)
+    Gradient(u32)                // index into `DisplayList.gradients`
+    Image(u32)                   // index into the images given to `Painter.paint`
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Blur(f32)                    // the standard deviation, as in CSS
+    Brightness(f32)
+    Contrast(f32)
+    Saturate(f32)
+    Grayscale(f32)
+    Sepia(f32)
+    Invert(f32)
+    HueRotate(f32)
+    Opacity(f32)
+    DropShadow { dx: f32, dy: f32, blur: f32, color: u32 }
+}
+
+/// `radii` is an index into `DisplayList.radii`, or `SQUARE`.
+@derive(Copy)
+pub enum Op {
+    /// A box in one color.
+    Fill { r: Rect, radii: u32, color: u32 }
+    Border { r: Rect, radii: u32, border: u32 }
+    Shadow { r: Rect, radii: u32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32, inset: bool }
+    /// `paint` drawn in `tile`, repeated every `step` (0 = once), shown inside `area`. Covers
+    /// backgrounds, gradients, <img> with any object-fit.
+    Tile { area: Rect, radii: u32, paint: Paint, tile: Rect, step_x: f32, step_y: f32, smooth: bool }
+    /// Glyphs `from..from + len` of `DisplayList.glyphs`, moved by `x, y` (the baseline).
+    Glyphs { from: u32, len: u32, x: f32, y: f32, color: u32 }
+    /// Bytes `from..from + len` of `DisplayList.text` in font `font`; `y` is the baseline.
+    Text { font: u32, from: u32, len: u32, x: f32, y: f32, color: u32 }
+    /// An underline or the like, `y` at its top.
+    Line { x: f32, y: f32, w: f32, thick: f32, style: LineStyle, color: u32 }
+    Path { path: u32, paint: Paint, alpha: f32, evenodd: bool }
+    /// Shows what follows only inside the box, or the path, or the glyphs' shapes.
+    PushClip { r: Rect, radii: u32 }
+    PushClipPath { path: u32, evenodd: bool }
+    PushClipGlyphs { from: u32, len: u32, x: f32, y: f32 }
+    PopClip
+    /// Draws what follows apart, then applies filters `from..from + len` and lays it down.
+    PushLayer { alpha: f32, from: u32, len: u32 }
+    PopLayer
+    /// Applies filters to what is already painted in a box (`backdrop-filter`).
+    Backdrop { r: Rect, radii: u32, from: u32, len: u32 }
+    /// Maps everything until `PopMat`; nested ones combine.
+    PushMat { m: Mat }
+    PopMat
+}
+
+pub const SQUARE: u32 = 0xFFFF_FFFF
+
+pub struct DisplayList {
+    pub ops: Vec<Op> = []
+    pub radii: Vec<[f32; 8]> = []    // top left x and y, top right, bottom right, bottom left
+    pub borders: Vec<Border> = []
+    pub gradients: Vec<Gradient> = []
+    pub filters: Vec<Filter> = []
+    pub paths: Vec<Path> = []
+    pub glyphs: Vec<Glyph> = []
+    pub text: Vec<u8> = []
+}
+
+pub fn DisplayList.clear(mut l: DisplayList) {
+    l.ops.clear()
+    l.radii.clear()
+    l.borders.clear()
+    l.gradients.clear()
+    l.filters.clear()
+    l.paths.clear()
+    l.glyphs.clear()
+    l.text.clear()
+}
+
+/// Corner radii for a box, shrunk together when they don't fit, as CSS says.
+pub fn DisplayList.round(mut l: DisplayList, w: f32, h: f32, radii: [f32; 8]) -> u32 {
+    let r = fit_radii(w, h, radii)
+    let any = false
+    for i in [0u64, 2, 4, 6] { if r[i] > 0.0 && r[i + 1] > 0.0 { any = true } }
+    if !any { return SQUARE }
+    let n = l.radii.len()
+    if n > 0 && l.radii[n - 1] == r { return (n - 1).to_u32() }
+    l.radii.push(r)
+    n.to_u32()
+}
+
+pub fn fit_radii(w: f32, h: f32, radii: [f32; 8]) -> [f32; 8] {
+    let r = radii
+    for i in 0u64..8 { if !(r[i] > 0.0) { r[i] = 0.0 } }
+    let k: f32 = 1.0
+    for (a, b, side) in [(0u64, 2u64, w), (4, 6, w), (3, 5, h), (1, 7, h)] {
+        let sum = r[a] + r[b]
+        if sum > side && sum > 0.0 { k = std.f32.min(k, side / sum) }
+    }
+    if k < 1.0 { for i in 0u64..8 { r[i] = r[i] * k } }
+    r
+}
+
+pub fn DisplayList.fill(mut l: DisplayList, r: Rect, radii: u32, color: u32) {
+    if color & 255 != 0 { l.ops.push(.Fill { r, radii, color }) }
+}
+
+pub fn DisplayList.border(mut l: DisplayList, r: Rect, radii: u32, b: Border) {
+    l.borders.push(b)
+    l.ops.push(.Border { r, radii, border: (l.borders.len() - 1).to_u32() })
+}
+
+pub fn DisplayList.text_run(mut l: DisplayList, font: u32, text: [u8], x: f32, y: f32, color: u32) {
+    let from = l.text.len().to_u32()
+    let at = l.text.len()
+    l.text.resize_u8(at + text.len(), 0)
+    l.text.copy_from_slice(at, text, 0, text.len())
+    l.ops.push(.Text { font, from, len: text.len().to_u32(), x, y, color })
+}
+
+pub fn DisplayList.path(mut l: DisplayList, move p: Path, paint: Paint, alpha: f32, evenodd: bool) {
+    l.paths.push(move p)
+    l.ops.push(.Path { path: (l.paths.len() - 1).to_u32(), paint, alpha, evenodd })
+}
+
+pub fn DisplayList.image(mut l: DisplayList, image: u32, area: Rect, radii: u32, tile: Rect) {
+    l.ops.push(.Tile { area, radii, paint: .Image(image), tile, step_x: 0.0, step_y: 0.0, smooth: true })
+}
+
+/// Pushes a layer with these filters. `pop` with `Op.PopLayer`.
+pub fn DisplayList.push_layer(mut l: DisplayList, alpha: f32, filters: [Filter]) {
+    let from = l.filters.len().to_u32()
+    for x in filters { l.filters.push(x) }
+    l.ops.push(.PushLayer { alpha, from, len: filters.len().to_u32() })
+}
+
+/// The line of `linear-gradient(<angle>, ...)` in a box: 0 degrees goes up, 90 to the right.
+pub fn linear_line(degrees: f32, w: f32, h: f32) -> GradientKind {
+    let r = degrees.to_f64() * 3.14159265358979 / 180.0
+    let s = r.sin().to_f32()
+    let c = r.cos().to_f32()
+    let half = ((w * s).abs() + (h * c).abs()) / 2.0
+    .Linear { x0: w / 2.0 - s * half, y0: h / 2.0 + c * half, x1: w / 2.0 + s * half, y1: h / 2.0 - c * half }
+}
+
+/// Fills in the stop positions a gradient leaves out and keeps them from going backwards.
+pub fn place_stops(list: [(u32, Option<f32>)]) -> Vec<Stop> {
+    let at: Vec<Option<f32>> = [s.1 for s in list]
+    let n = at.len()
+    if n == 0 { return [] }
+    if at[0] is .None { at[0] = .Some(0.0) }
+    if at[n - 1] is .None { at[n - 1] = .Some(1.0) }
+    let top: f32 = -1.0e9
+    for i in 0u64..n {
+        if at[i] is .Some(v) {
+            if v < top { at[i] = .Some(top) } else { top = v }
+        }
+    }
+    let out: Vec<Stop> = []
+    let i: u64 = 0
+    while i < n {
+        if at[i] is .Some(v) {
+            out.push(Stop { at: v, color: list[i].0 })
+            i += 1
+            continue
+        }
+        let j = i
+        while at[j] is .None { j += 1 }
+        let a = out[i - 1].at
+        let b = at[j] ?? 1.0
+        let gap = (j + 1 - i).to_f32()
+        for k in i..j { out.push(Stop { at: a + (b - a) * (k + 1 - i).to_f32() / gap, color: list[k].0 }) }
+        i = j
+    }
+    out
+}
+
+@derive(Copy, Eq, Show) @repr(u8) pub enum Fit { Fill, Contain, Cover, None, ScaleDown }
+
+/// Where an image of `iw` x `ih` goes in `area`. `px, py` are `object-position` (or
+/// `background-position`) as fractions, 0.5 for the middle.
+pub fn fit_rect(fit: Fit, area: Rect, iw: f32, ih: f32, px: f32, py: f32) -> Rect {
+    if !(iw > 0.0 && ih > 0.0) { return Rect { x: area.x, y: area.y } }
+    let kx = area.w / iw
+    let ky = area.h / ih
+    let lo = std.f32.min(kx, ky)
+    let k: f32 = match fit {
+        .Fill => { return area },
+        .Contain => lo,
+        .Cover => std.f32.max(kx, ky),
+        .None => 1.0,
+        .ScaleDown => std.f32.min(lo, 1.0),
+    }
+    let w = iw * k
+    let h = ih * k
+    Rect { x: area.x + (area.w - w) * px, y: area.y + (area.h - h) * py, w, h }
+}

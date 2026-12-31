@@ -1,0 +1,219 @@
+/// Blurring and recoloring: box shadows and CSS filters.
+namespace raster
+
+/// Three box blurs in a row look like a Gaussian; these are their sizes for a deviation.
+priv fn boxes(sigma: f32) -> [u64; 3] {
+    let d = (sigma * 1.8799712 + 0.5).floor().to_u64()
+    if d < 1 { return [1, 1, 1] }
+    if d % 2 == 1 { [d, d, d] } else { [d, d, d + 1] }
+}
+
+/// How far a blur reaches, in pixels.
+pub fn blur_reach(sigma: f32) -> i32 {
+    if !(sigma > 0.0) { return 0 }
+    let b = boxes(sigma)
+    ((b[0] + b[1] + b[2]) / 2 + 1).to_i32()
+}
+
+/// Blurs a mask in place. Outside it everything counts as 0, so leave `blur_reach` around the shape.
+pub fn blur_mask(mut a: Vec<u8>, w: u64, h: u64, sigma: f32) {
+    if w == 0 || h == 0 || !(sigma > 0.0) { return }
+    let tmp: Vec<u8> = Vec.filled(w * h, 0)
+    let k = boxes(sigma)
+    // Along rows, turning the picture each time, twice: the second pass blurs the columns.
+    for pass in 0u64..2 {
+        let (pw, ph) = if pass == 0 { (w, h) } else { (h, w) }
+        let line: Vec<u8> = Vec.filled(pw, 0)
+        let next: Vec<u8> = Vec.filled(pw, 0)
+        for y in 0u64..ph {
+            for x in 0u64..pw { line[x] = a[y * pw + x] }
+            for i in 0u64..3 {
+                // An even box sits half a pixel off; the second one off the other way.
+                let left = if k[i] % 2 == 1 { k[i] / 2 } else if i == 0 { k[i] / 2 } else { k[i] / 2 - 1 }
+                box_line(line, mut next, k[i], left)
+                std.mem.swap(mut line, mut next)
+            }
+            for x in 0u64..pw { tmp[x * ph + y] = line[x] }
+        }
+        std.mem.swap(mut a, mut tmp)
+    }
+}
+
+@overflow(wrap)
+priv fn box_line(s: Vec<u8>, mut d: Vec<u8>, size: u64, left: u64) {
+    if size <= 1 {
+        for i in 0u64..s.len() { d[i] = s[i] }
+        return
+    }
+    let n = s.len()
+    let right = size - 1 - left
+    let mul = (1u64 << 32) / size + 1
+    let sum: u64 = 0
+    for i in 0u64..(if right < n { right } else { n }) { sum += s[i].to_u64() }
+    for x in 0u64..n {
+        if x + right < n { sum += s[x + right].to_u64() }
+        d[x] = ((sum * mul + (1u64 << 31)) >> 32).to_u8()
+        if x >= left { sum -= s[x - left].to_u64() }
+    }
+}
+
+/// Blurs premultiplied pixels in place.
+pub fn blur_pixels(mut a: Vec<u32>, w: u64, h: u64, sigma: f32) {
+    if w == 0 || h == 0 || !(sigma > 0.0) { return }
+    let tmp: Vec<u32> = Vec.filled(w * h, 0)
+    let k = boxes(sigma)
+    for pass in 0u64..2 {
+        let (pw, ph) = if pass == 0 { (w, h) } else { (h, w) }
+        let line: Vec<u32> = Vec.filled(pw, 0)
+        let next: Vec<u32> = Vec.filled(pw, 0)
+        for y in 0u64..ph {
+            for x in 0u64..pw { line[x] = a[y * pw + x] }
+            for i in 0u64..3 {
+                let left = if k[i] % 2 == 1 { k[i] / 2 } else if i == 0 { k[i] / 2 } else { k[i] / 2 - 1 }
+                box_pixels(line, mut next, k[i], left)
+                std.mem.swap(mut line, mut next)
+            }
+            for x in 0u64..pw { tmp[x * ph + y] = line[x] }
+        }
+        std.mem.swap(mut a, mut tmp)
+    }
+}
+
+@inline
+priv fn wide(p: u32) -> simd<u32, 4> { std.simd.u32x4.from_array([p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24]) }
+
+@inline
+@overflow(wrap)
+priv fn narrow(v: simd<u32, 4>) -> u32 {
+    let a = std.simd.u32x4.to_array(v)
+    a[0] | (a[1] << 8) | (a[2] << 16) | (a[3] << 24)
+}
+
+@overflow(wrap)
+priv fn box_pixels(s: Vec<u32>, mut d: Vec<u32>, size: u64, left: u64) {
+    let n = s.len()
+    if size <= 1 {
+        for i in 0u64..n { d[i] = s[i] }
+        return
+    }
+    let right = size - 1 - left
+    // Sums stay under 255 * size; a 16.16 reciprocal fits while size does not exceed 257.
+    let size = if size > 257 { 257u64 } else { size }
+    let mul = std.simd.u32x4.splat((65536 / size).to_u32() + 1)
+    let half = std.simd.u32x4.splat(32768)
+    let sh = std.simd.u32x4.splat(16)
+    let sum = std.simd.u32x4.splat(0)
+    for i in 0u64..(if right < n { right } else { n }) { sum = sum + wide(s[i]) }
+    for x in 0u64..n {
+        if x + right < n { sum = sum + wide(s[x + right]) }
+        d[x] = narrow(std.simd.u32x4.min((sum * mul + half) >> sh, std.simd.u32x4.splat(255)))
+        if x >= left { sum = sum - wide(s[x - left]) }
+    }
+}
+
+/// A color change: each row makes one of R, G, B from R, G, B and a constant (all 0..1).
+struct ColorMat { m: [f32; 12] }
+
+priv fn color_filter(f: Filter) -> Option<ColorMat> {
+    let one: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    match f {
+        .Brightness(k) => .Some(ColorMat { m: [k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0] }),
+        .Contrast(k) => {
+            let c = 0.5 - 0.5 * k
+            .Some(ColorMat { m: [k, 0.0, 0.0, c, 0.0, k, 0.0, c, 0.0, 0.0, k, c] })
+        },
+        .Invert(v) => {
+            let k = 1.0 - 2.0 * v
+            .Some(ColorMat { m: [k, 0.0, 0.0, v, 0.0, k, 0.0, v, 0.0, 0.0, k, v] })
+        },
+        .Saturate(s) => .Some(saturate(s)),
+        .Grayscale(v) => .Some(saturate(1.0 - (if v > 1.0 { 1.0 } else { v }))),
+        .Sepia(v) => {
+            let u = 1.0 - (if v > 1.0 { 1.0 } else { v })
+            let full: [f32; 12] = [0.393, 0.769, 0.189, 0.0, 0.349, 0.686, 0.168, 0.0, 0.272, 0.534, 0.131, 0.0]
+            for i in 0u64..12 { full[i] = full[i] * (1.0 - u) + one[i] * u }
+            .Some(ColorMat { m: full })
+        },
+        .HueRotate(d) => {
+            let r = d.to_f64() * 3.14159265358979 / 180.0
+            let s = r.sin().to_f32()
+            let c = r.cos().to_f32()
+            .Some(ColorMat { m: [
+                0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0,
+                0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0,
+                0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0] })
+        },
+        .Blur(_) | .Opacity(_) | .DropShadow { .. } => .None,
+    }
+}
+
+priv fn saturate(s: f32) -> ColorMat {
+    ColorMat { m: [
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0] }
+}
+
+/// Applies one filter to a whole surface. `zoom` turns CSS pixels into the surface's.
+pub fn Surface.filter(mut s: Surface, f: Filter, zoom: f32) {
+    match f {
+        .Blur(r) => blur_pixels(mut s.px, s.w, s.h, r * zoom),
+        .Opacity(a) => {
+            let k = (std.f32.clamp(a, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+            for i in 0u64..s.px.len() { s.px[i] = fade(s.px[i], k) }
+        },
+        .DropShadow { dx, dy, blur, color } => {
+            let c = premul(color)
+            let ox = (dx * zoom).round().to_i64()
+            let oy = (dy * zoom).round().to_i64()
+            let shade: Vec<u32> = Vec.filled(s.px.len(), 0)
+            for y in 0u64..s.h {
+                let ty = y.to_i64() + oy
+                if ty < 0 || ty >= s.h.to_i64() { continue }
+                for x in 0u64..s.w {
+                    let tx = x.to_i64() + ox
+                    if tx >= 0 && tx < s.w.to_i64() { shade[ty.to_u64() * s.w + tx.to_u64()] = fade(c, s.px[y * s.w + x] >> 24) }
+                }
+            }
+            blur_pixels(mut shade, s.w, s.h, blur * zoom)
+            for i in 0u64..s.px.len() { s.px[i] = over(shade[i], s.px[i]) }
+        },
+        _ => {
+            let .Some(ColorMat { m }) = color_filter(f) else { return }
+            let last: u32 = 0
+            let made: u32 = 0
+            for i in 0u64..s.px.len() {
+                let p = s.px[i]
+                if p == 0 { continue }
+                if p != last {
+                    last = p
+                    made = recolor(p, m)
+                }
+                s.px[i] = made
+            }
+        },
+    }
+}
+
+priv fn recolor(p: u32, m: [f32; 12]) -> u32 {
+    let a = (p >> 24).to_f32()
+    let r = (p & 255).to_f32()
+    let g = ((p >> 8) & 255).to_f32()
+    let b = ((p >> 16) & 255).to_f32()
+    let out = p & 0xFF000000
+    for i in 0u64..3 {
+        let v = m[i * 4] * r + m[i * 4 + 1] * g + m[i * 4 + 2] * b + m[i * 4 + 3] * a
+        let v = if v < 0.0 { 0.0 } else if v > a { a } else { v }
+        out = out | ((v + 0.5).to_u32() << (i.to_u32() * 8))
+    }
+    out
+}
+
+/// How far a filter draws outside what it is given, in CSS pixels.
+priv fn filter_reach(f: Filter) -> f32 {
+    match f {
+        .Blur(r) => r * 3.0 + 1.0,
+        .DropShadow { dx, dy, blur, .. } => blur * 3.0 + 1.0 + std.f32.max(dx.abs(), dy.abs()),
+        _ => 0.0,
+    }
+}

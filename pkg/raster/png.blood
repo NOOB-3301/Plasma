@@ -1,0 +1,237 @@
+/// Writing PNG files, quickly and small for the flat pictures web pages make, and comparing
+/// two pictures.
+namespace raster
+
+priv fn chunk(mut o: std.bytes.Bytes, tag: str, body: [u8]) {
+    o.push_u32_be(body.len().to_u32())
+    let from = o.len()
+    o.push_str(tag)
+    o.push_bytes(body)
+    let crc = std.hash.crc32(o.view_of()[from..])
+    o.push_u32_be(crc)
+}
+
+/// Encodes a surface: a palette when 256 colors will do, else RGB, and RGBA only when something
+/// is see-through.
+pub fn Surface.png(s: Surface) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(s.px.len() / 4 + 1024)
+    o.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let opaque = true
+    for p in s.px {
+        if p < 0xFF000000 {
+            opaque = false
+            break
+        }
+    }
+    let colors = Palette {}
+    let few = opaque && colors.learn(s.px)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(s.w.to_u32())
+    head.push_u32_be(s.h.to_u32())
+    let depth: u8 = if !few || colors.list.len() > 16 { 8 } else if colors.list.len() > 4 { 4 } else if colors.list.len() > 2 { 2 } else { 1 }
+    head.push_byte(depth)
+    head.push_byte(if few { 3 } else if opaque { 2 } else { 6 })
+    head.push_byte(0)
+    head.push_byte(0)
+    head.push_byte(0)
+    chunk(mut o, "IHDR", head)
+    let raw: Vec<u8> = if few { colors.rows(s, depth.to_u64()) } else { plain_rows(s, opaque) }
+    if few {
+        let plte = std.bytes.Bytes.new()
+        for c in colors.list {
+            plte.push_byte(c.to_u8())
+            plte.push_byte((c >> 8).to_u8())
+            plte.push_byte((c >> 16).to_u8())
+        }
+        chunk(mut o, "PLTE", plte)
+    }
+    chunk(mut o, "IDAT", std.compress.deflate.deflate_zlib_level(raw, if few { 4 } else { 1 }))
+    chunk(mut o, "IEND", [])
+    std.bytes.Bytes.into_vec(move o)
+}
+
+// The first 256 colors of a picture, found again through a small hash table.
+struct Palette {
+    list: Vec<u32> = []
+    slot: Vec<u32> = []          // color
+    which: Vec<u8> = []
+}
+
+@inline
+@overflow(wrap)
+priv fn color_hash(c: u32) -> u64 { ((c * 0x9E3779B1) >> 20).to_u64() }
+
+priv fn Palette.learn(mut p: Palette, px: Vec<u32>) -> bool {
+    p.slot = Vec.filled(4096, 0)
+    p.which = Vec.filled(4096, 0)
+    let last: u32 = 0
+    for c in px {
+        if c == last { continue }
+        last = c
+        let i = color_hash(c)
+        while p.slot[i] != c {
+            if p.slot[i] == 0 {
+                if p.list.len() == 256 { return false }
+                p.slot[i] = c
+                p.which[i] = p.list.len().to_u8()
+                p.list.push(c)
+                break
+            }
+            i = (i + 1) & 4095
+        }
+    }
+    true
+}
+
+priv fn Palette.find(p: Palette, c: u32) -> u8 {
+    let i = color_hash(c)
+    while p.slot[i] != c { i = (i + 1) & 4095 }
+    p.which[i]
+}
+
+priv fn Palette.rows(p: Palette, s: Surface, depth: u64) -> Vec<u8> {
+    let per = 8 / depth
+    let stride = (s.w + per - 1) / per + 1
+    let out: Vec<u8> = Vec.filled(stride * s.h, 0)
+    let last: u32 = 0
+    let k: u8 = 0
+    for y in 0u64..s.h {
+        let row: [u32] = s.px.view_of()[y * s.w..(y + 1) * s.w]
+        let o: [u8] = out.slice_mut(y * stride + 1, (y + 1) * stride)
+        for x in 0u64..s.w {
+            let c = row[x]
+            if c != last {
+                last = c
+                k = p.find(c)
+            }
+            if depth == 8 { o[x] = k } else { o[x / per] = o[x / per] | (k << (8 - depth - (x % per) * depth).to_u8()) }
+        }
+    }
+    out
+}
+
+// Each row stored as the difference from the row above when that has more zeros than the
+// difference from the pixel before.
+@overflow(wrap)
+priv fn plain_rows(s: Surface, opaque: bool) -> Vec<u8> {
+    let step: u64 = if opaque { 3 } else { 4 }
+    let stride = s.w * step + 1
+    let out: Vec<u8> = Vec.filled(stride * s.h, 0)
+    let up: Vec<u32> = Vec.filled(s.w, 0)
+    let cur: Vec<u32> = Vec.filled(s.w, 0)
+    for y in 0u64..s.h {
+        let row: [u32] = s.px.view_of()[y * s.w..(y + 1) * s.w]
+        let same_up: u64 = 0
+        let same_left: u64 = 0
+        let prev: u32 = 0
+        for x in 0u64..s.w {
+            let c = if opaque { row[x] } else { straight(row[x]) }
+            cur[x] = c
+            if c == up[x] { same_up += 1 }
+            if c == prev { same_left += 1 }
+            prev = c
+        }
+        let o: [u8] = out.slice_mut(y * stride, (y + 1) * stride)
+        let above = same_up >= same_left
+        o[0] = if above { 2 } else { 1 }
+        prev = 0
+        let at: u64 = 1
+        for x in 0u64..s.w {
+            let c = cur[x]
+            let b = if above { up[x] } else { prev }
+            if c != b {
+                // Byte by byte subtraction without borrows crossing over.
+                let d = ((c | 0x80808080) - (b & 0x7F7F7F7F)) ^ ((c ^ b ^ 0x80808080) & 0x80808080)
+                o[at] = d.to_u8()
+                o[at + 1] = (d >> 8).to_u8()
+                o[at + 2] = (d >> 16).to_u8()
+                if step == 4 { o[at + 3] = (d >> 24).to_u8() }
+            }
+            prev = c
+            at += step
+        }
+        std.mem.swap(mut up, mut cur)
+    }
+    out
+}
+
+/// A premultiplied pixel as plain R, G, B, A bytes.
+pub fn straight(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 255 || a == 0 { return if a == 0 { 0 } else { p } }
+    let r = std.num.min(((p & 255) * 255 + a / 2) / a, 255)
+    let g = std.num.min((((p >> 8) & 255) * 255 + a / 2) / a, 255)
+    let b = std.num.min((((p >> 16) & 255) * 255 + a / 2) / a, 255)
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// How two pictures differ.
+pub struct Difference {
+    pub pixels: u64 = 0
+    pub total: u64 = 0
+    /// Boxes around the places that differ, joined when closer than 16 pixels, largest first.
+    pub boxes: Vec<Area> = []
+}
+
+/// Compares two surfaces. A pixel differs when any channel is off by more than `tolerance`. Where
+/// only one picture has pixels, they all differ.
+pub fn compare(a: Surface, b: Surface, tolerance: u32) -> Difference {
+    let w = std.num.max(a.w, b.w)
+    let h = std.num.max(a.h, b.h)
+    let d = Difference { total: w * h }
+    // Marks on a grid of 16-pixel cells, each with its exact extent, then joined with neighbours.
+    let gw = (w + 15) / 16
+    let gh = (h + 15) / 16
+    let cells: Vec<Area> = Vec.filled(gw * gh, Area {})
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let both = x < a.w && x < b.w && y < a.h && y < b.h
+            if both {
+                let p = a.px[y * a.w + x]
+                let q = b.px[y * b.w + x]
+                if p == q || close(p, q, tolerance) { continue }
+            }
+            d.pixels += 1
+            let c = cells[y / 16 * gw + x / 16]
+            let one = Area { x0: x.to_i32(), y0: y.to_i32(), x1: x.to_i32() + 1, y1: y.to_i32() + 1 }
+            cells[y / 16 * gw + x / 16] = join(c, one)
+        }
+    }
+    let todo: Vec<u64> = []
+    for i in 0u64..cells.len() {
+        if cells[i].is_empty() { continue }
+        let whole = Area {}
+        todo.push(i)
+        while (try todo.pop()).ok() is .Some(k) {
+            let c = cells[k]
+            if c.is_empty() { continue }
+            whole = join(whole, c)
+            cells[k] = Area {}
+            let x = k % gw
+            let y = k / gw
+            for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, gh) {
+                for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, gw) { todo.push(ny * gw + nx) }
+            }
+        }
+        d.boxes.push(whole)
+    }
+    d.boxes.sort_by { p, q => size_of(q).cmp(size_of(p)) }
+    d
+}
+
+priv fn size_of(a: Area) -> i64 { (a.x1 - a.x0).to_i64() * (a.y1 - a.y0).to_i64() }
+
+priv fn join(a: Area, b: Area) -> Area {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Area { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+priv fn close(p: u32, q: u32, tolerance: u32) -> bool {
+    for s in [0u32, 8, 16, 24] {
+        let x = (p >> s) & 255
+        let y = (q >> s) & 255
+        if (if x > y { x - y } else { y - x }) > tolerance { return false }
+    }
+    true
+}

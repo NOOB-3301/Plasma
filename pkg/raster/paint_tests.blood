@@ -1,0 +1,252 @@
+namespace raster
+
+// Paints a list on white, without fonts, and shows the red channel's darkness as text:
+// '.' untouched to '#' full, five steps.
+priv fn picture(l: DisplayList, w: u64, h: u64) -> str {
+    let s = painted(l, w, h)
+    let marks: [u8; 5] = [46, 58, 43, 120, 35]
+    let out = std.bytes.Bytes.new()
+    for y in 0u64..h {
+        for x in 0u64..w { out.push_byte(marks[((255 - (s.px[y * w + x] & 255)) * 4 + 127).to_u64() / 255]) }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn painted(l: DisplayList, w: u64, h: u64) -> Surface {
+    let s = Surface.new(w, h)
+    fill_solid(mut s.px, 0xFFFFFFFF)
+    let f = Fonts.new(Settings {})
+    let p = Painter {}
+    p.paint(l, mut f, [demo_image()], 1.0, 0.0, 0.0, Area {}, mut s)
+    s
+}
+
+const BLACK: u32 = 0x000000FF
+
+test "boxes snap to whole pixels and never vanish" {
+    let l = DisplayList {}
+    l.fill(Rect { x: 0.6, y: 0.4, w: 2.0, h: 1.0 }, SQUARE, BLACK)
+    l.fill(Rect { x: 0.0, y: 2.0, w: 4.0, h: 0.3 }, SQUARE, BLACK)
+    assert picture(l, 5, 4) == ".##..\n.....\n####.\n.....\n"
+}
+
+test "a round box has soft corners and a full middle" {
+    let l = DisplayList {}
+    let c = l.round(8.0, 6.0, [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0])
+    l.fill(Rect { w: 8.0, h: 6.0 }, c, BLACK)
+    assert picture(l, 8, 6) == ".+####+.\n+######+\n########\n########\n+######+\n.+####+.\n"
+}
+
+test "evenodd leaves a hole that nonzero fills" {
+    for hole in [true, false] {
+        let l = DisplayList {}
+        let p = Path {}
+        p.rect(0.0, 0.0, 5.0, 5.0)
+        p.rect(1.0, 1.0, 3.0, 3.0)
+        l.path(move p, .Color(BLACK), 1.0, hole)
+        assert painted(l, 5, 5).px[12] == (if hole { 0xFFFFFFFF } else { 0xFF000000 })
+    }
+}
+
+test "a path running off every side still covers the middle" {
+    let l = DisplayList {}
+    let p = Path {}
+    p.move_to(-50.0, 2.0)
+    p.line_to(2.0, -50.0)
+    p.line_to(60.0, 2.0)
+    p.line_to(2.0, 70.0)
+    p.close()
+    l.path(move p, .Color(BLACK), 1.0, false)
+    assert picture(l, 4, 3) == "####\n####\n####\n"
+}
+
+test "borders: bars, mitred corners, and a triangle" {
+    let l = DisplayList {}
+    let k = BLACK
+    l.border(Rect { w: 6.0, h: 5.0 }, SQUARE, Border { width: [1.0, 2.0, 1.0, 1.0], color: [k, k, k, k] })
+    assert picture(l, 6, 5) == "######\n#...##\n#...##\n#...##\n######\n"
+    let t = DisplayList {}
+    t.border(Rect { w: 8.0, h: 4.0 }, SQUARE, Border { width: [0.0, 4.0, 4.0, 4.0], color: [0, 0, k, 0] })
+    assert picture(t, 8, 4) == "...++...\n..+##+..\n.+####+.\n+######+\n"
+}
+
+test "strokes: joins, caps and dashes" {
+    let line = Path {}
+    line.move_to(1.0, 1.5)
+    line.line_to(7.0, 1.5)
+    let l = DisplayList {}
+    l.path(stroke(line, Pencil { dashes: [2.0, 1.0] }, 1.0), .Color(BLACK), 1.0, false)
+    assert picture(l, 8, 3) == "........\n.##.##..\n........\n"
+    let l = DisplayList {}
+    l.path(stroke(line, Pencil { cap: .Square }, 1.0), .Color(BLACK), 1.0, false)
+    assert picture(l, 8, 3) == "........\n+######+\n........\n"
+    // A right angle with a mitre fills its outer corner.
+    let v = Path {}
+    v.move_to(0.0, 1.0)
+    v.line_to(3.0, 1.0)
+    v.line_to(3.0, 4.0)
+    let l = DisplayList {}
+    l.path(stroke(v, Pencil { width: 2.0 }, 1.0), .Color(BLACK), 1.0, false)
+    assert picture(l, 5, 4) == "####.\n####.\n..##.\n..##.\n"
+}
+
+test "clips nest and end" {
+    let l = DisplayList {}
+    l.ops.push(.PushClip { r: Rect { x: 1.0, y: 0.0, w: 3.0, h: 3.0 }, radii: SQUARE })
+    l.ops.push(.PushClip { r: Rect { x: 0.0, y: 1.0, w: 3.0, h: 1.0 }, radii: SQUARE })
+    l.fill(Rect { w: 5.0, h: 3.0 }, SQUARE, BLACK)
+    l.ops.push(.PopClip)
+    l.fill(Rect { w: 5.0, h: 1.0 }, SQUARE, BLACK)
+    l.ops.push(.PopClip)
+    l.fill(Rect { x: 4.0, y: 2.0, w: 1.0, h: 1.0 }, SQUARE, BLACK)
+    assert picture(l, 5, 3) == ".###.\n.##..\n....#\n"
+}
+
+test "a faded layer blends once, not per box" {
+    let l = DisplayList {}
+    l.push_layer(0.5, [])
+    l.fill(Rect { w: 2.0, h: 1.0 }, SQUARE, BLACK)
+    l.fill(Rect { x: 1.0, w: 2.0, h: 1.0 }, SQUARE, BLACK)
+    l.ops.push(.PopLayer)
+    let s = painted(l, 3, 1)
+    assert s.px[0] == s.px[1] && s.px[1] == s.px[2]
+    assert (s.px[0] & 255) == 127
+}
+
+test "gradients hit their end colors and repeat" {
+    let l = DisplayList {}
+    l.gradients.push(Gradient { kind: linear_line(90.0, 256.0, 1.0), stops: place_stops([(0x000000FF, .None), (0xFFFFFFFF, .None)]) })
+    let r = Rect { w: 256.0, h: 1.0 }
+    l.ops.push(.Tile { area: r, radii: SQUARE, paint: .Gradient(0), tile: r, step_x: 0.0, step_y: 0.0, smooth: true })
+    let s = painted(l, 256, 1)
+    assert (s.px[0] & 255) <= 1 && (s.px[255] & 255) >= 254
+    for x in 1u64..256 { assert (s.px[x] & 255) >= (s.px[x - 1] & 255) }
+    let l = DisplayList {}
+    l.gradients.push(Gradient { kind: linear_line(90.0, 4.0, 1.0), repeating: true, stops: [Stop { at: 0.0, color: BLACK }, Stop { at: 0.25, color: BLACK }, Stop { at: 0.25, color: 0xFFFFFFFF }, Stop { at: 0.5, color: 0xFFFFFFFF }] })
+    l.ops.push(.Tile { area: Rect { w: 8.0, h: 1.0 }, radii: SQUARE, paint: .Gradient(0), tile: Rect { w: 4.0, h: 1.0 }, step_x: 4.0, step_y: 0.0, smooth: true })
+    assert picture(l, 8, 1) == "#.#.#.#.\n"
+}
+
+test "stop positions left out are spread evenly, and never go back" {
+    let s = place_stops([(1, .None), (2, .None), (3, .Some(0.5)), (4, .Some(0.2)), (5, .None)])
+    assert [x.at for x in s] == [0.0, 0.25, 0.5, 0.5, 1.0]
+}
+
+test "a shadow is darkest near the box, symmetric, and absent under it" {
+    let l = DisplayList {}
+    l.ops.push(.Shadow { r: Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }, radii: SQUARE, dx: 0.0, dy: 0.0, blur: 8.0, spread: 0.0, color: BLACK, inset: false })
+    let s = painted(l, 40, 40)
+    let at = 20u64 * 40
+    assert s.px[at + 20] == 0xFFFFFFFF
+    assert (s.px[at + 9] & 255) < (s.px[at + 5] & 255)
+    assert s.px[at + 9] == s.px[at + 30]
+    assert s.px[9 * 40 + 20] == s.px[at + 9]
+    // Half the shadow's strength is at its edge.
+    assert (s.px[at + 9] & 255) > 120 && (s.px[at + 9] & 255) < 160
+    // And it fades out: 2.4 deviations away a hundredth is left.
+    assert (s.px[at] & 255) >= 252
+}
+
+test "blurring keeps the amount of ink" {
+    let m: Vec<u8> = Vec.filled(60 * 60, 0)
+    for y in 20u64..40 { for x in 20u64..40 { m[y * 60 + x] = 200 } }
+    blur_mask(mut m, 60, 60, 4.0)
+    let sum: u64 = 0
+    for v in m { sum += v.to_u64() }
+    assert sum > 78_000 && sum < 82_000
+}
+
+test "resampling a flat picture keeps its color, at any size" {
+    let flat: Vec<u32> = Vec.filled(7 * 5, 0x80402010)
+    for (w, h) in [(3u64, 2u64), (7, 9), (20, 1), (1, 1)] {
+        let r = resample(flat, 7, 5, w, h)
+        assert r.len() == w * h
+        for p in r { assert p == 0x80402010 }
+    }
+}
+
+test "PNG files read back as they were painted" {
+    let one = Surface.new(5, 3)
+    fill_solid(mut one.px, 0xFF336699)
+    let many = Surface.new(40, 30)
+    for i in 0u64..many.px.len() { many.px[i] = 0xFF000000 | (i.to_u32() * 7919 & 0xFFFFFF) }
+    let clear = Surface.new(9, 9)
+    for i in 0u64..81 { clear.px[i] = premul(((i.to_u32() * 3) & 255) << 24 | 0x40 | (i.to_u32() & 191)) }
+    for s in [one, many, clear] {
+        let back = decode_image(s.png())?
+        assert back.w == s.w && back.h == s.h
+        for i in 0u64..s.px.len() { assert close(back.px[i], s.px[i], 2) }
+    }
+}
+
+test "comparing pictures boxes what changed" {
+    let a = Surface.new(100, 60)
+    let b = Surface.new(100, 60)
+    for x in 10u64..14 { b.px[5 * 100 + x] = 0xFF000000 }
+    b.px[50 * 100 + 90] = 0xFF0000FF
+    let d = compare(a, b, 0)
+    assert d.pixels == 5
+    assert d.boxes == [Area { x0: 10, y0: 5, x1: 14, y1: 6 }, Area { x0: 90, y0: 50, x1: 91, y1: 51 }]
+    assert compare(a, a, 0).pixels == 0
+}
+
+test "glyphs land on the baseline, turned text too" {
+    let f = with_tiny(.Exact)?
+    let id = f.font(["tiny"], 10.0, 400, false)
+    let l = DisplayList {}
+    l.text_run(id, "A", 1.0, 8.0, BLACK)
+    let s = Surface.new(8, 10)
+    let p = Painter {}
+    p.paint(l, mut f, [], 1.0, 0.0, 0.0, Area {}, mut s)
+    // The letter is a box 4 wide and 7 tall.
+    let ink: u64 = 0
+    for v in s.px { if v >> 24 == 255 { ink += 1 } }
+    assert ink == 28
+    assert s.px[7 * 8 + 1] == 0xFF000000 && s.px[8 * 8 + 1] == 0
+    let l = DisplayList {}
+    l.ops.push(.PushMat { m: Mat.translate(1.0, 1.0).mul(Mat.rotate(90.0)) })
+    l.text_run(id, "A", 0.0, 0.0, BLACK)
+    l.ops.push(.PopMat)
+    let s = Surface.new(10, 8)
+    p.paint(l, mut f, [], 1.0, 0.0, 0.0, Area {}, mut s)
+    let ink: u64 = 0
+    for v in s.px { ink += (v >> 24).to_u64() }
+    assert ink > 27 * 255 && ink < 29 * 255
+}
+
+test "painting part of a page leaves the rest alone" {
+    let l = DisplayList {}
+    l.fill(Rect { w: 4.0, h: 4.0 }, SQUARE, BLACK)
+    let s = Surface.new(4, 4)
+    let f = Fonts.new(Settings {})
+    let p = Painter {}
+    p.paint(l, mut f, [], 1.0, 0.0, 0.0, Area { x0: 1, y0: 1, x1: 3, y1: 2 }, mut s)
+    let ink: u64 = 0
+    for v in s.px { if v != 0 { ink += 1 } }
+    assert ink == 2
+}
+
+test "odd input doesn't stop the painter" {
+    let f = Fonts.new(Settings {})
+    let list = demo_scene(mut f)
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    for v in [nan, 1.0e30, -1.0e30, 0.0] {
+        let c = list.round(v, 10.0, [v, 5.0, 5.0, v, 5.0, 5.0, 5.0, 5.0])
+        let r = Rect { x: v, y: 3.0, w: v, h: 9.0 }
+        list.fill(r, c, BLACK)
+        list.ops.push(.Shadow { r, radii: c, dx: v, dy: 1.0, blur: 4.0, spread: 2.0, color: BLACK, inset: false })
+        list.border(r, c, Border { width: [1.0, 2.0, 3.0, 4.0], color: [BLACK, 1, 2, 3] })
+        list.ops.push(.Line { x: v, y: v, w: 50.0, thick: 1.0, style: .Wavy, color: BLACK })
+        list.ops.push(.PushMat { m: Mat { a: v } })
+        list.fill(Rect { w: 5.0, h: 5.0 }, c, BLACK)
+        list.ops.push(.PopMat)
+    }
+    list.ops.push(.PopClip)
+    list.ops.push(.PopLayer)
+    let s = Surface.new(300, 200)
+    let p = Painter {}
+    for scale in [0.1f32, 1.0, 3.0] { p.paint(list, mut f, [demo_image()], scale, 500.0, 300.0, Area {}, mut s) }
+    assert s.px.len() == 60_000
+}

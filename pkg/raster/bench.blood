@@ -27,3 +27,96 @@ pub fn time_measure() -> str needs { std.sys.Fs, std.sys.Env } {
     let t4 = std.perf.now_ns()
     "open ${(t1 - t0) / 1000}us, load ${(t2 - t1) / 1000}us, new word ${(t3 - t2) / n}ns, known word ${(t4 - t3) / 120_000}ns (${sum > 0.0})"
 }
+
+/// Paints the demo scene; answers its PNG and a line of timings.
+pub fn time_paint(scale: f32) -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Env } {
+    let f = Fonts.new(Settings.host())
+    f.open()
+    let list = demo_scene(mut f)
+    let p = Painter {}
+    let images: Vec<Pixels> = [demo_image()]
+    let s = Surface.new((1280.0 * scale).to_u64(), (720.0 * scale).to_u64())
+    // The first pass finds which fonts the text needs.
+    for _ in 0u64..3 {
+        p.paint(list, mut f, images, scale, 0.0, 0.0, Area {}, mut s)
+        if !f.load() { break }
+        list = demo_scene(mut f)
+    }
+    f.load_outlines()
+    let p = Painter {}
+    let t0 = std.perf.now_ns()
+    p.paint(list, mut f, images, scale, 0.0, 0.0, Area {}, mut s)
+    let t1 = std.perf.now_ns()
+    for _ in 0u64..10 { p.paint(list, mut f, images, scale, 0.0, 0.0, Area {}, mut s) }
+    let t2 = std.perf.now_ns()
+    let png = s.png()
+    let t3 = std.perf.now_ns()
+    let small = s.shrink(640)
+    let t4 = std.perf.now_ns()
+    let _ = small.w
+    let text = "first paint ${(t1 - t0) / 1000}us, again ${(t2 - t1) / 10_000}us, png ${(t3 - t2) / 1000}us ${png.len()} bytes, shrink ${(t4 - t3) / 1000}us, cannot draw ${p.unsupported.len()}"
+    for u in p.unsupported { text.push(", $u") }
+    (move png, move text)
+}
+
+/// What each operation of the demo scene costs in a warm paint, the dearest first.
+pub fn time_ops() -> str needs { std.sys.Fs, std.sys.Env } {
+    let f = Fonts.new(Settings.host())
+    f.open()
+    let list = demo_scene(mut f)
+    let _ = f.load()
+    list = demo_scene(mut f)
+    f.load_outlines()
+    let p = Painter {}
+    let images: Vec<Pixels> = [demo_image()]
+    let s = Surface.new(1280, 720)
+    p.paint(list, mut f, images, 1.0, 0.0, 0.0, Area {}, mut s)
+    let cost: Vec<(u64, u64)> = []
+    let before: u64 = 0
+    let n = list.ops.len()
+    let ops = std.mem.take(mut list.ops)
+    for k in 0u64..n + 1 {
+        list.ops = ops.slice(0, k)
+        let best = std.u64.MAX
+        for _ in 0u64..5 {
+            let t = std.perf.now_ns()
+            p.paint(list, mut f, images, 1.0, 0.0, 0.0, Area {}, mut s)
+            best = std.num.min(best, std.perf.now_ns() - t)
+        }
+        if k > 0 { cost.push((if best > before { best - before } else { 0 }, k - 1)) }
+        before = best
+    }
+    cost.sort_by { a, b => b.0.cmp(a.0) }
+    let out = "all ${before / 1000}us\n"
+    for i in 0u64..14 {
+        let name = match ops[cost[i].1] {
+            .Fill { .. } => "fill", .Border { .. } => "border", .Shadow { .. } => "shadow", .Tile { .. } => "tile",
+            .Glyphs { .. } => "glyphs", .Text { .. } => "text", .Line { .. } => "line", .Path { .. } => "path",
+            .PushLayer { .. } => "push layer", .PopLayer => "pop layer", .Backdrop { .. } => "backdrop", _ => "other",
+        }
+        out.push("${cost[i].1} $name ${cost[i].0 / 1000}us\n")
+    }
+    out
+}
+
+/// How long shaping a sentence takes, by font.
+pub fn time_shape() -> str needs { std.sys.Fs, std.sys.Env } {
+    let f = Fonts.new(Settings.host())
+    f.open()
+    let out = ""
+    for name in ["inter", "sans-serif", "dejavu sans", "carlito"] {
+        let id = f.font([name.clone()], 14.0, 400, false)
+        let _ = f.metrics(id)
+        let _ = f.load()
+        let g: Vec<Glyph> = []
+        let best = std.u64.MAX
+        for _ in 0u64..200 {
+            g.clear()
+            let t = std.perf.now_ns()
+            let _ = f.shape(id, "The quick brown fox jumps over the lazy dog", mut g)
+            best = std.num.min(best, std.perf.now_ns() - t)
+        }
+        out.push("$name ${best}ns\n")
+    }
+    out
+}

@@ -1,0 +1,587 @@
+/// Drawing a display list. A `Painter` keeps glyph pictures, scaled images and shadows between
+/// paints, so a second paint of the same page is much cheaper.
+namespace raster
+
+@derive(Copy)
+struct Clip {
+    area: Area
+    mask: u32                    // index into `masks`, or NONE
+}
+
+struct Mask {
+    area: Area
+    a: Vec<u8>
+}
+
+struct Layer {
+    under: Surface
+    clip: Clip
+    alpha: f32
+    from: u32
+    len: u32
+}
+
+// What a pixel of a shape gets.
+@derive(Copy)
+enum Source {
+    Solid(u32)
+    Shade { grad: u32, inv: Mat, step_x: f32, step_y: f32, w: f32, h: f32, alpha: u32 }
+    Blit { image: u32, x: i32, y: i32, step_x: f32, step_y: f32, alpha: u32 }
+    Sample { image: u32, inv: Mat, step_x: f32, step_y: f32, w: f32, h: f32, smooth: bool, alpha: u32 }
+}
+
+@derive(Copy)
+struct GlyphBox {
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    at: u64
+}
+
+struct Scaled {
+    image: u32
+    stamp: u64                   // the picture's size and a few of its pixels, to notice a new one
+    w: u64
+    h: u64
+    px: Vec<u32>
+}
+
+struct Blurred {
+    key: [u32; 12]
+    w: u64
+    h: u64
+    a: Vec<u8>
+}
+
+// A gradient's colors laid out evenly between its first and last stop.
+struct Ramp {
+    t0: f32 = 0.0
+    t1: f32 = 1.0
+    px: Vec<u32> = []
+    opaque: bool = false
+}
+
+pub struct Painter {
+    canvas: Surface = Surface {}
+    layers: Vec<Layer> = []
+    clip: Clip = Clip { area: Area {}, mask: NONE }
+    clips: Vec<Clip> = []
+    masks: Vec<Mask> = []
+    mat: Mat = Mat {}
+    mats: Vec<Mat> = []
+    fill: Filler = Filler {}
+    cov: Vec<u8> = []
+    cov2: Vec<u8> = []
+    row: Vec<u32> = []
+    glyphs: Map<u64, GlyphBox> = []
+    atlas: Vec<u8> = []
+    zooms: Vec<f32> = []
+    scaled: Vec<Scaled> = []
+    blurred: Vec<Blurred> = []
+    ramps: Vec<Option<Ramp>> = []
+    shapes: Vec<GradientKind> = []
+    loops: Vec<bool> = []
+    run: Vec<Glyph> = []
+    /// What the last paints couldn't draw, each named once.
+    pub unsupported: Vec<str> = []
+}
+
+pub fn Painter.note(mut p: Painter, what: str) { if !p.unsupported.contains(what) { p.unsupported.push(what.clone()) } }
+
+/// Draws `list` onto `to`. `scale` is device pixels per CSS pixel, `offset` the CSS position shown at
+/// the surface's top left (the scroll position), and only `part` of the surface (all of it when
+/// empty) is touched. Load outlines first (`Fonts.load_outlines`).
+pub fn Painter.paint(mut p: Painter, list: DisplayList, mut fonts: Fonts, images: Vec<Pixels>, scale: f32, offset_x: f32, offset_y: f32, part: Area, mut to: Surface) {
+    std.mem.swap(mut p.canvas, mut to)
+    let all = p.canvas.area()
+    p.clip = Clip { area: if part.is_empty() { all } else { part.cut(all) }, mask: NONE }
+    p.clips.clear()
+    p.masks.clear()
+    p.mats.clear()
+    p.layers.clear()
+    p.ramps.clear()
+    for _ in list.gradients { p.ramps.push(.None) }
+    p.mat = Mat { a: scale, d: scale, e: 0.0 - offset_x * scale, f: 0.0 - offset_y * scale }
+    if p.cov.len() < p.canvas.w {
+        p.cov = Vec.filled(p.canvas.w, 0)
+        p.cov2 = Vec.filled(p.canvas.w, 0)
+        p.row = Vec.filled(p.canvas.w, 0)
+    }
+    if p.atlas.len() > 16_000_000 {
+        p.atlas.clear()
+        p.glyphs = Map.new()
+    }
+    for i in 0u64..list.ops.len() { p.draw(list, i, mut fonts, images) }
+    while p.layers.len() > 0 { p.pop_layer(list, scale) }
+    std.mem.swap(mut p.canvas, mut to)
+}
+
+priv fn Painter.draw(mut p: Painter, list: DisplayList, i: u64, mut fonts: Fonts, images: Vec<Pixels>) {
+    match list.ops[i] {
+        .Fill { r, radii, color } => {
+            let round = if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }
+            p.box(r, round, .Solid(premul(color)))
+        },
+        .Border { r, radii, border } => p.border(r, if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }, list.borders[border.to_u64()]),
+        .Shadow { r, radii, dx, dy, blur, spread, color, inset } => {
+            p.shadow(r, if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }, dx, dy, blur, spread, premul(color), inset)
+        },
+        .Tile { area, radii, paint, tile, step_x, step_y, smooth } => {
+            let round = if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }
+            p.tile(list, area, round, paint, tile, step_x, step_y, smooth, images)
+        },
+        .Glyphs { from, len, x, y, color } => {
+            let a = from.to_u64()
+            p.glyph_run(list.glyphs.view_of()[a..a + len.to_u64()], mut fonts, x, y, premul(color))
+        },
+        .Text { font, from, len, x, y, color } => {
+            // Skip lines out of sight before shaping them.
+            let size = fonts.desc(font).size
+            let (_, dy) = p.mat.apply(x, y)
+            let reach = size * 2.0 * p.mat.size()
+            if p.mat.is_upright() && (dy + reach < p.clip.area.y0.to_f32() || dy - reach > p.clip.area.y1.to_f32()) { return }
+            let run = std.mem.take(mut p.run)
+            run.clear()
+            let a = from.to_u64()
+            let _ = fonts.shape(font, list.text.view_of()[a..a + len.to_u64()], mut run)
+            p.glyph_run(run, mut fonts, x, y, premul(color))
+            p.run = move run
+        },
+        .Line { x, y, w, thick, style, color } => p.line(x, y, w, thick, style, color),
+        .Path { path, paint, alpha, evenodd } => p.path(list, list.paths[path.to_u64()], paint, alpha, evenodd, images),
+        .PushClip { r, radii } => p.push_clip_box(r, if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }),
+        .PushClipPath { path, evenodd } => p.push_clip_path(list.paths[path.to_u64()], evenodd),
+        .PushClipGlyphs { from, len, x, y } => {
+            let a = from.to_u64()
+            let shape = Path {}
+            for g in list.glyphs.view_of()[a..a + len.to_u64()] { p.glyph_path(g, mut fonts, x, y, mut shape) }
+            p.push_clip_path(shape, false)
+        },
+        .PopClip => { if (try p.clips.pop()).ok() is .Some(c) { p.clip = c } },
+        .PushLayer { alpha, from, len } => p.push_layer(list, i, alpha, from, len, mut fonts),
+        .PopLayer => p.pop_layer(list, p.mat.size()),
+        .Backdrop { r, radii, from, len } => p.backdrop(list, r, if radii == SQUARE { NO_RADII } else { list.radii[radii.to_u64()] }, from, len),
+        .PushMat { m } => {
+            p.mats.push(p.mat)
+            p.mat = p.mat.mul(m)
+        },
+        .PopMat => { if (try p.mats.pop()).ok() is .Some(m) { p.mat = m } },
+    }
+}
+
+const NO_RADII: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+priv fn is_round(r: [f32; 8]) -> bool {
+    for v in r { if v > 0.0 { return true } }
+    false
+}
+
+// ---- Rows of pixels ----
+
+// Draws pixels x0..x1 of row y (inside the clip) through `cov` when `masked`; `cov[0]` is for `base`.
+@overflow(wrap)
+pub fn Painter.span(mut p: Painter, y: i32, x0: i32, x1: i32, masked: bool, base: i32, src: Source) {
+    if x1 <= x0 { return }
+    let n = (x1 - x0).to_u64()
+    let c = (x0 - base).to_u64()
+    let through = masked
+    if p.clip.mask != NONE {
+        let m: view Mask = p.masks[p.clip.mask.to_u64()]
+        let at = (y - m.area.y0).to_u64() * (m.area.x1 - m.area.x0).to_u64() + (x0 - m.area.x0).to_u64()
+        let row: [u8] = m.a.view_of()[at..at + n]
+        if !through {
+            for i in 0u64..n { p.cov[c + i] = row[i] }
+            through = true
+        } else { mask_by(mut p.cov.slice_mut(c, c + n), row) }
+    }
+    let at = (y - p.canvas.y).to_u64() * p.canvas.w + (x0 - p.canvas.x).to_u64()
+    if src is .Solid(color) {
+        if through { fill_masked(mut p.canvas.px.slice_mut(at, at + n), p.cov.view_of()[c..c + n], color) } else { fill_solid(mut p.canvas.px.slice_mut(at, at + n), color) }
+        return
+    }
+    if through { blend_masked(mut p.canvas.px.slice_mut(at, at + n), p.row.view_of()[c..c + n], p.cov.view_of()[c..c + n]) } else { blend_row(mut p.canvas.px.slice_mut(at, at + n), p.row.view_of()[c..c + n], 255) }
+}
+
+// Works out `row` for a source that isn't one color, then draws.
+priv fn Painter.put(mut p: Painter, y: i32, x0: i32, x1: i32, masked: bool, base: i32, src: Source, images: Vec<Pixels>) {
+    if x1 <= x0 { return }
+    match src {
+        .Solid(_) => {},
+        .Shade { grad, inv, step_x, step_y, w, h, alpha } => {
+            let g = grad.to_u64()
+            let .Some(ramp) = p.ramps[g] else { return }
+            shade_row(ramp, p.shapes[g], p.loops[g], inv, step_x, step_y, w, h, alpha, y, x0, (x0 - base).to_u64(), (x1 - x0).to_u64(), mut p.row)
+        },
+        .Blit { image, x, y: top, step_x, step_y, alpha } => blit_row(p.scaled[image.to_u64()], x, top, step_x, step_y, alpha, y, x0, (x0 - base).to_u64(), (x1 - x0).to_u64(), mut p.row),
+        .Sample { image, inv, step_x, step_y, w, h, smooth, alpha } => sample_row(images[image.to_u64()], inv, step_x, step_y, w, h, smooth, alpha, y, x0, (x0 - base).to_u64(), (x1 - x0).to_u64(), mut p.row),
+    }
+    p.span(y, x0, x1, masked, base, src)
+}
+
+// Draws whatever has been added to `fill`.
+pub fn Painter.pour(mut p: Painter, evenodd: bool, src: Source, images: Vec<Pixels>) {
+    let a = p.fill.area
+    for y in 0u64..p.fill.h {
+        let (from, to) = p.fill.row(y, evenodd, mut p.cov)
+        if to > from { p.put(a.y0 + y.to_i32(), a.x0 + from.to_i32(), a.x0 + to.to_i32(), true, a.x0, src, images) }
+    }
+}
+
+pub fn Painter.flat(mut p: Painter, a: Area, src: Source, images: Vec<Pixels>) {
+    let a = a.cut(p.clip.area)
+    if a.is_empty() { return }
+    for y in a.y0..a.y1 { p.put(y, a.x0, a.x1, false, a.x0, src, images) }
+}
+
+// ---- Boxes ----
+
+/// A CSS box on whole device pixels, as Chromium snaps them: edges round, and nothing with a size
+/// disappears.
+priv fn snap(m: Mat, r: Rect) -> Area {
+    let (x0, y0) = m.apply(r.x, r.y)
+    let (x1, y1) = m.apply(r.x + r.w, r.y + r.h)
+    let a = Area { x0: small((x0 + 0.5).floor()), y0: small((y0 + 0.5).floor()), x1: small((x1 + 0.5).floor()), y1: small((y1 + 0.5).floor()) }
+    if a.x1 == a.x0 && r.w > 0.0625 { a.x1 += 1 }
+    if a.y1 == a.y0 && r.h > 0.0625 { a.y1 += 1 }
+    a
+}
+
+priv fn scale_radii(r: [f32; 8], m: Mat) -> [f32; 8] {
+    let o = r
+    for i in [0u64, 2, 4, 6] {
+        o[i] = o[i] * m.a
+        o[i + 1] = o[i + 1] * m.d
+    }
+    o
+}
+
+priv fn Painter.box(mut p: Painter, r: Rect, radii: [f32; 8], src: Source) {
+    let none: Vec<Pixels> = []
+    p.box_with(r, radii, src, none)
+}
+
+priv fn Painter.box_with(mut p: Painter, r: Rect, radii: [f32; 8], src: Source, images: Vec<Pixels>) {
+    if !(r.w > 0.0 && r.h > 0.0) { return }
+    if !p.mat.is_upright() {
+        let shape = Path {}
+        shape.round_rect(r.x, r.y, r.w, r.h, radii)
+        p.start_path(shape, p.mat)
+        p.pour(false, src, images)
+        return
+    }
+    let a = snap(p.mat, r)
+    if !is_round(radii) {
+        p.flat(a, src, images)
+        return
+    }
+    p.round_box(a, scale_radii(radii, p.mat), src, images)
+}
+
+// Only the rows with corners need edges worked out; the ones between are plain runs.
+priv fn Painter.round_box(mut p: Painter, a: Area, radii: [f32; 8], src: Source, images: Vec<Pixels>) {
+    let w = (a.x1 - a.x0).to_f32()
+    let h = (a.y1 - a.y0).to_f32()
+    let r = fit_radii(w, h, radii)
+    let top = a.y0 + std.f32.max(r[1], r[3]).ceil().to_i32()
+    let low = a.y1 - std.f32.max(r[5], r[7]).ceil().to_i32()
+    if low < top { low = top }
+    let shape = Path {}
+    shape.round_rect(a.x0.to_f32(), a.y0.to_f32(), w, h, r)
+    for band in [Area { y1: std.num.min(top, a.y1), ..a }, Area { y0: std.num.min(low, a.y1), ..a }] {
+        let b = band.cut(p.clip.area)
+        if b.is_empty() { continue }
+        p.fill.start(b)
+        p.fill.add(shape, Mat {})
+        p.pour(false, src, images)
+    }
+    p.flat(Area { y0: top, y1: std.num.min(low, a.y1), ..a }, src, images)
+}
+
+pub fn Painter.start_path(mut p: Painter, shape: Path, m: Mat) {
+    let (x0, y0, x1, y1) = shape.bounds()
+    let lx: f32 = 1.0e9
+    let ly: f32 = 1.0e9
+    let hx: f32 = -1.0e9
+    let hy: f32 = -1.0e9
+    for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let (x, y) = m.apply(cx, cy)
+        lx = std.f32.min(lx, x)
+        ly = std.f32.min(ly, y)
+        hx = std.f32.max(hx, x)
+        hy = std.f32.max(hy, y)
+    }
+    p.fill.start(Area.around(lx, ly, hx, hy).cut(p.clip.area))
+    p.fill.add(shape, m)
+}
+
+pub fn Painter.solid_path(mut p: Painter, shape: Path, evenodd: bool, color: u32) {
+    let none: Vec<Pixels> = []
+    p.start_path(shape, p.mat)
+    p.pour(evenodd, .Solid(premul(color)), none)
+}
+
+priv fn Painter.path(mut p: Painter, list: DisplayList, shape: Path, paint: Paint, alpha: f32, evenodd: bool, images: Vec<Pixels>) {
+    let k = (std.f32.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    if k == 0 || shape.is_empty() { return }
+    let src: Source = match paint {
+        .Color(c) => .Solid(fade(premul(c), k)),
+        .Gradient(g) => {
+            let .Some(inv) = p.mat.mul(list.gradients[g.to_u64()].mat).invert() else { return }
+            p.ramp(list, g)
+            .Shade { grad: g, inv, step_x: 0.0, step_y: 0.0, w: 0.0, h: 0.0, alpha: k }
+        },
+        .Image(_) => {
+            p.note("image paint on a path")
+            return
+        },
+    }
+    p.start_path(shape, p.mat)
+    p.pour(evenodd, src, images)
+}
+
+priv fn Painter.tile(mut p: Painter, list: DisplayList, area: Rect, radii: [f32; 8], paint: Paint, tile: Rect, step_x: f32, step_y: f32, smooth: bool, images: Vec<Pixels>) {
+    if !(tile.w > 0.0 && tile.h > 0.0) { return }
+    match paint {
+        .Color(c) => p.box(area, radii, .Solid(premul(c))),
+        .Gradient(g) => {
+            let gr: view Gradient = list.gradients[g.to_u64()]
+            let .Some(inv) = p.mat.mul(Mat.translate(tile.x, tile.y)).invert() else { return }
+            p.ramp(list, g)
+            let _ = gr
+            // One tile that covers the area needs no edges of its own.
+            let whole = step_x == 0.0 && step_y == 0.0 && tile.x <= area.x && tile.y <= area.y && tile.x + tile.w >= area.x + area.w && tile.y + tile.h >= area.y + area.h
+            p.box_with(area, radii, .Shade { grad: g, inv, step_x, step_y, w: if whole { 0.0 } else { tile.w }, h: tile.h, alpha: 255 }, images)
+        },
+        .Image(n) => {
+            if n >= images.len() { return }
+            let img: view Pixels = images[n.to_u64()]
+            if img.w == 0 || img.h == 0 { return }
+            if p.mat.is_upright() {
+                let t = snap(p.mat, tile)
+                let w = (t.x1 - t.x0).to_u64()
+                let h = (t.y1 - t.y0).to_u64()
+                if w * h <= 8_000_000 && smooth {
+                    let at = p.scaled_image(n, img, w, h)
+                    let src: Source = .Blit { image: at, x: t.x0, y: t.y0, step_x: step_x * p.mat.a, step_y: step_y * p.mat.d, alpha: 255 }
+                    // Nothing shows outside a single tile.
+                    let seen = if step_x == 0.0 && step_y == 0.0 { cut_rect(area, tile) } else { area }
+                    if is_round(radii) || seen == area { p.box_with(area, radii, src, images) } else { p.flat(t.cut(snap(p.mat, area)), src, images) }
+                    return
+                }
+            }
+            let .Some(inv) = p.mat.mul(Mat { a: tile.w / img.w.to_f32(), d: tile.h / img.h.to_f32(), e: tile.x, f: tile.y }).invert() else { return }
+            p.box_with(area, radii, .Sample { image: n, inv, step_x: step_x * img.w.to_f32() / tile.w, step_y: step_y * img.h.to_f32() / tile.h, w: img.w.to_f32(), h: img.h.to_f32(), smooth, alpha: 255 }, images)
+        },
+    }
+}
+
+priv fn cut_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = std.f32.max(a.x, b.x)
+    let y0 = std.f32.max(a.y, b.y)
+    let x1 = std.f32.min(a.x + a.w, b.x + b.w)
+    let y1 = std.f32.min(a.y + a.h, b.y + b.h)
+    if x0 == a.x && y0 == a.y && x1 == a.x + a.w && y1 == a.y + a.h { return a }
+    Rect { x: x0, y: y0, w: std.f32.max(x1 - x0, 0.0), h: std.f32.max(y1 - y0, 0.0) }
+}
+
+priv fn Painter.scaled_image(mut p: Painter, n: u32, img: Pixels, w: u64, h: u64) -> u32 {
+    let len = img.px.len()
+    let stamp = (img.w.to_u64() << 32) ^ img.h.to_u64()
+    for i in 0u64..4 { stamp = stamp.wrapping_mul(1_000_003) ^ img.px[len / 4 * i].to_u64() }
+    for i in 0u64..p.scaled.len() {
+        let s: view Scaled = p.scaled[i]
+        if s.image == n && s.w == w && s.h == h && s.stamp == stamp { return i.to_u32() }
+    }
+    let total: u64 = 0
+    for s in p.scaled { total += s.px.len() }
+    if total + w * h > 16_000_000 { p.scaled.clear() }
+    p.scaled.push(Scaled { image: n, stamp, w, h, px: resample(img.px, img.w.to_u64(), img.h.to_u64(), w, h) })
+    (p.scaled.len() - 1).to_u32()
+}
+
+// ---- Clips and layers ----
+
+priv fn Painter.push_clip_box(mut p: Painter, r: Rect, radii: [f32; 8]) {
+    p.clips.push(p.clip)
+    if p.mat.is_upright() && !is_round(radii) {
+        p.clip.area = p.clip.area.cut(snap(p.mat, Rect { w: std.f32.max(r.w, 0.0), h: std.f32.max(r.h, 0.0), ..r }))
+        return
+    }
+    let shape = Path {}
+    if p.mat.is_upright() {
+        let a = snap(p.mat, r)
+        shape.round_rect(a.x0.to_f32(), a.y0.to_f32(), (a.x1 - a.x0).to_f32(), (a.y1 - a.y0).to_f32(), fit_radii((a.x1 - a.x0).to_f32(), (a.y1 - a.y0).to_f32(), scale_radii(radii, p.mat)))
+        p.clip_to(shape, Mat {}, false)
+    } else {
+        shape.round_rect(r.x, r.y, r.w, r.h, radii)
+        p.clip_to(shape, p.mat, false)
+    }
+}
+
+pub fn Painter.push_clip_path(mut p: Painter, shape: Path, evenodd: bool) {
+    p.clips.push(p.clip)
+    p.clip_to(shape, p.mat, evenodd)
+}
+
+priv fn Painter.clip_to(mut p: Painter, shape: Path, m: Mat, evenodd: bool) {
+    p.start_path(shape, m)
+    let a = p.fill.area
+    if a.is_empty() {
+        p.clip = Clip { area: Area {}, mask: NONE }
+        return
+    }
+    let w = p.fill.w
+    let mask = Mask { area: a, a: Vec.filled(w * p.fill.h, 0) }
+    for y in 0u64..p.fill.h {
+        let (from, to) = p.fill.row(y, evenodd, mut p.cov)
+        if to <= from { continue }
+        let row: [u8] = mask.a.slice_mut(y * w + from, y * w + to)
+        let _ = std.slice.copy_bytes(mut row, p.cov.view_of()[from..to])
+        if p.clip.mask != NONE {
+            let o: view Mask = p.masks[p.clip.mask.to_u64()]
+            let at = (a.y0 + y.to_i32() - o.area.y0).to_u64() * (o.area.x1 - o.area.x0).to_u64() + (a.x0 - o.area.x0).to_u64()
+            mask_by(mut row, o.a.view_of()[at + from..at + to])
+        }
+    }
+    p.masks.push(move mask)
+    p.clip = Clip { area: a, mask: (p.masks.len() - 1).to_u32() }
+}
+
+priv fn Painter.push_layer(mut p: Painter, list: DisplayList, i: u64, alpha: f32, from: u32, len: u32, mut fonts: Fonts) {
+    let zoom = p.mat.size()
+    let reach: f32 = 0.0
+    for k in from..from + len { reach += filter_reach(list.filters[k.to_u64()]) }
+    let grow = (reach * zoom).ceil().to_i32()
+    let c = p.clip.area
+    let wide_clip = if c.is_empty() { c } else { Area { x0: c.x0 - grow, y0: c.y0 - grow, x1: c.x1 + grow, y1: c.y1 + grow } }
+    let a = layer_area(list, i, p.mat, mut fonts).cut(Area { x0: -100_000, y0: -100_000, x1: 100_000, y1: 100_000 })
+    let a = Area { x0: a.x0 - grow, y0: a.y0 - grow, x1: a.x1 + grow, y1: a.y1 + grow }.cut(wide_clip)
+    if a.is_empty() { a = Area {} }
+    p.layers.push(Layer { under: std.mem.replace(mut p.canvas, Surface.over(a)), clip: p.clip, alpha, from, len })
+    p.clip = Clip { area: a, mask: NONE }
+    let need = (a.x1 - a.x0).to_u64()
+    if p.cov.len() < need {
+        p.cov = Vec.filled(need, 0)
+        p.cov2 = Vec.filled(need, 0)
+        p.row = Vec.filled(need, 0)
+    }
+}
+
+priv fn Painter.pop_layer(mut p: Painter, list: DisplayList, zoom: f32) {
+    let .Some(l) = (try p.layers.pop()).ok() else { return }
+    let Layer { under, clip, alpha, from, len } = move l
+    let top = std.mem.replace(mut p.canvas, move under)
+    p.clip = clip
+    for k in from..from + len { top.filter(list.filters[k.to_u64()], zoom) }
+    let a = top.area().cut(p.clip.area)
+    if a.is_empty() { return }
+    let k = (std.f32.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let n = (a.x1 - a.x0).to_u64()
+    for y in a.y0..a.y1 {
+        let at = (y - top.y).to_u64() * top.w + (a.x0 - top.x).to_u64()
+        for i in 0u64..n { p.row[i] = top.px[at + i] }
+        if k != 255 { for i in 0u64..n { if p.row[i] != 0 { p.row[i] = fade(p.row[i], k) } } }
+        p.span(y, a.x0, a.x1, false, a.x0, .Blit { image: 0, x: 0, y: 0, step_x: 0.0, step_y: 0.0, alpha: 255 })
+    }
+}
+
+priv fn Painter.backdrop(mut p: Painter, list: DisplayList, r: Rect, radii: [f32; 8], from: u32, len: u32) {
+    let a = snap(p.mat, r).cut(p.clip.area)
+    if a.is_empty() { return }
+    let zoom = p.mat.size()
+    let reach: f32 = 0.0
+    for k in from..from + len { reach += filter_reach(list.filters[k.to_u64()]) }
+    // Blurring needs what lies around the box too; past the canvas the edge repeats.
+    let grow = std.num.min((reach * zoom).ceil().to_i32(), 200)
+    let s = Surface.over(Area { x0: a.x0 - grow, y0: a.y0 - grow, x1: a.x1 + grow, y1: a.y1 + grow })
+    let c = p.canvas.area()
+    for y in 0u64..s.h {
+        let sy = (std.num.clamp(s.y + y.to_i32(), c.y0, c.y1 - 1) - c.y0).to_u64()
+        for x in 0u64..s.w {
+            let sx = (std.num.clamp(s.x + x.to_i32(), c.x0, c.x1 - 1) - c.x0).to_u64()
+            s.px[y * s.w + x] = p.canvas.px[sy * p.canvas.w + sx]
+        }
+    }
+    for k in from..from + len { s.filter(list.filters[k.to_u64()], zoom) }
+    p.scaled.push(Scaled { image: NONE, stamp: 0, w: s.w, h: s.h, px: move s.px })
+    let none: Vec<Pixels> = []
+    let at = (p.scaled.len() - 1).to_u32()
+    p.box_with(r, radii, .Blit { image: at, x: a.x0 - grow, y: a.y0 - grow, step_x: 0.0, step_y: 0.0, alpha: 255 }, none)
+    let _ = try p.scaled.pop()
+}
+
+// The pixels a layer's contents can touch, so that a small faded icon doesn't cost a whole page.
+priv fn layer_area(list: DisplayList, start: u64, m: Mat, mut fonts: Fonts) -> Area {
+    let all = Area { x0: -100_000, y0: -100_000, x1: 100_000, y1: 100_000 }
+    let mat = m
+    let mats: Vec<Mat> = []
+    let depth: u64 = 0
+    let out = Area {}
+    let i = start + 1
+    while i < list.ops.len() {
+        let r: Option<Rect> = .None
+        match list.ops[i] {
+            .Fill { r: b, .. } | .Border { r: b, .. } | .Backdrop { r: b, .. } => { r = .Some(b) },
+            .Tile { area, .. } => { r = .Some(area) },
+            .Shadow { r: b, dx, dy, blur, spread, inset, .. } => {
+                let e = if inset { 0.0 } else { blur * 1.6 + std.f32.max(spread, 0.0) + 2.0 }
+                r = .Some(Rect { x: b.x - e + std.f32.min(dx, 0.0), y: b.y - e + std.f32.min(dy, 0.0), w: b.w + e * 2.0 + dx.abs(), h: b.h + e * 2.0 + dy.abs() })
+            },
+            .Line { x, y, w, thick, .. } => { r = .Some(Rect { x: x - 2.0, y: y - thick * 3.0 - 2.0, w: w + 4.0, h: thick * 7.0 + 4.0 }) },
+            .Path { path, .. } => {
+                let (x0, y0, x1, y1) = list.paths[path.to_u64()].bounds()
+                r = .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            },
+            .Glyphs { from, len, x, y, .. } => {
+                if len > 0 {
+                    let a = list.glyphs[from.to_u64()]
+                    let b = list.glyphs[(from + len - 1).to_u64()]
+                    let size: f32 = 0.0
+                    for g in list.glyphs.view_of()[from.to_u64()..(from + len).to_u64()] { if g.face != NONE { size = std.f32.max(size, fonts.insts[g.face.to_u64()].size) } }
+                    r = .Some(text_rect(x + a.x, y, b.x + b.adv - a.x, size))
+                }
+            },
+            .Text { font, from, len, x, y, .. } => {
+                let w = fonts.measure(font, list.text.view_of()[from.to_u64()..(from + len).to_u64()])
+                r = .Some(text_rect(x, y, w, fonts.desc(font).size))
+            },
+            .PushLayer { from, len, .. } => {
+                for k in from..from + len { if filter_reach(list.filters[k.to_u64()]) > 0.0 { return all } }
+                depth += 1
+            },
+            .PopLayer => {
+                if depth == 0 { return out }
+                depth -= 1
+            },
+            .PushMat { m: n } => {
+                mats.push(mat)
+                mat = mat.mul(n)
+            },
+            .PopMat => { if (try mats.pop()).ok() is .Some(v) { mat = v } },
+            .PushClip { .. } | .PushClipPath { .. } | .PushClipGlyphs { .. } | .PopClip => {},
+        }
+        if r is .Some(b) { out = join(out, box_area(mat, b)) }
+        i += 1
+    }
+    out
+}
+
+// Room for a line of text, with accents and slanted ends.
+priv fn text_rect(x: f32, y: f32, w: f32, size: f32) -> Rect { Rect { x: x - size, y: y - size * 1.5, w: w + size * 2.0, h: size * 2.3 } }
+
+priv fn box_area(m: Mat, r: Rect) -> Area {
+    let lx: f32 = 1.0e9
+    let ly: f32 = 1.0e9
+    let hx: f32 = -1.0e9
+    let hy: f32 = -1.0e9
+    for (cx, cy) in [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)] {
+        let (x, y) = m.apply(cx, cy)
+        lx = std.f32.min(lx, x)
+        ly = std.f32.min(ly, y)
+        hx = std.f32.max(hx, x)
+        hy = std.f32.max(hy, y)
+    }
+    let a = Area.around(lx, ly, hx, hy)
+    Area { x0: a.x0 - 1, y0: a.y0 - 1, x1: a.x1 + 1, y1: a.y1 + 1 }
+}

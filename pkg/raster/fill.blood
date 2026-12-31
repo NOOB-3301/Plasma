@@ -1,0 +1,313 @@
+/// Filling paths with smooth edges. Every edge adds the signed area it covers to the cells it
+/// crosses; a running sum along a row then gives each pixel's exact coverage.
+namespace raster
+
+/// A rectangle of whole pixels: `x0, y0` inside, `x1, y1` just outside.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub x0: i32 = 0
+    pub y0: i32 = 0
+    pub x1: i32 = 0
+    pub y1: i32 = 0
+}
+
+pub fn Area.is_empty(a: Area) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+
+pub fn Area.cut(a: Area, b: Area) -> Area {
+    Area {
+        x0: if a.x0 > b.x0 { a.x0 } else { b.x0 },
+        y0: if a.y0 > b.y0 { a.y0 } else { b.y0 },
+        x1: if a.x1 < b.x1 { a.x1 } else { b.x1 },
+        y1: if a.y1 < b.y1 { a.y1 } else { b.y1 },
+    }
+}
+
+/// The pixels a box in device space touches.
+pub fn Area.around(x0: f32, y0: f32, x1: f32, y1: f32) -> Area {
+    Area { x0: small(x0.floor()), y0: small(y0.floor()), x1: small(x1.ceil()), y1: small(y1.ceil()) }
+}
+
+// Far-off coordinates stay in a range where adding a few of them can't overflow.
+@inline
+priv fn small(v: f32) -> i32 { if v > 1.0e8 { 100_000_000 } else if v < -1.0e8 { -100_000_000 } else { v.to_i32() } }
+
+pub struct Filler {
+    pub area: Area = Area {}
+    w: u64 = 0
+    h: u64 = 0
+    cells: Vec<f32> = []
+    lo: Vec<u32> = []       // the first and last cell touched in each row
+    hi: Vec<u32> = []
+}
+
+/// Begins a shape that shows only inside `area`.
+pub fn Filler.start(mut r: Filler, area: Area) {
+    r.area = area
+    r.w = if area.is_empty() { 0 } else { (area.x1 - area.x0).to_u64() }
+    r.h = if area.is_empty() { 0 } else { (area.y1 - area.y0).to_u64() }
+    let need = (r.w + 2) * r.h
+    if r.cells.len() < need { r.cells = Vec.filled(need, 0.0) }
+    r.lo.clear()
+    r.hi.clear()
+    for _ in 0u64..r.h {
+        r.lo.push(NONE)
+        r.hi.push(0)
+    }
+}
+
+/// Adds a path's inside. Open pieces are closed.
+pub fn Filler.add(mut r: Filler, p: Path, m: Mat) {
+    let ox = r.area.x0.to_f32()
+    let oy = r.area.y0.to_f32()
+    let m = Mat { e: m.e - ox, f: m.f - oy, ..m }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let k: u64 = 0
+    let v: [f32] = p.pts
+    for verb in p.verbs {
+        if verb == LINE {
+            let (nx, ny) = m.apply(v[k], v[k + 1])
+            k += 2
+            r.line(x, y, nx, ny)
+            x = nx
+            y = ny
+        } else if verb == QUAD {
+            let (cx, cy) = m.apply(v[k], v[k + 1])
+            let (nx, ny) = m.apply(v[k + 2], v[k + 3])
+            k += 4
+            let bend = (x - cx * 2.0 + nx).abs() + (y - cy * 2.0 + ny).abs()
+            let n = steps(bend * 1.0)
+            let px = x
+            let py = y
+            for i in 1u64..n {
+                let t = i.to_f32() / n.to_f32()
+                let u = 1.0 - t
+                let qx = u * u * x + 2.0 * u * t * cx + t * t * nx
+                let qy = u * u * y + 2.0 * u * t * cy + t * t * ny
+                r.line(px, py, qx, qy)
+                px = qx
+                py = qy
+            }
+            r.line(px, py, nx, ny)
+            x = nx
+            y = ny
+        } else if verb == CUBIC {
+            let (ax, ay) = m.apply(v[k], v[k + 1])
+            let (bx, by) = m.apply(v[k + 2], v[k + 3])
+            let (nx, ny) = m.apply(v[k + 4], v[k + 5])
+            k += 6
+            let n = cubic_steps(x, y, ax, ay, bx, by, nx, ny)
+            let px = x
+            let py = y
+            for i in 1u64..n {
+                let (qx, qy) = cubic_at(x, y, ax, ay, bx, by, nx, ny, i.to_f32() / n.to_f32())
+                r.line(px, py, qx, qy)
+                px = qx
+                py = qy
+            }
+            r.line(px, py, nx, ny)
+            x = nx
+            y = ny
+        } else {
+            r.line(x, y, sx, sy)
+            x = sx
+            y = sy
+            if verb == MOVE {
+                let (nx, ny) = m.apply(v[k], v[k + 1])
+                k += 2
+                x = nx
+                y = ny
+                sx = nx
+                sy = ny
+            }
+        }
+    }
+    r.line(x, y, sx, sy)
+}
+
+// Lines for a curve that strays `bend` pixels from straight, for an error under a tenth of a pixel.
+@inline
+priv fn steps(bend: f32) -> u64 {
+    if !(bend > 0.4) { return 1 }
+    let n = bend.sqrt() * 1.6 + 1.0
+    if n > 200.0 { 200 } else { n.to_u64() }
+}
+
+@inline
+priv fn cubic_steps(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, nx: f32, ny: f32) -> u64 {
+    let p = (x - ax * 2.0 + bx).abs() + (y - ay * 2.0 + by).abs()
+    let q = (ax - bx * 2.0 + nx).abs() + (ay - by * 2.0 + ny).abs()
+    steps((if p > q { p } else { q }) * 3.0)
+}
+
+@inline
+priv fn cubic_at(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, nx: f32, ny: f32, t: f32) -> (f32, f32) {
+    let u = 1.0 - t
+    let c0 = u * u * u
+    let c1 = 3.0 * u * u * t
+    let c2 = 3.0 * u * t * t
+    let c3 = t * t * t
+    (c0 * x + c1 * ax + c2 * bx + c3 * nx, c0 * y + c1 * ay + c2 * by + c3 * ny)
+}
+
+/// Adds one edge, in pixels from the area's corner.
+priv fn Filler.line(mut r: Filler, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 == y1 || r.w == 0 { return }
+    let dir: f32 = 1.0
+    let ax = x0
+    let ay = y0
+    let bx = x1
+    let by = y1
+    if y0 > y1 {
+        dir = -1.0
+        ax = x1
+        ay = y1
+        bx = x0
+        by = y0
+    }
+    let h = r.h.to_f32()
+    if !(ay < h) || !(by > 0.0) { return }
+    let slope = (bx - ax) / (by - ay)
+    if ay < 0.0 {
+        ax -= ay * slope
+        ay = 0.0
+    }
+    if by > h {
+        bx -= (by - h) * slope
+        by = h
+    }
+    // Left of the area an edge counts at the area's side; right of it, in the spare cells.
+    let w = r.w.to_f32()
+    if ax >= 0.0 && bx >= 0.0 && ax <= w && bx <= w {
+        r.slope(ax, ay, bx, by, slope, dir)
+        return
+    }
+    let cuts: [f32; 2] = [0.0, w]
+    if slope < 0.0 { cuts = [w, 0.0] }
+    for c in cuts {
+        if (ax < c && bx > c) || (ax > c && bx < c) {
+            let y = ay + (c - ax) / slope
+            if y > ay && y < by {
+                r.side(ax, ay, c, y, slope, dir)
+                ax = c
+                ay = y
+            }
+        }
+    }
+    r.side(ax, ay, bx, by, slope, dir)
+}
+
+priv fn Filler.side(mut r: Filler, ax: f32, ay: f32, bx: f32, by: f32, slope: f32, dir: f32) {
+    let w = r.w.to_f32()
+    let mid = (ax + bx) / 2.0
+    if mid <= 0.0 { r.slope(0.0, ay, 0.0, by, 0.0, dir) } else if mid < w {
+        let a = if ax < 0.0 { 0.0 } else if ax > w { w } else { ax }
+        let b = if bx < 0.0 { 0.0 } else if bx > w { w } else { bx }
+        r.slope(a, ay, b, by, slope, dir)
+    }
+}
+
+// An edge going down, wholly inside 0..=w and 0..=h.
+@overflow(wrap)
+priv fn Filler.slope(mut r: Filler, x0: f32, y0: f32, x1: f32, y1: f32, slope: f32, dir: f32) {
+    let w = r.w.to_f32()
+    let x = x0
+    let row = y0.to_u64()
+    let last = y1.ceil().to_u64()
+    let stride = r.w + 2
+    let _ = x1
+    while row < last && row < r.h {
+        let top = row.to_f32()
+        let from = if y0 > top { y0 } else { top }
+        let to = if y1 < top + 1.0 { y1 } else { top + 1.0 }
+        let dy = to - from
+        let nx = x + slope * dy
+        if nx < 0.0 { nx = 0.0 }
+        if nx > w { nx = w }
+        let d = dy * dir
+        let a = if x < nx { x } else { nx }
+        let b = if x < nx { nx } else { x }
+        let af = a.floor()
+        let ai = af.to_u64()
+        let bc = b.ceil()
+        let bi = bc.to_u64()
+        let c: [f32] = r.cells.slice_mut(row * stride, (row + 1) * stride)
+        let end = ai + 1
+        if bi <= ai + 1 {
+            let m = (x + nx) * 0.5 - af
+            c[ai] += d - d * m
+            c[ai + 1] += d * m
+        } else {
+            let s = 1.0 / (b - a)
+            let p = a - af
+            let a0 = 0.5 * s * (1.0 - p) * (1.0 - p)
+            let q = b - bc + 1.0
+            let am = 0.5 * s * q * q
+            c[ai] += d * a0
+            if bi == ai + 2 { c[ai + 1] += d * (1.0 - a0 - am) } else {
+                let a1 = s * (1.5 - p)
+                c[ai + 1] += d * (a1 - a0)
+                for i in ai + 2..bi - 1 { c[i] += d * s }
+                let a2 = a1 + (bi - ai - 3).to_f32() * s
+                c[bi - 1] += d * (1.0 - a2 - am)
+            }
+            c[bi] += d * am
+            end = bi
+        }
+        if ai < r.lo[row] { r.lo[row] = ai.to_u32() }
+        if end > r.hi[row] { r.hi[row] = end.to_u32() }
+        x = nx
+        row += 1
+    }
+}
+
+/// Writes row `y`'s coverage (0..=255) to `cov`, one byte per pixel of the area's width, clears the
+/// row for the next shape, and answers which pixels it wrote: from, to. The rest are untouched.
+@overflow(wrap)
+pub fn Filler.row(mut r: Filler, y: u64, evenodd: bool, mut cov: Vec<u8>) -> (u64, u64) {
+    let lo = r.lo[y].to_u64()
+    if r.lo[y] == NONE { return (0, 0) }
+    let stride = r.w + 2
+    let hi = r.hi[y].to_u64()
+    let c: [f32] = r.cells.slice_mut(y * stride, (y + 1) * stride)
+    let sum: f32 = 0.0
+    let x = lo
+    let end = if hi + 1 < r.w { hi + 1 } else { r.w }
+    let zero = std.simd.f32x8.splat(0.0)
+    while x < end {
+        if x + 8 <= end && !std.simd.boolx8.any(std.simd.f32x8.load_slice(c, x) != zero) {
+            let v = level(sum, evenodd).to_u64() * 0x0101_0101_0101_0101
+            std.bytes.store_u64_le(mut cov.items, x, v)
+            x += 8
+            continue
+        }
+        sum += c[x]
+        c[x] = 0.0
+        cov[x] = level(sum, evenodd)
+        x += 1
+    }
+    while x < stride && x <= hi {
+        sum += c[x]
+        c[x] = 0.0
+        x += 1
+    }
+    // What runs off the right side of the area still covers the rest of the row.
+    let v = level(sum, evenodd)
+    if v > 0 && end < r.w && hi + 1 < r.w {
+        for i in end..r.w { cov[i] = v }
+        return (lo, r.w)
+    }
+    (lo, end)
+}
+
+@inline
+priv fn level(sum: f32, evenodd: bool) -> u8 {
+    let a = sum.abs()
+    if evenodd {
+        a = a - (a * 0.5).floor() * 2.0
+        if a > 1.0 { a = 2.0 - a }
+    } else if a > 1.0 { a = 1.0 }
+    (a * 255.0 + 0.5).to_u8()
+}

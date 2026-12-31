@@ -1,0 +1,184 @@
+/// Pixels and the ways of mixing colors into them.
+///
+/// A pixel is a `u32` whose bytes in memory are R, G, B, A, premultiplied. Colors people write are
+/// 0xRRGGBBAA, not premultiplied; `premul` turns one into the other.
+namespace raster
+
+pub struct Surface {
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Where this surface's top left pixel is on the page being painted (layers cover a part of it).
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub px: Vec<u32> = []
+}
+
+pub fn Surface.new(w: u64, h: u64) -> Surface { Surface { w, h, px: Vec.filled(w * h, 0) } }
+
+pub fn Surface.over(a: Area) -> Surface {
+    let w = if a.is_empty() { 0 } else { (a.x1 - a.x0).to_u64() }
+    let h = if a.is_empty() { 0 } else { (a.y1 - a.y0).to_u64() }
+    Surface { w, h, x: a.x0, y: a.y0, px: Vec.filled(w * h, 0) }
+}
+
+pub fn Surface.area(s: Surface) -> Area { Area { x0: s.x, y0: s.y, x1: s.x + s.w.to_i32(), y1: s.y + s.h.to_i32() } }
+
+@inline
+@overflow(wrap)
+pub fn premul(c: u32) -> u32 {
+    let a = c & 255
+    if a == 255 { return c.swap_bytes() }
+    let r = div255((c >> 24) * a)
+    let g = div255(((c >> 16) & 255) * a)
+    let b = div255(((c >> 8) & 255) * a)
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+@inline
+@overflow(wrap)
+pub fn div255(v: u32) -> u32 {
+    let t = v + 128
+    (t + (t >> 8)) >> 8
+}
+
+/// Scales all four channels by `k` of 255.
+@inline
+@overflow(wrap)
+pub fn fade(p: u32, k: u32) -> u32 {
+    let a = (p & 0x00FF00FF) * k + 0x00800080
+    let b = ((p >> 8) & 0x00FF00FF) * k + 0x00800080
+    (((a + ((a >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) | ((b + ((b >> 8) & 0x00FF00FF)) & 0xFF00FF00)
+}
+
+/// `s` laid over `d`.
+@inline
+@overflow(wrap)
+pub fn over(d: u32, s: u32) -> u32 { s + fade(d, 255 - (s >> 24)) }
+
+@inline
+@overflow(wrap)
+priv fn fade8(p: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let m = std.simd.u32x8.splat(0x00FF00FF)
+    let half = std.simd.u32x8.splat(0x00800080)
+    let s = std.simd.u32x8.splat(8)
+    let a = (p & m) * k + half
+    let b = ((p >> s) & m) * k + half
+    (((a + ((a >> s) & m)) >> s) & m) | ((b + ((b >> s) & m)) & std.simd.u32x8.splat(0xFF00FF00))
+}
+
+/// Covers a run of pixels with one premultiplied color.
+@overflow(wrap)
+pub fn fill_solid(mut d: [u32], c: u32) {
+    let a = c >> 24
+    if a == 0 { return }
+    let i: u64 = 0
+    let n = d.len()
+    let v = std.simd.u32x8.splat(c)
+    if a == 255 {
+        while i + 8 <= n {
+            std.simd.u32x8.store_slice(v, mut d, i)
+            i += 8
+        }
+        while i < n {
+            d[i] = c
+            i += 1
+        }
+        return
+    }
+    let k = std.simd.u32x8.splat(255 - a)
+    while i + 8 <= n {
+        std.simd.u32x8.store_slice(v + fade8(std.simd.u32x8.load_slice(d, i), k), mut d, i)
+        i += 8
+    }
+    while i < n {
+        d[i] = over(d[i], c)
+        i += 1
+    }
+}
+
+/// Covers a run with one color through a coverage mask of the same length.
+@overflow(wrap)
+pub fn fill_masked(mut d: [u32], cov: [u8], c: u32) {
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 8 <= n {
+            let w = std.bytes.load_u64_le(cov, i)
+            if w == 0 {
+                i += 8
+                continue
+            }
+            if w == std.u64.MAX {
+                // A long solid middle.
+                let j = i + 8
+                while j + 8 <= n && std.bytes.load_u64_le(cov, j) == std.u64.MAX { j += 8 }
+                fill_solid(mut d[i..j], c)
+                i = j
+                continue
+            }
+            let k = lanes(w)
+            let s = fade8(std.simd.u32x8.splat(c), k)
+            let inv = std.simd.u32x8.splat(255) - (s >> std.simd.u32x8.splat(24))
+            std.simd.u32x8.store_slice(s + fade8(std.simd.u32x8.load_slice(d, i), inv), mut d, i)
+            i += 8
+            continue
+        }
+        let k = cov[i].to_u32()
+        if k != 0 { d[i] = over(d[i], fade(c, k)) }
+        i += 1
+    }
+}
+
+@inline
+priv fn lanes(w: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([(w & 255).to_u32(), ((w >> 8) & 255).to_u32(), ((w >> 16) & 255).to_u32(), ((w >> 24) & 255).to_u32(), ((w >> 32) & 255).to_u32(), ((w >> 40) & 255).to_u32(), ((w >> 48) & 255).to_u32(), (w >> 56).to_u32()])
+}
+
+/// Lays a row of premultiplied pixels over another, faded by `alpha` of 255.
+@overflow(wrap)
+pub fn blend_row(mut d: [u32], s: [u32], alpha: u32) {
+    let n = d.len()
+    let i: u64 = 0
+    let k = std.simd.u32x8.splat(alpha)
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load_slice(s, i)
+        if alpha != 255 { v = fade8(v, k) }
+        let inv = std.simd.u32x8.splat(255) - (v >> std.simd.u32x8.splat(24))
+        std.simd.u32x8.store_slice(v + fade8(std.simd.u32x8.load_slice(d, i), inv), mut d, i)
+        i += 8
+    }
+    while i < n {
+        d[i] = over(d[i], if alpha == 255 { s[i] } else { fade(s[i], alpha) })
+        i += 1
+    }
+}
+
+/// `blend_row` through a coverage mask.
+@overflow(wrap)
+pub fn blend_masked(mut d: [u32], s: [u32], cov: [u8]) {
+    let n = d.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(cov, i)
+        if w != 0 {
+            let v = std.simd.u32x8.load_slice(s, i)
+            if w != std.u64.MAX { v = fade8(v, lanes(w)) }
+            let inv = std.simd.u32x8.splat(255) - (v >> std.simd.u32x8.splat(24))
+            std.simd.u32x8.store_slice(v + fade8(std.simd.u32x8.load_slice(d, i), inv), mut d, i)
+        }
+        i += 8
+    }
+    while i < n {
+        if cov[i] != 0 { d[i] = over(d[i], fade(s[i], cov[i].to_u32())) }
+        i += 1
+    }
+}
+
+/// Multiplies one mask into another.
+@overflow(wrap)
+pub fn mask_by(mut a: [u8], b: [u8]) {
+    for i in 0u64..a.len() {
+        let y = b[i].to_u32()
+        if y != 255 { a[i] = div255(a[i].to_u32() * y).to_u8() }
+    }
+}

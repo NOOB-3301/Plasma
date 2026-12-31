@@ -1,0 +1,169 @@
+/// Pictures: decoding PNG, JPEG, GIF and WebP, and making them other sizes.
+namespace raster
+
+/// A decoded picture, premultiplied like `Surface`.
+pub struct Pixels {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub px: Vec<u32> = []
+    pub opaque: bool = true
+}
+
+pub struct BadImage { pub why: str }
+
+/// Width and height without decoding, as the page sees them (after the camera's rotation).
+pub fn image_size(bytes: [u8]) -> Option<(u32, u32)> {
+    let .Some(h) = image.probe(bytes, image.Caps {}) else { return .None }
+    if (h.format is .Jpeg) && jpeg_turn(bytes) >= 5 { .Some((h.h, h.w)) } else { .Some((h.w, h.h)) }
+}
+
+/// Decodes a picture; an animation gives its first frame.
+pub fn decode_image(bytes: [u8]) -> Pixels fails { BadImage } {
+    let got = image.decode(bytes, image.Caps {}) catch {
+        image.Error.Malformed => fail BadImage { why: "broken image data" },
+        image.Error.Unsupported => fail BadImage { why: "unsupported: image format" },
+        image.Error.PixelLimit { .. } => fail BadImage { why: "unsupported: image this large" },
+    }
+    let n = got.pixels.len() / 4
+    let p = Pixels { w: got.w, h: got.h, px: Vec.with_capacity(n) }
+    let src: [u8] = got.pixels
+    for i in 0u64..n {
+        let v = std.bytes.load_u32_le(src, i * 4)
+        if v >> 24 != 255 { p.opaque = false }
+        p.px.push(premul(v.swap_bytes()))
+    }
+    let turn = if bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 { jpeg_turn(bytes) } else { 1 }
+    if turn > 1 { turned(p, turn) } else { p }
+}
+
+// The EXIF orientation (1..8) a camera wrote into a JPEG.
+priv fn jpeg_turn(d: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 < d.len() && d[at] == 0xFF {
+        let kind = d[at + 1]
+        let len = u16_at(d, at + 2)
+        if kind == 0xDA || len < 2 { return 1 }
+        if kind == 0xE1 && u32_at(d, at + 4) == 0x45786966 {
+            let t = at + 10
+            let little = u8_at(d, t) == 0x49
+            let base = t + word(d, t + 4, 4, little)
+            for i in 0u64..word(d, base, 2, little) {
+                let r = base + 2 + i * 12
+                if word(d, r, 2, little) == 0x0112 {
+                    let v = word(d, r + 8, 2, little)
+                    return if v >= 1 && v <= 8 { v } else { 1 }
+                }
+            }
+            return 1
+        }
+        at += 2 + len
+    }
+    1
+}
+
+priv fn word(d: [u8], at: u64, size: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..size { v = (v << 8) | u8_at(d, if little { at + size - 1 - i } else { at + i }) }
+    v
+}
+
+priv fn turned(p: Pixels, turn: u64) -> Pixels {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let side = turn >= 5
+    let nw = if side { h } else { w }
+    let nh = if side { w } else { h }
+    let out: Vec<u32> = Vec.with_capacity(nw * nh)
+    for y in 0u64..nh {
+        for x in 0u64..nw {
+            let (sx, sy) = if turn == 2 { (w - 1 - x, y) } else if turn == 3 { (w - 1 - x, h - 1 - y) } else if turn == 4 { (x, h - 1 - y) } else if turn == 5 { (y, x) } else if turn == 6 { (y, h - 1 - x) } else if turn == 7 { (w - 1 - y, h - 1 - x) } else { (w - 1 - y, x) }
+            out.push(p.px[sy * w + sx])
+        }
+    }
+    Pixels { w: nw.to_u32(), h: nh.to_u32(), px: move out, opaque: p.opaque }
+}
+
+// For each output pixel: the first input pixel and the weights from there, `width` of them.
+struct Taps {
+    from: Vec<u32>
+    weight: Vec<f32>
+    width: u64
+}
+
+priv fn taps(src: u64, dst: u64) -> Taps {
+    let k = src.to_f32() / dst.to_f32()
+    let reach = if k > 1.0 { k } else { 1.0 }
+    let width = std.num.min(reach.ceil().to_u64() * 2 + 1, src)
+    let t = Taps { from: [], weight: [], width }
+    for i in 0u64..dst {
+        let mid = (i.to_f32() + 0.5) * k - 0.5
+        let first = (mid - reach).ceil()
+        let from = if first < 0.0 { 0 } else { std.num.min(first.to_u64(), src - width) }
+        let sum: f32 = 0.0
+        let at = t.weight.len()
+        for j in 0u64..width {
+            // Past an edge the edge's own pixel repeats, so its weight takes the rest.
+            let w = 1.0 - ((from + j).to_f32() - mid).abs() / reach
+            let w = if w > 0.0 { w } else { 0.0 }
+            sum += w
+            t.weight.push(w)
+        }
+        if sum > 0.0 { for j in 0u64..width { t.weight[at + j] = t.weight[at + j] / sum } } else { t.weight[at] = 1.0 }
+        t.from.push(from.to_u32())
+    }
+    t
+}
+
+/// The picture at another size: smoothed when it shrinks, interpolated when it grows.
+pub fn resample(s: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32> {
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 { return [] }
+    if sw == dw && sh == dh { return s.to_vec() }
+    let tx = taps(sw, dw)
+    let ty = taps(sh, dh)
+    // Rows first, into 4 floats a pixel, keeping only the rows the next output row needs.
+    let ring: Vec<Vec<f32>> = [Vec.filled(dw * 4, 0.0) for _ in 0u64..ty.width]
+    let held: Vec<u32> = Vec.filled(ty.width, NONE)
+    let out: Vec<u32> = Vec.with_capacity(dw * dh)
+    for y in 0u64..dh {
+        let from = ty.from[y].to_u64()
+        for j in 0u64..ty.width {
+            let row = from + j
+            let slot = row % ty.width
+            if held[slot] == row.to_u32() { continue }
+            held[slot] = row.to_u32()
+            shrink_row(s[row * sw..(row + 1) * sw], tx, mut ring[slot])
+        }
+        for x in 0u64..dw {
+            let sum = std.simd.f32x4.splat(0.5)
+            for j in 0u64..ty.width {
+                let w = ty.weight[y * ty.width + j]
+                if w == 0.0 { continue }
+                sum = std.simd.f32x4.fma(std.simd.f32x4.load_slice(ring[(from + j) % ty.width], x * 4), std.simd.f32x4.splat(w), sum)
+            }
+            out.push(narrow(std.simd.f32x4.to_u32(sum)))
+        }
+    }
+    out
+}
+
+priv fn shrink_row(s: [u32], t: Taps, mut out: Vec<f32>) {
+    for x in 0u64..t.from.len() {
+        let from = t.from[x].to_u64()
+        let sum = std.simd.f32x4.splat(0.0)
+        for j in 0u64..t.width {
+            let w = t.weight[x * t.width + j]
+            if w == 0.0 { continue }
+            sum = std.simd.f32x4.fma(std.simd.u32x4.to_f32(wide(s[from + j])), std.simd.f32x4.splat(w), sum)
+        }
+        std.simd.f32x4.store_slice(sum, mut out, x * 4)
+    }
+}
+
+/// A smaller copy for showing to an agent, at most `most` pixels wide and high.
+pub fn Surface.shrink(s: Surface, most: u64) -> Surface {
+    let big = std.num.max(s.w, s.h)
+    if big <= most || most == 0 { return Surface { w: s.w, h: s.h, x: s.x, y: s.y, px: s.px.clone() } }
+    let w = std.num.max((s.w * most + big / 2) / big, 1)
+    let h = std.num.max((s.h * most + big / 2) / big, 1)
+    Surface { w, h, px: resample(s.px, s.w, s.h, w, h) }
+}

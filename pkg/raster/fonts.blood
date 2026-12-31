@@ -525,7 +525,7 @@ priv fn Fonts.stretch(mut f: Fonts, id: u64, text: [u8], at: u64) -> (u64, u32) 
         let emoji = is_emoji(c)
         if c >= 0x23 && !emoji && p + n + 2 < text.len() && text[p + n] == 0xEF && text[p + n + 1] == 0xB8 && text[p + n + 2] == 0x8F { emoji = true }
         let next: u32 = NONE
-        if have && inst != NONE && c <= 32 { next = inst } else { next = f.pick(id, c, emoji) }
+        if have && inst != NONE && c <= 32 && !f.faces[f.insts[inst.to_u64()].face.to_u64()].color { next = inst } else { next = f.pick(id, c, emoji) }
         if have && next != inst { return (p, inst) }
         inst = next
         have = true

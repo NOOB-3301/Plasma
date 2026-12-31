@@ -1,0 +1,238 @@
+/// Outlining: turns a path into the shape a pen of some width draws along it, with caps, joins and
+/// dashes. The result is for filling with the nonzero rule.
+namespace raster
+
+@derive(Copy, Eq, Show) @repr(u8) pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq, Show) @repr(u8) pub enum Join { Miter, Round, Bevel }
+
+pub struct Pencil {
+    pub width: f32 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    pub miter: f32 = 4.0
+    pub dashes: Vec<f32> = []
+    pub offset: f32 = 0.0
+}
+
+struct Poly {
+    x: Vec<f32> = []
+    y: Vec<f32> = []
+    closed: bool = false
+}
+
+/// The outline of `p` drawn with `s`. `zoom` says how much bigger the result will be shown, which
+/// sets how finely curves are cut.
+pub fn stroke(p: Path, s: Pencil, zoom: f32) -> Path {
+    let out = Path {}
+    if !(s.width > 0.0) { return out }
+    let total: f32 = 0.0
+    for d in s.dashes { total += d }
+    for line in flatten(p, zoom) {
+        if total > 0.0 { for part in dash(line, s.dashes, s.offset, total) { stroke_line(part, s, zoom, mut out) } } else { stroke_line(line, s, zoom, mut out) }
+    }
+    out
+}
+
+priv fn Poly.add(mut q: Poly, x: f32, y: f32) {
+    let n = q.x.len()
+    if n > 0 && (q.x[n - 1] - x).abs() < 1.0e-5 && (q.y[n - 1] - y).abs() < 1.0e-5 { return }
+    q.x.push(x)
+    q.y.push(y)
+}
+
+priv fn flatten(p: Path, zoom: f32) -> Vec<Poly> {
+    let out: Vec<Poly> = []
+    let q = Poly {}
+    let k: u64 = 0
+    let v: [f32] = p.pts
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for verb in p.verbs {
+        if verb == MOVE || verb == CLOSE {
+            if verb == CLOSE { q.closed = true }
+            let sx: f32 = if q.x.len() > 0 { q.x[0] } else { 0.0 }
+            let sy: f32 = if q.y.len() > 0 { q.y[0] } else { 0.0 }
+            if q.x.len() > 0 { out.push(std.mem.replace(mut q, Poly {})) }
+            if verb == MOVE {
+                sx = v[k]
+                sy = v[k + 1]
+                k += 2
+            }
+            x = sx
+            y = sy
+            q.add(x, y)
+        } else if verb == LINE {
+            x = v[k]
+            y = v[k + 1]
+            k += 2
+            q.add(x, y)
+        } else {
+            let ax = v[k]
+            let ay = v[k + 1]
+            let bx = v[k + 2]
+            let by = v[k + 3]
+            let nx = bx
+            let ny = by
+            if verb == QUAD {
+                k += 4
+                // The same curve as a cubic.
+                bx = nx + (ax - nx) * 2.0 / 3.0
+                by = ny + (ay - ny) * 2.0 / 3.0
+                ax = x + (ax - x) * 2.0 / 3.0
+                ay = y + (ay - y) * 2.0 / 3.0
+            } else {
+                nx = v[k + 4]
+                ny = v[k + 5]
+                k += 6
+            }
+            let n = cubic_steps(x * zoom, y * zoom, ax * zoom, ay * zoom, bx * zoom, by * zoom, nx * zoom, ny * zoom) * 2
+            for i in 1u64..n {
+                let (px, py) = cubic_at(x, y, ax, ay, bx, by, nx, ny, i.to_f32() / n.to_f32())
+                q.add(px, py)
+            }
+            q.add(nx, ny)
+            x = nx
+            y = ny
+        }
+    }
+    if q.x.len() > 1 || out.len() == 0 { out.push(move q) }
+    // A lone point left behind by `Z` isn't a line.
+    let keep: Vec<Poly> = []
+    for q in move out {
+        if q.x.len() == 0 { continue }
+        if q.closed && q.x.len() > 2 {
+            let n = q.x.len() - 1
+            if (q.x[n] - q.x[0]).abs() < 1.0e-5 && (q.y[n] - q.y[0]).abs() < 1.0e-5 {
+                q.x.truncate(n)
+                q.y.truncate(n)
+            }
+        }
+        keep.push(move q)
+    }
+    keep
+}
+
+priv fn dash(q: Poly, dashes: Vec<f32>, offset: f32, total: f32) -> Vec<Poly> {
+    let out: Vec<Poly> = []
+    let count = dashes.len()
+    let n = q.x.len()
+    if n < 2 { return out }
+    // An odd list repeats with dashes and gaps swapped.
+    let i: u64 = 0
+    let period = if count % 2 == 1 { total * 2.0 } else { total }
+    let left = offset - (offset / period).floor() * period
+    while left >= dashes[i % count] && i < count * 2 {
+        left -= dashes[i % count]
+        i += 1
+    }
+    left = dashes[i % count] - left
+    let cur = Poly {}
+    let on = i % 2 == 0
+    if on { cur.add(q.x[0], q.y[0]) }
+    let segs = if q.closed { n } else { n - 1 }
+    for s in 0u64..segs {
+        let ax = q.x[s]
+        let ay = q.y[s]
+        let bx = q.x[(s + 1) % n]
+        let by = q.y[(s + 1) % n]
+        let len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+        let at: f32 = 0.0
+        while len - at > left {
+            at += left
+            let x = ax + (bx - ax) * at / len
+            let y = ay + (by - ay) * at / len
+            if on {
+                if cur.x.len() == 1 && left <= 0.0 { cur.add(x + 1.0e-4, y) } else { cur.add(x, y) }
+                out.push(std.mem.replace(mut cur, Poly {}))
+                if out.len() > 20_000 { return out }
+            } else { cur.add(x, y) }
+            on = !on
+            i += 1
+            left = dashes[i % count]
+        }
+        left -= len - at
+        if on { cur.add(bx, by) }
+    }
+    if on && cur.x.len() > 1 { out.push(move cur) }
+    out
+}
+
+// A piece of the outline, always wound the same way so that overlaps add up.
+priv fn piece(mut out: Path, pts: [f32]) {
+    let area: f32 = 0.0
+    let n = pts.len() / 2
+    for i in 0u64..n {
+        let j = (i + 1) % n
+        area += pts[i * 2] * pts[j * 2 + 1] - pts[j * 2] * pts[i * 2 + 1]
+    }
+    for i in 0u64..n {
+        let k = if area >= 0.0 { i } else { n - 1 - i }
+        if i == 0 { out.move_to(pts[k * 2], pts[k * 2 + 1]) } else { out.line_to(pts[k * 2], pts[k * 2 + 1]) }
+    }
+    out.close()
+}
+
+priv fn stroke_line(q: Poly, s: Pencil, zoom: f32, mut out: Path) {
+    let r = s.width / 2.0
+    let n = q.x.len()
+    if n == 1 {
+        // A dot: only round and square caps show it.
+        if s.cap is .Round { out.ellipse(q.x[0], q.y[0], r, r) }
+        if s.cap is .Square { out.rect(q.x[0] - r, q.y[0] - r, s.width, s.width) }
+        return
+    }
+    let segs = if q.closed && n > 2 { n } else { n - 1 }
+    for i in 0u64..segs {
+        let ax = q.x[i]
+        let ay = q.y[i]
+        let bx = q.x[(i + 1) % n]
+        let by = q.y[(i + 1) % n]
+        let len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+        if len <= 0.0 { continue }
+        let ux = (bx - ax) / len
+        let uy = (by - ay) / len
+        let open = segs != n
+        if s.cap is .Square && open {
+            if i == 0 {
+                ax -= ux * r
+                ay -= uy * r
+            }
+            if i == segs - 1 {
+                bx += ux * r
+                by += uy * r
+            }
+        }
+        let px = 0.0 - uy * r
+        let py = ux * r
+        piece(mut out, [ax + px, ay + py, bx + px, by + py, bx - px, by - py, ax - px, ay - py])
+        if s.cap is .Round && open {
+            if i == 0 { out.ellipse(q.x[0], q.y[0], r, r) }
+            if i == segs - 1 { out.ellipse(q.x[n - 1], q.y[n - 1], r, r) }
+        }
+        if i + 1 == segs && open { continue }
+        // The corner after this piece.
+        let cx = q.x[(i + 2) % n]
+        let cy = q.y[(i + 2) % n]
+        let l2 = ((cx - bx) * (cx - bx) + (cy - by) * (cy - by)).sqrt()
+        if l2 <= 0.0 { continue }
+        let vx = (cx - bx) / l2
+        let vy = (cy - by) / l2
+        let cross = ux * vy - uy * vx
+        let dot = ux * vx + uy * vy
+        if cross.abs() < 1.0e-4 && dot > 0.0 { continue }
+        let side: f32 = if cross > 0.0 { -1.0 } else { 1.0 }
+        let p1x = bx + px * side
+        let p1y = by + py * side
+        let p2x = bx - vy * r * side
+        let p2y = by + vx * r * side
+        if s.join is .Round && r * zoom > 0.6 && dot < 0.95 { out.ellipse(bx, by, r, r) } else if s.join is .Miter && dot > -0.9999 {
+            // The tips meet along the bisector, 1/sin(half the angle) widths out.
+            let k = 2.0 / (1.0 + dot)
+            if k.sqrt() <= s.miter {
+                let mx = (0.0 - uy - vy) * side * r / (1.0 + dot)
+                let my = (ux + vx) * side * r / (1.0 + dot)
+                piece(mut out, [bx, by, p1x, p1y, bx + mx, by + my, p2x, p2y])
+            } else { piece(mut out, [bx, by, p1x, p1y, p2x, p2y]) }
+        } else { piece(mut out, [bx, by, p1x, p1y, p2x, p2y]) }
+    }
+}
