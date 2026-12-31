@@ -1,0 +1,103 @@
+namespace net
+
+priv fn set(href: str, part: UrlPart, v: str) -> str {
+    let .Some(u) = url_parse(href) else { return "bad" }
+    let _ = url_set(mut u, part, v)
+    u.text.clone()
+}
+
+test "url: setters keep the URL canonical and ignore bad values" {
+    assert set("https://a.com/x", .Protocol, "http:foo") == "http://a.com/x"
+    assert set("https://a.com/x", .Protocol, "mailto") == "https://a.com/x"
+    assert set("https://a.com:8080/x", .Port, "443") == "https://a.com/x"
+    assert set("https://a.com/x", .Port, "8x") == "https://a.com:8/x"
+    assert set("https://a.com/x", .Port, "70000") == "https://a.com/x"
+    assert set("https://a.com/x", .Host, "b.com:81/zz") == "https://b.com:81/x"
+    assert set("https://a.com/x", .Hostname, "b.com:81") == "https://a.com/x"
+    assert set("https://a.com/x", .Pathname, "a b?c#d") == "https://a.com/a%20b%3Fc%23d"
+    assert set("https://a.com/x#h", .Search, "q=1 2'") == "https://a.com/x?q=1%202%27#h"
+    assert set("https://a.com/x?q#h", .Hash, "") == "https://a.com/x?q"
+    assert set("https://a.com/", .Username, "me@") == "https://me%40@a.com/"
+    assert set("mailto:me", .Pathname, "/x") == "mailto:me"
+}
+
+test "url: request target, fragment and origin" {
+    let .Some(b) = url_parse("http://localhost:3000/a/b?x=1#frag") else { assert false; return }
+    assert request_target(b) == "/a/b?x=1" && without_fragment(b) == "http://localhost:3000/a/b?x=1"
+    let .Some(r) = url_resolve(b, "../c") else { assert false; return }
+    assert r.text == "http://localhost:3000/c" && same_origin(b, r)
+    assert url_parse("no base") is .None
+    assert site_of("a.b.example.co.uk") == "example.co.uk" && site_of("x.y.com") == "y.com" && site_of("127.0.0.1") == "127.0.0.1"
+}
+
+test "url: search params round trip" {
+    let l = params_parse("a=1&b=%F0%9F%98%80+x&&c&=d&%zz=%")
+    assert l.len() == 5 && l[1].1 == "😀 x" && l[2].0 == "c" && l[3].1 == "d" && l[4].0 == "%zz"
+    assert params_text(l) == "a=1&b=%F0%9F%98%80+x&c=&=d&%25zz=%25"
+}
+
+priv fn str_of(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv const PARTS: [(str, UrlPart); 11] = [
+    ("href", .Href), ("origin", .Origin), ("protocol", .Protocol), ("username", .Username), ("password", .Password),
+    ("host", .Host), ("hostname", .Hostname), ("port", .Port), ("pathname", .Pathname), ("search", .Search), ("hash", .Hash),
+]
+
+/// Runs the web-platform-tests data when `PLASMA_WPT_URL` names a directory holding it, with lone
+/// surrogates already replaced by U+FFFD.
+test "url: web-platform-tests data" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("PLASMA_WPT_URL") else { return }
+        let all = std.json.Value.parse(std.sys.Fs.read_text("$dir/clean_urltestdata.json")?)?
+        let run: u64 = 0
+        let bad: u64 = 0
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { break }
+            let .Some(input) = str_of(c, "input") else { continue }
+            run += 1
+            let got: Option<std.url.Url> = match str_of(c, "base") {
+                .Some(b) => match url_parse(b) { .Some(base) => url_resolve(base, input), .None => .None }
+                .None => url_parse(input)
+            }
+            let fails = c.get_view("failure") is .Some(_)
+            let ok = match got {
+                .None => fails
+                .Some(u) => {
+                    let same = !fails
+                    for (name, part) in PARTS {
+                        if str_of(c, name) is .Some(want) { if url_get(u, part) != want { same = false } }
+                    }
+                    same
+                }
+            }
+            if !ok {
+                bad += 1
+                let shown = match got { .Some(u) => u.text.clone(), .None => "(failure)" }
+                std.sys.Stdio.eprintln("parse <$input> got $shown")
+            }
+        }
+        std.sys.Stdio.eprintln("urltestdata: ${run - bad}/$run")
+        let sets = std.json.Value.parse(std.sys.Fs.read_text("$dir/clean_setters_tests.json")?)?
+        let srun: u64 = 0
+        let sbad: u64 = 0
+        for (name, part) in PARTS {
+            let .Some(list) = sets.get_view(name) else { continue }
+            for i in 0..list.len() {
+                let .Some(c) = list.at_view(i) else { break }
+                let .Some(u) = url_parse(str_of(c, "href") ?? "") else { continue }
+                let v = str_of(c, "new_value") ?? ""
+                srun += 1
+                let _ = url_set(mut u, part, v)
+                let .Some(want) = c.get_view("expected") else { continue }
+                let ok = true
+                for (n2, p2) in PARTS { if str_of(want, n2) is .Some(w) { if url_get(u, p2) != w { ok = false } } }
+                if !ok { sbad += 1; std.sys.Stdio.eprintln("set $name on ${str_of(c, "href") ?? ""} to <$v> got ${u.text}") }
+            }
+        }
+        std.sys.Stdio.eprintln("setters: ${srun - sbad}/$srun")
+        assert run > 800 && bad * 100 < run && srun > 250 && sbad * 100 < srun
+    }
+}

@@ -1,0 +1,403 @@
+/// URLs as the web sees them: parsing and resolution (WHATWG, by `std.url`), the setters behind
+/// `URL` and `location`, and `application/x-www-form-urlencoded` lists behind `URLSearchParams`.
+namespace net
+
+/// The parts `URL` exposes to JavaScript, under their JavaScript names.
+@derive(Copy, Eq, Show)
+pub enum UrlPart { Href, Origin, Protocol, Username, Password, Host, Hostname, Port, Pathname, Search, Hash }
+
+/// Parses an absolute URL.
+pub fn url_parse(text: str) -> Option<std.url.Url> { (try std.url.parse(text)).ok() }
+
+/// Parses `text` against `base`, the way every `href` and `src` is read.
+pub fn url_resolve(base: std.url.Url, text: str) -> Option<std.url.Url> {
+    (try std.url.Url.resolve(base, text)).ok()
+}
+
+/// Whether `scheme` (no colon) has a default port and a mandatory host.
+pub fn is_special(scheme: str) -> bool {
+    match scheme { "http" | "https" | "ws" | "wss" | "ftp" | "file" => true, _ => false }
+}
+
+/// The port a URL without one means, `0` when its scheme has none.
+pub fn default_port(scheme: str) -> u16 {
+    match scheme { "http" | "ws" => 80, "https" | "wss" => 443, "ftp" => 21, _ => 0 }
+}
+
+/// The port to dial for `u`.
+pub fn port_of(u: std.url.Url) -> u16 { u.port ?? default_port(u.scheme) }
+
+/// The URL without its fragment: what goes on the wire and what caches key on.
+pub fn without_fragment(u: std.url.Url) -> str {
+    match u.fragment {
+        .None => u.text.clone()
+        .Some(f) => u.text[0..u.text.len() - f.len() - 1].clone()
+    }
+}
+
+/// Path and query, as an HTTP/1.1 request line needs them.
+pub fn request_target(u: std.url.Url) -> str {
+    let out = if u.path.is_empty() { "/" } else { u.path.clone() }
+    if u.query is .Some(q) { out.push("?"); out.push(q) }
+    out
+}
+
+/// Whether `u` has an authority (`//`), even an empty one.
+priv fn has_host(u: std.url.Url) -> bool { u.text[u.scheme.len() + 1..].starts_with("//") }
+
+/// `mailto:x`, `data:...`: a path that is one opaque string and that most setters leave alone.
+pub fn has_opaque_path(u: std.url.Url) -> bool { !u.path.starts_with("/") && !has_host(u) }
+
+/// One part of `u` as the matching JavaScript getter returns it.
+pub fn url_get(u: std.url.Url, part: UrlPart) -> str {
+    match part {
+        .Href => u.text.clone()
+        .Origin => u.origin()
+        .Protocol => "${u.scheme}:"
+        .Username => u.username().to_owned()
+        .Password => u.password().to_owned()
+        .Host => match u.port { .Some(p) => "${u.host}:$p", .None => u.host.clone() }
+        .Hostname => u.host.clone()
+        .Port => match u.port { .Some(p) => "$p", .None => "" }
+        .Pathname => u.path.clone()
+        .Search => match u.query { .Some(q) => if q.is_empty() { "" } else { "?$q" }, .None => "" }
+        .Hash => match u.fragment { .Some(f) => if f.is_empty() { "" } else { "#$f" }, .None => "" }
+    }
+}
+
+/// Percent-encode sets, each holding the one before it.
+@derive(Copy, Eq, Show)
+pub enum EncodeSet { Control, Fragment, Query, SpecialQuery, Path, Userinfo, Component }
+
+priv fn must_encode(c: u8, set: EncodeSet) -> bool {
+    if c <= 0x1f || c >= 0x7f { return true }
+    let path: bool = match c { ' ' | '"' | '#' | '<' | '>' | '?' | '^' | '`' | '{' | '}' => true, _ => false }
+    let user: bool = path || (match c { '/' | ':' | ';' | '=' | '@' | '[' | '\\' | ']' | '|' => true, _ => false })
+    match set {
+        .Control => false
+        .Fragment => match c { ' ' | '"' | '<' | '>' | '`' => true, _ => false }
+        .Query => match c { ' ' | '"' | '#' | '<' | '>' => true, _ => false }
+        .SpecialQuery => match c { ' ' | '"' | '#' | '<' | '>' | '\'' => true, _ => false }
+        .Path => path
+        .Userinfo => user
+        .Component => user || (match c { '$' | '%' | '&' | '+' | ',' => true, _ => false })
+    }
+}
+
+priv const HEX_UP: [u8; 16] = b"0123456789ABCDEF"
+
+priv fn push_pct(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte('%')
+    out.push_byte(HEX_UP[(c >> 4).to_u64()])
+    out.push_byte(HEX_UP[(c & 15).to_u64()])
+}
+
+/// UTF-8 percent-encodes `s`; a `%` already there stays as it is except under `.Component`.
+pub fn percent_encode(s: str, set: EncodeSet) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if must_encode(c, set) { push_pct(mut out, c) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { return .Some(l - 'a' + 10) }
+    .None
+}
+
+/// Percent-decodes to bytes; a `%` without two hex digits is kept.
+pub fn percent_decode(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            if hex_val(s[i + 1]) is .Some(a) {
+                if hex_val(s[i + 2]) is .Some(b) {
+                    out.push(a * 16 + b)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+
+/// The input without ASCII tab and newline, which URL parsing ignores anywhere.
+priv fn drop_breaks(s: str) -> str {
+    if !(s.contains("\t") || s.contains("\n") || s.contains("\r")) { return s.clone() }
+    s.replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+priv struct Pieces {
+    scheme: str
+    userinfo: str
+    /// `.None` is a null host; `""` is an empty one (`file:///x`).
+    host: Option<str>
+    port: Option<u16>
+    path: str
+    query: Option<str>
+    fragment: Option<str>
+}
+
+priv fn pieces(u: std.url.Url) -> Pieces {
+    Pieces {
+        scheme: u.scheme.clone(), userinfo: u.userinfo.clone(),
+        host: if has_host(u) { .Some(u.host.clone()) } else { .None },
+        port: u.port, path: u.path.clone(), query: u.query.clone(), fragment: u.fragment.clone(),
+    }
+}
+
+/// Serializes and parses again, so the result is canonical (default ports, `/.` guards).
+priv fn rebuild(p: Pieces) -> Option<std.url.Url> {
+    let s = p.scheme.clone()
+    s.push(":")
+    if p.host is .Some(h) {
+        s.push("//")
+        if !p.userinfo.is_empty() { s.push(p.userinfo); s.push("@") }
+        s.push(h)
+        if p.port is .Some(n) { s.push(":$n") }
+    } else if p.path.starts_with("//") {
+        s.push("/.")
+    }
+    s.push(p.path)
+    if p.query is .Some(q) { s.push("?"); s.push(q) }
+    if p.fragment is .Some(f) { s.push("#"); s.push(f) }
+    url_parse(s)
+}
+
+priv fn cannot_have_credentials(u: std.url.Url) -> bool { u.host.is_empty() || u.scheme == "file" }
+
+priv fn scheme_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let l = c | 32
+        let alpha = l >= 'a' && l <= 'z'
+        if i == 0 && !alpha { return false }
+        if !(alpha || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+/// The leading digits of `s` as a port: `.None` when there are none or the number is too big.
+priv fn port_prefix(s: str) -> Option<u16> {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        n = n * 10 + (s.byte(i) - '0').to_u64()
+        if n > 65535 { return .None }
+        i += 1
+    }
+    if i == 0 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Assigns one part the way the matching JavaScript setter does. An invalid value leaves `u` as it
+/// was; only `.Href` reports that, by returning `false` (the binding throws). `.Origin` is read-only.
+pub fn url_set(mut u: std.url.Url, part: UrlPart, value: str) -> bool {
+    if part is .Href {
+        let .Some(n) = url_parse(value) else { return false }
+        u = n
+        return true
+    }
+    let v = if part is .Username | .Password { value.clone() } else { drop_breaks(value) }
+    // Clearing the port takes a truly empty value, not one that only tabs and newlines made empty.
+    if part is .Port && v.is_empty() && !value.is_empty() { return true }
+    if set_part(u, part, v) is .Some(n) { u = n }
+    true
+}
+
+priv fn set_part(u: std.url.Url, part: UrlPart, v: str) -> Option<std.url.Url> {
+    let p = pieces(u)
+    match part {
+        .Href | .Origin => return .None
+        .Protocol => {
+            let end: u64 = v.find(":") ?? v.len()
+            let s = std.text.ascii_lower_str(v[0..end].clone())
+            if !scheme_ok(s) || is_special(s) != is_special(u.scheme) { return .None }
+            if s == "file" && (!u.userinfo.is_empty() || u.port is .Some(_)) { return .None }
+            if u.scheme == "file" && u.host.is_empty() { return .None }
+            if p.port is .Some(n) { if n == default_port(s) { p.port = .None } }
+            p.scheme = s
+        }
+        .Username | .Password => {
+            if cannot_have_credentials(u) { return .None }
+            let enc = percent_encode(v, .Userinfo)
+            let user = if part is .Username { enc.clone() } else { u.username().to_owned() }
+            let pass = if part is .Password { enc } else { u.password().to_owned() }
+            p.userinfo = if pass.is_empty() { user } else { "$user:$pass" }
+        }
+        .Host | .Hostname => {
+            if has_opaque_path(u) { return .None }
+            return set_host(u, move p, v, part is .Host)
+        }
+        .Port => {
+            if cannot_have_credentials(u) { return .None }
+            if v.is_empty() { p.port = .None } else {
+                let .Some(n) = port_prefix(v) else { return .None }
+                p.port = .Some(n)
+            }
+        }
+        .Pathname => {
+            if has_opaque_path(u) { return .None }
+            let enc = percent_encode(v, .Path)
+            let special = is_special(u.scheme)
+            let slash = enc.starts_with("/") || (special && enc.starts_with("\\"))
+            p.path = if slash || (enc.is_empty() && !special && p.host is .Some(_)) { enc } else { "/$enc" }
+        }
+        .Search => {
+            if v.is_empty() { p.query = .None } else {
+                let q: view str = if v.starts_with("?") { v[1..] } else { v[0..] }
+                p.query = .Some(percent_encode(q, if is_special(u.scheme) { .SpecialQuery } else { .Query }))
+            }
+        }
+        .Hash => {
+            if v.is_empty() { p.fragment = .None } else {
+                let f: view str = if v.starts_with("#") { v[1..] } else { v[0..] }
+                p.fragment = .Some(percent_encode(f, .Fragment))
+            }
+        }
+    }
+    rebuild(p)
+}
+
+priv fn set_host(u: std.url.Url, move p: Pieces, v: str, with_port: bool) -> Option<std.url.Url> {
+    let special = is_special(u.scheme)
+    let is_file = u.scheme == "file"
+    let end = v.len()
+    let colon: Option<u64> = .None
+    let inside = false
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '/' || c == '?' || c == '#' || (c == '\\' && special) { end = i; break }
+        if c == '[' { inside = true }
+        if c == ']' { inside = false }
+        if c == ':' && !inside && !is_file {
+            if !with_port { return .None }
+            colon = .Some(i)
+            end = i
+            break
+        }
+    }
+    let host: str = v[0..end].clone()
+    if host.contains("@") { return .None }
+    if is_file && host.contains(":") && !host.starts_with("[") { return .None }
+    if host.is_empty() {
+        if special && !is_file { return .None }
+        if colon is .Some(_) || !u.userinfo.is_empty() || u.port is .Some(_) { return .None }
+    }
+    let probe = "${u.scheme}://$host/"
+    let .Some(parsed) = url_parse(probe) else { return .None }
+    p.host = .Some(parsed.host.clone())
+    if colon is .Some(at) {
+        if port_prefix(v[at + 1..]) is .Some(n) { p.port = .Some(n) }
+    }
+    rebuild(p)
+}
+
+/// Decodes one form field: `+` is a space, bad escapes stay, bad UTF-8 becomes U+FFFD.
+priv fn form_decode(s: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { raw.push(if s.byte(i) == '+' { ' ' } else { s.byte(i) }) }
+    let bytes = percent_decode(raw)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Parses `a=1&b=2` (no leading `?`), as `URLSearchParams` and form bodies are read.
+pub fn params_parse(q: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for piece in q.split("&") {
+        if piece.is_empty() { continue }
+        let eq: u64 = piece.find("=") ?? piece.len()
+        let value: str = if eq < piece.len() { form_decode(piece[eq + 1..]) } else { "" }
+        out.push((form_decode(piece[0..eq]), value))
+    }
+    out
+}
+
+priv fn push_form(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let l = c | 32
+        if (l >= 'a' && l <= 'z' && c < 0x80) || (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            push_pct(mut out, c)
+        }
+    }
+}
+
+/// The inverse of [[params_parse]], byte for byte what `URLSearchParams.toString()` gives.
+pub fn params_text(list: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte('&') }
+        push_form(mut out, list[i].0)
+        out.push_byte('=')
+        push_form(mut out, list[i].1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether two URLs share scheme, host and port. Opaque origins (`data:`, `about:`) share nothing.
+pub fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    let x = a.origin()
+    x != "null" && x == b.origin()
+}
+
+/// Loopback by name or address: served without the proxy, and trusted like `https`.
+pub fn is_local_host(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.") || host == "[::1]"
+        || host == "0.0.0.0" || host == "[::]"
+}
+
+/// A secure context for cookies and `window.isSecureContext`.
+pub fn is_trustworthy(u: std.url.Url) -> bool {
+    u.scheme == "https" || u.scheme == "wss" || u.scheme == "file" || is_local_host(u.host)
+}
+
+priv const SECOND_LEVEL: str = " ac co com edu gov net org gob gouv ne or go nom mil "
+
+/// Scheme-blind site (eTLD+1) of a host. There is no public suffix list on board: two-letter
+/// countries with a generic second label (`co.uk`) are handled, and a few shared hosting suffixes.
+pub fn site_of(host: str) -> str {
+    if host.starts_with("[") || host.is_empty() { return host.clone() }
+    let parts = host.split(".")
+    let n = parts.len()
+    if n <= 2 { return host.clone() }
+    let last = parts[n - 1]
+    if last.byte(last.len() - 1) >= '0' && last.byte(last.len() - 1) <= '9' { return host.clone() }
+    let tail = "${parts[n - 2]}.$last"
+    let keep: u64 = if is_public_suffix(tail) { 3 } else { 2 }
+    let out = parts[n - keep].clone()
+    for i in n - keep + 1..n { out.push("."); out.push(parts[i]) }
+    out
+}
+
+/// Whether nobody may set a cookie for all of `domain`. See [[site_of]] for what is known.
+pub fn is_public_suffix(domain: str) -> bool {
+    let parts = domain.split(".")
+    if parts.len() == 1 { return domain != "localhost" }
+    if parts.len() > 2 { return false }
+    if parts[1].len() == 2 && SECOND_LEVEL.contains(" ${parts[0]} ") { return true }
+    match domain {
+        "github.io" | "vercel.app" | "netlify.app" | "pages.dev" | "workers.dev" | "herokuapp.com"
+            | "web.app" | "firebaseapp.com" | "onrender.com" | "fly.dev" | "ngrok.io" | "ngrok.app" => true
+        _ => false
+    }
+}
+
+/// Scheme-aware "same site", as `SameSite` and `Sec-Fetch-Site` mean it.
+pub fn same_site(a: std.url.Url, b: std.url.Url) -> bool {
+    let sa = if a.scheme == "ws" { "http" } else if a.scheme == "wss" { "https" } else { a.scheme.clone() }
+    let sb = if b.scheme == "ws" { "http" } else if b.scheme == "wss" { "https" } else { b.scheme.clone() }
+    sa == sb && !a.host.is_empty() && site_of(a.host) == site_of(b.host)
+}

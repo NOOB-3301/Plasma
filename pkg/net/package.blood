@@ -1,3 +1,5 @@
 Package {
     name: "net"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    test_caps: [.Process, .Stdio, .Scheduler]
 }
