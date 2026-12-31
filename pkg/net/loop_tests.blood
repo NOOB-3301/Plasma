@@ -113,6 +113,21 @@ test "loop: a refused address leads to the next one" {
     }
 }
 
+test "loop: plain http through a proxy names the whole URL" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("*", Reply { echo: true })
+        l.proxy = Proxy { http: .Some(ProxyServer { host: "127.0.0.1", port: s.port, auth: "Basic eA==" }), https: .None, bypass: [] }
+        let id = l.submit(Request.new("http://far.test:81/a?b"))
+        let g = drive(mut l, mut s, id)
+        assert g.text.starts_with("GET http://far.test:81/a?b\nhost: far.test:81\n") && g.text.contains("proxy-authorization: Basic eA==")
+        assert get(mut l, mut s, "/near").text.starts_with("GET /near\n")
+        s.stop()
+    }
+}
+
 test "loop: event streams arrive piece by piece, and time out" {
     provide { std.sys.Host } {
         let l = Loop.open(quiet())?
