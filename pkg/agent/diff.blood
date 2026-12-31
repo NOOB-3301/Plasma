@@ -15,6 +15,14 @@ fn keyed(t: agent.ax.Tree) -> Map<u64, u32> {
 }
 fn is_cell(r: u8) -> bool { r is agent.role.CELL | agent.role.GRIDCELL | agent.role.ROWHEADER | agent.role.COLUMNHEADER }
 
+/// Whether a cell holds more than words and controls, like an open menu.
+fn holds_parts(t: agent.ax.Tree, c: u32) -> bool {
+    if c == 0 { return false }
+    let k = t.next_in(c, c)
+    while k != 0 { if t.n[k].role is agent.role.MENU | agent.role.DIALOG | agent.role.LIST | agent.role.TOOLTIP | agent.role.ALERT | agent.role.TABLE { return true }; k = t.next_in(k, c) }
+    false
+}
+
 const KEPT: u32 = ~(agent.ax.FOCUSED | agent.ax.SPACE | agent.ax.BEHIND)
 
 /// Where a thing stands, for changes that would mean little alone: `r3 Status`, `list "Cart"`.
@@ -78,7 +86,7 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
     // Gone: the top of each part that isn't there any more.
     let i = a.next_in(0, 0)
     while i != 0 {
-        if new.contains(tkey(a, i)) { i = if is_cell(a.n[i].role) { a.skip_in(i, 0) } else { a.next_in(i, 0) } }
+        if new.contains(tkey(a, i)) { i = if is_cell(a.n[i].role) && !holds_parts(a, i) && !holds_parts(b, new.lookup(tkey(a, i)) ?? 0) { a.skip_in(i, 0) } else { a.next_in(i, 0) } }
         else { gone.push(i); i = a.skip_in(i, 0) }
     }
     let kept: u64 = 0
@@ -90,7 +98,7 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
         kept += 1
         let y = b.n[j]
         let x = a.n[o]
-        if is_cell(y.role) && b.n[y.parent].role == agent.role.ROW {
+        if is_cell(y.role) && b.n[y.parent].role == agent.role.ROW && !holds_parts(a, o) && !holds_parts(b, j) {
             let was = View.cell_text(a, o)
             let now = View.cell_text(b, j)
             if was != now { lines.push("~ ${place(mut refs, b, d, j)} ${quoted(cut(was, 80).0)} -> ${quoted(cut(now, 120).0)}") }
@@ -99,13 +107,14 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
         }
         if x.role != y.role || x.name != y.name || x.value != y.value || (x.flags ^ y.flags) & KEPT != 0 {
             // A dialog or region named by its heading changes with it: the heading's line says it.
+            if y.role == agent.role.OPTION && b.n[y.parent].role == agent.role.COMBOBOX && x.name == y.name { j = b.next_in(j, 0); continue }
             if !(y.role is agent.role.DIALOG | agent.role.REGION | agent.role.GROUP && x.flags & KEPT == y.flags & KEPT) || y.first == 0 { lines.push(change_line(mut refs, a, o, b, d, j)) }
         }
         j = b.next_in(j, 0)
     }
     if kept * 3 < b.n.len() && b.n.len() > 12 && added.len() > 0 {
         let fresh: u64 = 0
-        for x in added { let k = x; let end = b.skip_in(x, 0); let stop = if end == 0 { b.n.len() } else { end.to_u64() }; fresh += stop - k.to_u64() }
+        for x in added { if b.n[x].role == agent.role.ROW { continue }; let k = x; let end = b.skip_in(x, 0); let stop = if end == 0 { b.n.len() } else { end.to_u64() }; fresh += stop - k.to_u64() }
         if fresh * 3 > b.n.len() * 2 && gone.len() > 0 { return Changes { text: "", all: true } }
     }
     // Something that went and something of the same kind that came in its place is one change.
@@ -124,6 +133,7 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
         } else { at += 1 }
     }
     let v = new_view(std.mem.replace(mut refs, Refs {}), b, ViewOptions {}, 0)
+    let told: Vec<u64> = []          // tables shown whole: their rows need no more words
     let k: u64 = 0
     let last_live: u32 = 0
     while k < added.len() {
@@ -132,8 +142,14 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
             let table = table_of(b, y)
             let n: u64 = 0
             while k + n < added.len() && b.n[added[k + n]].role == agent.role.ROW { n += 1 }
+            let rows = rows_of(b, table)
+            // Another page or order of the table: the table says it better than a list of rows.
+            if n > 5 && n * 2 > rows.len() { v.table(b, d, table); v.flush(); for l in std.mem.take(mut v.lines) { lines.push("${if l.starts_with("r") || l.starts_with("(") { "  " } else { "~ " }}$l") }; told.push(tkey(b, table)); k += n; continue }
+            let (cols, headed) = columns_of(b, table)
+            if headed { rows = rows.slice(1, rows.len()) }
+            let (kinds, _) = column_kinds(b, rows, cols)
             let show = if n > 5 { 3u64 } else { n }
-            for q in 0..show { let s = v.row(b, d, added[k + q], []); lines.push("+ $s") }
+            for q in 0..show { let s = v.row(b, d, added[k + q], kinds); lines.push("+ $s") }
             if n > show { lines.push("+ (${n - show} more new rows: look ${v.address(b, d, table)})") }
             k += n
             continue
@@ -162,7 +178,7 @@ pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> C
     let rows_gone: Vec<str> = []
     let more: u64 = 0
     for x in gone {
-        if a.n[x].role == agent.role.ROW { if refs.row_num.lookup(tkey(a, x)) is .Some(r) { rows_gone.push("r$r") } else { more += 1 }; continue }
+        if a.n[x].role == agent.role.ROW { if told.contains(tkey(a, table_of(a, x))) { continue }; if refs.row_num.lookup(tkey(a, x)) is .Some(r) { rows_gone.push("r$r") } else { more += 1 }; continue }
         let t = cut(a.text_of(x), 60).0
         let r = a.n[x].role
         if t.is_empty() && a.n[x].name.is_empty() && !agent.role.is_control(r) { continue }

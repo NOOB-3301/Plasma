@@ -191,7 +191,7 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
 
 /// Everything a tab can do right now without waiting.
 fn Browser.work(mut b: Browser, i: u64) needs { Io } {
-    b.tabs[i].rt.max_steps = 0
+    if !b.tabs[i].rt.stopped { b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4 }
     run_due(mut b.tabs[i].rt)
     b.after_script(i)
     b.load_fonts(i)
@@ -205,6 +205,12 @@ fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io } {
 /// After any script: errors, imports, new elements, and the requests they lead to.
 pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io } {
     for _ in 0..50u64 {
+        if b.tabs[i].rt.stopped {
+            b.tabs[i].rt.stopped = false
+            b.tabs[i].rt.page.errors.push(page.PageError { text: "a script ran for more than about ${b.settings.script_ms / 1000} s and was stopped" })
+        }
+        // A step is 65,536 calls and loop turns, a few milliseconds.
+        b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4
         b.tabs[i].rt.run_jobs()
         dom_changed(mut b.tabs[i].rt)
         let some = b.take_imports(i)
@@ -298,7 +304,10 @@ fn Browser.take_req(mut b: Browser, id: u64) -> Option<Req> {
 /// Whether anything is under way in the current tab.
 pub fn Browser.is_busy(b: Browser) -> bool { !b.busy_with(b.at, 0).is_empty() }
 /// Whether a timer or animation could still change the page.
-pub fn Browser.has_timers(b: Browser) -> bool { let p: view page.Page = b.tabs[b.at].rt.page; p.timers.len() > 0 || p.frames.len() > 0 || p.endings.len() > 0 }
+pub fn Browser.has_timers(b: Browser) -> bool { 
+    // A cache's clean-up in five minutes is nothing to wait for.
+    if web.next_due(b.tabs[b.at].rt) is .Some(t) { t - b.tabs[b.at].rt.page.now() < 5000.0 } else { false }
+}
 
 pub fn Browser.sleep(mut b: Browser, ms: u64) needs { Io } {
     let end = now_ms() + ms

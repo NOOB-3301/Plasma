@@ -369,14 +369,9 @@ fn has_text(t: agent.ax.Tree, c: u32) -> bool {
 @derive(Copy, Eq)
 enum Col { Plain, Links, Controls }
 
-fn View.table(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) {
-    let rows = rows_of(t, i)
-    let (cols, headed) = columns_of(t, i)
-    if headed { rows = rows.slice(1, rows.len()) }
-    let head = agent.role.name(t.n[i].role)
-    if t.n[i].name.len() > 0 { head.push(" ${quoted(t.n[i].name)}") }
-    head.push(" ${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }}")
-    // What each column holds, over all rows, so that the odd one out is never hidden.
+/// What each column holds, over all rows, so that the odd one out is never hidden; and for columns of buttons
+/// what to say about them.
+fn column_kinds(t: agent.ax.Tree, rows: Vec<u32>, cols: Vec<str>) -> (Vec<Col>, Vec<str>) {
     let kinds: Vec<Col> = []
     let same: Vec<str> = []
     for c in 0..cols.len() {
@@ -402,6 +397,17 @@ fn View.table(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) {
         kinds.push(if controls && (one || !links) { Col.Controls } else if links { Col.Links } else { Col.Plain })
         same.push(if !controls { "" } else if one { if sig == "button ${quoted(cols[c])}" { "" } else { sig } } else { "${agent.role.name(t.n[cell_controls(t, cells_of(t, rows[0])[c])[0]].role)}, named per row" })
     }
+    (kinds, same)
+}
+
+fn View.table(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) {
+    let rows = rows_of(t, i)
+    let (cols, headed) = columns_of(t, i)
+    if headed { rows = rows.slice(1, rows.len()) }
+    let head = agent.role.name(t.n[i].role)
+    if t.n[i].name.len() > 0 { head.push(" ${quoted(t.n[i].name)}") }
+    head.push(" ${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }}")
+    let (kinds, same) = column_kinds(t, rows, cols)
     if headed && !(v.opts.all && rows.len() == 0) {
         let hs: Vec<str> = []
         for c in 0..cols.len() {
