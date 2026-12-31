@@ -129,6 +129,8 @@ pub struct Bx {
     pub m_auto: f32 = 0.0
     pub m_base: f32 = 0.0
     pub m_last: f32 = 0.0
+    pub m_pos: f32 = 0.0
+    pub m_neg: f32 = 0.0
     pub n_w: f32 = std.f32.NAN       // width at which the height was last left to the content; of a Text: the room a bullet is given
     pub n_h: f32 = 0.0               // and what it asked for then
 }

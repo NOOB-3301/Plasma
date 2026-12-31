@@ -65,8 +65,10 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
                 if c.measure { note_measured(mut t, b, c) }
                 return
             }
-            // A block whose content doesn't look at its height only changes its own height.
-            if x.l_cons.w == c.w && x.kind is .Block | .Cell | .Caption && !has(x.flags, PCT_H | BUTTON | CONTROL) && sty(e, x).column_count == 0 {
+            // A block whose content doesn't look at its height only changes its own height. Without a height
+            // of its own, though, its last child's margin sticks out of it.
+            let alike = root || has(x.flags, INLINES) || nan(x.l_cons.h) == nan(c.h) && x.l_cons.min_h == c.min_h
+            if alike && x.l_cons.w == c.w && x.kind is .Block | .Cell | .Caption && !has(x.flags, PCT_H | BUTTON | CONTROL) && sty(e, x).column_count == 0 {
                 let h = final_h(c, x.auto_h)
                 t.b[b].h = h
                 t.b[b].l_h = h
@@ -81,6 +83,8 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
             t.b[b].auto_h = x.m_auto
             t.b[b].base = x.m_base
             t.b[b].last_base = x.m_last
+            t.b[b].mb_pos = x.m_pos
+            t.b[b].mb_neg = x.m_neg
             t.b[b].shift = 0.0
             t.b[b].flags = t.b[b].flags & ~FINAL
             t.b[b].laid = 0
@@ -146,6 +150,8 @@ priv fn note_measured(mut t: Tree, b: u32, c: Cons) {
     // Without the shift of the last vertical alignment.
     t.b[b].m_base = x.base - x.shift
     t.b[b].m_last = x.last_base - x.shift
+    t.b[b].m_pos = x.mb_pos
+    t.b[b].m_neg = x.mb_neg
 }
 
 /// Lays out a box that is a formatting context of its own.
