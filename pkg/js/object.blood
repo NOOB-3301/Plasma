@@ -98,7 +98,7 @@ pub fn Rt.get_from(mut rt: Rt, start: u64, k: u32, recv: u64) -> u64 {
 pub fn Rt.call_getter(mut rt: Rt, g: u64, recv: u64) -> u64 {
     if g == UNDEF { return UNDEF }
     if !is_obj(g) {
-        return rt.run_native(g & LAZY_MASK, Args { base: rt.top.to_u32(), n: 0, this: recv })
+        return rt.run_native(g & LAZY_MASK, Args { base: rt.top.to_u32(), n: 0, this: recv, callee: UNBUILT | (g & LAZY_MASK).to_u32() })
     }
     rt.call(g, recv, [])
 }

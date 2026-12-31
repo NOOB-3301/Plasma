@@ -106,6 +106,12 @@ fn Rt.init_class(mut rt: Rt, class: u32) {
     init(mut rt, c, proto)
 }
 
+/// Set in `Args.callee` when the native ran without its function object having been made; the rest is its number.
+pub const UNBUILT: u32 = 0x8000_0000
+/// The number of the native function that runs, an index into `rt.natives`: tells apart functions that share code.
+@inline
+pub fn Rt.native_of(rt: Rt, a: Args) -> u64 { if a.callee >= UNBUILT { (a.callee - UNBUILT).to_u64() } else { rt.heap[a.callee.to_u64() + 2] } }
+
 /// Adds methods and accessors to an object.
 pub fn Rt.members(mut rt: Rt, o: u64, list: [Member]) {
     for m in list {
@@ -173,7 +179,7 @@ fn Rt.materialize(mut rt: Rt, o: u64, i: u32) -> u64 {
         LAZY_CLASS => { let c: u64 = rt.ctor(n); OBJ0 | c }
         LAZY_STACK => rt.stack_text(o)
         _ => {
-            rt.run_native(n.to_u64(), Args { base: rt.top.to_u32(), n: 0, this: OBJ0 | o })
+            rt.run_native(n.to_u64(), Args { base: rt.top.to_u32(), n: 0, this: OBJ0 | o, callee: UNBUILT | n })
         }
     }
     let at: u64 = rt.slot_at(o, i)

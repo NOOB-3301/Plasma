@@ -94,10 +94,10 @@ fn add_meta(mut rt: js.Rt, o: u64, name: str, f: fn(mut js.Rt, js.Args) -> u64, 
     rt.page.web.meta[at] = meta
 }
 @inline
-fn meta_of(rt: js.Rt, a: js.Args) -> u32 { rt.page.web.meta[rt.heap[a.callee.to_u64() + 2] - rt.page.web.meta_base.to_u64()] }
+fn meta_of(rt: js.Rt, a: js.Args) -> u32 { rt.page.web.meta[rt.native_of(a) - rt.page.web.meta_base.to_u64()] }
 /// The name a shared function was called by.
 fn called_name(mut rt: js.Rt, a: js.Args) -> str {
-    let n: u64 = rt.heap[a.callee.to_u64() + 2]
+    let n: u64 = rt.native_of(a)
     rt.key_text(rt.natives[n].name)
 }
 

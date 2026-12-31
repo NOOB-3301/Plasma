@@ -8,7 +8,7 @@ pub struct Args {
     pub n: u32             // how many were passed
     pub this: u64
     pub nt: u64 = UNDEF    // new.target: UNDEF when called without `new`
-    pub callee: u32 = 0    // the native function object, for its data values
+    pub callee: u32 = 0    // the native function object, for its data values; see `Rt.native_of`
 }
 
 /// A native function: returns a value, or EXC after storing the error (`rt.throw_*` do both).
