@@ -1,0 +1,843 @@
+/// The interpreter loop.
+namespace js
+
+@inline(always)
+fn sext(w: u64) -> u64 { ((w >> 32).to_i32()).to_i64().to_u64() }
+
+/// Runs from code place `start` in the current frame until the innermost FR_ENTRY frame ends, or a generator
+/// yields (`rt.yielded`). `throwing` starts by unwinding `rt.exc` instead.
+@inline(never)
+@overflow(wrap)
+fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
+    let pc: u64 = start
+    let base: u64 = rt.base
+    let ip: u64 = start - 1
+    let bad: bool = throwing
+    while true {
+        if bad {
+            let to: u64 = rt.unwind(ip)
+            if to == 0 { return rt.result }
+            pc = to
+            base = rt.base
+        }
+        bad = true
+        // Leaving this loop with `break` throws `rt.exc` from the instruction at `ip`.
+        while true {
+            let w: u64 = rt.code[pc]
+            ip = pc
+            pc += 1
+            let a: u64 = base + ((w >> 16) & 0xFFFF)
+            let b: u64 = base + ((w >> 32) & 0xFFFF)
+            let c: u64 = base + (w >> 48)
+            match w & 0xFF {
+                B_MOV => { rt.stack[a] = rt.stack[b] }
+                B_LDK => { rt.stack[a] = rt.code[pc]; pc += 1 }
+                B_LDI => { rt.stack[a] = INT0 | (w >> 32) }
+
+                // ---- Environments
+                B_NEWENV => {
+                    let n: u64 = w >> 48
+                    let parent: u64 = if ((w >> 32) & 0xFFFF) == NOREG.to_u64() { rt.heap[(rt.stack[base - 1] & 0xFFFF_FFFF) + 3] } else { rt.stack[b] }
+                    let e: u64 = rt.alloc(n + 1)
+                    rt.heap[e] = (parent & 0xFFFF_FFFF) | (K_ENV << 32) | (n << 40)
+                    let fill: u64 = if (w & 0x100) != 0 { TDZ } else { UNDEF }
+                    for k in 1..n + 1 { rt.heap[e + k] = fill }
+                    rt.stack[a] = CELL0 | e
+                }
+                B_COPYENV => {
+                    let o: u64 = rt.stack[a] & 0xFFFF_FFFF
+                    let n: u64 = rt.heap[o] >> 40
+                    let e: u64 = rt.alloc(n + 1)
+                    for k in 0..n + 1 { rt.heap[e + k] = rt.heap[o + k] }
+                    rt.stack[a] = CELL0 | e
+                }
+                B_GETENV => { rt.stack[a] = rt.heap[(rt.stack[b] & 0xFFFF_FFFF) + 1 + (w >> 48)] }
+                B_GETENVC => {
+                    let v: u64 = rt.heap[(rt.stack[b] & 0xFFFF_FFFF) + 1 + (w >> 48)]
+                    if v == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                    rt.stack[a] = v
+                    pc += 1
+                }
+                B_SETENV => { rt.heap[(rt.stack[b] & 0xFFFF_FFFF) + 1 + (w >> 48)] = rt.stack[a] }
+                B_SETENVC => {
+                    let at: u64 = (rt.stack[b] & 0xFFFF_FFFF) + 1 + (w >> 48)
+                    if rt.heap[at] == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                    rt.heap[at] = rt.stack[a]
+                    pc += 1
+                }
+                B_GETOUT | B_GETOUTC | B_GETOUTIMP => {
+                    let e: u64 = rt.heap[(rt.stack[base - 1] & 0xFFFF_FFFF) + 3] & 0xFFFF_FFFF
+                    let hops: u64 = (w >> 8) & 0xFF
+                    while hops > 0 { e = rt.heap[e] & 0xFFFF_FFFF; hops -= 1 }
+                    let v: u64 = rt.heap[e + 1 + (w >> 48)]
+                    if (w & 0xFF) != B_GETOUT {
+                        if (w & 0xFF) == B_GETOUTIMP && v != TDZ { v = rt.heap[(v & 0xFFFF_FFFF) + 1 + (v >> 32)] }
+                        if v == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                        pc += 1
+                    }
+                    rt.stack[a] = v
+                }
+                B_SETOUT | B_SETOUTC => {
+                    let e: u64 = rt.heap[(rt.stack[base - 1] & 0xFFFF_FFFF) + 3] & 0xFFFF_FFFF
+                    let hops: u64 = (w >> 8) & 0xFF
+                    while hops > 0 { e = rt.heap[e] & 0xFFFF_FFFF; hops -= 1 }
+                    let at: u64 = e + 1 + (w >> 48)
+                    if (w & 0xFF) == B_SETOUTC {
+                        if rt.heap[at] == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                        pc += 1
+                    }
+                    rt.heap[at] = rt.stack[a]
+                }
+                B_GETIMP => {
+                    let v: u64 = rt.heap[(rt.stack[b] & 0xFFFF_FFFF) + 1 + (w >> 48)]
+                    if v != TDZ { v = rt.heap[(v & 0xFFFF_FFFF) + 1 + (v >> 32)] }
+                    if v == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                    rt.stack[a] = v
+                    pc += 1
+                }
+                B_CHKTDZ => {
+                    if rt.stack[a] == TDZ { rt.pc = pc; rt.throw_tdz(rt.code[pc]); break }
+                    pc += 1
+                }
+
+                // ---- Globals and dynamic names
+                B_GETG => {
+                    let k: u64 = rt.code[pc + 1]
+                    let v: u64 = ABSENT
+                    if (k >> 63) != 0 { v = rt.lexicals[k & 0xFFFF_FFFF] }
+                    else if (rt.heap[rt.global] & 0xFFFF_FFFF) == (k & 0xFFFF_FFFF) { v = rt.heap[(rt.heap[rt.global + 1] & 0xFFFF_FFFF) + 1 + (k >> 32)] }
+                    if v >= HOLE {
+                        rt.pc = pc
+                        v = rt.get_global(pc)
+                        if v == EXC { break }
+                    }
+                    rt.stack[a] = v
+                    pc += 2
+                }
+                B_SETG => {
+                    rt.pc = pc
+                    let v: u64 = rt.stack[a]
+                    if rt.set_global(pc, v, (w & 0x100) != 0) == EXC { break }
+                    pc += 2
+                }
+
+                // ---- Properties
+                B_GETPOWN => {
+                    let o: u64 = rt.stack[b]
+                    let k: u64 = rt.code[pc + 1]
+                    if (o >> 48) == TAG_OBJ && (rt.heap[o & 0xFFFF_FFFF] & 0xFFFF_FFFF) == k {
+                        rt.stack[a] = rt.heap[(o & 0xFFFF_FFFF) + (rt.code[pc] >> 32)]
+                        pc += 3
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.get_miss(ip, o)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                        pc += 3
+                    }
+                }
+                B_GETP | B_GETM => {
+                    let o: u64 = rt.stack[b]
+                    let v: u64 = ABSENT
+                    if (o >> 48) == TAG_OBJ {
+                        let k: u64 = rt.code[pc + 1]
+                        let i: u64 = o & 0xFFFF_FFFF
+                        if (rt.heap[i] & 0xFFFF_FFFF) == (k & 0xFFFF_FFFF) {
+                            let h: u64 = k >> 32
+                            let at: u64 = rt.code[pc] >> 32
+                            if h == 0 { h = i } else if rt.code[pc + 2] != rt.epoch { at = 0 }
+                            if at < 0x4000_0000 { if at != 0 { v = rt.heap[h + at] } }
+                            else { v = rt.heap[(rt.heap[h + 1] & 0xFFFF_FFFF) + (at & 0x3FFF_FFFF)] }
+                        }
+                    }
+                    if v >= ABSENT {
+                        rt.pc = pc
+                        v = rt.get_miss(ip, o)
+                        if v == EXC { break }
+                    }
+                    if (w & 0xFF) == B_GETM { rt.stack[a + 1] = o }
+                    rt.stack[a] = v
+                    pc += 3
+                }
+                B_GETMP => {
+                    let o: u64 = rt.stack[b]
+                    let k: u64 = rt.code[pc + 1]
+                    if (o >> 48) == TAG_OBJ && (rt.heap[o & 0xFFFF_FFFF] & 0xFFFF_FFFF) == (k & 0xFFFF_FFFF) && rt.code[pc + 2] == rt.epoch {
+                        let at: u64 = rt.code[pc] >> 32
+                        let h: u64 = k >> 32
+                        rt.stack[a + 1] = o
+                        rt.stack[a] = if at < 0x4000_0000 { rt.heap[h + at] } else { rt.heap[(rt.heap[h + 1] & 0xFFFF_FFFF) + (at & 0x3FFF_FFFF)] }
+                        pc += 3
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.get_miss(ip, o)
+                        if v == EXC { break }
+                        rt.stack[a + 1] = o
+                        rt.stack[a] = v
+                        pc += 3
+                    }
+                }
+                B_GETLEN => {
+                    let o: u64 = rt.stack[b]
+                    if (o >> 48) == TAG_OBJ && ((rt.heap[o & 0xFFFF_FFFF] >> 32) & 0xFF) == K_ARRAY { rt.stack[a] = uint(rt.heap[(o & 0xFFFF_FFFF) + 2]) }
+                    else if (o >> 48) == TAG_STR { rt.stack[a] = INT0 | (rt.heap[o & 0xFFFF_FFFF] & 0xFFFF_FFFF) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.get(o, A_length)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                    pc += 3
+                }
+                B_SETPOWN => {
+                    let o: u64 = rt.stack[a]
+                    let k: u64 = rt.code[pc + 1]
+                    if (o >> 48) == TAG_OBJ && (rt.heap[o & 0xFFFF_FFFF] & 0xFFFF_FFFF) == k {
+                        rt.heap[(o & 0xFFFF_FFFF) + (rt.code[pc] >> 32)] = rt.stack[b]
+                        pc += 3
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.stack[b]
+                        if rt.set_miss(ip, o, v) == EXC { break }
+                        pc += 3
+                    }
+                }
+                B_SETP | B_DEFP => {
+                    let o: u64 = rt.stack[a]
+                    let v: u64 = rt.stack[b]
+                    let k: u64 = rt.code[pc + 1]
+                    let done: bool = false
+                    if (o >> 48) == TAG_OBJ {
+                        let i: u64 = o & 0xFFFF_FFFF
+                        if (rt.heap[i] & 0xFFFF_FFFF) == (k & 0xFFFF_FFFF) && (k & 0xFFFF_FFFF) != 0 {
+                            let at: u64 = rt.code[pc] >> 32
+                            let to: u64 = k >> 32
+                            if to == 0 {
+                                rt.heap[if at < 0x4000_0000 { i + at } else { (rt.heap[i + 1] & 0xFFFF_FFFF) + (at & 0x3FFF_FFFF) }] = v
+                                done = true
+                            } else if rt.code[pc + 2] == rt.epoch {
+                                if at < 0x4000_0000 {
+                                    rt.heap[i + at] = v
+                                    rt.heap[i] = (rt.heap[i] & 0xFFFF_FFFF_0000_0000) | to
+                                    done = true
+                                } else {
+                                    let s: u64 = rt.heap[i + 1] & 0xFFFF_FFFF
+                                    let j: u64 = at & 0x3FFF_FFFF
+                                    if s != 0 && j <= (rt.heap[s] & 0xFFFF_FFFF) {
+                                        rt.heap[s + j] = v
+                                        rt.heap[i] = (rt.heap[i] & 0xFFFF_FFFF_0000_0000) | to
+                                        done = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !done {
+                        rt.pc = pc
+                        if rt.set_miss(ip, o, v) == EXC { break }
+                    }
+                    pc += 3
+                }
+                B_GETI => {
+                    let o: u64 = rt.stack[b]
+                    let k: u64 = rt.stack[c]
+                    let v: u64 = HOLE
+                    if (o >> 48) == TAG_OBJ && (k >> 48) == TAG_INT {
+                        let i: u64 = o & 0xFFFF_FFFF
+                        let e: u64 = rt.heap[i + 1] >> 32
+                        let n: u64 = k & 0xFFFF_FFFF
+                        if e != 0 && (rt.heap[i] & (F_SPARSE | F_EXOTIC)) == 0 && n < (rt.heap[e] & 0xFFFF_FFFF) { v = rt.heap[e + 1 + n] }
+                    }
+                    if v == HOLE {
+                        rt.pc = pc
+                        v = rt.get_value(o, k)
+                        if v == EXC { break }
+                    }
+                    rt.stack[a] = v
+                }
+                B_SETI => {
+                    let o: u64 = rt.stack[a]
+                    let k: u64 = rt.stack[b]
+                    let v: u64 = rt.stack[c]
+                    let done: bool = false
+                    if (o >> 48) == TAG_OBJ && (k >> 48) == TAG_INT {
+                        let i: u64 = o & 0xFFFF_FFFF
+                        let e: u64 = rt.heap[i + 1] >> 32
+                        let n: u64 = k & 0xFFFF_FFFF
+                        if e != 0 && (rt.heap[i] & (F_SPARSE | F_EXOTIC | F_FROZEN_ELEMS | F_PROTO)) == 0 && n < (rt.heap[e] & 0xFFFF_FFFF) {
+                            if rt.heap[e + 1 + n] != HOLE { rt.heap[e + 1 + n] = v; done = true }
+                        }
+                    }
+                    if !done {
+                        rt.pc = pc
+                        if rt.set_value(o, k, v, (w & 0x100) != 0) == EXC { break }
+                    }
+                }
+
+                // ---- Literals
+                B_NEWOBJ => { rt.stack[a] = rt.object_with((w >> 32) & 0xFFFF) }
+                B_MKOBJ => {
+                    let k: u64 = rt.code[pc]
+                    let n: u64 = w >> 48
+                    let s: u64 = k >> 32
+                    if s == 0 { s = rt.literal_shape(pc, n) }
+                    let words: u64 = 2 + rt.shapes[s].ninline.to_u64()
+                    let o: u64 = rt.alloc(words)
+                    rt.heap[o] = s | (K_OBJECT << 32)
+                    rt.heap[o + 1] = 0
+                    for i in 0..n { rt.heap[o + 2 + i] = rt.stack[b + i] }
+                    rt.stack[a] = OBJ0 | o
+                    pc += 1
+                }
+                B_MKARR => {
+                    let n: u64 = w >> 48
+                    let o: u64 = rt.array_with(n)
+                    if n > 0 {
+                        let e: u64 = rt.heap[(o & 0xFFFF_FFFF) + 1] >> 32
+                        for i in 0..n { rt.heap[e + 1 + i] = rt.stack[b + i] }
+                        rt.heap[(o & 0xFFFF_FFFF) + 2] = n
+                    }
+                    rt.stack[a] = o
+                }
+                B_APUSH => { let v: u64 = rt.stack[b]; let o: u64 = rt.stack[a]; rt.array_push(o, v) }
+                B_CLOSURE => {
+                    let e: u64 = if ((w >> 32) & 0xFFFF) == NOREG.to_u64() { rt.heap[(rt.stack[base - 1] & 0xFFFF_FFFF) + 3] } else { rt.stack[b] }
+                    let t: u64 = if (w >> 48) == NOREG.to_u64() { UNDEF } else { rt.stack[c] }
+                    rt.stack[a] = rt.new_closure(rt.code[pc].to_u32(), e, t)
+                    pc += 1
+                }
+
+                // ---- Calls
+                B_CALL => {
+                    let nb: u64 = a + 4
+                    let argc: u64 = (w >> 32) & 0xFFFF
+                    let f: u64 = rt.stack[nb - 1]
+                    if (f >> 48) == TAG_OBJ {
+                        let o: u64 = f & 0xFFFF_FFFF
+                        let hw: u64 = rt.heap[o]
+                        let kind: u64 = (hw >> 32) & 0xFF
+                        if kind == K_FUNC && (hw & F_CLASS) == 0 {
+                            rt.poll -= 1
+                            if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }
+                            rt.stack[nb - 2] = UNDEF
+                            rt.pc = pc
+                            let s: u64 = rt.enter(o, nb, argc, pc, (w >> 48) << 32)
+                            if s == 0 { break }
+                            pc = s
+                            base = nb
+                            continue
+                        }
+                        if kind == K_NATIVE {
+                            rt.pc = pc
+                            let id: u64 = rt.heap[o + 2]
+                            if id == NATIVE_CALL {
+                                // f.call(this, ...args): shift the window and call f itself.
+                                let g: u64 = rt.stack[nb]
+                                if (g >> 48) == TAG_OBJ {
+                                    let gw: u64 = rt.heap[g & 0xFFFF_FFFF]
+                                    if ((gw >> 32) & 0xFF) == K_FUNC && (gw & F_CLASS) == 0 {
+                                        rt.stack[nb - 1] = g
+                                        if argc == 0 { rt.stack[nb] = UNDEF } else { for i in 0..argc { rt.stack[nb + i] = rt.stack[nb + 1 + i] }; argc -= 1 }
+                                        rt.stack[nb - 2] = UNDEF
+                                        let s: u64 = rt.enter(g & 0xFFFF_FFFF, nb, argc, pc, (w >> 48) << 32)
+                                        if s == 0 { break }
+                                        pc = s
+                                        base = nb
+                                        continue
+                                    }
+                                }
+                            }
+                            let g = rt.natives[id].f
+                            let v: u64 = g(mut rt, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
+                            if v == EXC { break }
+                            rt.stack[c] = v
+                            continue
+                        }
+                    }
+                    rt.pc = pc
+                    let v: u64 = rt.call_window(nb, argc, UNDEF)
+                    if v == EXC { break }
+                    rt.stack[c] = v
+                }
+                B_CALLS => {
+                    rt.pc = pc
+                    let nb: u64 = a + 4
+                    let n: u64 = rt.spread_window(nb)
+                    if n == std.u64.MAX { break }
+                    let v: u64 = rt.call_window(nb, n, UNDEF)
+                    if v == EXC { break }
+                    rt.stack[c] = v
+                }
+                B_NEW | B_SUPER | B_NEWS | B_SUPERS => {
+                    rt.pc = pc
+                    let op: u64 = w & 0xFF
+                    let nb: u64 = a + 4
+                    let argc: u64 = (w >> 32) & 0xFFFF
+                    if op == B_NEWS || op == B_SUPERS { argc = rt.spread_window(nb); if argc == std.u64.MAX { break } }
+                    let f: u64 = rt.stack[nb - 1]
+                    let nt: u64 = if op == B_SUPER || op == B_SUPERS { rt.stack[nb - 2] } else { f }
+                    if !rt.is_constructor(f) { rt.throw_type("${rt.describe(f)} is not a constructor"); break }
+                    if rt.kind(f & 0xFFFF_FFFF) == K_FUNC {
+                        let top: u64 = rt.top
+                        if nb + 1 + argc > top { rt.top = nb + 1 + argc }
+                        rt.stack[nb] = UNDEF
+                        let ok: bool = rt.make_this(nb, nt)
+                        rt.top = top
+                        if !ok { break }
+                        rt.poll -= 1
+                        if rt.poll == 0 { if !rt.safepoint() { break } }
+                        rt.stack[nb - 2] = nt
+                        let s: u64 = rt.enter(f & 0xFFFF_FFFF, nb, argc, pc, ((w >> 48) << 32) | FR_CTOR)
+                        if s == 0 { break }
+                        pc = s
+                        base = nb
+                        continue
+                    }
+                    rt.stack[nb] = UNDEF
+                    let v: u64 = rt.call_window(nb, argc, nt)
+                    if v == EXC { break }
+                    rt.stack[c] = v
+                }
+                B_RET | B_RETU => {
+                    let v: u64 = if (w & 0xFF) == B_RET { rt.stack[a] } else { UNDEF }
+                    let s: u64 = rt.stack[base - 3]
+                    if (s & FR_ANY) != 0 {
+                        rt.pc = pc
+                        v = rt.leave_special(s, v)
+                        if (s & FR_ENTRY) != 0 { return v }
+                    }
+                    let r: u64 = rt.stack[base - 4]
+                    pc = r & 0xFFFF_FFFF
+                    base = r >> 32
+                    rt.base = base
+                    rt.top = s & 0xFFFF_FFFF
+                    rt.stack[base + ((s >> 32) & 0xFFFF)] = v
+                }
+
+                // ---- Jumps
+                B_JMP => {
+                    pc += sext(w)
+                    if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                }
+                B_JT | B_JF => {
+                    let v: u64 = rt.stack[a]
+                    let t: bool = if (v | 1) == TRUE { v == TRUE } else { rt.truthy(v) }
+                    if t == ((w & 0xFF) == B_JT) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    }
+                }
+                B_JNULLISH => { let v: u64 = rt.stack[a]; if (v | 1) == NULL || rt.is_dda(v) { pc += sext(w) } }
+                B_JNNULLISH => { let v: u64 = rt.stack[a]; if (v | 1) != NULL && !rt.is_dda(v) { pc += sext(w) } }
+                B_JUNDEF => { if rt.stack[a] == UNDEF { pc += sext(w) } }
+                B_JNUNDEF => { if rt.stack[a] != UNDEF { pc += sext(w) } }
+                B_JLT | B_JLE | B_JGT | B_JGE | B_JNLT | B_JNLE | B_JNGT | B_JNGE => {
+                    let x: u64 = rt.stack[base + ((w >> 8) & 0xFFF)]
+                    let y: u64 = rt.stack[base + ((w >> 20) & 0xFFF)]
+                    let op: u64 = (w & 0xFF) - B_JLT
+                    let t: bool = false
+                    if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT {
+                        let i: i32 = x.to_i32()
+                        let j: i32 = y.to_i32()
+                        t = match op & 3 { 0 => i < j, 1 => i <= j, 2 => i > j, _ => i >= j }
+                    } else if is_num(x) && is_num(y) {
+                        let i: f64 = f64_of(x)
+                        let j: f64 = f64_of(y)
+                        t = match op & 3 { 0 => i < j, 1 => i <= j, 2 => i > j, _ => i >= j }
+                    } else {
+                        rt.pc = pc
+                        let r: u64 = rt.compare((op & 3).to_u32(), x, y)
+                        if r == EXC { break }
+                        t = r == TRUE
+                    }
+                    if t == (op < 4) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    }
+                }
+                B_JSEQ | B_JSNE => {
+                    let x: u64 = rt.stack[base + ((w >> 8) & 0xFFF)]
+                    let y: u64 = rt.stack[base + ((w >> 20) & 0xFFF)]
+                    let t: bool = if x == y { x != NAN } else { if (x >> 48) == TAG_OBJ || (y >> 48) >= TAG_SPEC { false } else { rt.strict_eq(x, y) } }
+                    if t == ((w & 0xFF) == B_JSEQ) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    }
+                }
+                B_JEQ | B_JNE => {
+                    let x: u64 = rt.stack[base + ((w >> 8) & 0xFFF)]
+                    let y: u64 = rt.stack[base + ((w >> 20) & 0xFFF)]
+                    rt.pc = pc
+                    let r: u64 = rt.loose_eq(x, y)
+                    if r == EXC { break }
+                    if (r == TRUE) == ((w & 0xFF) == B_JEQ) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    }
+                }
+                B_JSEQK | B_JSNEK => {
+                    let x: u64 = rt.stack[a]
+                    let y: u64 = rt.code[pc]
+                    let t: bool = x == y || (x >> 48) != TAG_OBJ && (y >> 48) != TAG_SPEC && rt.strict_eq(x, y)
+                    if t == ((w & 0xFF) == B_JSEQK) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    } else { pc += 1 }
+                }
+                B_JTYPE | B_JNTYPE => {
+                    let x: u64 = rt.stack[base + ((w >> 8) & 0xFFF)]
+                    let t: bool = match (w >> 20) & 0xFFF {
+                        0 => x == UNDEF || rt.is_dda(x)
+                        1 => (x >> 48) == TAG_OBJ && (rt.heap[x & 0xFFFF_FFFF] & (F_CALLABLE | F_ISHTMLDDA)) == F_CALLABLE
+                        2 => x == NULL || (x >> 48) == TAG_OBJ && (rt.heap[x & 0xFFFF_FFFF] & F_CALLABLE) == 0
+                        3 => (x >> 48) == TAG_STR
+                        4 => is_num(x)
+                        5 => is_bool(x)
+                        6 => (x >> 48) == TAG_SYM
+                        _ => (x >> 48) == TAG_BIG
+                    }
+                    if t == ((w & 0xFF) == B_JTYPE) {
+                        pc += sext(w)
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    }
+                }
+                B_SWITCH => {
+                    let v: u64 = rt.stack[a]
+                    let k: u64 = rt.code[pc]
+                    let n: u64 = k >> 32
+                    if is_double(v) { v = num(std.f64.from_bits(v)) }
+                    let i: u64 = (v.to_i32().to_i64() - k.to_i32().to_i64()).to_u64()
+                    let to: u64 = if (v >> 48) == TAG_INT && i < n { rt.code[pc + 1 + i] } else { 0 }
+                    pc = if to == 0 { pc + 1 + n } else { pc + 1 + (to & 0xFFFF_FFFF) }
+                }
+
+                // ---- Operators
+                B_CMP => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    let op: u64 = (w >> 8) & 0xFF
+                    let r: u64 = FALSE
+                    if op >= 6 { r = bool(rt.strict_eq(x, y) == (op == 6)) }
+                    else if op >= 4 {
+                        rt.pc = pc
+                        r = rt.loose_eq(x, y)
+                        if r == EXC { break }
+                        if op == 5 { r = r ^ 1 }
+                    } else if is_num(x) && is_num(y) {
+                        let i: f64 = f64_of(x)
+                        let j: f64 = f64_of(y)
+                        r = bool(match op { 0 => i < j, 1 => i <= j, 2 => i > j, _ => i >= j })
+                    } else {
+                        rt.pc = pc
+                        r = rt.compare(op.to_u32(), x, y)
+                        if r == EXC { break }
+                    }
+                    rt.stack[a] = r
+                }
+                B_ADD => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT {
+                        let r: i64 = x.to_i32().to_i64() + y.to_i32().to_i64()
+                        rt.stack[a] = if r.to_i32().to_i64() == r { INT0 | r.to_u32().to_u64() } else { r.to_f64().to_bits() }
+                    } else if is_num(x) && is_num(y) { rt.stack[a] = dbl(f64_of(x) + f64_of(y)) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.add_values(x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_SUB => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT {
+                        let r: i64 = x.to_i32().to_i64() - y.to_i32().to_i64()
+                        rt.stack[a] = if r.to_i32().to_i64() == r { INT0 | r.to_u32().to_u64() } else { r.to_f64().to_bits() }
+                    } else if is_num(x) && is_num(y) { rt.stack[a] = dbl(f64_of(x) - f64_of(y)) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.arith(OP_SUB, x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_MUL => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    if is_num(x) && is_num(y) {
+                        let r: i64 = if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT { x.to_i32().to_i64() * y.to_i32().to_i64() } else { 0 }
+                        rt.stack[a] = if r != 0 && r.to_i32().to_i64() == r { INT0 | r.to_u32().to_u64() } else { num(f64_of(x) * f64_of(y)) }
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.arith(OP_MUL, x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_DIV => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    if is_num(x) && is_num(y) { rt.stack[a] = num(f64_of(x) / f64_of(y)) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.arith(OP_DIV, x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_MOD => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = rt.stack[c]
+                    if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT && x.to_i32() >= 0 && y.to_i32() > 0 { rt.stack[a] = int(x.to_i32() % y.to_i32()) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.arith(OP_MOD, x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_ARITH | B_BITI => {
+                    let x: u64 = rt.stack[b]
+                    let y: u64 = if (w & 0xFF) == B_BITI { INT0 | (w >> 48).to_i16().to_i32().to_u32().to_u64() } else { rt.stack[c] }
+                    let op: u64 = (w >> 8) & 0xFF
+                    if (x >> 48) == TAG_INT && (y >> 48) == TAG_INT && op >= OP_SHL.to_u64() {
+                        let i: i32 = x.to_i32()
+                        let j: i32 = y.to_i32()
+                        rt.stack[a] = match op {
+                            10 => int(i & j)
+                            11 => int(i | j)
+                            12 => int(i ^ j)
+                            7 => int(i << (j & 31))
+                            8 => int(i >> (j & 31))
+                            _ => uint((i.to_u32() >> (j & 31).to_u32()).to_u64())
+                        }
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.arith(op.to_u32(), x, y)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_ADDI | B_INC => {
+                    let x: u64 = rt.stack[b]
+                    let k: i64 = (w >> 48).to_i16().to_i64()
+                    if (x >> 48) == TAG_INT {
+                        let r: i64 = x.to_i32().to_i64() + k
+                        rt.stack[a] = if r.to_i32().to_i64() == r { INT0 | r.to_u32().to_u64() } else { r.to_f64().to_bits() }
+                    } else if is_double(x) { rt.stack[a] = dbl(std.f64.from_bits(x) + k.to_f64()) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = if (w & 0xFF) == B_INC { rt.inc_value(x, k, (w & 0x100) != 0) } else { rt.add_int(x, k.to_i32()) }
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+                B_NOT => { rt.stack[a] = bool(!rt.truthy(rt.stack[b])) }
+                B_TONUM => {
+                    let x: u64 = rt.stack[b]
+                    if !is_num(x) { rt.pc = pc; x = rt.to_numeric(x); if x == EXC { break } }
+                    rt.stack[a] = x
+                }
+                B_NEG => {
+                    let x: u64 = rt.stack[b]
+                    if (x >> 48) == TAG_INT && x != ZERO && x.to_i32() != std.i32.MIN { rt.stack[a] = int(0 - x.to_i32()) }
+                    else if is_num(x) { rt.stack[a] = num(-f64_of(x)) }
+                    else {
+                        rt.pc = pc
+                        let v: u64 = rt.unary_slow(B_NEG, x)
+                        if v == EXC { break }
+                        rt.stack[a] = v
+                    }
+                }
+
+                // ---- Iteration
+                B_ITERNEXT => {
+                    let it: u64 = base + ((w >> 8) & 0xFFF)
+                    let to: u64 = base + ((w >> 20) & 0xFFF)
+                    let n: u64 = rt.stack[it + 1]
+                    if (n >> 48) == TAG_CELL {
+                        // An array whose iterator nobody can see: [it] the array, [it + 1] the index.
+                        let o: u64 = rt.stack[it] & 0xFFFF_FFFF
+                        let i: u64 = n & 0xFFFF_FFFF
+                        if i < rt.heap[o + 2] {
+                            rt.stack[it + 1] = n + 1
+                            let e: u64 = rt.heap[o + 1] >> 32
+                            let v: u64 = HOLE
+                            if e != 0 && (rt.heap[o] & F_SPARSE) == 0 && i < (rt.heap[e] & 0xFFFF_FFFF) { v = rt.heap[e + 1 + i] }
+                            if v == HOLE { rt.pc = pc; v = rt.get(OBJ0 | o, index_key(i)); if v == EXC { rt.stack[it] = UNDEF; break } }
+                            rt.stack[to] = v
+                        } else { rt.stack[it] = UNDEF; pc += sext(w) }
+                    } else {
+                        rt.pc = pc
+                        let v: u64 = rt.iter_next(it)
+                        if v == EXC { break }
+                        if v == ABSENT { pc += sext(w) } else { rt.stack[to] = v }
+                    }
+                }
+                B_FORINNEXT => {
+                    rt.pc = pc
+                    let it: u64 = base + ((w >> 8) & 0xFFF)
+                    let v: u64 = rt.forin_next(it)
+                    if v == EXC { break }
+                    if v == ABSENT { pc += sext(w) } else { rt.stack[base + ((w >> 20) & 0xFFF)] = v }
+                }
+                B_ITERDONE => {
+                    rt.pc = pc
+                    let v: u64 = rt.get(rt.stack[base + ((w >> 8) & 0xFFF)], A_done)
+                    if v == EXC { break }
+                    if rt.truthy(v) { pc += sext(w) }
+                }
+                B_ITERRET => {
+                    rt.pc = pc
+                    let v: u64 = rt.iter_return(base + ((w >> 8) & 0xFFF))
+                    if v == EXC { break }
+                    if v == ABSENT { pc += sext(w) } else { rt.stack[base + ((w >> 20) & 0xFFF)] = v }
+                }
+
+                // ---- Coroutines
+                B_INITGEN => {
+                    rt.pc = pc
+                    let v: u64 = rt.start_generator(pc)
+                    if v == EXC { break }
+                    let s: u64 = rt.stack[base - 3]
+                    let r: u64 = rt.stack[base - 4]
+                    rt.base = r >> 32
+                    rt.top = s & 0xFFFF_FFFF
+                    if (s & FR_ENTRY) != 0 { return v }
+                    pc = r & 0xFFFF_FFFF
+                    base = r >> 32
+                    rt.stack[base + ((s >> 32) & 0xFFFF)] = v
+                }
+                B_AWAIT | B_YIELD => {
+                    rt.pc = pc
+                    let v: u64 = rt.suspend(pc, a, w)
+                    let s: u64 = rt.stack[base - 3]
+                    let r: u64 = rt.stack[base - 4]
+                    rt.base = r >> 32
+                    rt.top = s & 0xFFFF_FFFF
+                    if (s & FR_ENTRY) != 0 { rt.yielded = true; return v }
+                    pc = r & 0xFFFF_FFFF
+                    base = r >> 32
+                    rt.stack[base + ((s >> 32) & 0xFFFF)] = v
+                }
+                B_DELEGATE => {
+                    rt.pc = pc
+                    let v: u64 = rt.delegate(a, b)
+                    if v == EXC { break }
+                    if v != ABSENT { rt.stack[c] = v; pc += 1 }
+                }
+                B_THROW => { rt.pc = pc; rt.exc = rt.stack[a]; break }
+                B_ENDFIN => { if rt.stack[a] == int(1) { rt.pc = pc; rt.exc = rt.stack[a + 1]; break } }
+                B_NOP | B_DEBUGGER => {}
+                _ => {
+                    // Everything else is out of line: `misc` answers how many extra words it read, or NONE.
+                    rt.pc = pc
+                    let n: u32 = rt.misc(w, pc, base)
+                    if n == NONE { break }
+                    pc += n.to_u64()
+                }
+            }
+        }
+    }
+    EXC
+}
+
+/// A double's value, NaN in its one form.
+@inline(always)
+fn dbl(x: f64) -> u64 { if x != x { NAN } else { x.to_bits() } }
+
+@inline
+fn Rt.is_dda(rt: Rt, v: u64) -> bool { (v >> 48) == TAG_OBJ && (rt.heap[v & 0xFFFF_FFFF] & F_ISHTMLDDA) != 0 }
+
+/// Collects if wanted and counts steps. False when the budget is used up.
+@inline(never)
+fn Rt.safepoint(mut rt: Rt) -> bool {
+    if rt.want_gc { rt.collect() }
+    rt.poll = POLL
+    rt.steps += 1
+    if rt.steps > rt.max_steps { rt.stopped = true; rt.exc = UNDEF; return false }
+    true
+}
+
+/// Finds who handles `rt.exc`, thrown at `ip` in the current frame: the place to go on, or 0 when the
+/// entry frame ended (`rt.result`).
+@overflow(wrap)
+fn Rt.unwind(mut rt: Rt, at0: u64) -> u64 {
+    let at: u64 = at0
+    while true {
+        let base: u64 = rt.base
+        let f: u64 = rt.stack[base - 1]
+        let id: u64 = rt.fn_of(ref_of(f))
+        let from: u64 = rt.fns[id].handlers.to_u64()
+        let n: u64 = rt.fns[id].nhandlers.to_u64()
+        if !rt.stopped {
+            for i in from..from + n {
+                let h: Handler = rt.handlers[i]
+                if at < h.start.to_u64() || at >= h.end.to_u64() { continue }
+                let r: u64 = base + (h.reg & 0xFFFF).to_u64()
+                if (h.reg & FINALLY) != 0 {
+                    if rt.exc == ABSENT { rt.stack[r] = int(2); rt.stack[r + 1] = rt.result } else { rt.stack[r] = int(1); rt.stack[r + 1] = rt.exc }
+                } else {
+                    if rt.exc == ABSENT { continue }
+                    rt.stack[r] = rt.exc
+                }
+                rt.exc = UNDEF
+                return h.target.to_u64()
+            }
+        }
+        let s: u64 = rt.stack[base - 3]
+        let r: u64 = rt.stack[base - 4]
+        let v: u64 = EXC
+        if (s & FR_ASYNC) != 0 && !rt.stopped { v = rt.async_failed(s) }
+        else if (s & FR_GEN) != 0 { v = rt.generator_ended(s) }
+        rt.base = r >> 32
+        rt.top = s & 0xFFFF_FFFF
+        if (s & FR_ENTRY) != 0 { rt.result = v; return 0 }
+        if v != EXC {
+            rt.stack[rt.base + ((s >> 32) & 0xFFFF)] = v
+            return r & 0xFFFF_FFFF
+        }
+        at = (r & 0xFFFF_FFFF) - 1
+        rt.pc = r & 0xFFFF_FFFF
+    }
+    0
+}
+
+/// The value a frame with FR_* flags returns.
+fn Rt.leave_special(mut rt: Rt, s: u64, v0: u64) -> u64 {
+    let base: u64 = rt.base
+    let v: u64 = v0
+    if (s & FR_ASYNC) != 0 { v = rt.async_returned(s, v) }
+    else if (s & FR_GEN) != 0 { v = rt.generator_returned(s, v) }
+    else if (s & FR_CTOR) != 0 {
+        let this: u64 = rt.stack[base]
+        if !is_obj(v) { v = this }
+        rt.learn_size(rt.stack[base - 2], v)
+    }
+    if (s & FR_ENTRY) != 0 {
+        rt.base = rt.stack[base - 4] >> 32
+        rt.top = s & 0xFFFF_FFFF
+    }
+    v
+}
+
+/// Calls whatever is in a window of the running frame.
+fn Rt.call_window(mut rt: Rt, nb: u64, argc: u64, nt: u64) -> u64 {
+    let top: u64 = rt.top
+    if nb + 1 + argc > top { rt.top = nb + 1 + argc }
+    let r: u64 = rt.call_at(nb, argc, nt)
+    rt.top = top
+    r
+}
+
+/// Lays the array in a window's first argument out as arguments. `std.u64.MAX` when that threw.
+@overflow(wrap)
+fn Rt.spread_window(mut rt: Rt, nb: u64) -> u64 {
+    let o: u64 = ref_of(rt.stack[nb + 1])
+    let n: u64 = rt.array_len(o)
+    if nb + n + 64 > rt.stack.len() { if !rt.grow_stack(nb + n + 64) { return std.u64.MAX } }
+    let c: u64 = rt.elems(o)
+    for i in 0..n { let v: u64 = rt.heap[c + 1 + i]; rt.stack[nb + 1 + i] = if v == HOLE { UNDEF } else { v } }
+    n
+}

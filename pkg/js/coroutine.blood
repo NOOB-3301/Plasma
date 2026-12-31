@@ -1,0 +1,299 @@
+/// Generators and async functions. A suspended frame's registers move to a K_VALUES cell owned by its
+/// K_GEN object and come back to the top of the stack when it goes on.
+namespace js
+
+// K_GEN [2] states.
+const G_START: u64 = 0       // before the first instruction of the body
+const G_YIELD: u64 = 1       // at a yield or await
+const G_RUNNING: u64 = 2
+const G_DONE: u64 = 3
+const G_DRAIN: u64 = 4       // async generator waiting for a last await after the end
+// K_GEN [5] kinds.
+const GK_GEN: u64 = 0
+const GK_ASYNC: u64 = 1
+const GK_ASYNCGEN: u64 = 2
+// How a coroutine goes on.
+const M_NEXT: u64 = 0
+const M_THROW: u64 = 1
+const M_RETURN: u64 = 2
+
+/// Copies the current frame into `g`'s cell: code place, function, this and registers.
+@overflow(wrap)
+fn Rt.save_frame(mut rt: Rt, g: u64, pc: u64) {
+    let base: u64 = rt.base
+    let n: u64 = rt.top - base + 2
+    let c: u64 = ref_of(rt.heap[g + 3])
+    if rt.heap[g + 3] == UNDEF || (rt.heap[c] & 0xFFFF_FFFF) != n {
+        c = rt.alloc_exact(n | (K_VALUES << 32), n, UNDEF)
+        rt.heap[g + 3] = CELL0 | c
+    }
+    rt.heap[c + 1] = pc
+    for i in 0..n - 1 { rt.heap[c + 2 + i] = rt.stack[base - 1 + i] }
+}
+
+/// Puts the frame of `g` back at the top and runs it until it yields, awaits or ends.
+@overflow(wrap)
+fn Rt.resume(mut rt: Rt, g: u64, how: u64, v: u64) -> u64 {
+    if rt.depth >= MAX_DEPTH { return rt.throw_range("Maximum call stack size exceeded") }
+    let c: u64 = ref_of(rt.heap[g + 3])
+    let n: u64 = (rt.heap[c] & 0xFFFF_FFFF) - 2
+    let nb: u64 = rt.top + 4
+    let top: u64 = rt.top
+    if nb + n + 64 > rt.stack.len() { if !rt.grow_stack(nb + n + 64) { return EXC } }
+    let outer: u64 = rt.pc
+    for i in 0..n + 1 { rt.stack[nb - 1 + i] = rt.heap[c + 2 + i] }
+    let kind: u64 = rt.heap[g + 5]
+    rt.stack[nb - 4] = outer | (rt.base << 32)
+    rt.stack[nb - 3] = top | FR_ENTRY | FR_RESUMED | (if kind == GK_ASYNC { FR_ASYNC } else { FR_GEN })
+    rt.stack[nb - 2] = OBJ0 | g
+    rt.base = nb
+    rt.top = nb + n
+    let pc: u64 = rt.heap[c + 1]
+    let first: bool = rt.heap[g + 2] == G_START
+    rt.heap[g + 2] = G_RUNNING
+    rt.yielded = false
+    rt.depth += 1
+    let throwing: bool = false
+    if !first {
+        let w: u64 = rt.code[pc - 1]
+        let a: u64 = nb + ((w >> 16) & 0xFFFF)
+        if (w & 0xFF) == B_YIELD && ((w >> 8) & 0xFF) != 0 { rt.stack[a] = v; rt.stack[a + 1] = INT0 | how }
+        else if how == M_NEXT { rt.stack[a] = v }
+        else {
+            throwing = true
+            if how == M_THROW { rt.exc = v } else { rt.exc = ABSENT; rt.result = v }
+        }
+    }
+    let r: u64 = rt.run(pc, throwing)
+    rt.depth -= 1
+    rt.pc = outer
+    r
+}
+
+/// B_INITGEN: makes the generator object and leaves the frame.
+fn Rt.start_generator(mut rt: Rt, pc: u64) -> u64 {
+    let f: u64 = rt.stack[rt.base - 1]
+    let is_async: bool = (rt.fns[rt.fn_of(ref_of(f))].flags & FN_ASYNC) != 0
+    let p: u64 = rt.get(f, A_prototype)
+    if p == EXC { return EXC }
+    if !is_obj(p) { p = rt.intrinsic(if is_async { I_ASYNCGEN_PROTO } else { I_GEN_PROTO }) }
+    let g: u64 = rt.new_kind(K_GEN, ref_of(p), 0)
+    rt.heap[g + 2] = G_START
+    rt.heap[g + 5] = if is_async { GK_ASYNCGEN } else { GK_GEN }
+    rt.save_frame(g, pc)
+    OBJ0 | g
+}
+
+/// B_INITASYNC: gives an async function's frame its promise.
+fn Rt.start_async(mut rt: Rt) {
+    let p: u64 = rt.new_promise()
+    let g: u64 = rt.new_kind(K_GEN, ref_of(rt.intrinsics[I_OBJECT_PROTO]), 0)
+    rt.heap[g + 2] = G_RUNNING
+    rt.heap[g + 4] = p
+    rt.heap[g + 5] = GK_ASYNC
+    rt.stack[rt.base - 2] = OBJ0 | g
+    rt.stack[rt.base - 3] = rt.stack[rt.base - 3] | FR_ASYNC
+}
+
+/// B_YIELD and B_AWAIT: saves the frame, and answers what whoever ran it gets.
+fn Rt.suspend(mut rt: Rt, pc: u64, a: u64, w: u64) -> u64 {
+    let g: u64 = ref_of(rt.stack[rt.base - 2])
+    let v: u64 = rt.stack[a]
+    let s: u64 = rt.stack[rt.base - 3]
+    rt.save_frame(g, pc)
+    rt.heap[g + 2] = G_YIELD
+    if (w & 0xFF) == B_AWAIT {
+        rt.await_value(g, v)
+        return if (s & FR_RESUMED) != 0 { UNDEF } else { rt.heap[g + 4] }
+    }
+    if rt.heap[g + 5] == GK_ASYNCGEN {
+        rt.asyncgen_settle(g, v, false, false)
+        return ABSENT
+    }
+    // A result object from yield* goes out as it is.
+    if ((w >> 8) & 2) != 0 { v } else { rt.iter_result(v, false) }
+}
+
+/// `return v` in an async function's frame.
+fn Rt.async_returned(mut rt: Rt, s: u64, v: u64) -> u64 {
+    let g: u64 = ref_of(rt.stack[rt.base - 2])
+    let p: u64 = rt.heap[g + 4]
+    rt.heap[g + 2] = G_DONE
+    rt.heap[g + 3] = UNDEF
+    rt.resolve_promise(p, v)
+    if (s & FR_RESUMED) != 0 { UNDEF } else { p }
+}
+
+/// An async function ended with `rt.exc`.
+fn Rt.async_failed(mut rt: Rt, s: u64) -> u64 {
+    let g: u64 = ref_of(rt.stack[rt.base - 2])
+    let p: u64 = rt.heap[g + 4]
+    rt.heap[g + 2] = G_DONE
+    rt.heap[g + 3] = UNDEF
+    let e: u64 = rt.take_exc()
+    rt.reject_promise(p, e)
+    if (s & FR_RESUMED) != 0 { UNDEF } else { p }
+}
+
+fn Rt.generator_returned(mut rt: Rt, s: u64, v: u64) -> u64 {
+    let _: u64 = s
+    let g: u64 = ref_of(rt.stack[rt.base - 2])
+    rt.heap[g + 3] = UNDEF
+    if rt.heap[g + 5] == GK_ASYNCGEN {
+        rt.heap[g + 2] = G_DONE
+        rt.asyncgen_settle(g, v, true, false)
+        return ABSENT
+    }
+    rt.heap[g + 2] = G_DONE
+    rt.iter_result(v, true)
+}
+
+/// A generator ended by a throw, or by `return()` with nothing left to run.
+fn Rt.generator_ended(mut rt: Rt, s: u64) -> u64 {
+    let _: u64 = s
+    let g: u64 = ref_of(rt.stack[rt.base - 2])
+    rt.heap[g + 2] = G_DONE
+    rt.heap[g + 3] = UNDEF
+    if rt.heap[g + 5] == GK_ASYNCGEN {
+        let e: u64 = rt.take_exc()
+        rt.asyncgen_settle(g, e, true, true)
+        return ABSENT
+    }
+    if rt.exc == ABSENT { rt.exc = UNDEF; return rt.iter_result(rt.result, true) }
+    EXC
+}
+
+/// `{ value, done }`
+pub fn Rt.iter_result(mut rt: Rt, v: u64, done: bool) -> u64 {
+    if rt.result_shape == 0 {
+        let s: u32 = rt.root_shape(ref_of(rt.intrinsics[I_OBJECT_PROTO]), 2, 2)
+        s = rt.extend_shape(s, A_value, WEC)
+        rt.result_shape = rt.extend_shape(s, A_done, WEC)
+    }
+    let o: u64 = rt.alloc(4)
+    rt.heap[o] = rt.result_shape.to_u64() | (K_OBJECT << 32)
+    rt.heap[o + 1] = 0
+    rt.heap[o + 2] = v
+    rt.heap[o + 3] = bool(done)
+    OBJ0 | o
+}
+
+/// `next`, `throw` and `return` of generators.
+fn Rt.generator_resume(mut rt: Rt, this: u64, how: u64, v: u64, name: str) -> u64 {
+    if !rt.is_kind(this, K_GEN) || rt.heap[ref_of(this) + 5] != GK_GEN { return rt.throw_type("$name method called on incompatible receiver ${rt.describe(this)}") }
+    let g: u64 = ref_of(this)
+    let st: u64 = rt.heap[g + 2]
+    if st == G_RUNNING { return rt.throw_type("Generator is already running") }
+    if st == G_START && how != M_NEXT { rt.heap[g + 2] = G_DONE; rt.heap[g + 3] = UNDEF; st = G_DONE }
+    if st == G_DONE {
+        if how == M_THROW { return rt.throw(v) }
+        return rt.iter_result(if how == M_RETURN { v } else { UNDEF }, true)
+    }
+    rt.resume(g, how, v)
+}
+
+fn gen_next(mut rt: Rt, a: Args) -> u64 { rt.generator_resume(a.this, M_NEXT, rt.arg(a, 0), "next") }
+fn gen_throw(mut rt: Rt, a: Args) -> u64 { rt.generator_resume(a.this, M_THROW, rt.arg(a, 0), "throw") }
+fn gen_return_method(mut rt: Rt, a: Args) -> u64 { rt.generator_resume(a.this, M_RETURN, rt.arg(a, 0), "return") }
+
+// ---- Async generators. [4] is an array of requests: how, value, promise.
+
+fn asyncgen_next(mut rt: Rt, a: Args) -> u64 { rt.asyncgen_request(a, M_NEXT) }
+fn asyncgen_throw(mut rt: Rt, a: Args) -> u64 { rt.asyncgen_request(a, M_THROW) }
+fn asyncgen_return(mut rt: Rt, a: Args) -> u64 { rt.asyncgen_request(a, M_RETURN) }
+
+fn Rt.asyncgen_request(mut rt: Rt, a: Args, how: u64) -> u64 {
+    let p: u64 = rt.new_promise()
+    if !rt.is_kind(a.this, K_GEN) || rt.heap[ref_of(a.this) + 5] != GK_ASYNCGEN {
+        rt.throw_type("next method called on incompatible receiver ${rt.describe(a.this)}")
+        let e: u64 = rt.take_exc()
+        rt.reject_promise(p, e)
+        return p
+    }
+    let g: u64 = ref_of(a.this)
+    if rt.heap[g + 4] == UNDEF { let q: u64 = rt.array_with(3); rt.heap[g + 4] = q }
+    let q: u64 = rt.heap[g + 4]
+    rt.array_push(q, INT0 | how)
+    rt.array_push(q, rt.arg(a, 0))
+    rt.array_push(q, p)
+    let st: u64 = rt.heap[g + 2]
+    if st != G_RUNNING && st != G_DRAIN && rt.array_len(ref_of(q)) == 3 { rt.root(p); rt.asyncgen_run(g); rt.roots.truncate(rt.roots.len() - 1) }
+    p
+}
+
+/// Works on the oldest request while the generator is at rest.
+fn Rt.asyncgen_run(mut rt: Rt, g: u64) {
+    while true {
+        let q: u64 = ref_of(rt.heap[g + 4])
+        if rt.array_len(q) == 0 { return }
+        let st: u64 = rt.heap[g + 2]
+        if st == G_RUNNING || st == G_DRAIN { return }
+        let how: u64 = rt.elem_raw(q, 0) & 0xFFFF_FFFF
+        let v: u64 = rt.elem_raw(q, 1)
+        if st == G_START && how != M_NEXT { rt.heap[g + 2] = G_DONE; rt.heap[g + 3] = UNDEF; st = G_DONE }
+        if st == G_DONE {
+            if how == M_NEXT { rt.asyncgen_settle(g, UNDEF, true, false) }
+            else if how == M_THROW { rt.asyncgen_settle(g, v, true, true) }
+            else {
+                // return(v) waits for v first.
+                rt.heap[g + 2] = G_DRAIN
+                rt.await_value(g, v)
+            }
+            continue
+        }
+        let r: u64 = rt.resume(g, how, v)
+        if r == EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.heap[g + 2] = G_DONE; rt.asyncgen_settle(g, e, true, true) }
+        // Suspended at an await: the promise continues it. At a yield: the next request does.
+        if rt.heap[g + 2] == G_YIELD && !rt.at_yield(g) { return }
+    }
+}
+
+/// Did the suspended frame stop at a yield, not an await?
+fn Rt.at_yield(rt: Rt, g: u64) -> bool {
+    let c: u64 = ref_of(rt.heap[g + 3])
+    (rt.code[rt.heap[c + 1] - 1] & 0xFF) == B_YIELD
+}
+
+/// Answers the oldest request.
+fn Rt.asyncgen_settle(mut rt: Rt, g: u64, v: u64, done: bool, failed: bool) {
+    let q: u64 = ref_of(rt.heap[g + 4])
+    let n: u64 = rt.array_len(q)
+    if n < 3 { return }
+    let c: u64 = rt.elems(q)
+    let p: u64 = rt.heap[c + 3]
+    for i in 3..n { rt.heap[c + 1 + i - 3] = rt.heap[c + 1 + i] }
+    for i in n - 3..n { rt.heap[c + 1 + i] = HOLE }
+    rt.heap[q + 2] = n - 3
+    if failed { rt.reject_promise(p, v) } else { let r: u64 = rt.iter_result(v, done); rt.resolve_promise(p, r) }
+}
+
+/// What an awaiting coroutine does once the awaited promise settled. Runs as a job.
+fn Rt.await_done(mut rt: Rt, g: u64, v: u64, failed: bool) {
+    if rt.heap[g + 2] == G_DRAIN {
+        rt.heap[g + 2] = G_DONE
+        rt.asyncgen_settle(g, v, true, failed)
+        rt.asyncgen_run(g)
+        return
+    }
+    let r: u64 = rt.resume(g, if failed { M_THROW } else { M_NEXT }, v)
+    if rt.heap[g + 5] == GK_ASYNCGEN {
+        if r == EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.heap[g + 2] = G_DONE; rt.asyncgen_settle(g, e, true, true) }
+        if rt.heap[g + 2] != G_YIELD || rt.at_yield(g) { rt.asyncgen_run(g) }
+    }
+}
+
+/// B_DELEGATE: one step of `yield*`. `it` is the register of the inner iterator, `v` of what came in and how.
+/// ABSENT when the inner iterator has no `return`.
+fn Rt.delegate(mut rt: Rt, it: u64, v: u64) -> u64 {
+    rt.iter_expose(it)
+    let o: u64 = rt.stack[it]
+    let x: u64 = rt.stack[v]
+    let how: u64 = rt.stack[v + 1] & 0xFFFF_FFFF
+    if how == M_NEXT { return rt.call(rt.stack[it + 1], o, [x]) }
+    let m: u64 = rt.get(o, if how == M_THROW { A_throw } else { A_return })
+    if m == EXC { return EXC }
+    if !is_nullish(m) { return rt.call(m, o, [x]) }
+    if how == M_RETURN { return ABSENT }
+    if rt.iter_close(it) == EXC { return EXC }
+    rt.throw_type("The iterator does not provide a 'throw' method")
+}

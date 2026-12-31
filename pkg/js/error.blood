@@ -69,12 +69,12 @@ fn Rt.stack_frames(rt: Rt, max: u64, skip: u32) -> Vec<u64> {
     let pc: u64 = rt.pc
     let left: u32 = skip
     while base != 0 && out.len() < max {
-        let f: u64 = rt.stack[base - 2]
+        let f: u64 = rt.stack[base - 1]
         if rt.is_kind(f, K_FUNC) {
-            let id: u64 = rt.heap[ref_of(f) + 2]
+            let id: u64 = rt.fn_of(ref_of(f))
             if left > 0 { left -= 1 } else { out.push(id | (rt.position_at(id.to_u32(), pc).to_u64() << 32)) }
         }
-        let r: u64 = rt.stack[base - 5]
+        let r: u64 = rt.stack[base - 4]
         pc = r & 0xFFFF_FFFF
         base = (r >> 32) & 0xFFFF_FFFF
     }
@@ -148,7 +148,7 @@ pub fn Rt.describe(mut rt: Rt, v: u64) -> str {
     if rt.kind(o) == K_ARRAY { return "[object Array]" }
     if rt.has_flag(o, F_CALLABLE) {
         if rt.kind(o) == K_FUNC {
-            let f: FnInfo = rt.fns[rt.heap[o + 2]]
+            let f: FnInfo = rt.fns[rt.fn_of(o)]
             let n: u64 = rt.key_str(f.name)
             let name: str = rt.to_utf8(n)
             if name.len() > 0 { return if (f.flags & FN_CTOR) != 0 { "class $name" } else { name } }
@@ -162,7 +162,7 @@ pub fn Rt.describe(mut rt: Rt, v: u64) -> str {
         if i != NONE {
             let c: u64 = rt.heap[rt.slot_at(p, i)]
             if rt.is_kind(c, K_FUNC) {
-                let n: u64 = rt.key_str(rt.fns[rt.heap[ref_of(c) + 2]].name)
+                let n: u64 = rt.key_str(rt.fns[rt.fn_of(ref_of(c))].name)
                 return "#<${rt.to_utf8(n)}>"
             }
             if rt.is_kind(c, K_NATIVE) {

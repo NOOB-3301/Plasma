@@ -200,7 +200,7 @@ fn Rt.set_array_len(mut rt: Rt, o: u64, len: u64) -> bool {
             let end: u64 = if old < cap { old } else { cap }
             if rt.has_flag(o, F_SEALED_ELEMS | F_FROZEN_ELEMS) {
                 let i: u64 = end
-                while i > len { if rt.heap[c + i] != HOLE { rt.heap[o + 2] = i; return false } i -= 1 }
+                while i > len { if rt.heap[c + i] != HOLE { rt.heap[o + 2] = i; return false }; i -= 1 }
             } else { for i in len..end { rt.heap[c + 1 + i] = HOLE } }
         }
     }

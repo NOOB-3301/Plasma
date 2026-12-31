@@ -1,0 +1,84 @@
+/// Classes the core leaves to the library built-ins. Each entry stands in until its built-in is written:
+/// using it throws `unsupported: Name`. String and Number have the little that the core itself needs.
+namespace js
+
+fn Rt.add_library(mut rt: Rt) {
+    rt.add_class(Class { proto_kind: K_PRIM, ..Class.new("String", 1, string_ctor, string_init) })
+    rt.add_class(Class { proto_kind: K_PRIM, ..Class.new("Number", 1, number_ctor, number_init) })
+    for n in ["BigInt", "RegExp", "Date", "ArrayBuffer", "SharedArrayBuffer", "DataView"] { rt.add_class(Class.new(n, 0, missing_class, no_members)) }
+    rt.add_class(Class { hidden: true, ..Class.new("TypedArray", 0, missing_class, no_members) })
+    for n in ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Float16Array"] {
+        rt.add_class(Class { parent: C_TYPEDARRAY, ..Class.new(n, 0, missing_class, no_members) })
+    }
+}
+
+fn missing_class(mut rt: Rt, a: Args) -> u64 {
+    let k: u32 = rt.natives[rt.heap[a.callee.to_u64() + 2]].name
+    rt.throw_type("unsupported: ${rt.key_text(k)}")
+}
+
+fn string_ctor(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    let s: u64 = if a.n == 0 { rt.empty_str } else { if is_sym(v) && a.nt == UNDEF { let t: str = rt.key_text(v.to_u32()); rt.str(t) } else { rt.to_str(v) } }
+    if s == EXC || a.nt == UNDEF { return s }
+    let p: u64 = rt.proto_from(a.nt, C_STRING)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = s
+    rt.set_flag(o, F_EXOTIC)
+    OBJ0 | o
+}
+fn string_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "toString", f: string_value },
+        .{ name: "valueOf", f: string_value },
+        .{ name: "@@iterator", f: string_iterator },
+    ])
+}
+fn string_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.heap[p + 2] = rt.empty_str
+    rt.set_flag(p, F_EXOTIC)
+    string_members(mut rt, p)
+}
+fn string_value(mut rt: Rt, a: Args) -> u64 {
+    if is_str(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_str(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("String.prototype.valueOf requires that 'this' be a String")
+}
+fn string_iterator(mut rt: Rt, a: Args) -> u64 {
+    if is_nullish(a.this) { return rt.throw_type("String.prototype[Symbol.iterator] called on null or undefined") }
+    let s: u64 = rt.to_str(a.this)
+    if s == EXC { EXC } else { rt.new_iter(IT_STRING, s, int(0), UNDEF) }
+}
+
+fn number_ctor(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = if a.n == 0 { int(0) } else { rt.to_numeric(rt.arg(a, 0)) }
+    if v == EXC || a.nt == UNDEF { return v }
+    let p: u64 = rt.proto_from(a.nt, C_NUMBER)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = v
+    OBJ0 | o
+}
+fn number_members(mut rt: Rt, o: u64) { rt.members(o, [.{ name: "toString", f: number_to_string, len: 1 }, .{ name: "valueOf", f: number_value }]) }
+fn number_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.heap[p + 2] = int(0)
+    number_members(mut rt, p)
+}
+fn number_value(mut rt: Rt, a: Args) -> u64 {
+    if is_num(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_num(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("Number.prototype.valueOf requires that 'this' be a Number")
+}
+fn number_to_string(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = number_value(mut rt, a)
+    if v == EXC { return EXC }
+    let r: f64 = 10.0
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }; r = x }
+    if r < 2.0 || r > 36.0 { return rt.throw_range("toString() radix must be between 2 and 36") }
+    if r == 10.0 { return rt.num_str(f64_of(v)) }
+    let s: str = jslib.num.to_radix(f64_of(v), r.to_u32())
+    rt.str(s)
+}

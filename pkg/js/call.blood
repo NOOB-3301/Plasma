@@ -1,0 +1,313 @@
+/// Frames, calls and constructing.
+///
+/// A frame's registers sit in `rt.stack` from `base`: register 0 is `this`. Before it are
+///   base - 4   where to return: `code place | caller's base << 32`
+///   base - 3   `caller's top | result register << 32 | FR_* << 48`
+///   base - 2   new.target; in generators and async functions their K_GEN object
+///   base - 1   the function
+/// A caller builds the callee's `this` and arguments in place, so arguments are never copied.
+namespace js
+
+const FR_ENTRY: u64 = 1 << 48     // `run` returns when this frame ends
+const FR_CTOR: u64 = 2 << 48      // called with `new`
+const FR_ASYNC: u64 = 4 << 48     // an async function
+const FR_RESUMED: u64 = 8 << 48   // a coroutine that was suspended before
+const FR_GEN: u64 = 16 << 48
+const FR_ANY: u64 = 0xFF << 48
+/// Nested `run` calls allowed on the machine stack.
+const MAX_DEPTH: u64 = 1500
+
+@inline(always)
+pub fn Rt.fn_of(rt: Rt, o: u64) -> u64 { rt.heap[o + 2] & 0xFFFF_FFFF }
+
+/// Makes `rt.stack` at least `n` long. False when JavaScript's stack is used up (and a RangeError was thrown).
+@inline(never)
+fn Rt.grow_stack(mut rt: Rt, n: u64) -> bool {
+    if n > STACK_WORDS - 4096 { rt.throw_range("Maximum call stack size exceeded"); return false }
+    let to: u64 = std.num.min(n * 2, STACK_WORDS)
+    while rt.stack.len() < to { rt.stack.push(UNDEF) }
+    true
+}
+
+/// Starts a frame for the compiled function `o` whose `this` and `argc` arguments are at `nb`. Answers its
+/// first instruction, 0 when it threw.
+@inline
+@overflow(wrap)
+fn Rt.enter(mut rt: Rt, o: u64, nb: u64, argc: u64, pc: u64, how: u64) -> u64 {
+    let start: u64 = rt.heap[o + 2] >> 32
+    if start == 0 { start = rt.first_call(o); if start == 0 { return 0 } }
+    let h: u64 = rt.code[start - 1]
+    let top: u64 = nb + (h & 0xFFFF)
+    if top + 64 > rt.stack.len() { if !rt.grow_stack(top + 64) { return 0 } }
+    let np: u64 = (h >> 16) & 0xFFFF
+    let from: u64 = if argc < np { argc } else { np }
+    if (h & (FN_ARGS.to_u64() << 32)) != 0 { rt.keep_args(nb, argc, top) }
+    else { rt.stack[top - 1] = UNDEF }
+    let i: u64 = nb + 1 + from
+    while i < top - 1 { rt.stack[i] = UNDEF; i += 1 }
+    rt.stack[nb - 4] = pc | (rt.base << 32)
+    rt.stack[nb - 3] = rt.top | how
+    rt.base = nb
+    rt.top = top
+    start
+}
+
+@inline(never)
+fn Rt.first_call(mut rt: Rt, o: u64) -> u64 {
+    let id: u32 = rt.fn_of(o).to_u32()
+    if rt.fns[id].code == 0 { if !rt.compile(id) { return 0 } }
+    rt.heap[o + 2] = id.to_u64() | (rt.fns[id].code.to_u64() << 32)
+    rt.fns[id].code.to_u64()
+}
+
+/// Copies all arguments to a K_VALUES cell in the frame's last register.
+@inline(never)
+fn Rt.keep_args(mut rt: Rt, nb: u64, argc: u64, top: u64) {
+    let c: u64 = rt.alloc_exact(argc | (K_VALUES << 32), argc, UNDEF)
+    for i in 0..argc { rt.heap[c + 1 + i] = rt.stack[nb + 1 + i] }
+    rt.stack[top - 1] = CELL0 | c
+}
+
+/// The arguments of a native call from `from` on.
+pub fn Rt.args_vec(rt: Rt, a: Args, from: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..a.n { out.push(rt.stack[a.base + i]) }
+    out
+}
+
+/// Calls a function value. The result is EXC when it threw. Arguments and `this` need no rooting.
+pub fn Rt.call(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 {
+    let nb: u64 = rt.top + 4
+    if nb + args.len() + 64 > rt.stack.len() { if !rt.grow_stack(nb + args.len() + 64) { return EXC } }
+    rt.stack[nb - 1] = f
+    rt.stack[nb] = this
+    for i in 0..args.len() { rt.stack[nb + 1 + i] = args[i] }
+    rt.call_at(nb, args.len(), UNDEF)
+}
+
+/// Calls the function at `nb - 1` with `this` at `nb` and `argc` arguments after it.
+@overflow(wrap)
+fn Rt.call_at(mut rt: Rt, nb: u64, argc: u64, nt: u64) -> u64 {
+    let f: u64 = rt.stack[nb - 1]
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    let o: u64 = ref_of(f)
+    if rt.depth >= MAX_DEPTH { return rt.throw_range("Maximum call stack size exceeded") }
+    let pc: u64 = rt.pc
+    let top: u64 = rt.top
+    rt.depth += 1
+    let r: u64 = EXC
+    if rt.kind(o) == K_FUNC {
+        if rt.has_flag(o, F_CLASS) && nt == UNDEF { r = rt.throw_class_call(f) } else {
+            rt.stack[nb - 2] = nt
+            let start: u64 = rt.enter(o, nb, argc, pc, FR_ENTRY | (if nt == UNDEF { 0 } else { FR_CTOR }))
+            if start != 0 { r = rt.run(start, false) }
+        }
+    } else {
+        rt.top = nb + 1 + argc
+        r = rt.call_object(o, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], nt, callee: o.to_u32() })
+    }
+    rt.depth -= 1
+    rt.top = top
+    rt.pc = pc
+    r
+}
+
+fn Rt.throw_class_call(mut rt: Rt, f: u64) -> u64 {
+    let n: u64 = rt.key_str(rt.fns[rt.fn_of(ref_of(f))].name)
+    let s: str = rt.to_utf8(n)
+    rt.throw_type("Class constructor $s cannot be invoked without 'new'")
+}
+
+/// Calls a callable that isn't a compiled function.
+fn Rt.call_object(mut rt: Rt, o: u64, a: Args) -> u64 {
+    let kind: u64 = rt.kind(o)
+    if kind == K_NATIVE { let f = rt.natives[rt.heap[o + 2]].f; return f(mut rt, a) }
+    if kind == K_BOUND {
+        let c: u64 = ref_of(rt.heap[o + 4])
+        let args: Vec<u64> = []
+        for i in 0..(rt.heap[c] & 0xFFFF_FFFF) { args.push(rt.heap[c + 1 + i]) }
+        for i in 0..a.n { args.push(rt.stack[a.base + i]) }
+        let t: u64 = rt.heap[o + 2]
+        if a.nt == UNDEF { let this: u64 = rt.heap[o + 3]; return rt.call(t, this, args) }
+        return rt.construct(t, args, if a.nt == (OBJ0 | o) { t } else { a.nt })
+    }
+    rt.proxy_call(o, a)
+}
+
+/// `new f(...args)`; `nt` is new.target, normally `f` itself.
+pub fn Rt.construct(mut rt: Rt, f: u64, args: [u64], nt: u64) -> u64 {
+    let nb: u64 = rt.top + 4
+    if nb + args.len() + 64 > rt.stack.len() { if !rt.grow_stack(nb + args.len() + 64) { return EXC } }
+    rt.stack[nb - 1] = f
+    rt.stack[nb] = UNDEF
+    for i in 0..args.len() { rt.stack[nb + 1 + i] = args[i] }
+    if !rt.is_constructor(f) { return rt.throw_type("${rt.describe(f)} is not a constructor") }
+    if rt.kind(ref_of(f)) == K_FUNC {
+        let top: u64 = rt.top
+        rt.top = nb + 1 + args.len()
+        rt.root(nt)
+        let ok: bool = rt.make_this(nb, nt)
+        rt.roots.truncate(rt.roots.len() - 1)
+        rt.top = top
+        if !ok { return EXC }
+    }
+    rt.call_at(nb, args.len(), nt)
+}
+
+/// Puts a new object at `nb` as `this` for the constructor at `nb - 1`, with its fields. Derived constructors
+/// get theirs from `super()`.
+@overflow(wrap)
+fn Rt.make_this(mut rt: Rt, nb: u64, nt: u64) -> bool {
+    let f: u64 = rt.stack[nb - 1]
+    if (rt.fns[rt.fn_of(ref_of(f))].flags & FN_DERIVED) != 0 { rt.stack[nb] = TDZ; return true }
+    // What instances look like is remembered with new.target.
+    let known: bool = is_obj(nt) && rt.kind(ref_of(nt)) == K_FUNC
+    let id: u64 = if known { rt.fn_of(ref_of(nt)) } else { 0 }
+    let shape: u32 = rt.fns[id].ctor_shape
+    if !known || rt.fns[id].ctor_proto == 0 || !rt.ctor_cache_ok(ref_of(nt), id) {
+        let p: u64 = rt.get(nt, A_prototype)
+        if p == EXC { return false }
+        let q: u64 = if is_obj(p) { ref_of(p) } else { ref_of(rt.intrinsics[I_OBJECT_PROTO]) }
+        let room: u64 = rt.cell_words(2 + rt.fns[id].ctor_hint.to_u64()) - 2
+        shape = rt.root_shape(q, 2, room)
+        if known && is_obj(p) { rt.fns[id].ctor_proto = q.to_u32(); rt.fns[id].ctor_shape = shape }
+    }
+    let words: u64 = 2 + rt.shapes[shape].ninline.to_u64()
+    let o: u64 = rt.alloc(words)
+    rt.heap[o] = shape.to_u64() | (K_OBJECT << 32)
+    rt.heap[o + 1] = 0
+    rt.stack[nb] = OBJ0 | o
+    if rt.heap[ref_of(f) + 5] != UNDEF { return rt.init_fields(OBJ0 | o, ref_of(f)) }
+    true
+}
+
+/// Does the function's own `prototype` still hold the cached object?
+@inline
+fn Rt.ctor_cache_ok(rt: Rt, f: u64, id: u64) -> bool {
+    if rt.has_flag(f, F_LAZYFN) { return false }
+    let i: u32 = rt.find(rt.shape_of(f), A_prototype)
+    i != NONE && rt.heap[rt.slot_at(f, i)] == (OBJ0 | rt.fns[id].ctor_proto.to_u64())
+}
+
+/// After a constructor ran for new.target `f`: remembers how many properties its instances get.
+@overflow(wrap)
+fn Rt.learn_size(mut rt: Rt, f: u64, this: u64) {
+    if !rt.is_kind(this, K_OBJECT) || !rt.is_kind(f, K_FUNC) { return }
+    let id: u64 = rt.fn_of(ref_of(f))
+    let n: u32 = rt.shapes[rt.shape_of(ref_of(this))].count
+    if n > rt.fns[id].ctor_hint && n <= 60 { rt.fns[id].ctor_hint = n; rt.fns[id].ctor_proto = 0 }
+}
+
+/// Adds a class's private methods and then its fields to a new instance. Entries are key, initializer, kind.
+fn Rt.init_fields(mut rt: Rt, this: u64, f: u64) -> bool {
+    let list: u64 = rt.heap[f + 5]
+    if list == UNDEF { return true }
+    let mark: u64 = rt.root_mark()
+    rt.root(this)
+    rt.root(list)
+    let c: u64 = ref_of(list)
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    let ok: bool = true
+    for pass in 0u64..2 {
+        let i: u64 = 0
+        while ok && i + 2 < n {
+            let key: u64 = rt.heap[c + 1 + i]
+            let v: u64 = rt.heap[c + 2 + i]
+            let kind: u64 = rt.heap[c + 3 + i]
+            i += 3
+            if key == HOLE { break }
+            let method: bool = kind >= 1 && kind <= 3
+            if method != (pass == 0) { continue }
+            ok = rt.define_field(this, key, v, kind)
+        }
+    }
+    rt.unroot_to(mark)
+    ok
+}
+
+/// One class element on `this`: kind 0 calls the initializer, 1 private method, 2 getter, 3 setter, 4 constant.
+fn Rt.define_field(mut rt: Rt, this: u64, key: u64, v0: u64, kind: u64) -> bool {
+    let v: u64 = v0
+    if kind == 0 { v = rt.call(v0, this, []); if v == EXC { return false } }
+    let k: u32 = rt.key_of_prim(key)
+    if rt.is_private_key(k) { return rt.add_private(ref_of(this), k, v, if kind == 4 { 0 } else { kind }) }
+    rt.create_data(ref_of(this), k, v) != EXC
+}
+
+/// Adds a private name; throws when the object already has it.
+fn Rt.add_private(mut rt: Rt, o: u64, k: u32, v: u64, kind: u64) -> bool {
+    let i: u32 = rt.find(rt.shape_of(o), k)
+    if kind >= 2 {
+        if i != NONE {
+            let c: u64 = ref_of(rt.heap[rt.slot_at(o, i)])
+            if rt.heap[c + kind - 1] == UNDEF { rt.heap[c + kind - 1] = v; return true }
+        } else {
+            let c: u64 = rt.alloc_exact(K_ACCESSOR << 32, 2, UNDEF)
+            rt.heap[c + kind - 1] = v
+            if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+            rt.add_prop(o, k, CELL0 | c, ACC)
+            return true
+        }
+    }
+    if i != NONE { rt.throw_type("Cannot initialize ${rt.key_text(k)} twice on the same object"); return false }
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    rt.add_prop(o, k, v, if kind == 0 { W } else { 0 })
+    true
+}
+
+/// Reads `o.#k`.
+fn Rt.get_private(mut rt: Rt, v: u64, k: u32) -> u64 {
+    if !is_obj(v) { return rt.throw_type("Cannot read private member ${rt.key_text(k)} from an object whose class did not declare it") }
+    let o: u64 = ref_of(v)
+    let i: u32 = rt.find(rt.shape_of(o), k)
+    if i == NONE { return rt.throw_type("Cannot read private member ${rt.key_text(k)} from an object whose class did not declare it") }
+    let x: u64 = rt.heap[rt.slot_at(o, i)]
+    if x < CELL0 { return x }
+    let g: u64 = rt.heap[ref_of(x) + 1]
+    if g == UNDEF { return rt.throw_type("'${rt.key_text(k)}' was defined without a getter") }
+    rt.call(g, v, [])
+}
+
+fn Rt.set_private(mut rt: Rt, v: u64, k: u32, x: u64) -> u64 {
+    let i: u32 = if is_obj(v) { rt.find(rt.shape_of(ref_of(v)), k) } else { NONE }
+    if i == NONE { return rt.throw_type("Cannot write private member ${rt.key_text(k)} to an object whose class did not declare it") }
+    let o: u64 = ref_of(v)
+    let at: u64 = rt.slot_at(o, i)
+    let old: u64 = rt.heap[at]
+    if old >= CELL0 {
+        let s: u64 = rt.heap[ref_of(old) + 2]
+        if s == UNDEF { return rt.throw_type("'${rt.key_text(k)}' was defined without a setter") }
+        return rt.call(s, v, [x])
+    }
+    if (rt.attrs_at(rt.shape_of(o), i) & W) == 0 { return rt.throw_type("Private method '${rt.key_text(k)}' is not writable") }
+    rt.heap[at] = x
+    x
+}
+
+/// A closure of function `id`.
+@inline
+@overflow(wrap)
+fn Rt.new_closure(mut rt: Rt, id: u32, env: u64, cell: u64) -> u64 {
+    let f: u32 = rt.fns[id].flags
+    let s: u32 = rt.fn_shape
+    if (f & (FN_GEN | FN_ASYNC)) != 0 || s == 0 { s = rt.shape_for_fn(f) }
+    let o: u64 = rt.alloc(6)
+    let ctor: u64 = if (f & FN_METHOD) == 0 { F_CTOR } else { 0 }
+    let class: u64 = if (f & FN_CTOR) != 0 { F_CLASS } else { 0 }
+    rt.heap[o] = s.to_u64() | (K_FUNC << 32) | F_CALLABLE | F_LAZYFN | ctor | class
+    rt.heap[o + 1] = 0
+    rt.heap[o + 2] = id.to_u64() | (rt.fns[id].code.to_u64() << 32)
+    rt.heap[o + 3] = env
+    rt.heap[o + 4] = cell
+    rt.heap[o + 5] = UNDEF
+    OBJ0 | o
+}
+
+fn Rt.shape_for_fn(mut rt: Rt, f: u32) -> u32 {
+    let i: u64 = if (f & FN_GEN) != 0 { if (f & FN_ASYNC) != 0 { I_ASYNCGENFN_PROTO } else { I_GENFN_PROTO } }
+        else { if (f & FN_ASYNC) != 0 { I_ASYNCFN_PROTO } else { I_FUNCTION_PROTO } }
+    let p: u64 = rt.intrinsic(i)
+    let s: u32 = rt.root_shape(ref_of(p), 6, 0)
+    if i == I_FUNCTION_PROTO { rt.fn_shape = s }
+    s
+}

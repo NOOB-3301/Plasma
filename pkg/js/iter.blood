@@ -1,0 +1,368 @@
+/// The iteration protocol, for-in, and the built-in iterator objects.
+///
+/// An iterator takes two registers: the object and its `next`. Two shortcuts skip the protocol where nobody
+/// can tell: an array with untouched iteration is `(array, CELL0 | index)`, and built-in iterators with
+/// their own `next` step without result objects. A finished iterator's first register is UNDEF.
+namespace js
+
+// K_ITER [2]: what it walks. [3] the object, [4] the position.
+const IT_ARRAY_VALUES: u64 = 0
+const IT_ARRAY_KEYS: u64 = 1
+const IT_ARRAY_ENTRIES: u64 = 2
+const IT_MAP_KEYS: u64 = 3        // [5] the table the position is in
+const IT_MAP_VALUES: u64 = 4
+const IT_MAP_ENTRIES: u64 = 5
+const IT_STRING: u64 = 6
+const IT_SYNC_ASYNC: u64 = 7      // a sync iterator behind `for await`: [3] iterator [4] next
+/// Hosts may add walkers from here on, see `add_iterator`.
+const IT_HOST: u64 = 16
+
+/// Is array iteration as the specification made it?
+@inline
+fn Rt.plain_iteration(mut rt: Rt) -> bool { rt.iter_epoch == rt.epoch || rt.check_iteration() }
+
+fn Rt.check_iteration(mut rt: Rt) -> bool {
+    let ap: u64 = rt.proto(C_ARRAY)
+    let ip: u64 = ref_of(rt.intrinsic(I_ARRAY_ITER_PROTO))
+    let v: u64 = rt.intrinsic(I_ARRAY_VALUES)
+    let n: u64 = rt.intrinsic(I_ITER_NEXT)
+    rt.set_flag(ap, F_WATCH)
+    rt.set_flag(ip, F_WATCH)
+    let i: u32 = rt.find(rt.shape_of(ap), SYM_iterator)
+    let j: u32 = rt.find(rt.shape_of(ip), A_next)
+    if i == NONE || j == NONE || rt.heap[rt.slot_at(ap, i)] != v || rt.heap[rt.slot_at(ip, j)] != n { return false }
+    rt.iter_epoch = rt.epoch
+    true
+}
+
+/// GetIterator into registers `a` and `a + 1`: TRUE or EXC.
+fn Rt.get_iterator(mut rt: Rt, v: u64, a: u64, is_async: bool) -> u64 {
+    if !is_async && rt.is_kind(v, K_ARRAY) && rt.plain_iteration() {
+        let o: u64 = ref_of(v)
+        if rt.proto_of(o) == rt.proto(C_ARRAY) && rt.find(rt.shape_of(o), SYM_iterator) == NONE {
+            rt.stack[a] = v
+            rt.stack[a + 1] = CELL0
+            return TRUE
+        }
+    }
+    let m: u64 = UNDEF
+    if is_async {
+        m = rt.get(v, SYM_asyncIterator)
+        if m == EXC { return EXC }
+        if is_nullish(m) {
+            if rt.get_iterator(v, a, false) == EXC { return EXC }
+            rt.iter_expose(a)
+            let w: u64 = rt.new_iter(IT_SYNC_ASYNC, rt.stack[a], rt.stack[a + 1], UNDEF)
+            rt.stack[a] = w
+            let n: u64 = rt.get(w, A_next)
+            rt.stack[a + 1] = n
+            return TRUE
+        }
+    } else {
+        m = rt.get(v, SYM_iterator)
+        if m == EXC { return EXC }
+    }
+    if !rt.is_callable(m) { return rt.throw_type("${rt.describe_iterable(v)} is not ${if is_async { "async " } else { "" }}iterable") }
+    let it: u64 = rt.call(m, v, [])
+    if it == EXC { return EXC }
+    if !is_obj(it) { return rt.throw_type("Result of the Symbol.${if is_async { "asyncIterator" } else { "iterator" }} method is not an object") }
+    rt.stack[a] = it
+    let n: u64 = rt.get(it, A_next)
+    if n == EXC { return EXC }
+    rt.stack[a + 1] = n
+    TRUE
+}
+
+fn Rt.describe_iterable(mut rt: Rt, v: u64) -> str { if is_obj(v) || is_str(v) { rt.describe(v) } else { let t: str = rt.type_name(v); if is_nullish(v) { rt.describe(v) } else { "$t ${rt.describe(v)}" } } }
+
+/// Turns the array shortcut into a real iterator, for code that must see one.
+fn Rt.iter_expose(mut rt: Rt, a: u64) {
+    if (rt.stack[a + 1] >> 48) != TAG_CELL || rt.stack[a] == UNDEF { return }
+    let i: u64 = rt.stack[a + 1] & 0xFFFF_FFFF
+    let o: u64 = rt.new_iter(IT_ARRAY_VALUES, rt.stack[a], int(i.to_i32()), UNDEF)
+    rt.stack[a] = o
+    rt.stack[a + 1] = rt.intrinsic(I_ITER_NEXT)
+}
+
+/// The next value of the iterator at register `a`, ABSENT at the end, or EXC. After either end the
+/// iterator counts as closed.
+fn Rt.iter_next(mut rt: Rt, a: u64) -> u64 {
+    let it: u64 = rt.stack[a]
+    let n: u64 = rt.stack[a + 1]
+    if (n >> 48) == TAG_CELL {
+        let i: u64 = n & 0xFFFF_FFFF
+        if i >= rt.array_len(ref_of(it)) { rt.stack[a] = UNDEF; return ABSENT }
+        rt.stack[a + 1] = n + 1
+        let v: u64 = rt.get(it, index_key(i))
+        if v == EXC { rt.stack[a] = UNDEF }
+        return v
+    }
+    if rt.is_kind(it, K_ITER) && rt.is_kind(n, K_NATIVE) && rt.natives[rt.heap[ref_of(n) + 2]].step {
+        let v: u64 = rt.iter_step(ref_of(it))
+        if v == ABSENT || v == EXC { rt.stack[a] = UNDEF }
+        return v
+    }
+    let r: u64 = rt.call(n, it, [])
+    if r == EXC { rt.stack[a] = UNDEF; return EXC }
+    if !is_obj(r) { rt.stack[a] = UNDEF; return rt.throw_type("Iterator result ${rt.describe(r)} is not an object") }
+    let d: u64 = rt.get(r, A_done)
+    if d == EXC { rt.stack[a] = UNDEF; return EXC }
+    if rt.truthy(d) { rt.stack[a] = UNDEF; return ABSENT }
+    let v: u64 = rt.get(r, A_value)
+    if v == EXC { rt.stack[a] = UNDEF }
+    v
+}
+
+/// IteratorClose after normal completion: TRUE or EXC.
+fn Rt.iter_close(mut rt: Rt, a: u64) -> u64 {
+    let it: u64 = rt.stack[a]
+    rt.stack[a] = UNDEF
+    if it == UNDEF || (rt.stack[a + 1] >> 48) == TAG_CELL { return TRUE }
+    let m: u64 = rt.get(it, A_return)
+    if m == EXC { return EXC }
+    if is_nullish(m) { return TRUE }
+    let r: u64 = rt.call(m, it, [])
+    if r == EXC { return EXC }
+    if !is_obj(r) { return rt.throw_type("${rt.describe(r)} is not an object") }
+    TRUE
+}
+
+/// IteratorClose while an error is on its way: that error wins.
+fn Rt.iter_close_quiet(mut rt: Rt, a: u64) {
+    let it: u64 = rt.stack[a]
+    rt.stack[a] = UNDEF
+    if it == UNDEF || (rt.stack[a + 1] >> 48) == TAG_CELL { return }
+    let e: u64 = rt.exc
+    rt.root(e)
+    let m: u64 = rt.get(it, A_return)
+    if m != EXC && !is_nullish(m) { let _r: u64 = rt.call(m, it, []) }
+    rt.roots.truncate(rt.roots.len() - 1)
+    rt.exc = e
+}
+
+/// B_ITERRET: the result of calling `return`, ABSENT when there is none.
+fn Rt.iter_return(mut rt: Rt, a: u64) -> u64 {
+    let it: u64 = rt.stack[a]
+    rt.stack[a] = UNDEF
+    if it == UNDEF { return ABSENT }
+    let m: u64 = rt.get(it, A_return)
+    if m == EXC { return EXC }
+    if is_nullish(m) { return ABSENT }
+    rt.call(m, it, [])
+}
+
+/// Walks any iterable from Blood. `f` gets each value and answers false to stop early, with `rt.exc` left alone
+/// for a plain stop. TRUE, or EXC when the iterable or `f` (by answering false after a throw) failed.
+pub fn Rt.iterate(mut rt: Rt, v: u64, f: (mut Rt, u64) -> u64) -> u64 {
+    let a: u64 = rt.top
+    if a + 72 > rt.stack.len() { if !rt.grow_stack(a + 72) { return EXC } }
+    rt.stack[a] = v
+    rt.stack[a + 1] = UNDEF
+    rt.stack[a + 2] = UNDEF
+    rt.top = a + 3
+    let r: u64 = rt.get_iterator(v, a, false)
+    while r != EXC {
+        let x: u64 = rt.iter_next(a)
+        if x == ABSENT { break }
+        if x == EXC { r = EXC; break }
+        rt.stack[a + 2] = x
+        let g: u64 = f(mut rt, x)
+        if g == EXC { rt.iter_close_quiet(a); r = EXC; break }
+        if g == FALSE { r = rt.iter_close(a); break }
+    }
+    rt.top = a
+    if r == EXC { EXC } else { TRUE }
+}
+
+/// All values of an iterable. `.None` when it threw. The values are not rooted.
+pub fn Rt.list_from(mut rt: Rt, v: u64) -> Option<Vec<u64>> {
+    let o: u64 = rt.array_with(4)
+    rt.root(o)
+    let r: u64 = rt.iterate(v) { rt, x => rt.array_push(o, x); TRUE }
+    rt.roots.truncate(rt.roots.len() - 1)
+    if r == EXC { return .None }
+    let out: Vec<u64> = []
+    let c: u64 = rt.elems(ref_of(o))
+    for i in 0..rt.array_len(ref_of(o)) { out.push(rt.heap[c + 1 + i]) }
+    .Some(out)
+}
+
+/// `[...v]` onto the end of array `arr`.
+fn Rt.spread_into(mut rt: Rt, arr: u64, v: u64) -> u64 {
+    if rt.is_kind(v, K_ARRAY) && rt.plain_iteration() && rt.proto_of(ref_of(v)) == rt.proto(C_ARRAY) && rt.find(rt.shape_of(ref_of(v)), SYM_iterator) == NONE {
+        let c: u64 = rt.packed(v)
+        let n: u64 = rt.array_len(ref_of(v))
+        if n == 0 { return TRUE }
+        if c != 0 {
+            let o: u64 = ref_of(arr)
+            let at: u64 = rt.array_len(o)
+            let e: u64 = rt.reserve_elems(o, at + n)
+            for i in 0..n { rt.heap[e + 1 + at + i] = rt.heap[c + 1 + i] }
+            rt.heap[o + 2] = at + n
+            return TRUE
+        }
+    }
+    rt.iterate(v) { rt, x => rt.array_push(arr, x); TRUE }
+}
+
+// ---- Built-in iterator objects
+
+fn Rt.new_iter(mut rt: Rt, class: u64, o: u64, pos: u64, extra: u64) -> u64 {
+    let p: u64 = rt.intrinsic(if class <= IT_ARRAY_ENTRIES { I_ARRAY_ITER_PROTO } else { if class <= IT_MAP_ENTRIES { if rt.is_kind(o, K_SET) { I_SET_ITER_PROTO } else { I_MAP_ITER_PROTO } } else { if class == IT_STRING { I_STRING_ITER_PROTO } else { I_SYNC_ASYNC_PROTO } } })
+    rt.new_iter_with(class, ref_of(p), o, pos, extra)
+}
+
+fn Rt.new_iter_with(mut rt: Rt, class: u64, proto: u64, o: u64, pos: u64, extra: u64) -> u64 {
+    let i: u64 = rt.new_kind(K_ITER, proto, 0)
+    rt.heap[i + 2] = class
+    rt.heap[i + 3] = o
+    rt.heap[i + 4] = pos
+    rt.heap[i + 5] = extra
+    OBJ0 | i
+}
+
+/// An iterator over a Map or Set.
+fn Rt.map_iter(mut rt: Rt, class: u64, m: u64) -> u64 { let t: u64 = rt.heap[ref_of(m) + 2]; rt.new_iter(class, m, int(0), t) }
+
+/// Registers a walker for host iterators: `step` gets the K_ITER object (its [3] and [4] are free to use)
+/// and answers the next value, ABSENT at the end, or EXC. Make objects with `host_iter`.
+pub fn Rt.add_iterator(mut rt: Rt, step: fn(mut Rt, u64) -> u64) -> u32 { rt.steppers.push(step); (rt.steppers.len() - 1).to_u32() }
+
+/// An iterator for walker `w` with the array iterator's prototype behaviour and its own state.
+pub fn Rt.host_iter(mut rt: Rt, w: u32, proto: u64, state: u64) -> u64 { rt.new_iter_with(IT_HOST + w.to_u64(), proto, state, int(0), UNDEF) }
+
+/// One step of a K_ITER object: a value, ABSENT when done, or EXC.
+fn Rt.iter_step(mut rt: Rt, o: u64) -> u64 {
+    let class: u64 = rt.heap[o + 2]
+    let src: u64 = rt.heap[o + 3]
+    if src == UNDEF { return ABSENT }
+    if class <= IT_ARRAY_ENTRIES {
+        let i: u64 = f64_of(rt.heap[o + 4]).to_u64()
+        let n: u64 = 0
+        if rt.is_kind(src, K_ARRAY) { n = rt.array_len(ref_of(src)) }
+        else if rt.is_kind(src, K_TYPED) {
+            if rt.typed_out_of_bounds(ref_of(src)) { return rt.throw_type("Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer") }
+            n = rt.typed_len(ref_of(src))
+        }
+        else { let .Some(l) = rt.length_of(src) else { return EXC }; n = l }
+        if i >= n { rt.heap[o + 3] = UNDEF; return ABSENT }
+        rt.heap[o + 4] = uint(i + 1)
+        if class == IT_ARRAY_KEYS { return uint(i) }
+        let v: u64 = rt.get_index(src, i)
+        if v == EXC || class == IT_ARRAY_VALUES { return v }
+        return rt.new_array([uint(i), v])
+    }
+    if class <= IT_MAP_ENTRIES {
+        let c: Cursor = Cursor { table: ref_of(rt.heap[o + 5]), e: as_int(rt.heap[o + 4]).to_u64() }
+        let at: u64 = rt.map_next(mut c)
+        rt.heap[o + 5] = CELL0 | c.table
+        rt.heap[o + 4] = int(c.e.to_i32())
+        if at == 0 { rt.heap[o + 3] = UNDEF; return ABSENT }
+        let k: u64 = rt.heap[at]
+        if class == IT_MAP_KEYS { return k }
+        let v: u64 = rt.heap[at + 1]
+        if rt.is_kind(src, K_SET) { v = k }
+        return if class == IT_MAP_VALUES { v } else { rt.new_array([k, v]) }
+    }
+    if class == IT_STRING {
+        let i: u64 = as_int(rt.heap[o + 4]).to_u64()
+        let t: Text = rt.text(src)
+        if i >= t.len { rt.heap[o + 3] = UNDEF; return ABSENT }
+        let u: u32 = rt.unit(t, i)
+        let n: u64 = if u >= 0xD800 && u < 0xDC00 && i + 1 < t.len && rt.unit(t, i + 1) >= 0xDC00 && rt.unit(t, i + 1) < 0xE000 { 2 } else { 1 }
+        rt.heap[o + 4] = int((i + n).to_i32())
+        return if n == 1 { rt.char_str(u) } else { rt.substring(src, i, i + 2) }
+    }
+    if class >= IT_HOST { let f = rt.steppers[class - IT_HOST]; return f(mut rt, o) }
+    ABSENT
+}
+
+/// `o[i]` for an integer index of any size.
+pub fn Rt.get_index(mut rt: Rt, o: u64, i: u64) -> u64 {
+    if i < MAX_INDEX { return rt.get(o, index_key(i)) }
+    let k: u32 = rt.key_of_prim(uint(i))
+    rt.get(o, k)
+}
+
+fn Rt.iter_method(mut rt: Rt, a: Args, lo: u64, hi: u64) -> u64 {
+    let class: u64 = if rt.is_kind(a.this, K_ITER) { rt.heap[ref_of(a.this) + 2] } else { NONE.to_u64() }
+    if class < lo || class > hi { return rt.throw_type("next method called on incompatible receiver ${rt.describe(a.this)}") }
+    let v: u64 = rt.iter_step(ref_of(a.this))
+    if v == EXC { return EXC }
+    if v == ABSENT { rt.iter_result(UNDEF, true) } else { rt.iter_result(v, false) }
+}
+fn array_iter_next(mut rt: Rt, a: Args) -> u64 { rt.iter_method(a, IT_ARRAY_VALUES, IT_ARRAY_ENTRIES) }
+fn map_iter_next(mut rt: Rt, a: Args) -> u64 {
+    if rt.is_kind(a.this, K_ITER) && rt.is_kind(rt.heap[ref_of(a.this) + 3], K_SET) { return rt.iter_method(a, 1, 0) }
+    rt.iter_method(a, IT_MAP_KEYS, IT_MAP_ENTRIES)
+}
+fn set_iter_next(mut rt: Rt, a: Args) -> u64 {
+    if rt.is_kind(a.this, K_ITER) && rt.is_kind(rt.heap[ref_of(a.this) + 3], K_MAP) { return rt.iter_method(a, 1, 0) }
+    rt.iter_method(a, IT_MAP_KEYS, IT_MAP_ENTRIES)
+}
+fn string_iter_next(mut rt: Rt, a: Args) -> u64 { rt.iter_method(a, IT_STRING, IT_STRING) }
+/// `next` for host walkers.
+pub fn host_iter_next(mut rt: Rt, a: Args) -> u64 { rt.iter_method(a, IT_HOST, 1 << 30) }
+
+// ---- for-in. The state is a K_VALUES cell: the object to check, the position, the keys.
+
+fn Rt.forin_start(mut rt: Rt, v: u64) -> u64 {
+    if is_nullish(v) { return CELL0 | rt.alloc_exact(2 | (K_VALUES << 32), 2, int(0)) }
+    let o: u64 = rt.to_object(v)
+    rt.root(o)
+    let keys: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let p: u64 = ref_of(o)
+    let deep: bool = false
+    while p != 0 {
+        // Prototypes rarely have enumerable properties; look before collecting names.
+        let .Some(ks) = rt.own_keys(p) else { return EXC }
+        for k in ks {
+            if rt.is_symbol_key(k) { continue }
+            if deep && seen.contains(k) { continue }
+            let en: bool = false
+            if !rt.has_flag(p, F_EXOTIC) && !is_index(k) && k != A_length {
+                let i: u32 = rt.find(rt.shape_of(p), k)
+                en = i != NONE && (rt.attrs_at(rt.shape_of(p), i) & E) != 0
+            } else {
+                let d: Desc = rt.get_own(p, k)
+                if d.exc { return EXC }
+                if d.has == 0 { continue }
+                en = (d.attrs & E) != 0
+            }
+            if !en { if rt.proto_of(p) != 0 && !deep { seen.insert(k) }; continue }
+            if deep { seen.insert(k) }
+            keys.push(k)
+        }
+        let q: u64 = rt.get_proto(p)
+        if q == EXC { return EXC }
+        p = if q == NULL { 0 } else { ref_of(q) }
+        if !deep { for k in keys { seen.insert(k) } }
+        deep = true
+    }
+    rt.roots.truncate(rt.roots.len() - 1)
+    let c: u64 = rt.alloc_exact((keys.len() + 2) | (K_VALUES << 32), keys.len() + 2, UNDEF)
+    rt.heap[c + 1] = o
+    rt.heap[c + 2] = 0
+    for i in 0..keys.len() { let s: u64 = rt.key_value(keys[i]); rt.heap[c + 3 + i] = s }
+    CELL0 | c
+}
+
+/// The next key still present, ABSENT at the end, or EXC.
+fn Rt.forin_next(mut rt: Rt, a: u64) -> u64 {
+    let c: u64 = ref_of(rt.stack[a])
+    let n: u64 = (rt.heap[c] & 0xFFFF_FFFF) - 2
+    let o: u64 = rt.heap[c + 1]
+    if !is_obj(o) { return ABSENT }
+    while rt.heap[c + 2] < n {
+        let i: u64 = rt.heap[c + 2]
+        rt.heap[c + 2] = i + 1
+        let v: u64 = rt.heap[c + 3 + i]
+        let k: u32 = rt.key_of_str(v)
+        if !rt.has_flag(ref_of(o), F_EXOTIC | F_LAZYFN) && rt.has_own(ref_of(o), k) == TRUE { return v }
+        let h: u64 = rt.has(ref_of(o), k)
+        if h == EXC { return EXC }
+        if h == TRUE { return v }
+    }
+    ABSENT
+}

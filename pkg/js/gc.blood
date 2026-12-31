@@ -70,6 +70,9 @@ fn Rt.mark_roots(mut rt: Rt) {
     for i in 0..rt.obj_shapes.len() { if rt.obj_shapes[i] != 0 { rt.mark_shape(rt.obj_shapes[i]) } }
     rt.mark_shape(rt.array_shape)
     rt.mark_shape(rt.fn_shape)
+    rt.mark_shape(rt.result_shape)
+    let r: u64 = rt.result
+    rt.mark(r)
     rt.mark(rt.empty_str)
     rt.mark(rt.exc)
     rt.mark_cell(rt.global)
@@ -81,12 +84,14 @@ fn Rt.mark_roots(mut rt: Rt) {
         rt.mark(j.c)
         rt.mark(j.d)
     }
+    for i in 0..rt.kept.len() { let v: u64 = rt.kept[i]; rt.mark(v) }
     for i in 0..rt.rejected.len() { let v: u64 = rt.rejected[i]; rt.mark(v) }
     for i in 0..rt.events.len() {
         let (a, b): (u64, u64) = match rt.events[i] {
             .Unhandled { promise, reason } => (promise, reason)
             .Handled(promise) => (promise, UNDEF)
-            .LoadModule { .. } => (UNDEF, UNDEF)
+            .Uncaught(e) => (e, UNDEF)
+            .Import { .. } => (UNDEF, UNDEF)
         }
         rt.mark(a)
         rt.mark(b)
@@ -144,7 +149,12 @@ fn Rt.drain_marks(mut rt: Rt) {
                 let a: u32 = rt.heap[i + 2].to_u32()
                 if a != 0 { rt.mark_atom(a) }
             }
-            K_SLOTS | K_ELEMS | K_VALUES | K_TABLE => { rt.gc.live += n + 1; rt.mark_words(i + 1, i + 1 + n) }
+            K_SLOTS | K_ELEMS | K_VALUES => { rt.gc.live += n + 1; rt.mark_words(i + 1, i + 1 + n) }
+            K_TABLE => {
+                rt.gc.live += n + 1
+                if (rt.heap[i + 1] & MOVED) != 0 { let to: u64 = rt.heap[i + 1]; rt.mark_cell(to & 0xFFFF_FFFF) }
+                rt.mark_words(i + 3, i + 1 + n)
+            }
             K_SPARSE => { rt.gc.live += n + 1; rt.mark_words(i + 1, i + 1 + n) }
             K_ENV => {
                 rt.gc.live += (w >> 40) + 1
@@ -404,8 +414,8 @@ fn Rt.compact_bytes(mut rt: Rt) {
             let i: u64 = s & 0xFFFF_FFFF
             let from: u64 = s >> 32
             let to: u64 = from + rt.byte_len(i)
-            if from >= end { shift = from - out.len(); out.append_bytes(rt.bytes.view_of()[from..to]); end = to }
-            else if to > end { out.append_bytes(rt.bytes.view_of()[end..to]); end = to }
+            if from >= end { shift = from - out.len(); append_bytes(mut out, rt.bytes.view_of()[from..to]); end = to }
+            else if to > end { append_bytes(mut out, rt.bytes.view_of()[end..to]); end = to }
             rt.heap[i + 1] = from - shift
         }
         rt.bytes = out
@@ -413,7 +423,7 @@ fn Rt.compact_bytes(mut rt: Rt) {
     rt.bytes_gc_at = std.num.max(rt.bytes.len() * 2, 8_388_608)
 }
 
-fn std.Vec.append_bytes(mut v: Vec<u8>, s: [u8]) {
+fn append_bytes(mut v: Vec<u8>, s: [u8]) {
     let n: u64 = v.len()
     v.resize_u8(n + s.len(), 0)
     v.copy_from_slice(n, s, 0, s.len())

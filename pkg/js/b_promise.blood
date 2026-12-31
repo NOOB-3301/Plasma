@@ -1,0 +1,298 @@
+/// Promise: the constructor, `then` and friends, and the combinators.
+namespace js
+
+fn promise_static_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "all", f: promise_all, len: 1 },
+        .{ name: "allSettled", f: promise_all_settled, len: 1 },
+        .{ name: "any", f: promise_any, len: 1 },
+        .{ name: "race", f: promise_race, len: 1 },
+        .{ name: "reject", f: promise_reject, len: 1 },
+        .{ name: "resolve", f: promise_resolve, len: 1 },
+        .{ name: "try", f: promise_try, len: 1 },
+        .{ name: "withResolvers", f: promise_with_resolvers },
+        .{ name: "@@species", f: return_this, kind: 1 },
+    ])
+}
+fn promise_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "catch", f: promise_catch, len: 1 },
+        .{ name: "finally", f: promise_finally, len: 1 },
+        .{ name: "then", f: promise_then, len: 2 },
+    ])
+}
+fn promise_init(mut rt: Rt, c: u64, p: u64) {
+    promise_static_members(mut rt, c)
+    promise_members(mut rt, p)
+    rt.tag(p, "Promise")
+}
+
+fn promise_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt == UNDEF { return rt.throw_type("Promise constructor cannot be invoked without 'new'") }
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_type("Promise resolver ${rt.describe(f)} is not a function") }
+    let proto: u64 = rt.proto_from(a.nt, C_PROMISE)
+    if proto == 0 { return EXC }
+    let p: u64 = rt.promise_from(proto)
+    rt.root(p)
+    let (y, n): (u64, u64) = rt.resolving(p)
+    rt.root(n)
+    if rt.call(f, UNDEF, [y, n]) == EXC {
+        if rt.stopped { return EXC }
+        let e: u64 = rt.take_exc()
+        if rt.call(n, UNDEF, [e]) == EXC { return EXC }
+    }
+    p
+}
+
+/// A capability as a K_VALUES cell value: [1] promise, [2] resolve, [3] reject. EXC when it threw. Rooted.
+fn Rt.new_capability(mut rt: Rt, c: u64) -> u64 {
+    let cell: u64 = rt.alloc_exact(3 | (K_VALUES << 32), 3, UNDEF)
+    rt.root(CELL0 | cell)
+    if c == (OBJ0 | rt.ctor(C_PROMISE)) {
+        let p: u64 = rt.new_promise()
+        let (y, n): (u64, u64) = rt.resolving(p)
+        rt.heap[cell + 1] = p
+        rt.heap[cell + 2] = y
+        rt.heap[cell + 3] = n
+        return CELL0 | cell
+    }
+    if !rt.is_constructor(c) { return rt.throw_type("${rt.describe(c)} is not a constructor") }
+    let f: u64 = rt.closure("%executor", 2, capability_executor, CELL0 | cell, UNDEF)
+    let p: u64 = rt.construct(c, [f], c)
+    if p == EXC { return EXC }
+    if !rt.is_callable(rt.heap[cell + 2]) || !rt.is_callable(rt.heap[cell + 3]) { return rt.throw_type("Promise resolve or reject function is not callable") }
+    rt.heap[cell + 1] = p
+    CELL0 | cell
+}
+fn capability_executor(mut rt: Rt, a: Args) -> u64 {
+    let c: u64 = ref_of(rt.data(a, 0))
+    if rt.heap[c + 2] != UNDEF || rt.heap[c + 3] != UNDEF { return rt.throw_type("Promise executor has already been invoked with non-undefined arguments") }
+    rt.heap[c + 2] = rt.arg(a, 0)
+    rt.heap[c + 3] = rt.arg(a, 1)
+    UNDEF
+}
+/// Rejects a capability with the pending error; answers its promise.
+fn Rt.cap_reject(mut rt: Rt, cap: u64) -> u64 {
+    if rt.stopped { return EXC }
+    let e: u64 = rt.take_exc()
+    if rt.call(rt.heap[ref_of(cap) + 3], UNDEF, [e]) == EXC { EXC } else { rt.heap[ref_of(cap) + 1] }
+}
+
+fn promise_then(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = a.this
+    if !rt.is_kind(p, K_PROMISE) { return rt.throw_type("Method Promise.prototype.then called on incompatible receiver ${rt.describe(p)}") }
+    let ok: u64 = if rt.is_callable(rt.arg(a, 0)) { rt.arg(a, 0) } else { UNDEF }
+    let bad: u64 = if rt.is_callable(rt.arg(a, 1)) { rt.arg(a, 1) } else { UNDEF }
+    let base: u64 = OBJ0 | rt.ctor(C_PROMISE)
+    // SpeciesConstructor
+    let c: u64 = rt.get(p, A_constructor)
+    if c == EXC { return EXC }
+    if c != UNDEF {
+        if !is_obj(c) { return rt.throw_type("The .constructor property is not an object") }
+        let s: u64 = rt.get(c, SYM_species)
+        if s == EXC { return EXC }
+        c = if is_nullish(s) { base } else { s }
+    } else { c = base }
+    if c == base {
+        let r: u64 = rt.new_promise()
+        rt.react(p, R_PROMISE, ok, bad, r)
+        return r
+    }
+    let cap: u64 = rt.new_capability(c)
+    if cap == EXC { return EXC }
+    rt.react(p, R_CAP, ok, bad, cap)
+    rt.heap[ref_of(cap) + 1]
+}
+
+/// `v.then(ok, bad)` as scripts would call it.
+fn Rt.invoke_then(mut rt: Rt, v: u64, ok: u64, bad: u64) -> u64 {
+    let t: u64 = rt.get(v, A_then)
+    if t == EXC { return EXC }
+    rt.call(t, v, [ok, bad])
+}
+fn promise_catch(mut rt: Rt, a: Args) -> u64 { rt.invoke_then(a.this, UNDEF, rt.arg(a, 0)) }
+
+fn promise_finally(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("Promise.prototype.finally called on a non-object") }
+    let c: u64 = rt.species_ctor(a.this, C_PROMISE)
+    if c == EXC { return EXC }
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.invoke_then(a.this, f, f) }
+    let ok: u64 = rt.closure("%thenFinally", 1, then_finally, f, c)
+    let bad: u64 = rt.closure("%catchFinally", 1, catch_finally, f, c)
+    rt.invoke_then(a.this, ok, bad)
+}
+/// SpeciesConstructor(o, the class).
+pub fn Rt.species_ctor(mut rt: Rt, o: u64, class: u32) -> u64 {
+    let base: u64 = OBJ0 | rt.ctor(class)
+    let c: u64 = rt.get(o, A_constructor)
+    if c == EXC { return EXC }
+    if c == UNDEF { return base }
+    if !is_obj(c) { return rt.throw_type("The .constructor property is not an object") }
+    let s: u64 = rt.get(c, SYM_species)
+    if s == EXC { return EXC }
+    if is_nullish(s) { return base }
+    if rt.is_constructor(s) { s } else { rt.throw_type("object.constructor[Symbol.species] is not a constructor") }
+}
+fn Rt.finally_step(mut rt: Rt, a: Args, failed: bool) -> u64 {
+    let r: u64 = rt.call(rt.data(a, 0), UNDEF, [])
+    if r == EXC { return EXC }
+    let p: u64 = rt.promise_resolve_with(rt.data(a, 1), r)
+    if p == EXC { return EXC }
+    let k: u64 = if failed { rt.closure("%thrower2", 0, throw_data, rt.arg(a, 0), UNDEF) } else { rt.closure("%valueThunk", 0, return_data, rt.arg(a, 0), UNDEF) }
+    let t: u64 = rt.get(p, A_then)
+    if t == EXC { EXC } else { rt.call(t, p, [k]) }
+}
+fn then_finally(mut rt: Rt, a: Args) -> u64 { rt.finally_step(a, false) }
+fn catch_finally(mut rt: Rt, a: Args) -> u64 { rt.finally_step(a, true) }
+fn throw_data(mut rt: Rt, a: Args) -> u64 { let v: u64 = rt.data(a, 0); rt.throw(v) }
+fn return_data(mut rt: Rt, a: Args) -> u64 { rt.data(a, 0) }
+
+/// PromiseResolve(c, v).
+fn Rt.promise_resolve_with(mut rt: Rt, c: u64, v: u64) -> u64 {
+    if rt.is_kind(v, K_PROMISE) {
+        let k: u64 = rt.get(v, A_constructor)
+        if k == EXC { return EXC }
+        if k == c { return v }
+    }
+    if c == (OBJ0 | rt.ctor(C_PROMISE)) { return rt.resolved_promise(v) }
+    let cap: u64 = rt.new_capability(c)
+    if cap == EXC { return EXC }
+    if rt.call(rt.heap[ref_of(cap) + 2], UNDEF, [v]) == EXC { return EXC }
+    rt.heap[ref_of(cap) + 1]
+}
+fn promise_resolve(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("PromiseResolve called on non-object") }
+    rt.promise_resolve_with(a.this, rt.arg(a, 0))
+}
+fn promise_reject(mut rt: Rt, a: Args) -> u64 {
+    let cap: u64 = rt.new_capability(a.this)
+    if cap == EXC { return EXC }
+    if rt.call(rt.heap[ref_of(cap) + 3], UNDEF, [rt.arg(a, 0)]) == EXC { return EXC }
+    rt.heap[ref_of(cap) + 1]
+}
+fn promise_with_resolvers(mut rt: Rt, a: Args) -> u64 {
+    let cap: u64 = rt.new_capability(a.this)
+    if cap == EXC { return EXC }
+    let c: u64 = ref_of(cap)
+    let o: u64 = rt.object_with(4)
+    rt.put(o, A_promise, rt.heap[c + 1])
+    rt.put(o, A_resolve, rt.heap[c + 2])
+    rt.put(o, A_reject, rt.heap[c + 3])
+    o
+}
+fn promise_try(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("Promise.try called on non-object") }
+    let cap: u64 = rt.new_capability(a.this)
+    if cap == EXC { return EXC }
+    let args: Vec<u64> = rt.args_vec(a, 1)
+    let r: u64 = rt.call(rt.arg(a, 0), UNDEF, args)
+    if r == EXC { return rt.cap_reject(cap) }
+    if rt.call(rt.heap[ref_of(cap) + 2], UNDEF, [r]) == EXC { return EXC }
+    rt.heap[ref_of(cap) + 1]
+}
+
+// ---- Combinators. Their element functions share a K_VALUES cell: [1] values array, [2] left (int),
+// [3] capability; each function has its index and a "called" mark in its second data value.
+
+const PC_ALL: u32 = 0
+const PC_SETTLED: u32 = 1
+const PC_ANY: u32 = 2
+const PC_RACE: u32 = 3
+
+fn promise_all(mut rt: Rt, a: Args) -> u64 { rt.combine(a, PC_ALL) }
+fn promise_all_settled(mut rt: Rt, a: Args) -> u64 { rt.combine(a, PC_SETTLED) }
+fn promise_any(mut rt: Rt, a: Args) -> u64 { rt.combine(a, PC_ANY) }
+fn promise_race(mut rt: Rt, a: Args) -> u64 { rt.combine(a, PC_RACE) }
+
+fn Rt.combine(mut rt: Rt, a: Args, kind: u32) -> u64 {
+    let c: u64 = a.this
+    let cap: u64 = rt.new_capability(c)
+    if cap == EXC { return EXC }
+    let res: u64 = rt.get(c, A_resolve)
+    if res != EXC && !rt.is_callable(res) { res = rt.throw_type("Promise resolve or reject function is not callable") }
+    if res == EXC { return rt.cap_reject(cap) }
+    rt.root(res)
+    let vals: u64 = rt.array_with(4)
+    let st: u64 = rt.alloc_exact(3 | (K_VALUES << 32), 3, UNDEF)
+    rt.root(CELL0 | st)
+    rt.heap[st + 1] = vals
+    rt.heap[st + 2] = int(1)
+    rt.heap[st + 3] = cap
+    let i: i32 = 0
+    let cc: u64 = ref_of(cap)
+    let r: u64 = rt.iterate(rt.arg(a, 0)) { rt, x =>
+        rt.array_push(vals, UNDEF)
+        let mark: u64 = rt.root_mark()
+        let p: u64 = rt.call(res, c, [x])
+        let out: u64 = EXC
+        if p != EXC {
+            rt.root(p)
+            let ok: u64 = rt.heap[cc + 2]
+            let bad: u64 = rt.heap[cc + 3]
+            if kind != PC_RACE {
+                rt.heap[st + 2] = int(as_int(rt.heap[st + 2]) + 1)
+                let info: u64 = rt.new_array([int(i), FALSE])
+                rt.root(info)
+                if kind == PC_ALL { ok = rt.closure("%allElement", 1, all_element, CELL0 | st, info) }
+                else if kind == PC_ANY { bad = rt.closure("%anyElement", 1, any_element, CELL0 | st, info) }
+                else {
+                    ok = rt.closure("%settledElement", 1, settled_element, CELL0 | st, info)
+                    rt.root(ok)
+                    bad = rt.closure("%failedElement", 1, failed_element, CELL0 | st, info)
+                }
+            }
+            i += 1
+            out = if rt.invoke_then(p, ok, bad) == EXC { EXC } else { TRUE }
+        }
+        rt.unroot_to(mark)
+        out
+    }
+    if r == EXC { return rt.cap_reject(cap) }
+    if kind != PC_RACE && rt.combined(st, kind == PC_ANY) == EXC {
+        if kind == PC_ANY { return EXC }
+        return rt.cap_reject(cap)
+    }
+    rt.heap[cc + 1]
+}
+
+/// Counts one more finished; at zero settles the capability.
+fn Rt.combined(mut rt: Rt, st: u64, any: bool) -> u64 {
+    let left: i32 = as_int(rt.heap[st + 2]) - 1
+    rt.heap[st + 2] = int(left)
+    if left != 0 { return UNDEF }
+    let cap: u64 = ref_of(rt.heap[st + 3])
+    if !any { return rt.call(rt.heap[cap + 2], UNDEF, [rt.heap[st + 1]]) }
+    let e: u64 = rt.new_error(C_AGGREGATE_ERROR, "All promises were rejected")
+    rt.def(ref_of(e), A_errors, rt.heap[st + 1], WC)
+    rt.call(rt.heap[cap + 3], UNDEF, [e])
+}
+/// Stores an element's outcome the first time.
+fn Rt.element(mut rt: Rt, a: Args, v: u64, any: bool) -> u64 {
+    let info: u64 = ref_of(rt.data(a, 1))
+    if rt.elem_raw(info, 1) == TRUE { return UNDEF }
+    rt.put_elem(info, 1, TRUE)
+    let st: u64 = ref_of(rt.data(a, 0))
+    let i: u64 = as_int(rt.elem_raw(info, 0)).to_u64()
+    rt.put_elem(ref_of(rt.heap[st + 1]), i, v)
+    rt.combined(st, any)
+}
+fn all_element(mut rt: Rt, a: Args) -> u64 { rt.element(a, rt.arg(a, 0), false) }
+fn any_element(mut rt: Rt, a: Args) -> u64 { rt.element(a, rt.arg(a, 0), true) }
+fn settled_element(mut rt: Rt, a: Args) -> u64 {
+    if rt.elem_raw(ref_of(rt.data(a, 1)), 1) == TRUE { return UNDEF }
+    let o: u64 = rt.object_with(2)
+    let s: u64 = rt.key_str(A_fulfilled)
+    rt.put(o, A_status, s)
+    rt.put(o, A_value, rt.arg(a, 0))
+    rt.element(a, o, false)
+}
+fn failed_element(mut rt: Rt, a: Args) -> u64 {
+    if rt.elem_raw(ref_of(rt.data(a, 1)), 1) == TRUE { return UNDEF }
+    let o: u64 = rt.object_with(2)
+    let s: u64 = rt.key_str(A_rejected)
+    rt.put(o, A_status, s)
+    rt.put(o, A_reason, rt.arg(a, 0))
+    rt.element(a, o, false)
+}

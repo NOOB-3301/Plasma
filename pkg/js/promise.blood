@@ -1,0 +1,213 @@
+/// Promises, jobs and what happens at the end of a turn.
+namespace js
+
+// K_PROMISE [2]: state in the low bits, P_HANDLED once somebody looked at it.
+const P_PENDING: u64 = 0
+const P_FULFILLED: u64 = 1
+const P_REJECTED: u64 = 2
+const P_HANDLED: u64 = 4
+
+// Jobs.
+const JOB_REACT: u32 = 1        // a handler, b argument, c target, d kind | failed << 8 (raw)
+const JOB_THENABLE: u32 = 2     // a promise, b thenable, c its then
+const JOB_CALL: u32 = 3         // call a with b
+const JOB_FINALIZE: u32 = 4     // call a with b, reported when it throws
+
+// What a reaction feeds: a promise, a { promise, resolve, reject } triple, or an awaiting coroutine.
+const R_PROMISE: u64 = 0
+const R_CAP: u64 = 1
+const R_AWAIT: u64 = 2
+const R_NONE: u64 = 3
+
+/// A pending promise.
+pub fn Rt.new_promise(mut rt: Rt) -> u64 { let p: u64 = rt.proto(C_PROMISE); rt.promise_from(p) }
+
+fn Rt.promise_from(mut rt: Rt, proto: u64) -> u64 {
+    let o: u64 = rt.new_kind(K_PROMISE, proto, 0)
+    rt.heap[o + 2] = P_PENDING
+    OBJ0 | o
+}
+
+/// A promise already resolved with `v` (a thenable is followed).
+pub fn Rt.resolved_promise(mut rt: Rt, v: u64) -> u64 { let p: u64 = rt.new_promise(); rt.resolve_promise(p, v); p }
+
+/// The state of a promise: 0 pending, 1 fulfilled, 2 rejected. Its value is `promise_value`.
+pub fn Rt.promise_state(rt: Rt, p: u64) -> u64 { rt.heap[ref_of(p) + 2] & 3 }
+pub fn Rt.promise_value(rt: Rt, p: u64) -> u64 { rt.heap[ref_of(p) + 3] }
+
+fn Rt.push_job(mut rt: Rt, j: Job) { rt.jobs.push(j) }
+
+/// Queues a call of `f` with one argument, as `queueMicrotask` does.
+pub fn Rt.queue_call(mut rt: Rt, f: u64, x: u64) { rt.push_job(Job { kind: JOB_CALL, a: f, b: x }) }
+
+/// The promise resolve function: follows thenables, else fulfills. Ignored once settled.
+pub fn Rt.resolve_promise(mut rt: Rt, p: u64, v: u64) {
+    if rt.promise_state(p) != P_PENDING { return }
+    if !is_obj(v) { rt.settle(p, v, P_FULFILLED); return }
+    if v == p {
+        let e: u64 = rt.new_error(C_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>")
+        rt.settle(p, e, P_REJECTED)
+        return
+    }
+    let t: u64 = rt.get(v, A_then)
+    if t == EXC { if rt.stopped { return }; let e: u64 = rt.take_exc(); rt.settle(p, e, P_REJECTED); return }
+    if !rt.is_callable(t) { rt.settle(p, v, P_FULFILLED); return }
+    rt.push_job(Job { kind: JOB_THENABLE, a: p, b: v, c: t })
+}
+
+pub fn Rt.reject_promise(mut rt: Rt, p: u64, e: u64) { if rt.promise_state(p) == P_PENDING { rt.settle(p, e, P_REJECTED) } }
+
+/// Settles and queues the reactions in the order they were added.
+fn Rt.settle(mut rt: Rt, p: u64, v: u64, state: u64) {
+    let o: u64 = ref_of(p)
+    let list: u64 = rt.heap[o + 4]
+    let handled: u64 = rt.heap[o + 2] & P_HANDLED
+    rt.heap[o + 2] = state | handled
+    rt.heap[o + 3] = v
+    rt.heap[o + 4] = UNDEF
+    if state == P_REJECTED && handled == 0 { rt.rejected.push(p) }
+    let rs: Vec<u64> = []
+    while list != UNDEF { rs.push(ref_of(list)); list = rt.heap[ref_of(list) + 1] }
+    let i: u64 = rs.len()
+    while i > 0 { i -= 1; rt.queue_reaction(rs[i], v, state) }
+}
+
+/// A reaction cell: [1] the one added before, [2] kind (raw), [3] on fulfilled, [4] on rejected, [5] target.
+fn Rt.queue_reaction(mut rt: Rt, r: u64, v: u64, state: u64) {
+    let failed: u64 = if state == P_REJECTED { 0x100 } else { 0 }
+    let kind: u64 = rt.heap[r + 2]
+    rt.push_job(Job { kind: JOB_REACT, a: rt.heap[if failed != 0 { r + 4 } else { r + 3 }], b: v, c: rt.heap[r + 5], d: kind | failed })
+}
+
+fn Rt.react(mut rt: Rt, p: u64, kind: u64, ok: u64, bad: u64, target: u64) {
+    let r: u64 = rt.alloc_exact(5 | (K_VALUES << 32), 5, UNDEF)
+    rt.heap[r + 2] = kind
+    rt.heap[r + 3] = ok
+    rt.heap[r + 4] = bad
+    rt.heap[r + 5] = target
+    let o: u64 = ref_of(p)
+    let state: u64 = rt.heap[o + 2] & 3
+    if state == P_PENDING { rt.heap[r + 1] = rt.heap[o + 4]; rt.heap[o + 4] = CELL0 | r }
+    else {
+        if state == P_REJECTED && (rt.heap[o + 2] & P_HANDLED) == 0 { rt.mark_handled(p) }
+        rt.queue_reaction(r, rt.heap[o + 3], state)
+    }
+    rt.heap[o + 2] = rt.heap[o + 2] | P_HANDLED
+}
+
+fn Rt.mark_handled(mut rt: Rt, p: u64) {
+    for i in 0..rt.rejected.len() { if rt.rejected[i] == p { let _p: u64 = rt.rejected.swap_remove(i) catch { _ => UNDEF }; return } }
+    rt.events.push(.Handled(p))
+}
+
+/// Runs Blood code when a promise settles: `f` is called with the value or error as its argument, data
+/// value 0 is `d`. `name` identifies the native as for `closure`.
+pub fn Rt.on_settled(mut rt: Rt, p: u64, name: str, ok: fn(mut Rt, Args) -> u64, bad: fn(mut Rt, Args) -> u64, d: u64) {
+    let f: u64 = rt.closure("%$name.ok", 1, ok, d, UNDEF)
+    let g: u64 = rt.closure("%$name.bad", 1, bad, d, UNDEF)
+    rt.react(p, R_NONE, f, g, UNDEF)
+}
+
+/// Suspended coroutine `g` waits for `v`.
+fn Rt.await_value(mut rt: Rt, g: u64, v: u64) {
+    let p: u64 = rt.promise_for(v)
+    if p == EXC {
+        // Reading `constructor` threw: the await throws that.
+        let e: u64 = rt.take_exc()
+        p = rt.new_promise()
+        rt.reject_promise(p, e)
+    }
+    rt.react(p, R_AWAIT, UNDEF, UNDEF, OBJ0 | g)
+}
+
+/// PromiseResolve(%Promise%, v): `v` itself when it is a plain promise.
+fn Rt.promise_for(mut rt: Rt, v: u64) -> u64 {
+    if rt.is_kind(v, K_PROMISE) {
+        let c: u64 = rt.get(v, A_constructor)
+        if c == EXC { return EXC }
+        if c == (OBJ0 | rt.ctor(C_PROMISE)) { return v }
+    }
+    rt.resolved_promise(v)
+}
+
+// ---- Running jobs
+
+/// Runs queued jobs until none are left, then reports rejections nobody handled as host events.
+pub fn Rt.run_jobs(mut rt: Rt) {
+    while rt.job_head < rt.jobs.len() && !rt.stopped {
+        let j: Job = rt.jobs[rt.job_head]
+        rt.job_head += 1
+        if rt.job_head == rt.jobs.len() { rt.jobs.clear(); rt.job_head = 0 }
+        else if rt.job_head >= 4096 && rt.job_head * 2 > rt.jobs.len() { rt.jobs.drop_front(rt.job_head); rt.job_head = 0 }
+        rt.run_job(j)
+        if rt.poll == 1 && rt.want_gc { let _ok: bool = rt.safepoint() }
+    }
+    rt.kept.clear()
+    if rt.rejected.len() > 0 {
+        let list: Vec<u64> = std.mem.take(mut rt.rejected)
+        for p in list {
+            let o: u64 = ref_of(p)
+            if (rt.heap[o + 2] & P_HANDLED) == 0 { rt.events.push(.Unhandled { promise: p, reason: rt.heap[o + 3] }) }
+        }
+    }
+}
+
+fn Rt.run_job(mut rt: Rt, j: Job) {
+    match j.kind {
+        JOB_REACT => {
+            let failed: bool = (j.d & 0x100) != 0
+            let kind: u64 = j.d & 0xFF
+            if kind == R_AWAIT { rt.await_done(ref_of(j.c), j.b, failed); return }
+            let r: u64 = j.b
+            let bad: bool = failed
+            if j.a != UNDEF {
+                rt.root(j.c)
+                r = rt.call(j.a, UNDEF, [j.b])
+                rt.roots.truncate(rt.roots.len() - 1)
+                bad = r == EXC
+                if bad { if rt.stopped { return }; r = rt.take_exc() }
+            }
+            if kind == R_PROMISE { if bad { rt.reject_promise(j.c, r) } else { rt.resolve_promise(j.c, r) } }
+            else if kind == R_CAP {
+                let f: u64 = rt.heap[ref_of(j.c) + (if bad { 3 } else { 2 })]
+                if rt.call(f, UNDEF, [r]) == EXC && !rt.stopped { rt.exc = UNDEF }
+            }
+            else if bad { rt.report_error(r) }
+        }
+        JOB_THENABLE => {
+            // A plain promise with an untouched `then` needs no resolving functions.
+            if rt.is_kind(j.b, K_PROMISE) && j.c == rt.intrinsic(I_PROMISE_THEN) { rt.react(j.b, R_PROMISE, UNDEF, UNDEF, j.a); return }
+            let (f, g): (u64, u64) = rt.resolving(j.a)
+            rt.root(g)
+            if rt.call(j.c, j.b, [f, g]) == EXC && !rt.stopped {
+                let e: u64 = rt.take_exc()
+                let _r: u64 = rt.call(g, UNDEF, [e])
+            }
+            rt.roots.truncate(rt.roots.len() - 1)
+        }
+        _ => {
+            let r: u64 = if j.b == ABSENT { rt.call(j.a, UNDEF, []) } else { rt.call(j.a, UNDEF, [j.b]) }
+            if r == EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
+        }
+    }
+}
+
+/// Hands an error thrown by a callback nobody waits for to the host.
+pub fn Rt.report_error(mut rt: Rt, e: u64) { rt.events.push(.Uncaught(e)) }
+
+/// The resolve and reject functions of a promise: only the first call of either counts.
+fn Rt.resolving(mut rt: Rt, p: u64) -> (u64, u64) {
+    let once: u64 = CELL0 | rt.alloc_exact(1 | (K_VALUES << 32), 1, FALSE)
+    let f: u64 = rt.closure("%resolve", 1, promise_resolver, p, once)
+    let g: u64 = rt.closure("%reject", 1, promise_rejecter, p, once)
+    (f, g)
+}
+
+fn Rt.first_time(mut rt: Rt, a: Args) -> bool {
+    let c: u64 = ref_of(rt.data(a, 1))
+    if rt.heap[c + 1] == TRUE { return false }
+    rt.heap[c + 1] = TRUE
+    true
+}
+fn promise_resolver(mut rt: Rt, a: Args) -> u64 { if rt.first_time(a) { rt.resolve_promise(rt.data(a, 0), rt.arg(a, 0)) }; UNDEF }
+fn promise_rejecter(mut rt: Rt, a: Args) -> u64 { if rt.first_time(a) { rt.reject_promise(rt.data(a, 0), rt.arg(a, 0)) }; UNDEF }

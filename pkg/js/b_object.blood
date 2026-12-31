@@ -1,0 +1,855 @@
+/// Object, Function, Boolean, Symbol, Error, Reflect and Proxy.
+namespace js
+
+// ---- Object
+
+fn object_static_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "assign", f: object_assign, len: 2 },
+        .{ name: "create", f: object_create, len: 2 },
+        .{ name: "defineProperties", f: object_define_properties, len: 2 },
+        .{ name: "defineProperty", f: object_define_property, len: 3 },
+        .{ name: "entries", f: object_entries, len: 1 },
+        .{ name: "freeze", f: object_freeze, len: 1 },
+        .{ name: "fromEntries", f: object_from_entries, len: 1 },
+        .{ name: "getOwnPropertyDescriptor", f: object_get_descriptor, len: 2 },
+        .{ name: "getOwnPropertyDescriptors", f: object_get_descriptors, len: 1 },
+        .{ name: "getOwnPropertyNames", f: object_names, len: 1 },
+        .{ name: "getOwnPropertySymbols", f: object_symbols, len: 1 },
+        .{ name: "getPrototypeOf", f: object_get_proto, len: 1 },
+        .{ name: "groupBy", f: object_group_by, len: 2 },
+        .{ name: "hasOwn", f: object_has_own, len: 2 },
+        .{ name: "is", f: object_is, len: 2 },
+        .{ name: "isExtensible", f: object_is_extensible, len: 1 },
+        .{ name: "isFrozen", f: object_is_frozen, len: 1 },
+        .{ name: "isSealed", f: object_is_sealed, len: 1 },
+        .{ name: "keys", f: object_keys, len: 1 },
+        .{ name: "preventExtensions", f: object_prevent, len: 1 },
+        .{ name: "seal", f: object_seal, len: 1 },
+        .{ name: "setPrototypeOf", f: object_set_proto, len: 2 },
+        .{ name: "values", f: object_values, len: 1 },
+    ])
+}
+fn object_proto_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "hasOwnProperty", f: object_has_own_property, len: 1 },
+        .{ name: "isPrototypeOf", f: object_is_prototype_of, len: 1 },
+        .{ name: "propertyIsEnumerable", f: object_is_enumerable, len: 1 },
+        .{ name: "toLocaleString", f: object_to_locale_string },
+        .{ name: "toString", f: object_to_string },
+        .{ name: "valueOf", f: object_value_of },
+        .{ name: "__defineGetter__", f: object_define_getter, len: 2 },
+        .{ name: "__defineSetter__", f: object_define_setter, len: 2 },
+        .{ name: "__lookupGetter__", f: object_lookup_getter, len: 1 },
+        .{ name: "__lookupSetter__", f: object_lookup_setter, len: 1 },
+        .{ name: "__proto__", f: object_proto_get, kind: 1 },
+        .{ name: "__proto__", f: object_proto_set, len: 1, kind: 2 },
+    ])
+}
+fn object_init(mut rt: Rt, c: u64, p: u64) { let _: u64 = p; object_static_members(mut rt, c) }
+
+fn object_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt != UNDEF && a.nt != (OBJ0 | a.callee.to_u64()) {
+        let p: u64 = rt.proto_from(a.nt, C_OBJECT)
+        return if p == 0 { EXC } else { OBJ0 | rt.new_kind(K_OBJECT, p, 4) }
+    }
+    let v: u64 = rt.arg(a, 0)
+    if is_nullish(v) { rt.new_object() } else { rt.to_object(v) }
+}
+
+fn object_assign(mut rt: Rt, a: Args) -> u64 {
+    let t: u64 = rt.to_object(rt.arg(a, 0))
+    if t == EXC { return EXC }
+    rt.root(t)
+    for i in 1..a.n {
+        let s0: u64 = rt.arg(a, i)
+        if is_nullish(s0) { continue }
+        let s: u64 = rt.to_object(s0)
+        rt.root(s)
+        let .Some(ks) = rt.own_keys(ref_of(s)) else { return EXC }
+        for k in ks {
+            let v: u64 = ABSENT
+            if !rt.has_flag(ref_of(s), F_EXOTIC) && !is_index(k) && k != A_length {
+                let j: u32 = rt.find(rt.shape_of(ref_of(s)), k)
+                if j == NONE || (rt.attrs_at(rt.shape_of(ref_of(s)), j) & E) == 0 { continue }
+                v = rt.heap[rt.slot_at(ref_of(s), j)]
+            } else {
+                let d: Desc = rt.get_own(ref_of(s), k)
+                if d.exc { return EXC }
+                if d.has == 0 || (d.attrs & E) == 0 { continue }
+            }
+            if v >= ABSENT { v = rt.get(s, k); if v == EXC { return EXC } }
+            if rt.set(t, k, v, true) == EXC { return EXC }
+        }
+    }
+    t
+}
+
+fn object_create(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.arg(a, 0)
+    if !is_obj(p) && p != NULL { return rt.throw_type("Object prototype may only be an Object or null: ${rt.describe(p)}") }
+    let o: u64 = rt.new_kind(K_OBJECT, if p == NULL { 0 } else { ref_of(p) }, 4)
+    if rt.arg(a, 1) == UNDEF { return OBJ0 | o }
+    rt.define_props(OBJ0 | o, rt.arg(a, 1))
+}
+
+fn Rt.define_props(mut rt: Rt, o: u64, ps: u64) -> u64 {
+    let s: u64 = rt.to_object(ps)
+    if s == EXC { return EXC }
+    let mark: u64 = rt.root_mark()
+    rt.root(o)
+    rt.root(s)
+    let list: Vec<(u32, Desc)> = []
+    let .Some(ks) = rt.own_keys(ref_of(s)) else { return EXC }
+    for k in ks {
+        let e: Desc = rt.get_own(ref_of(s), k)
+        if e.exc { return EXC }
+        if e.has == 0 || (e.attrs & E) == 0 { continue }
+        let v: u64 = rt.get(s, k)
+        if v == EXC { return EXC }
+        rt.root(v)
+        let d: Desc = rt.to_desc(v)
+        if d.exc { return EXC }
+        rt.root(d.value)
+        rt.root(d.get)
+        rt.root(d.set)
+        list.push((k, d))
+    }
+    for (k, d) in list { if rt.define_or_throw(ref_of(o), k, d) == EXC { return EXC } }
+    rt.unroot_to(mark)
+    o
+}
+
+fn object_define_properties(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(rt.arg(a, 0)) { return rt.throw_type("Object.defineProperties called on non-object") }
+    rt.define_props(rt.arg(a, 0), rt.arg(a, 1))
+}
+
+fn object_define_property(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.arg(a, 0)
+    if !is_obj(o) { return rt.throw_type("Object.defineProperty called on non-object") }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { return EXC }
+    let d: Desc = rt.to_desc(rt.arg(a, 2))
+    if d.exc { return EXC }
+    if rt.define_or_throw(ref_of(o), k, d) == EXC { EXC } else { o }
+}
+
+/// Own enumerable string keys: what 0 keys, 1 values, 2 entries.
+pub fn Rt.enumerate(mut rt: Rt, v: u64, what: u32) -> u64 {
+    let o: u64 = rt.to_object(v)
+    if o == EXC { return EXC }
+    let mark: u64 = rt.root_mark()
+    rt.root(o)
+    let .Some(ks) = rt.own_keys(ref_of(o)) else { return EXC }
+    let out: u64 = rt.array_with(ks.len())
+    rt.root(out)
+    let plain: bool = !rt.has_flag(ref_of(o), F_EXOTIC)
+    for k in ks {
+        if rt.is_symbol_key(k) { continue }
+        let x: u64 = ABSENT
+        if plain && !is_index(k) && k != A_length {
+            let s: u32 = rt.shape_of(ref_of(o))
+            let j: u32 = rt.find(s, k)
+            if j == NONE || (rt.attrs_at(s, j) & E) == 0 { continue }
+            x = rt.heap[rt.slot_at(ref_of(o), j)]
+        } else {
+            let d: Desc = rt.get_own(ref_of(o), k)
+            if d.exc { return EXC }
+            if d.has == 0 || (d.attrs & E) == 0 { continue }
+        }
+        if what == 0 { let s: u64 = rt.key_value(k); rt.array_push(out, s); continue }
+        if x >= ABSENT { x = rt.get(o, k); if x == EXC { return EXC } }
+        if what == 2 { let s: u64 = rt.key_value(k); x = rt.new_array([s, x]) }
+        rt.array_push(out, x)
+    }
+    rt.unroot_to(mark)
+    out
+}
+fn object_keys(mut rt: Rt, a: Args) -> u64 { rt.enumerate(rt.arg(a, 0), 0) }
+fn object_values(mut rt: Rt, a: Args) -> u64 { rt.enumerate(rt.arg(a, 0), 1) }
+fn object_entries(mut rt: Rt, a: Args) -> u64 { rt.enumerate(rt.arg(a, 0), 2) }
+
+fn object_from_entries(mut rt: Rt, a: Args) -> u64 {
+    let src: u64 = rt.arg(a, 0)
+    if is_nullish(src) { return rt.throw_type("${rt.describe(src)} is not iterable") }
+    let o: u64 = rt.new_object()
+    rt.root(o)
+    let r: u64 = rt.iterate(src) { rt, e =>
+        if !is_obj(e) { rt.throw_type("Iterator value ${rt.describe(e)} is not an entry object") }
+        else {
+            let k: u64 = rt.get(e, index_key(0))
+            let v: u64 = if k == EXC { EXC } else { rt.get(e, index_key(1)) }
+            let key: u32 = if v == EXC { KEY_EXC } else { rt.root(v); rt.to_key(k) }
+            if key == KEY_EXC { EXC } else { rt.def(ref_of(o), key, v, WEC); TRUE }
+        }
+    }
+    if r == EXC { EXC } else { o }
+}
+
+fn object_get_descriptor(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(rt.arg(a, 0))
+    if o == EXC { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { return EXC }
+    let d: Desc = rt.get_own(ref_of(o), k)
+    if d.exc { EXC } else { rt.from_desc(d) }
+}
+
+fn object_get_descriptors(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(rt.arg(a, 0))
+    if o == EXC { return EXC }
+    let out: u64 = rt.new_object()
+    rt.root(o)
+    rt.root(out)
+    let .Some(ks) = rt.own_keys(ref_of(o)) else { return EXC }
+    for k in ks {
+        let d: Desc = rt.get_own(ref_of(o), k)
+        if d.exc { return EXC }
+        if d.has != 0 { let v: u64 = rt.from_desc(d); rt.def(ref_of(out), k, v, WEC) }
+    }
+    out
+}
+
+fn Rt.key_list(mut rt: Rt, v: u64, symbols: bool, strings: bool) -> u64 {
+    let o: u64 = rt.to_object(v)
+    if o == EXC { return EXC }
+    let .Some(ks) = rt.own_keys(ref_of(o)) else { return EXC }
+    let out: u64 = rt.array_with(ks.len())
+    for k in ks { if if rt.is_symbol_key(k) { symbols } else { strings } { let s: u64 = rt.key_value(k); rt.array_push(out, s) } }
+    out
+}
+fn object_names(mut rt: Rt, a: Args) -> u64 { rt.key_list(rt.arg(a, 0), false, true) }
+fn object_symbols(mut rt: Rt, a: Args) -> u64 { rt.key_list(rt.arg(a, 0), true, false) }
+
+fn object_get_proto(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(rt.arg(a, 0))
+    if o == EXC { EXC } else { rt.get_proto(ref_of(o)) }
+}
+
+fn object_set_proto(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.arg(a, 0)
+    let p: u64 = rt.arg(a, 1)
+    if is_nullish(o) { return rt.throw_type("Object.setPrototypeOf called on null or undefined") }
+    if !is_obj(p) && p != NULL { return rt.throw_type("Object prototype may only be an Object or null: ${rt.describe(p)}") }
+    if !is_obj(o) { return o }
+    let r: u64 = rt.set_proto(ref_of(o), p)
+    if r == FALSE { return rt.throw_type(if rt.is_extensible_raw(ref_of(o)) { "Cyclic __proto__ value" } else { "${rt.describe(o)} is not extensible" }) }
+    if r == EXC { EXC } else { o }
+}
+
+/// Groups an iterable's items by key: calls `add` with each key and item.
+fn Rt.group(mut rt: Rt, items: u64, f: u64, by_name: bool, out: u64) -> u64 {
+    if is_nullish(items) { return rt.throw_type("${rt.describe(items)} is not iterable") }
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    let i: u64 = 0
+    rt.iterate(items) { rt, v =>
+        let k: u64 = rt.call(f, UNDEF, [v, uint(i)])
+        i += 1
+        let key: u32 = if k != EXC && by_name { rt.to_key(k) } else { 1 }
+        if k == EXC || key == KEY_EXC { EXC }
+        else {
+            let list: u64 = UNDEF
+            if by_name { let d: Desc = rt.get_own(ref_of(out), key); if d.has != 0 { list = d.value } }
+            else { let at: u64 = rt.map_find(ref_of(out), k); if at != 0 { list = rt.heap[at + 1] } }
+            if list == UNDEF {
+                list = rt.array_with(4)
+                if by_name { rt.def(ref_of(out), key, list, WEC) } else { rt.map_put(ref_of(out), k, list) }
+            }
+            rt.array_push(list, v)
+            TRUE
+        }
+    }
+}
+fn object_group_by(mut rt: Rt, a: Args) -> u64 {
+    let out: u64 = OBJ0 | rt.new_kind(K_OBJECT, 0, 4)
+    rt.root(out)
+    if rt.group(rt.arg(a, 0), rt.arg(a, 1), true, out) == EXC { EXC } else { out }
+}
+
+fn object_has_own(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(rt.arg(a, 0))
+    if o == EXC { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { EXC } else { rt.has_own(ref_of(o), k) }
+}
+fn object_is(mut rt: Rt, a: Args) -> u64 { bool(rt.same_value(rt.arg(a, 0), rt.arg(a, 1))) }
+fn object_is_extensible(mut rt: Rt, a: Args) -> u64 { let v: u64 = rt.arg(a, 0); if is_obj(v) { rt.is_extensible(ref_of(v)) } else { FALSE } }
+fn object_prevent(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if !is_obj(v) { return v }
+    let r: u64 = rt.prevent_extensions(ref_of(v))
+    if r == EXC { return EXC }
+    if r == FALSE { return rt.throw_type("Cannot prevent extensions") }
+    v
+}
+
+/// SetIntegrityLevel: 2 sealed, 3 frozen.
+fn Rt.integrity(mut rt: Rt, v: u64, level: u32) -> u64 {
+    if !is_obj(v) { return v }
+    let o: u64 = ref_of(v)
+    if !rt.has_flag(o, F_EXOTIC) { rt.freeze_raw(o, level); return v }
+    if level == 3 && rt.kind(o) == K_TYPED && rt.typed_len(o) > 0 { return rt.throw_type("Cannot freeze array buffer views with elements") }
+    let r: u64 = rt.prevent_extensions(o)
+    if r == EXC { return EXC }
+    if r == FALSE { return rt.throw_type("'preventExtensions' on proxy: trap returned falsish") }
+    let .Some(ks) = rt.own_keys(o) else { return EXC }
+    for k in ks {
+        let d: Desc = Desc { has: D_CONF }
+        if level == 3 {
+            let c: Desc = rt.get_own(o, k)
+            if c.exc { return EXC }
+            if c.has == 0 { continue }
+            if (c.attrs & ACC) == 0 { d.has = D_CONF | D_WRITABLE }
+        }
+        if rt.define_or_throw(o, k, d) == EXC { return EXC }
+    }
+    v
+}
+fn object_freeze(mut rt: Rt, a: Args) -> u64 { rt.integrity(rt.arg(a, 0), 3) }
+fn object_seal(mut rt: Rt, a: Args) -> u64 { rt.integrity(rt.arg(a, 0), 2) }
+
+fn Rt.test_integrity(mut rt: Rt, v: u64, level: u32) -> u64 {
+    if !is_obj(v) { return TRUE }
+    let o: u64 = ref_of(v)
+    let e: u64 = rt.is_extensible(o)
+    if e != FALSE { return if e == EXC { EXC } else { FALSE } }
+    let .Some(ks) = rt.own_keys(o) else { return EXC }
+    for k in ks {
+        let d: Desc = rt.get_own(o, k)
+        if d.exc { return EXC }
+        if d.has != 0 && ((d.attrs & C) != 0 || level == 3 && (d.attrs & (W | ACC)) == W) { return FALSE }
+    }
+    TRUE
+}
+fn object_is_frozen(mut rt: Rt, a: Args) -> u64 { rt.test_integrity(rt.arg(a, 0), 3) }
+fn object_is_sealed(mut rt: Rt, a: Args) -> u64 { rt.test_integrity(rt.arg(a, 0), 2) }
+
+fn object_has_own_property(mut rt: Rt, a: Args) -> u64 {
+    let k: u32 = rt.to_key(rt.arg(a, 0))
+    if k == KEY_EXC { return EXC }
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { EXC } else { rt.has_own(ref_of(o), k) }
+}
+fn object_is_prototype_of(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if !is_obj(v) { return FALSE }
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    while true {
+        v = rt.get_proto(ref_of(v))
+        if v == EXC { return EXC }
+        if v == NULL { return FALSE }
+        if v == o { return TRUE }
+    }
+    FALSE
+}
+fn object_is_enumerable(mut rt: Rt, a: Args) -> u64 {
+    let k: u32 = rt.to_key(rt.arg(a, 0))
+    if k == KEY_EXC { return EXC }
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    let d: Desc = rt.get_own(ref_of(o), k)
+    if d.exc { EXC } else { bool(d.has != 0 && (d.attrs & E) != 0) }
+}
+fn object_to_locale_string(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.get(a.this, A_toString)
+    if f == EXC { return EXC }
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    rt.call(f, a.this, [])
+}
+fn object_to_string(mut rt: Rt, a: Args) -> u64 {
+    if a.this == UNDEF { return rt.str("[object Undefined]") }
+    if a.this == NULL { return rt.str("[object Null]") }
+    let o: u64 = rt.to_object(a.this)
+    let arr: u64 = rt.is_array(o)
+    if arr == EXC { return EXC }
+    let i: u64 = ref_of(o)
+    let name: str = if arr == TRUE { "Array" } else {
+        match rt.kind(i) {
+            K_ARGS => "Arguments", K_ERROR => "Error", K_REGEXP => "RegExp", K_DATE => "Date"
+            K_PRIM => { let v: u64 = rt.heap[i + 2]; if is_str(v) { "String" } else { if is_num(v) { "Number" } else { if is_bool(v) { "Boolean" } else { "Object" } } } }
+            _ => if rt.has_flag(i, F_CALLABLE) { "Function" } else { "Object" }
+        }
+    }
+    rt.root(o)
+    let t: u64 = rt.get(o, SYM_toStringTag)
+    if t == EXC { return EXC }
+    if is_str(t) { name = rt.to_utf8(t) }
+    rt.str("[object $name]")
+}
+fn object_value_of(mut rt: Rt, a: Args) -> u64 { rt.to_object(a.this) }
+
+fn Rt.legacy_accessor(mut rt: Rt, a: Args, setter: bool) -> u64 {
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_callable(f) { return rt.throw_type("Object.prototype.${if setter { "__defineSetter__" } else { "__defineGetter__" }}: Expecting function") }
+    let k: u32 = rt.to_key(rt.arg(a, 0))
+    if k == KEY_EXC { return EXC }
+    let d: Desc = if setter { Desc { has: D_SET | D_ENUM | D_CONF, attrs: ACC | E | C, set: f } } else { Desc { has: D_GET | D_ENUM | D_CONF, attrs: ACC | E | C, get: f } }
+    if rt.define_or_throw(ref_of(o), k, d) == EXC { EXC } else { UNDEF }
+}
+fn object_define_getter(mut rt: Rt, a: Args) -> u64 { rt.legacy_accessor(a, false) }
+fn object_define_setter(mut rt: Rt, a: Args) -> u64 { rt.legacy_accessor(a, true) }
+fn Rt.legacy_lookup(mut rt: Rt, a: Args, setter: bool) -> u64 {
+    let v: u64 = rt.to_object(a.this)
+    if v == EXC { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 0))
+    if k == KEY_EXC { return EXC }
+    while v != NULL {
+        let d: Desc = rt.get_own(ref_of(v), k)
+        if d.exc { return EXC }
+        if d.has != 0 { return if (d.attrs & ACC) == 0 { UNDEF } else { if setter { d.set } else { d.get } } }
+        v = rt.get_proto(ref_of(v))
+        if v == EXC { return EXC }
+    }
+    UNDEF
+}
+fn object_lookup_getter(mut rt: Rt, a: Args) -> u64 { rt.legacy_lookup(a, false) }
+fn object_lookup_setter(mut rt: Rt, a: Args) -> u64 { rt.legacy_lookup(a, true) }
+fn object_proto_get(mut rt: Rt, a: Args) -> u64 { let o: u64 = rt.to_object(a.this); if o == EXC { EXC } else { rt.get_proto(ref_of(o)) } }
+fn object_proto_set(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.arg(a, 0)
+    if is_nullish(a.this) { return rt.throw_type("Object.prototype.__proto__ called on null or undefined") }
+    if !is_obj(a.this) || !is_obj(p) && p != NULL { return UNDEF }
+    let r: u64 = rt.set_proto(ref_of(a.this), p)
+    if r == FALSE { return rt.throw_type(if rt.is_extensible_raw(ref_of(a.this)) { "Cyclic __proto__ value" } else { "${rt.describe(a.this)} is not extensible" }) }
+    if r == EXC { EXC } else { UNDEF }
+}
+
+/// IsArray: TRUE, FALSE, or EXC for a revoked proxy.
+pub fn Rt.is_array(mut rt: Rt, v: u64) -> u64 {
+    let x: u64 = v
+    while rt.is_kind(x, K_PROXY) {
+        x = rt.heap[ref_of(x) + 2]
+        if x == NULL { return rt.throw_type("Cannot perform 'IsArray' on a proxy that has been revoked") }
+    }
+    bool(rt.is_kind(x, K_ARRAY))
+}
+
+// ---- Function
+
+fn function_proto_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "apply", f: fn_apply, len: 2 },
+        .{ name: "bind", f: fn_bind, len: 1 },
+        .{ name: "toString", f: fn_to_string },
+    ])
+}
+fn function_init(mut rt: Rt, c: u64, p: u64) { let _: (u64, u64) = (c, p + rt.top) }
+
+/// The members of Object.prototype and Function.prototype, which exist before their constructors.
+fn Rt.setup_roots(mut rt: Rt) {
+    let op: u64 = ref_of(rt.intrinsics[I_OBJECT_PROTO])
+    let fp: u64 = ref_of(rt.intrinsics[I_FUNCTION_PROTO])
+    rt.def(op, A_constructor, LAZY0 | LAZY_CLASS | C_OBJECT.to_u64(), WC)
+    object_proto_members(mut rt, op)
+    rt.def(fp, A_constructor, LAZY0 | LAZY_CLASS | C_FUNCTION.to_u64(), WC)
+    function_proto_members(mut rt, fp)
+    rt.natives[NATIVE_CALL].name = A_call
+    rt.def(fp, A_call, LAZY0 | LAZY_FN | NATIVE_CALL, WC)
+    let h: u64 = rt.intrinsic(I_HAS_INSTANCE)
+    rt.def(fp, SYM_hasInstance, h, 0)
+    let t: u64 = rt.intrinsic(I_THROWER)
+    rt.def_accessor(fp, A_caller, t, t, C)
+    rt.def_accessor(fp, A_arguments, t, t, C)
+}
+
+fn throw_restricted(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    rt.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+}
+
+/// Call: the interpreter handles most calls of this itself.
+fn fn_call(mut rt: Rt, a: Args) -> u64 {
+    let args: Vec<u64> = rt.args_vec(a, 1)
+    rt.call(a.this, rt.arg(a, 0), args)
+}
+
+/// CreateListFromArrayLike; `.None` when it threw.
+pub fn Rt.array_like(mut rt: Rt, v: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if is_nullish(v) { return .Some(out) }
+    if !is_obj(v) { rt.throw_type("CreateListFromArrayLike called on non-object"); return .None }
+    let c: u64 = rt.packed(v)
+    if c != 0 { for i in 0..rt.array_len(ref_of(v)) { out.push(rt.heap[c + 1 + i]) }; return .Some(out) }
+    let n: u64 = rt.length_of(v)?
+    if n > STACK_WORDS / 2 { rt.throw_range("Maximum call stack size exceeded"); return .None }
+    let mark: u64 = rt.root_mark()
+    for i in 0..n {
+        let x: u64 = rt.get_index(v, i)
+        if x == EXC { return .None }
+        rt.root(x)
+        out.push(x)
+    }
+    rt.unroot_to(mark)
+    .Some(out)
+}
+fn fn_apply(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_callable(a.this) { return rt.throw_type("Function.prototype.apply was called on ${rt.describe(a.this)}, which is not a function") }
+    let .Some(args) = rt.array_like(rt.arg(a, 1)) else { return EXC }
+    rt.call(a.this, rt.arg(a, 0), args)
+}
+
+fn fn_bind(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = a.this
+    if !rt.is_callable(f) { return rt.throw_type("Bind must be called on a function") }
+    let p: u64 = rt.get_proto(ref_of(f))
+    if p == EXC { return EXC }
+    let b: u64 = rt.new_kind(K_BOUND, if p == NULL { 0 } else { ref_of(p) }, 2)
+    rt.root(OBJ0 | b)
+    rt.heap[b] = rt.heap[b] | F_CALLABLE | (rt.heap[ref_of(f)] & F_CTOR)
+    rt.heap[b + 2] = f
+    rt.heap[b + 3] = rt.arg(a, 0)
+    let n: u64 = if a.n > 1 { a.n.to_u64() - 1 } else { 0 }
+    let c: u64 = rt.alloc_exact(n | (K_VALUES << 32), n, UNDEF)
+    for i in 0..n { rt.heap[c + 1 + i] = rt.arg(a, i.to_u32() + 1) }
+    rt.heap[b + 4] = CELL0 | c
+    let len: u64 = int(0)
+    let h: u64 = rt.has_own(ref_of(f), A_length)
+    if h == EXC { return EXC }
+    if h == TRUE {
+        let l: u64 = rt.get(f, A_length)
+        if l == EXC { return EXC }
+        if is_num(l) {
+            let x: f64 = f64_of(l)
+            x = if x != x { 0.0 } else { x.trunc() }
+            len = num(std.f64.max(0.0, x - n.to_f64()))
+        }
+    }
+    rt.def(b, A_length, len, C)
+    let nm: u64 = rt.get(f, A_name)
+    if nm == EXC { return EXC }
+    let pre: u64 = rt.str("bound ")
+    let name: u64 = rt.concat(pre, if is_str(nm) { nm } else { rt.empty_str })
+    rt.def(b, A_name, name, C)
+    OBJ0 | b
+}
+
+fn fn_to_string(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_callable(a.this) { return rt.throw_type("Function.prototype.toString requires that 'this' be a Function") }
+    let o: u64 = ref_of(a.this)
+    if rt.kind(o) == K_FUNC {
+        let f: FnInfo = rt.fns[rt.fn_of(o)]
+        let from: u32 = 0
+        let to: u32 = 0
+        if f.class_scope != 0 { from = rt.units[f.unit].ast.scopes[f.class_scope].start; to = rt.units[f.unit].ast.scopes[f.class_scope].end }
+        else { from = rt.units[f.unit].ast.fns[f.node].start; to = rt.units[f.unit].ast.fns[f.node].end }
+        let s: str = rt.units[f.unit].src[from..to]
+        return rt.str(s)
+    }
+    let name: str = ""
+    if rt.kind(o) == K_NATIVE { let k: u32 = rt.natives[rt.heap[o + 2]].name; let v: u64 = rt.fn_name_of(k, ""); name = rt.to_utf8(v) }
+    rt.str("function $name() { [native code] }")
+}
+
+pub fn fn_has_instance(mut rt: Rt, a: Args) -> u64 { rt.ordinary_has_instance(a.this, rt.arg(a, 0)) }
+
+fn function_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_function(a, "function", C_FUNCTION, I_FUNCTION_PROTO) }
+fn generator_function_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_function(a, "function*", C_FUNCTION, I_GENFN_PROTO) }
+fn async_function_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_function(a, "async function", C_FUNCTION, I_ASYNCFN_PROTO) }
+fn async_generator_function_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_function(a, "async function*", C_FUNCTION, I_ASYNCGENFN_PROTO) }
+
+/// CreateDynamicFunction.
+fn Rt.make_function(mut rt: Rt, a: Args, head: str, class: u32, proto: u64) -> u64 {
+    let ps: str = ""
+    let body: str = ""
+    for i in 0..a.n {
+        let .Some(s) = rt.to_text(rt.arg(a, i)) else { return EXC }
+        if i + 1 == a.n { body = s } else { if i > 0 { ps.push(",") }; ps.push(s) }
+    }
+    // Parameters and body must each be complete on their own.
+    if a.n > 1 {
+        let u: u32 = rt.load("($head anonymous($ps\n) {\n})", "anonymous", js.ast.ParseOptions {})
+        if u == 0 { return EXC }
+    }
+    let u: u32 = rt.load("($head anonymous(\n) {\n$body\n})", "anonymous", js.ast.ParseOptions {})
+    if u == 0 { return EXC }
+    u = rt.load("($head anonymous($ps\n) {\n$body\n})", "anonymous", js.ast.ParseOptions {})
+    if u == 0 { return EXC }
+    let nt: u64 = if a.nt == UNDEF { OBJ0 | a.callee.to_u64() } else { a.nt }
+    let p: u64 = ABSENT
+    if nt != (OBJ0 | a.callee.to_u64()) { p = rt.get(nt, A_prototype); if p == EXC { return EXC } }
+    let f: u64 = rt.unit_function(u, UNDEF, UNDEF, 0)
+    let r: u64 = rt.call(f, UNDEF, [])
+    if r == EXC { return EXC }
+    if is_obj(p) && p != rt.intrinsic(proto) { rt.set_proto_raw(ref_of(r), ref_of(p)) }
+    let _: u32 = class
+    r
+}
+
+// ---- Boolean
+
+fn boolean_ctor(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = bool(rt.truthy(rt.arg(a, 0)))
+    if a.nt == UNDEF { return v }
+    let p: u64 = rt.proto_from(a.nt, C_BOOLEAN)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = v
+    OBJ0 | o
+}
+fn boolean_members(mut rt: Rt, o: u64) { rt.members(o, [.{ name: "toString", f: boolean_to_string }, .{ name: "valueOf", f: boolean_value_of }]) }
+fn boolean_init(mut rt: Rt, c: u64, p: u64) { let _: u64 = c; rt.heap[p + 2] = FALSE; boolean_members(mut rt, p) }
+fn boolean_value_of(mut rt: Rt, a: Args) -> u64 {
+    if is_bool(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_bool(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("Boolean.prototype.valueOf requires that 'this' be a Boolean")
+}
+fn boolean_to_string(mut rt: Rt, a: Args) -> u64 { let v: u64 = boolean_value_of(mut rt, a); if v == EXC { EXC } else { rt.prim_str(v) } }
+
+// ---- Symbol
+
+fn symbol_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt != UNDEF { return rt.throw_type("Symbol is not a constructor") }
+    let d: u64 = rt.arg(a, 0)
+    if d != UNDEF { d = rt.to_str(d); if d == EXC { return EXC } }
+    rt.new_symbol(d)
+}
+fn symbol_static_members(mut rt: Rt, o: u64) { rt.members(o, [.{ name: "for", f: symbol_for, len: 1 }, .{ name: "keyFor", f: symbol_key_for, len: 1 }]) }
+fn symbol_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "description", f: symbol_description, kind: 1 },
+        .{ name: "toString", f: symbol_to_string },
+        .{ name: "valueOf", f: symbol_value_of },
+    ])
+}
+fn symbol_init(mut rt: Rt, c: u64, p: u64) {
+    symbol_static_members(mut rt, c)
+    for i in 0..SYMBOL_NAMES.len() {
+        let k: u32 = rt.atom(SYMBOL_NAMES[i][7..])
+        rt.def(c, k, SYM0 | (SYM_iterator.to_u64() + i), 0)
+    }
+    symbol_members(mut rt, p)
+    let f: u64 = rt.closure("[Symbol.toPrimitive]", 1, symbol_value_of, UNDEF, UNDEF)
+    rt.def(p, SYM_toPrimitive, f, C)
+    rt.tag(p, "Symbol")
+}
+fn symbol_value_of(mut rt: Rt, a: Args) -> u64 {
+    if is_sym(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_sym(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("Symbol.prototype.valueOf requires that 'this' be a Symbol")
+}
+fn symbol_to_string(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = symbol_value_of(mut rt, a)
+    if v == EXC { return EXC }
+    let s: u64 = rt.str("Symbol(")
+    let d: u64 = rt.key_str(v.to_u32())
+    let e: u64 = rt.str(")")
+    rt.concat(rt.concat(s, d), e)
+}
+fn symbol_description(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = symbol_value_of(mut rt, a)
+    if v == EXC { return EXC }
+    let s: u32 = rt.atoms[v.to_u32()].s
+    if s == 0 { UNDEF } else { STR0 | s.to_u64() }
+}
+fn symbol_for(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == EXC { return EXC }
+    for i in 0..rt.registry.len() { if rt.str_eq(STR0 | rt.atoms[rt.registry[i]].s.to_u64(), s) { return SYM0 | rt.registry[i].to_u64() } }
+    let v: u64 = rt.new_symbol(s)
+    rt.registry.push(v.to_u32())
+    v
+}
+fn symbol_key_for(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if !is_sym(v) { return rt.throw_type("${rt.describe(v)} is not a symbol") }
+    if rt.registry.contains(v.to_u32()) { STR0 | rt.atoms[v.to_u32()].s.to_u64() } else { UNDEF }
+}
+
+// ---- Error
+
+fn error_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_error(a, C_ERROR, 0) }
+
+fn native_error_ctor(mut rt: Rt, a: Args) -> u64 {
+    let class: u32 = C_TYPE_ERROR
+    while class < C_AGGREGATE_ERROR && rt.ctors[class] != a.callee { class += 1 }
+    rt.make_error(a, class, if class == C_AGGREGATE_ERROR { 1 } else { 0 })
+}
+
+fn Rt.make_error(mut rt: Rt, a: Args, class: u32, at: u32) -> u64 {
+    let p: u64 = if a.nt == UNDEF { rt.proto(class) } else { rt.proto_from(a.nt, class) }
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_ERROR, p, 3)
+    rt.root(OBJ0 | o)
+    let m: u64 = rt.arg(a, at)
+    if m != UNDEF { m = rt.to_str(m); if m == EXC { return EXC } }
+    rt.root(m)
+    rt.capture_stack(o, m, 0)
+    if m != UNDEF { rt.def(o, A_message, m, WC) }
+    let opt: u64 = rt.arg(a, at + 1)
+    if is_obj(opt) {
+        let h: u64 = rt.has(ref_of(opt), A_cause)
+        if h == EXC { return EXC }
+        if h == TRUE { let c: u64 = rt.get(opt, A_cause); if c == EXC { return EXC }; rt.def(o, A_cause, c, WC) }
+    }
+    if at == 1 {
+        let .Some(list) = rt.list_from(rt.arg(a, 0)) else { return EXC }
+        let l: u64 = rt.new_array(list)
+        rt.def(o, A_errors, l, WC)
+    }
+    OBJ0 | o
+}
+
+fn error_init(mut rt: Rt, c: u64, p: u64) {
+    rt.error_names(c, p)
+    rt.method(p, "toString", 0, error_to_string)
+    rt.method(c, "captureStackTrace", 2, error_capture)
+    rt.def(c, A_stackTraceLimit, int(10), WEC)
+}
+fn native_error_init(mut rt: Rt, c: u64, p: u64) { rt.error_names(c, p) }
+fn Rt.error_names(mut rt: Rt, c: u64, p: u64) {
+    let k: u32 = rt.natives[rt.heap[c + 2]].name
+    let n: u64 = rt.key_str(k)
+    rt.def(p, A_name, n, WC)
+    rt.def(p, A_message, rt.empty_str, WC)
+}
+fn error_capture(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.arg(a, 0)
+    if !is_obj(o) { return rt.throw_type("Invalid object passed to captureStackTrace") }
+    let m: u64 = rt.get(o, A_message)
+    if m == EXC { return EXC }
+    rt.capture_stack(ref_of(o), m, if rt.arg(a, 1) == UNDEF { 0 } else { 1 })
+    UNDEF
+}
+fn error_to_string(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("Error.prototype.toString requires that 'this' be a JSReceiver") }
+    let n: u64 = rt.get(a.this, A_name)
+    if n == EXC { return EXC }
+    n = if n == UNDEF { rt.key_str(A_Error) } else { rt.to_str(n) }
+    if n == EXC { return EXC }
+    rt.root(n)
+    let m: u64 = rt.get(a.this, A_message)
+    if m == EXC { return EXC }
+    m = if m == UNDEF { rt.empty_str } else { rt.to_str(m) }
+    if m == EXC { return EXC }
+    if rt.str_len(n) == 0 { return m }
+    if rt.str_len(m) == 0 { return n }
+    let c: u64 = rt.str(": ")
+    rt.concat(rt.concat(n, c), m)
+}
+
+// ---- Reflect
+
+fn reflect_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "apply", f: reflect_apply, len: 3 },
+        .{ name: "construct", f: reflect_construct, len: 2 },
+        .{ name: "defineProperty", f: reflect_define, len: 3 },
+        .{ name: "deleteProperty", f: reflect_delete, len: 2 },
+        .{ name: "get", f: reflect_get, len: 2 },
+        .{ name: "getOwnPropertyDescriptor", f: reflect_descriptor, len: 2 },
+        .{ name: "getPrototypeOf", f: reflect_get_proto, len: 1 },
+        .{ name: "has", f: reflect_has, len: 2 },
+        .{ name: "isExtensible", f: reflect_is_extensible, len: 1 },
+        .{ name: "ownKeys", f: reflect_own_keys, len: 1 },
+        .{ name: "preventExtensions", f: reflect_prevent, len: 1 },
+        .{ name: "set", f: reflect_set, len: 3 },
+        .{ name: "setPrototypeOf", f: reflect_set_proto, len: 2 },
+    ])
+}
+fn make_reflect(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    let o: u64 = rt.new_kind(K_OBJECT, ref_of(rt.intrinsics[I_OBJECT_PROTO]), 0)
+    reflect_members(mut rt, o)
+    rt.tag(o, "Reflect")
+    OBJ0 | o
+}
+fn Rt.not_object(mut rt: Rt, a: Args, name: str) -> bool {
+    if is_obj(rt.arg(a, 0)) { return false }
+    rt.throw_type("Reflect.$name called on non-object")
+    true
+}
+fn reflect_apply(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    if !is_obj(rt.arg(a, 2)) { return rt.throw_type("CreateListFromArrayLike called on non-object") }
+    let .Some(args) = rt.array_like(rt.arg(a, 2)) else { return EXC }
+    rt.call(f, rt.arg(a, 1), args)
+}
+fn reflect_construct(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_constructor(f) { return rt.throw_type("${rt.describe(f)} is not a constructor") }
+    let nt: u64 = if a.n > 2 { rt.arg(a, 2) } else { f }
+    if !rt.is_constructor(nt) { return rt.throw_type("${rt.describe(nt)} is not a constructor") }
+    if !is_obj(rt.arg(a, 1)) { return rt.throw_type("CreateListFromArrayLike called on non-object") }
+    let .Some(args) = rt.array_like(rt.arg(a, 1)) else { return EXC }
+    rt.construct(f, args, nt)
+}
+fn reflect_define(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "defineProperty") { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { return EXC }
+    let d: Desc = rt.to_desc(rt.arg(a, 2))
+    if d.exc { EXC } else { rt.define_own(ref_of(rt.arg(a, 0)), k, d) }
+}
+fn reflect_delete(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "deleteProperty") { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { EXC } else { rt.delete(ref_of(rt.arg(a, 0)), k) }
+}
+fn reflect_get(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "get") { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { return EXC }
+    rt.get_from(ref_of(rt.arg(a, 0)), k, if a.n > 2 { rt.arg(a, 2) } else { rt.arg(a, 0) })
+}
+fn reflect_descriptor(mut rt: Rt, a: Args) -> u64 { if rt.not_object(a, "getOwnPropertyDescriptor") { EXC } else { object_get_descriptor(mut rt, a) } }
+fn reflect_get_proto(mut rt: Rt, a: Args) -> u64 { if rt.not_object(a, "getPrototypeOf") { EXC } else { rt.get_proto(ref_of(rt.arg(a, 0))) } }
+fn reflect_has(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "has") { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { EXC } else { rt.has(ref_of(rt.arg(a, 0)), k) }
+}
+fn reflect_is_extensible(mut rt: Rt, a: Args) -> u64 { if rt.not_object(a, "isExtensible") { EXC } else { rt.is_extensible(ref_of(rt.arg(a, 0))) } }
+fn reflect_own_keys(mut rt: Rt, a: Args) -> u64 { if rt.not_object(a, "ownKeys") { EXC } else { rt.key_list(rt.arg(a, 0), true, true) } }
+fn reflect_prevent(mut rt: Rt, a: Args) -> u64 { if rt.not_object(a, "preventExtensions") { EXC } else { rt.prevent_extensions(ref_of(rt.arg(a, 0))) } }
+fn reflect_set(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "set") { return EXC }
+    let k: u32 = rt.to_key(rt.arg(a, 1))
+    if k == KEY_EXC { return EXC }
+    rt.set_on(ref_of(rt.arg(a, 0)), k, rt.arg(a, 2), if a.n > 3 { rt.arg(a, 3) } else { rt.arg(a, 0) })
+}
+fn reflect_set_proto(mut rt: Rt, a: Args) -> u64 {
+    if rt.not_object(a, "setPrototypeOf") { return EXC }
+    let p: u64 = rt.arg(a, 1)
+    if !is_obj(p) && p != NULL { return rt.throw_type("Object prototype may only be an Object or null: ${rt.describe(p)}") }
+    rt.set_proto(ref_of(rt.arg(a, 0)), p)
+}
+
+// ---- Proxy
+
+fn proxy_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt == UNDEF { return rt.throw_type("Constructor Proxy requires 'new'") }
+    rt.new_proxy(rt.arg(a, 0), rt.arg(a, 1))
+}
+fn Rt.new_proxy(mut rt: Rt, t: u64, h: u64) -> u64 {
+    if !is_obj(t) || !is_obj(h) { return rt.throw_type("Cannot create proxy with a non-object as target or handler") }
+    let o: u64 = rt.new_kind(K_PROXY, 0, 0)
+    rt.heap[o] = rt.heap[o] | F_EXOTIC | (rt.heap[ref_of(t)] & (F_CALLABLE | F_CTOR))
+    rt.heap[o + 2] = t
+    rt.heap[o + 3] = h
+    OBJ0 | o
+}
+fn proxy_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = p
+    let i: u32 = rt.find(rt.shape_of(c), A_prototype)
+    rt.remove_prop(c, i)
+    rt.method(c, "revocable", 2, proxy_revocable)
+}
+fn proxy_revocable(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.new_proxy(rt.arg(a, 0), rt.arg(a, 1))
+    if p == EXC { return EXC }
+    let f: u64 = rt.closure("%revoke", 0, proxy_revoke, p, UNDEF)
+    let o: u64 = rt.object_with(2)
+    rt.put(o, A_proxy, p)
+    rt.put(o, A_revoke, f)
+    o
+}
+fn proxy_revoke(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.data(a, 0)
+    if p != NULL { rt.set_data(a, 0, NULL); rt.heap[ref_of(p) + 2] = NULL; rt.heap[ref_of(p) + 3] = NULL }
+    UNDEF
+}

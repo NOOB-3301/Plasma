@@ -1,0 +1,440 @@
+/// Map, Set, their weak forms, WeakRef and FinalizationRegistry.
+namespace js
+
+fn map_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "clear", f: map_clear },
+        .{ name: "delete", f: map_delete, len: 1 },
+        .{ name: "entries", f: map_entries },
+        .{ name: "forEach", f: map_for_each, len: 1 },
+        .{ name: "get", f: map_get, len: 1 },
+        .{ name: "has", f: map_has, len: 1 },
+        .{ name: "keys", f: map_keys },
+        .{ name: "set", f: map_set, len: 2 },
+        .{ name: "size", f: map_size, kind: 1 },
+        .{ name: "values", f: map_values },
+        .{ name: "getOrInsert", f: map_get_or_insert, len: 2 },
+    ])
+}
+fn set_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "add", f: set_add, len: 1 },
+        .{ name: "clear", f: set_clear },
+        .{ name: "delete", f: set_delete, len: 1 },
+        .{ name: "difference", f: set_difference, len: 1 },
+        .{ name: "entries", f: set_entries },
+        .{ name: "forEach", f: set_for_each, len: 1 },
+        .{ name: "has", f: set_has, len: 1 },
+        .{ name: "intersection", f: set_intersection, len: 1 },
+        .{ name: "isDisjointFrom", f: set_is_disjoint, len: 1 },
+        .{ name: "isSubsetOf", f: set_is_subset, len: 1 },
+        .{ name: "isSupersetOf", f: set_is_superset, len: 1 },
+        .{ name: "size", f: set_size, kind: 1 },
+        .{ name: "symmetricDifference", f: set_symmetric, len: 1 },
+        .{ name: "union", f: set_union, len: 1 },
+        .{ name: "values", f: set_values },
+    ])
+}
+fn weakmap_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "delete", f: weakmap_delete, len: 1 },
+        .{ name: "get", f: weakmap_get, len: 1 },
+        .{ name: "has", f: weakmap_has, len: 1 },
+        .{ name: "set", f: weakmap_set, len: 2 },
+    ])
+}
+fn weakset_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "add", f: weakset_add, len: 1 },
+        .{ name: "delete", f: weakset_delete, len: 1 },
+        .{ name: "has", f: weakset_has, len: 1 },
+    ])
+}
+
+fn map_init(mut rt: Rt, c: u64, p: u64) {
+    map_members(mut rt, p)
+    let e: u64 = rt.get(OBJ0 | p, A_entries)
+    rt.def(p, SYM_iterator, e, WC)
+    rt.method(p, "getOrInsertComputed", 2, map_get_or_insert_computed)
+    rt.tag(p, "Map")
+    rt.method(c, "groupBy", 2, map_group_by)
+    rt.species_getter(c)
+}
+fn set_init(mut rt: Rt, c: u64, p: u64) {
+    set_members(mut rt, p)
+    let v: u64 = rt.get(OBJ0 | p, A_values)
+    rt.def(p, A_keys, v, WC)
+    rt.def(p, SYM_iterator, v, WC)
+    rt.tag(p, "Set")
+    rt.species_getter(c)
+}
+fn weakmap_init(mut rt: Rt, c: u64, p: u64) { let _: u64 = c; weakmap_members(mut rt, p); rt.tag(p, "WeakMap") }
+fn weakset_init(mut rt: Rt, c: u64, p: u64) { let _: u64 = c; weakset_members(mut rt, p); rt.tag(p, "WeakSet") }
+
+/// `static get [Symbol.species]() { return this }`
+fn Rt.species_getter(mut rt: Rt, c: u64) { rt.members(c, [.{ name: "@@species", f: return_this, kind: 1 }]) }
+
+/// Constructs a collection and fills it from an iterable through its own `adder` method.
+fn Rt.make_collection(mut rt: Rt, a: Args, class: u32, kind: u64, adder: u32) -> u64 {
+    let p: u64 = rt.ctor_proto(a, class)
+    if p == 0 { return EXC }
+    let m: u64 = rt.new_table_object(kind, p)
+    rt.root(m)
+    let src: u64 = rt.arg(a, 0)
+    if is_nullish(src) { return m }
+    let add: u64 = rt.get(m, adder)
+    if add == EXC { return EXC }
+    if !rt.is_callable(add) { return rt.throw_type("'${rt.describe(add)}' returned for property '${rt.key_text(adder)}' of object '${rt.describe(m)}' is not a function") }
+    let own: u64 = rt.get(OBJ0 | rt.proto(class), adder)
+    let plain: bool = add == own && (kind == K_MAP || kind == K_SET)
+    let pairs: bool = kind == K_MAP || kind == K_WEAKMAP
+    rt.root(add)
+    let r: u64 = rt.iterate(src) { rt, x =>
+        if !pairs {
+            if plain { rt.map_put(ref_of(m), x, x); TRUE } else { rt.call(add, m, [x]) }
+        } else if !is_obj(x) { rt.throw_type("Iterator value ${rt.describe(x)} is not an entry object") }
+        else {
+            let k: u64 = rt.get(x, index_key(0))
+            rt.root(k)
+            let v: u64 = if k == EXC { EXC } else { rt.get(x, index_key(1)) }
+            if v == EXC { EXC } else { if plain { rt.map_put(ref_of(m), k, v); TRUE } else { rt.call(add, m, [k, v]) } }
+        }
+    }
+    if r == EXC { EXC } else { m }
+}
+fn map_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_collection(a, C_MAP, K_MAP, A_set) }
+fn set_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_collection(a, C_SET, K_SET, A_add) }
+fn weakmap_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_collection(a, C_WEAKMAP, K_WEAKMAP, A_set) }
+fn weakset_ctor(mut rt: Rt, a: Args) -> u64 { rt.make_collection(a, C_WEAKSET, K_WEAKSET, A_add) }
+
+/// `this` as a collection of a kind: its object index, 0 after throwing.
+@inline
+fn Rt.collection(mut rt: Rt, a: Args, kind: u64, name: str) -> u64 {
+    if rt.is_kind(a.this, kind) { return ref_of(a.this) }
+    rt.throw_type("Method $name called on incompatible receiver ${rt.describe(a.this)}")
+    0
+}
+fn map_get(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_MAP, "Map.prototype.get")
+    if m == 0 { return EXC }
+    let at: u64 = rt.map_find(m, rt.arg(a, 0))
+    if at == 0 { UNDEF } else { rt.heap[at + 1] }
+}
+fn map_set(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_MAP, "Map.prototype.set")
+    if m == 0 { return EXC }
+    rt.map_put(m, rt.arg(a, 0), rt.arg(a, 1))
+    a.this
+}
+fn map_has(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_MAP, "Map.prototype.has"); if m == 0 { EXC } else { bool(rt.map_find(m, rt.arg(a, 0)) != 0) } }
+fn map_delete(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_MAP, "Map.prototype.delete"); if m == 0 { EXC } else { bool(rt.map_delete(m, rt.arg(a, 0))) } }
+fn map_clear(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_MAP, "Map.prototype.clear"); if m == 0 { return EXC }; rt.map_clear(m); UNDEF }
+fn map_size(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_MAP, "get Map.prototype.size"); if m == 0 { EXC } else { uint(rt.map_size(m)) } }
+fn map_entries(mut rt: Rt, a: Args) -> u64 { if rt.collection(a, K_MAP, "Map.prototype.entries") == 0 { EXC } else { rt.map_iter(IT_MAP_ENTRIES, a.this) } }
+fn map_keys(mut rt: Rt, a: Args) -> u64 { if rt.collection(a, K_MAP, "Map.prototype.keys") == 0 { EXC } else { rt.map_iter(IT_MAP_KEYS, a.this) } }
+fn map_values(mut rt: Rt, a: Args) -> u64 { if rt.collection(a, K_MAP, "Map.prototype.values") == 0 { EXC } else { rt.map_iter(IT_MAP_VALUES, a.this) } }
+fn map_get_or_insert(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_MAP, "Map.prototype.getOrInsert")
+    if m == 0 { return EXC }
+    let at: u64 = rt.map_find(m, rt.arg(a, 0))
+    if at != 0 { return rt.heap[at + 1] }
+    rt.map_put(m, rt.arg(a, 0), rt.arg(a, 1))
+    rt.arg(a, 1)
+}
+fn map_get_or_insert_computed(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_MAP, "Map.prototype.getOrInsertComputed")
+    if m == 0 { return EXC }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    let k: u64 = norm_key(rt.arg(a, 0))
+    let at: u64 = rt.map_find(m, k)
+    if at != 0 { return rt.heap[at + 1] }
+    let v: u64 = rt.call(f, UNDEF, [k])
+    if v == EXC { return EXC }
+    rt.map_put(m, k, v)
+    v
+}
+
+fn Rt.collection_each(mut rt: Rt, a: Args, m: u64) -> u64 {
+    if !rt.callback(a) { return EXC }
+    let set: bool = rt.kind(m) == K_SET
+    let c: Cursor = rt.map_cursor(m)
+    let hold: u64 = rt.root_mark()
+    while true {
+        let at: u64 = rt.map_next(mut c)
+        if at == 0 { return UNDEF }
+        rt.unroot_to(hold)
+        rt.root(CELL0 | c.table)
+        let k: u64 = rt.heap[at]
+        let v: u64 = if set { k } else { rt.heap[at + 1] }
+        if rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, k, a.this]) == EXC { return EXC }
+    }
+    UNDEF
+}
+fn map_for_each(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_MAP, "Map.prototype.forEach"); if m == 0 { EXC } else { rt.collection_each(a, m) } }
+fn map_group_by(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.new_table_object(K_MAP, rt.proto(C_MAP))
+    rt.root(m)
+    if rt.group(rt.arg(a, 0), rt.arg(a, 1), false, m) == EXC { EXC } else { m }
+}
+
+fn set_add(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.add")
+    if m == 0 { return EXC }
+    if rt.map_find(m, rt.arg(a, 0)) == 0 { rt.map_put(m, rt.arg(a, 0), UNDEF) }
+    a.this
+}
+fn set_has(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_SET, "Set.prototype.has"); if m == 0 { EXC } else { bool(rt.map_find(m, rt.arg(a, 0)) != 0) } }
+fn set_delete(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_SET, "Set.prototype.delete"); if m == 0 { EXC } else { bool(rt.map_delete(m, rt.arg(a, 0))) } }
+fn set_clear(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_SET, "Set.prototype.clear"); if m == 0 { return EXC }; rt.map_clear(m); UNDEF }
+fn set_size(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_SET, "get Set.prototype.size"); if m == 0 { EXC } else { uint(rt.map_size(m)) } }
+fn set_entries(mut rt: Rt, a: Args) -> u64 { if rt.collection(a, K_SET, "Set.prototype.entries") == 0 { EXC } else { rt.map_iter(IT_MAP_ENTRIES, a.this) } }
+fn set_values(mut rt: Rt, a: Args) -> u64 { if rt.collection(a, K_SET, "Set.prototype.values") == 0 { EXC } else { rt.map_iter(IT_MAP_KEYS, a.this) } }
+fn set_for_each(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_SET, "Set.prototype.forEach"); if m == 0 { EXC } else { rt.collection_each(a, m) } }
+
+// ---- Set algebra
+
+/// The other side of a set operation, read once.
+@derive(Copy)
+struct SetRecord {
+    o: u64
+    size: f64
+    has: u64
+    keys: u64
+}
+fn Rt.set_record(mut rt: Rt, v: u64) -> Option<SetRecord> {
+    if !is_obj(v) { rt.throw_type("${rt.describe(v)} is not an object"); return .None }
+    let s: u64 = rt.get(v, A_size)
+    if s == EXC { return .None }
+    let n: f64 = rt.to_f64(s)?
+    if n != n { rt.throw_type("The 'size' property must be a number"); return .None }
+    n = n.trunc()
+    if n < 0.0 { rt.throw_range("'$n' is an invalid size"); return .None }
+    let h: u64 = rt.get(v, A_has)
+    if h == EXC { return .None }
+    if !rt.is_callable(h) { rt.throw_type("The 'has' property must be a function"); return .None }
+    rt.root(h)
+    let k: u64 = rt.get(v, A_keys)
+    if k == EXC { return .None }
+    if !rt.is_callable(k) { rt.throw_type("The 'keys' property must be a function"); return .None }
+    rt.root(k)
+    .Some(SetRecord { o: v, size: n, has: h, keys: k })
+}
+/// `other.has(v)`: TRUE, FALSE or EXC.
+fn Rt.record_has(mut rt: Rt, r: SetRecord, v: u64) -> u64 { let x: u64 = rt.call(r.has, r.o, [v]); if x == EXC { EXC } else { bool(rt.truthy(x)) } }
+
+/// Calls `f` with each of the other side's keys; FALSE from `f` stops and closes.
+fn Rt.record_keys(mut rt: Rt, r: SetRecord, f: (mut Rt, u64) -> u64) -> u64 {
+    let it: u64 = rt.call(r.keys, r.o, [])
+    if it == EXC { return EXC }
+    if !is_obj(it) { return rt.throw_type("${rt.describe(it)} is not an object") }
+    let a: u64 = rt.top
+    if a + 72 > rt.stack.len() { if !rt.grow_stack(a + 72) { return EXC } }
+    rt.stack[a] = it
+    rt.stack[a + 1] = UNDEF
+    rt.top = a + 2
+    let n: u64 = rt.get(it, A_next)
+    let out: u64 = TRUE
+    if n == EXC { out = EXC } else { rt.stack[a + 1] = n }
+    while out != EXC {
+        let x: u64 = rt.iter_next(a)
+        if x == ABSENT { break }
+        if x == EXC { out = EXC; break }
+        let mark: u64 = rt.root_mark()
+        rt.root(x)
+        let g: u64 = f(mut rt, norm_key(x))
+        rt.unroot_to(mark)
+        if g == EXC { out = EXC; break }
+        if g == FALSE { out = rt.iter_close(a); if out != EXC { out = FALSE }; break }
+    }
+    rt.top = a
+    out
+}
+
+/// A copy of a set as a plain Set, rooted.
+fn Rt.copy_set(mut rt: Rt, m: u64) -> u64 {
+    let r: u64 = rt.new_table_object(K_SET, rt.proto(C_SET))
+    rt.root(r)
+    let c: Cursor = rt.map_cursor(m)
+    while true { let at: u64 = rt.map_next(mut c); if at == 0 { break }; let k: u64 = rt.heap[at]; rt.map_put(ref_of(r), k, UNDEF) }
+    r
+}
+/// Calls `f` with each element of a set that scripts may change meanwhile.
+fn Rt.each_key(mut rt: Rt, m: u64, f: (mut Rt, u64) -> u64) -> u64 {
+    let c: Cursor = rt.map_cursor(m)
+    let hold: u64 = rt.root_mark()
+    while true {
+        let at: u64 = rt.map_next(mut c)
+        if at == 0 { rt.unroot_to(hold); return TRUE }
+        rt.unroot_to(hold)
+        rt.root(CELL0 | c.table)
+        let r: u64 = f(mut rt, rt.heap[at])
+        if r != TRUE { return r }
+    }
+    TRUE
+}
+fn set_union(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.union")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    let r: u64 = rt.copy_set(m)
+    let x: u64 = rt.record_keys(o) { rt, k => rt.map_put(ref_of(r), k, UNDEF); TRUE }
+    if x == EXC { EXC } else { r }
+}
+fn set_intersection(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.intersection")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    let r: u64 = rt.new_table_object(K_SET, rt.proto(C_SET))
+    rt.root(r)
+    let x: u64 = if rt.map_size(m).to_f64() <= o.size {
+        rt.each_key(m) { rt, k => let h: u64 = rt.record_has(o, k); if h == TRUE { rt.map_put(ref_of(r), k, UNDEF) }; if h == EXC { EXC } else { TRUE } }
+    } else { rt.record_keys(o) { rt, k => if rt.map_find(m, k) != 0 { rt.map_put(ref_of(r), k, UNDEF) }; TRUE } }
+    if x == EXC { EXC } else { r }
+}
+fn set_difference(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.difference")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    let r: u64 = rt.copy_set(m)
+    let x: u64 = if rt.map_size(m).to_f64() <= o.size {
+        rt.each_key(m) { rt, k => let h: u64 = rt.record_has(o, k); if h == TRUE { let _d: bool = rt.map_delete(ref_of(r), k) }; if h == EXC { EXC } else { TRUE } }
+    } else { rt.record_keys(o) { rt, k => let _d: bool = rt.map_delete(ref_of(r), k); TRUE } }
+    if x == EXC { EXC } else { r }
+}
+fn set_symmetric(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.symmetricDifference")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    let r: u64 = rt.copy_set(m)
+    let x: u64 = rt.record_keys(o) { rt, k =>
+        if rt.map_find(m, k) != 0 { let _d: bool = rt.map_delete(ref_of(r), k) } else { rt.map_put(ref_of(r), k, UNDEF) }
+        TRUE
+    }
+    if x == EXC { EXC } else { r }
+}
+fn set_is_subset(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.isSubsetOf")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    if rt.map_size(m).to_f64() > o.size { return FALSE }
+    rt.each_key(m) { rt, k => rt.record_has(o, k) }
+}
+fn set_is_superset(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.isSupersetOf")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    if rt.map_size(m).to_f64() < o.size { return FALSE }
+    rt.record_keys(o) { rt, k => bool(rt.map_find(m, k) != 0) }
+}
+fn set_is_disjoint(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_SET, "Set.prototype.isDisjointFrom")
+    if m == 0 { return EXC }
+    let .Some(o) = rt.set_record(rt.arg(a, 0)) else { return EXC }
+    if rt.map_size(m).to_f64() <= o.size { return rt.each_key(m) { rt, k => let h: u64 = rt.record_has(o, k); if h == EXC { EXC } else { h ^ 1 } } }
+    rt.record_keys(o) { rt, k => bool(rt.map_find(m, k) == 0) }
+}
+
+// ---- Weak collections
+
+/// CanBeHeldWeakly.
+fn Rt.weak_ok(rt: Rt, v: u64) -> bool { is_obj(v) || is_sym(v) && !rt.registry.contains(v.to_u32()) }
+
+fn weakmap_get(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.get")
+    if m == 0 { return EXC }
+    let at: u64 = rt.map_find(m, rt.arg(a, 0))
+    if at == 0 { UNDEF } else { rt.heap[at + 1] }
+}
+fn weakmap_set(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.set")
+    if m == 0 { return EXC }
+    if !rt.weak_ok(rt.arg(a, 0)) { return rt.throw_type("Invalid value used as weak map key") }
+    rt.map_put(m, rt.arg(a, 0), rt.arg(a, 1))
+    a.this
+}
+fn weakmap_has(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.has"); if m == 0 { EXC } else { bool(rt.map_find(m, rt.arg(a, 0)) != 0) } }
+fn weakmap_delete(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKMAP, "WeakMap.prototype.delete"); if m == 0 { EXC } else { bool(rt.map_delete(m, rt.arg(a, 0))) } }
+fn weakset_add(mut rt: Rt, a: Args) -> u64 {
+    let m: u64 = rt.collection(a, K_WEAKSET, "WeakSet.prototype.add")
+    if m == 0 { return EXC }
+    if !rt.weak_ok(rt.arg(a, 0)) { return rt.throw_type("Invalid value used in weak set") }
+    rt.map_put(m, rt.arg(a, 0), UNDEF)
+    a.this
+}
+fn weakset_has(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKSET, "WeakSet.prototype.has"); if m == 0 { EXC } else { bool(rt.map_find(m, rt.arg(a, 0)) != 0) } }
+fn weakset_delete(mut rt: Rt, a: Args) -> u64 { let m: u64 = rt.collection(a, K_WEAKSET, "WeakSet.prototype.delete"); if m == 0 { EXC } else { bool(rt.map_delete(m, rt.arg(a, 0))) } }
+
+fn weakref_ctor(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, C_WEAKREF)
+    if p == 0 { return EXC }
+    let v: u64 = rt.arg(a, 0)
+    if !rt.weak_ok(v) { return rt.throw_type("WeakRef: target must be an object") }
+    let o: u64 = rt.new_kind(K_WEAKREF, p, 0)
+    rt.heap[o + 2] = v
+    rt.kept.push(v)
+    OBJ0 | o
+}
+fn weakref_init(mut rt: Rt, c: u64, p: u64) { let _: u64 = c; rt.method(p, "deref", 0, weakref_deref); rt.tag(p, "WeakRef") }
+fn weakref_deref(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.collection(a, K_WEAKREF, "WeakRef.prototype.deref")
+    if o == 0 { return EXC }
+    let v: u64 = rt.heap[o + 2]
+    if v != UNDEF { rt.kept.push(v) }
+    v
+}
+
+fn finreg_ctor(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, C_FINREG)
+    if p == 0 { return EXC }
+    if !rt.is_callable(rt.arg(a, 0)) { return rt.throw_type("FinalizationRegistry: cleanup must be callable") }
+    let o: u64 = rt.new_kind(K_FINREG, p, 0)
+    rt.heap[o + 2] = rt.arg(a, 0)
+    let c: u64 = rt.alloc_exact(6 | (K_VALUES << 32), 6, HOLE)
+    rt.heap[o + 3] = CELL0 | c
+    OBJ0 | o
+}
+fn finreg_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.method(p, "register", 2, finreg_register)
+    rt.method(p, "unregister", 1, finreg_unregister)
+    rt.tag(p, "FinalizationRegistry")
+}
+fn finreg_register(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.collection(a, K_FINREG, "FinalizationRegistry.prototype.register")
+    if o == 0 { return EXC }
+    let t: u64 = rt.arg(a, 0)
+    if !rt.weak_ok(t) { return rt.throw_type("FinalizationRegistry.prototype.register: invalid target") }
+    if rt.same_value(t, rt.arg(a, 1)) { return rt.throw_type("FinalizationRegistry.prototype.register: target and holdings must not be same") }
+    let k: u64 = rt.arg(a, 2)
+    if k != UNDEF && !rt.weak_ok(k) { return rt.throw_type("Invalid unregister token ('${rt.describe(k)}')") }
+    let c: u64 = ref_of(rt.heap[o + 3])
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    let at: u64 = 0
+    while at < n && rt.heap[c + 1 + at] != HOLE { at += 3 }
+    if at == n {
+        let d: u64 = rt.alloc_exact((n * 2) | (K_VALUES << 32), n * 2, HOLE)
+        for i in 0..n { rt.heap[d + 1 + i] = rt.heap[c + 1 + i] }
+        rt.heap[o + 3] = CELL0 | d
+        c = d
+    }
+    rt.heap[c + 1 + at] = CELL_WEAK_IN(t)
+    rt.heap[c + 2 + at] = rt.arg(a, 1)
+    rt.heap[c + 3 + at] = CELL_WEAK_IN(k)
+    UNDEF
+}
+fn finreg_unregister(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.collection(a, K_FINREG, "FinalizationRegistry.prototype.unregister")
+    if o == 0 { return EXC }
+    let k: u64 = rt.arg(a, 0)
+    if !rt.weak_ok(k) { return rt.throw_type("Invalid unregisterToken ('${rt.describe(k)}')") }
+    let c: u64 = ref_of(rt.heap[o + 3])
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    let hit: bool = false
+    let i: u64 = 0
+    while i + 2 < n {
+        if rt.heap[c + 1 + i] != HOLE && rt.heap[c + 3 + i] == CELL_WEAK_IN(k) { hit = true; for j in 1u64..4 { rt.heap[c + i + j] = if j == 1 { HOLE } else { UNDEF } } }
+        i += 3
+    }
+    bool(hit)
+}

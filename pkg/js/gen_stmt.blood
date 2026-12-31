@@ -1,0 +1,581 @@
+/// Bytecode for statements and classes.
+namespace js
+
+fn stmts(mut c: Fc, mut rt: Rt, mut u: Unit, l: u32) {
+    for i in 0..list_len(u, l) { stmt(mut c, mut rt, mut u, list_at(u, l, i)) }
+}
+
+fn stmt(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) {
+    let nd: js.ast.Node = node_of(u, n)
+    let save: u32 = c.next
+    if !(nd.kind is .For | .ForScope | .ForIn | .ForOf | .While | .DoWhile | .Labeled | .Switch) { c.labels.clear() }
+    match nd.kind {
+        .ExprStmt => {
+            if c.comp != NOREG { ex(mut c, mut rt, mut u, nd.a, c.comp) } else { effect(mut c, mut rt, mut u, nd.a) }
+        }
+        .VarDecl => { for i in 0..list_len(u, nd.b) { declarator(mut c, mut rt, mut u, nd.a, list_at(u, nd.b, i)) } }
+        .FunctionDecl => {
+            if nd.c != 0 {
+                let name: u32 = u.ast.fns[nd.a].name
+                let r: u32 = load_ref(mut c, mut rt, mut u, nd.b, name, NOREG, 0)
+                store_ref(mut c, mut rt, mut u, nd.c, name, r, true)
+            }
+        }
+        .ClassDecl => {
+            let k: js.ast.Node = node_of(u, nd.a)
+            let r: u32 = gen_class(mut c, mut rt, mut u, nd.a, 0, nd.b, NOREG)
+            if nd.b != 0 { store_ref(mut c, mut rt, mut u, nd.b, k.a, r, true) }
+        }
+        .Block => block(mut c, mut rt, mut u, nd)
+        .If => {
+            clear_comp(mut c, mut rt)
+            let no: Vec<u64> = []
+            cond(mut c, mut rt, mut u, nd.a, false, mut no)
+            c.next = save
+            stmt(mut c, mut rt, mut u, nd.b)
+            if nd.c != 0 {
+                let end: u64 = jump(mut rt, B_JMP, 0)
+                land_all(mut rt, no)
+                stmt(mut c, mut rt, mut u, nd.c)
+                land(mut rt, end)
+            } else { land_all(mut rt, no) }
+        }
+        .ForScope => gen_for(mut c, mut rt, mut u, nd.b, nd.a)
+        .For | .ForIn | .ForOf => gen_for(mut c, mut rt, mut u, n, 0)
+        .While => {
+            clear_comp(mut c, mut rt)
+            open_loop(mut c, CTL_LOOP, 0)
+            let start: u64 = jump(mut rt, B_JMP, 0)
+            let top: u64 = rt.code.len()
+            stmt(mut c, mut rt, mut u, nd.d)
+            land(mut rt, start)
+            land_continues(mut c, mut rt)
+            loop_test(mut c, mut rt, mut u, nd.a, top)
+            close_loop(mut c, mut rt)
+        }
+        .DoWhile => {
+            clear_comp(mut c, mut rt)
+            open_loop(mut c, CTL_LOOP, 0)
+            let top: u64 = rt.code.len()
+            stmt(mut c, mut rt, mut u, nd.d)
+            land_continues(mut c, mut rt)
+            loop_test(mut c, mut rt, mut u, nd.a, top)
+            close_loop(mut c, mut rt)
+        }
+        .Return => {
+            if nd.a == 0 {
+                if c.is_async && c.is_gen { let r: u32 = tmp(mut c); load_undef(mut c, mut rt, r); emit(mut c, mut rt, B_AWAIT, r, 0, 0); gen_return(mut c, mut rt, r) }
+                else { gen_return(mut c, mut rt, NOREG) }
+            } else {
+                let r: u32 = ex(mut c, mut rt, mut u, nd.a, NOREG)
+                if c.is_async && c.is_gen { r = move_to(mut c, mut rt, tmp(mut c), r); mark(mut rt, nd.pos); emit(mut c, mut rt, B_AWAIT, r, 0, 0) }
+                mark(mut rt, nd.pos)
+                gen_return(mut c, mut rt, r)
+            }
+        }
+        .Break | .Continue => {
+            let i: u64 = c.ctl.len()
+            let cont: bool = nd.kind is .Continue
+            while i > 0 {
+                i -= 1
+                let k: u32 = c.ctl[i].kind
+                let looping: bool = k == CTL_LOOP || k == CTL_ITER
+                let hit: bool = if nd.a != 0 { c.ctl[i].labels.contains(nd.a) && (!cont || looping) } else { looping || !cont && k == CTL_SWITCH }
+                if hit { jump_out(mut c, mut rt, i, cont); break }
+            }
+        }
+        .Throw => { let r: u32 = ex(mut c, mut rt, mut u, nd.a, NOREG); mark(mut rt, nd.pos); emit(mut c, mut rt, B_THROW, r, 0, 0) }
+        .Try => gen_try(mut c, mut rt, mut u, nd)
+        .Switch => gen_switch(mut c, mut rt, mut u, nd)
+        .Labeled => {
+            c.labels.push(nd.a)
+            let k: js.ast.Kind = u.ast.nodes[nd.b].kind
+            if k is .For | .ForScope | .ForIn | .ForOf | .While | .DoWhile | .Labeled { stmt(mut c, mut rt, mut u, nd.b); return }
+            open_loop(mut c, CTL_LABEL, 0)
+            stmt(mut c, mut rt, mut u, nd.b)
+            close_loop(mut c, mut rt)
+        }
+        .With => {
+            clear_comp(mut c, mut rt)
+            let o: u32 = ex(mut c, mut rt, mut u, nd.a, NOREG)
+            let e: u32 = tmp(mut c)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, B_WITHENV, e, env_reg(c), o)
+            c.scopes.push(nd.c)
+            c.envs.push(e)
+            stmt(mut c, mut rt, mut u, nd.b)
+            c.scopes.truncate(c.scopes.len() - 1)
+            c.envs.truncate(c.envs.len() - 1)
+        }
+        .ExportDefault => {
+            let r: u32 = named(mut c, mut rt, mut u, nd.a, A_default, NOREG)
+            store_ref(mut c, mut rt, mut u, nd.b, default_name(u), r, true)
+        }
+        .Empty | .Nil => {}
+        .Debugger => emit(mut c, mut rt, B_DEBUGGER, 0, 0, 0)
+        _ => { c.unsupported = "statement ${nd.kind}" }
+    }
+    c.next = save
+}
+
+fn default_name(u: Unit) -> u32 {
+    for i in 0..u.ast.names.len() { if u.ast.names[i] == "*default*" { return i.to_u32() } }
+    0
+}
+
+/// Compound statements complete with undefined until something inside gives a value.
+fn clear_comp(mut c: Fc, mut rt: Rt) { if c.comp != NOREG { load_undef(mut c, mut rt, c.comp) } }
+
+fn block(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node) {
+    if nd.b != 0 { enter_scope(mut c, mut rt, mut u, nd.b, false) }
+    stmts(mut c, mut rt, mut u, nd.a)
+    if nd.b != 0 { leave_scope(mut c, u) }
+}
+
+fn declarator(mut c: Fc, mut rt: Rt, mut u: Unit, kind: u32, n: u32) {
+    let nd: js.ast.Node = node_of(u, n)
+    let t: js.ast.Node = node_of(u, nd.a)
+    let is_var: bool = kind == js.ast.VarKind.Var.tag().to_u32()
+    let save: u32 = c.next
+    if nd.b == 0 {
+        if !is_var {
+            if u.ast.refs[t.b] is .Local(slot) { load_undef(mut c, mut rt, 1 + slot) }
+            else { let r: u32 = tmp(mut c); load_undef(mut c, mut rt, r); store_ref(mut c, mut rt, mut u, t.b, t.a, r, true) }
+        }
+        c.next = save
+        return
+    }
+    if t.kind is .Ident {
+        let name: u32 = atom_of(mut rt, mut u, t.a)
+        let mapped: bool = u.ast.refs[t.b] is .Local(s) && s < c.argslots.len() && c.argslots[s] != 0
+        if u.ast.refs[t.b] is .Local(slot) && writes_last(u, nd.b) && !mapped { named(mut c, mut rt, mut u, nd.b, name, 1 + slot) }
+        else {
+            let r: u32 = named(mut c, mut rt, mut u, nd.b, name, NOREG)
+            mark(mut rt, nd.pos)
+            store_ref(mut c, mut rt, mut u, t.b, t.a, r, !is_var || !(u.ast.refs[t.b] is .Dynamic | .Global))
+        }
+    } else {
+        let r: u32 = operand(mut c, mut rt, mut u, nd.b, nd.a)
+        mark(mut rt, nd.pos)
+        assign(mut c, mut rt, mut u, nd.a, r, !is_var || c.fnode != 1)
+    }
+    c.next = save
+}
+
+// ---- Loops and jumps out
+
+fn open_loop(mut c: Fc, kind: u32, reg: u32) {
+    let ls: Vec<u32> = std.mem.take(mut c.labels)
+    c.ctl.push(Ctl { kind, labels: ls, reg })
+}
+fn close_loop(mut c: Fc, mut rt: Rt) {
+    let x: Ctl = c.ctl.pop() ?? Ctl { kind: 0 }
+    land_all(mut rt, x.brk)
+}
+fn land_continues(mut c: Fc, mut rt: Rt) {
+    let i: u64 = c.ctl.len() - 1
+    let v: Vec<u64> = std.mem.take(mut c.ctl[i].cont)
+    land_all(mut rt, v)
+}
+
+fn loop_test(mut c: Fc, mut rt: Rt, mut u: Unit, when: u32, top: u64) {
+    if when == 0 { jump_to(mut rt, B_JMP, 0, top); return }
+    let back: Vec<u64> = []
+    let save: u32 = c.next
+    cond(mut c, mut rt, mut u, when, true, mut back)
+    c.next = save
+    for at in back { aim(mut rt, at, top) }
+}
+
+/// Leaves for control entry `target`, running what lies between.
+fn jump_out(mut c: Fc, mut rt: Rt, target: u64, cont: bool) {
+    let i: u64 = c.ctl.len()
+    while i > 0 {
+        i -= 1
+        let kind: u32 = c.ctl[i].kind
+        if i == target {
+            if kind == CTL_ITER && !cont { close_iter(mut c, mut rt, i) }
+            let at: u64 = jump(mut rt, B_JMP, 0)
+            if cont { c.ctl[i].cont.push(at) } else { c.ctl[i].brk.push(at) }
+            return
+        }
+        if kind == CTL_ITER { close_iter(mut c, mut rt, i) }
+        if kind == CTL_FINALLY {
+            let k: u64 = c.ctl[i].exits.len()
+            for j in 0..c.ctl[i].exits.len() { if c.ctl[i].exits[j].0 == target.to_u32() && c.ctl[i].exits[j].1 == cont { k = j } }
+            if k == c.ctl[i].exits.len() { c.ctl[i].exits.push((target.to_u32(), cont)) }
+            load_const(mut c, mut rt, c.ctl[i].reg, int(k.to_i32() + 3))
+            c.ctl[i].brk.push(jump(mut rt, B_JMP, 0))
+            return
+        }
+    }
+}
+
+/// Emits a `return` of register `r` (NOREG: undefined) from here.
+fn gen_return(mut c: Fc, mut rt: Rt, r0: u32) {
+    let r: u32 = r0
+    let save: u32 = c.next
+    let i: u64 = c.ctl.len()
+    while i > 0 {
+        i -= 1
+        let kind: u32 = c.ctl[i].kind
+        if kind != CTL_ITER && kind != CTL_FINALLY { continue }
+        // Code run on the way out may change the variable being returned.
+        if r != NOREG && r < save { let t: u32 = tmp(mut c); r = move_to(mut c, mut rt, t, r) }
+        if kind == CTL_ITER { close_iter(mut c, mut rt, i); continue }
+        let g: u32 = c.ctl[i].reg
+        if r == NOREG { load_undef(mut c, mut rt, g + 1) } else { move_to(mut c, mut rt, g + 1, r) }
+        load_const(mut c, mut rt, g, int(2))
+        c.ctl[i].brk.push(jump(mut rt, B_JMP, 0))
+        c.next = save
+        return
+    }
+    if c.derived && !c.arrow && c.fnode != 1 {
+        let v: u32 = r
+        if v == NOREG { v = tmp(mut c); load_undef(mut c, mut rt, v) }
+        let t: u32 = tmp(mut c)
+        emit(mut c, mut rt, B_RETCTOR, t, v, c.thiscell)
+        emit(mut c, mut rt, B_RET, t, 0, 0)
+    } else if r == NOREG { emit(mut c, mut rt, B_RETU, 0, 0, 0) }
+    else { emit(mut c, mut rt, B_RET, r, 0, 0) }
+    c.next = save
+}
+
+fn close_iter(mut c: Fc, mut rt: Rt, i: u64) { let it: u32 = c.ctl[i].reg; let a: bool = c.ctl[i].is_async; close_it(mut c, mut rt, it, a) }
+
+/// Closes an iterator whose errors count.
+fn close_it(mut c: Fc, mut rt: Rt, it: u32, is_async: bool) {
+    if !is_async { emit(mut c, mut rt, B_ITERCLOSE, it, 0, 0); return }
+    let save: u32 = c.next
+    let r: u32 = tmp(mut c)
+    let none: u64 = jump2(mut c, mut rt, B_ITERRET, it, r)
+    emit(mut c, mut rt, B_AWAIT, r, 0, 0)
+    emit(mut c, mut rt, B_CHKOBJ, r, 0, 0)
+    land(mut rt, none)
+    c.next = save
+}
+
+fn gen_for(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, scope: u32) {
+    let nd: js.ast.Node = node_of(u, n)
+    clear_comp(mut c, mut rt)
+    let labels: Vec<u32> = std.mem.take(mut c.labels)
+    if scope != 0 { enter_scope(mut c, mut rt, mut u, scope, false) }
+    let env: u32 = if scope != 0 && u.ast.scopes[scope].env_slots > 0 { env_reg(c) } else { NOREG }
+    if nd.kind is .For {
+        if nd.a != 0 {
+            let comp: u32 = c.comp
+            c.comp = NOREG
+            if u.ast.nodes[nd.a].kind is .VarDecl | .ExprStmt { stmt(mut c, mut rt, mut u, nd.a) } else { effect(mut c, mut rt, mut u, nd.a) }
+            c.comp = comp
+        }
+        if env != NOREG { emit(mut c, mut rt, B_COPYENV, env, 0, 0) }
+        c.labels = labels
+        open_loop(mut c, CTL_LOOP, 0)
+        let skip: Vec<u64> = []
+        let save: u32 = c.next
+        if nd.b != 0 { cond(mut c, mut rt, mut u, nd.b, false, mut skip) }
+        c.next = save
+        let top: u64 = rt.code.len()
+        stmt(mut c, mut rt, mut u, nd.d)
+        land_continues(mut c, mut rt)
+        if env != NOREG { emit(mut c, mut rt, B_COPYENV, env, 0, 0) }
+        if nd.c != 0 { effect(mut c, mut rt, mut u, nd.c) }
+        loop_test(mut c, mut rt, mut u, nd.b, top)
+        land_all(mut rt, skip)
+        close_loop(mut c, mut rt)
+        if scope != 0 { leave_scope(mut c, u) }
+        return
+    }
+    let is_of: bool = nd.kind is .ForOf
+    let is_async: bool = is_of && nd.c != 0
+    // `for (var x = 1 in o)`
+    let head: js.ast.Node = node_of(u, nd.a)
+    if head.kind is .VarDecl && u.ast.nodes[list_at(u, head.b, 0)].b != 0 { declarator(mut c, mut rt, mut u, head.a, list_at(u, head.b, 0)) }
+    let it: u32 = tmps(mut c, 2)
+    let how: u32 = tmps(mut c, 2)
+    let v: u32 = tmp(mut c)
+    let save: u32 = c.next
+    let src: u32 = ex(mut c, mut rt, mut u, nd.b, NOREG)
+    mark(mut rt, nd.pos)
+    if is_of { emitx(mut c, mut rt, B_GETITER, if is_async { 1 } else { 0 }, it, src, 0) } else { emit(mut c, mut rt, B_FORIN, it, src, 0) }
+    c.next = save
+    c.labels = labels
+    open_loop(mut c, if is_of { CTL_ITER } else { CTL_LOOP }, it)
+    let li: u64 = c.ctl.len() - 1
+    c.ctl[li].is_async = is_async
+    let first: u64 = jump(mut rt, B_JMP, 0)
+    let top: u64 = rt.code.len()
+    if env != NOREG {
+        // Every round has its own variables. The scope's functions, if any, were made once and don't see them.
+        let parent: u32 = if c.envs.len() > 1 { c.envs[c.envs.len() - 2] } else { if c.evalenv != 0 { c.evalenv } else { NOREG } }
+        emitx(mut c, mut rt, B_NEWENV, 1, env, parent, u.ast.scopes[scope].env_slots)
+    }
+    if head.kind is .VarDecl {
+        let is_var: bool = head.a == js.ast.VarKind.Var.tag().to_u32()
+        assign(mut c, mut rt, mut u, u.ast.nodes[list_at(u, head.b, 0)].a, v, !is_var || c.fnode != 1)
+    } else { assign(mut c, mut rt, mut u, if head.kind is .ExprStmt { head.a } else { nd.a }, v, false) }
+    stmt(mut c, mut rt, mut u, nd.d)
+    let end: u64 = rt.code.len()
+    land_continues(mut c, mut rt)
+    land(mut rt, first)
+    mark(mut rt, nd.pos)
+    let done: u64 = 0
+    if is_async {
+        let r: u32 = tmp(mut c)
+        emit(mut c, mut rt, B_ITERCALL, it, r, 0)
+        emit(mut c, mut rt, B_AWAIT, r, 0, 0)
+        emit(mut c, mut rt, B_CHKOBJ, r, 0, 0)
+        done = jump2(mut c, mut rt, B_ITERDONE, r, 0)
+        get_name(mut c, mut rt, v, r, A_value)
+    } else { done = jump2(mut c, mut rt, if is_of { B_ITERNEXT } else { B_FORINNEXT }, it, v) }
+    jump_to(mut rt, B_JMP, 0, top)
+    if is_of {
+        let x: Ctl = c.ctl.pop() ?? Ctl { kind: 0 }
+        c.handlers.push(Handler { start: top.to_u32(), end: end.to_u32(), target: rt.code.len().to_u32(), reg: how | FINALLY })
+        if c.is_gen {
+            let no: u64 = jump(mut rt, B_JSNEK, how)
+            word(mut rt, int(2))
+            close_it(mut c, mut rt, it, is_async)
+            gen_return(mut c, mut rt, how + 1)
+            land(mut rt, no)
+        }
+        if is_async {
+            let s: u64 = rt.code.len()
+            let r: u32 = tmp(mut c)
+            let none: u64 = jump2(mut c, mut rt, B_ITERRET, it, r)
+            emit(mut c, mut rt, B_AWAIT, r, 0, 0)
+            land(mut rt, none)
+            let e: u64 = rt.code.len()
+            c.handlers.push(Handler { start: s.to_u32(), end: e.to_u32(), target: e.to_u32(), reg: r })
+        } else { emit(mut c, mut rt, B_ITERCLOSEQ, it, 0, 0) }
+        emit(mut c, mut rt, B_ENDFIN, how, 0, 0)
+        land(mut rt, done)
+        land_all(mut rt, x.brk)
+    } else {
+        land(mut rt, done)
+        close_loop(mut c, mut rt)
+    }
+    if scope != 0 { leave_scope(mut c, u) }
+}
+
+fn gen_switch(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node) {
+    clear_comp(mut c, mut rt)
+    let n: u32 = list_len(u, nd.b)
+    let d: u32 = tmp(mut c)
+    ex(mut c, mut rt, mut u, nd.a, d)
+    if nd.c != 0 { enter_scope(mut c, mut rt, mut u, nd.c, false) }
+    let save: u32 = c.next
+    open_loop(mut c, CTL_SWITCH, 0)
+    // Where each case's body is entered from.
+    let entries: Vec<Vec<u64>> = Vec.filled(n.to_u64(), [])
+    let dflt: u32 = n
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    let ints: u32 = 0
+    for i in 0..n {
+        let t: u32 = u.ast.nodes[list_at(u, nd.b, i)].a
+        if t == 0 { dflt = i; continue }
+        if small_int(u, t) is .Some(k) { ints += 1; if k.to_i64() < lo { lo = k.to_i64() }; if k.to_i64() > hi { hi = k.to_i64() } } else { ints = 1000 }
+    }
+    let table: u64 = 0
+    if ints >= 4 && ints < 1000 && hi - lo < ints.to_i64() * 4 + 16 {
+        // Falls through to the default for anything that isn't an int in range.
+        emit(mut c, mut rt, B_SWITCH, d, 0, 0)
+        let span: u64 = (hi - lo + 1).to_u64()
+        word(mut rt, lo.to_u64() & 0xFFFF_FFFF | (span << 32))
+        table = rt.code.len()
+        cache(mut rt, span)
+        for i in 0..n {
+            let t: u32 = u.ast.nodes[list_at(u, nd.b, i)].a
+            if t == 0 { continue }
+            let at: u64 = table + ((small_int(u, t) ?? 0).to_i64() - lo).to_u64()
+            if rt.code[at] == 0 { rt.code[at] = i.to_u64() + 1 }
+        }
+    } else {
+        for i in 0..n {
+            let t: u32 = u.ast.nodes[list_at(u, nd.b, i)].a
+            if t == 0 { continue }
+            let k: js.ast.Node = node_of(u, t)
+            if constant(u, k) {
+                let v: u64 = match k.kind { .Null => NULL, .True => TRUE, .False => FALSE, .Num => num(u.ast.nums[k.a]), .Ident => UNDEF, _ => str_const(mut rt, u, k.a) }
+                if v >= STR0 && v < SYM0 { let _k: u32 = rt.key_of_str(v); rt.consts.push(v) }
+                entries[i].push(jump(mut rt, B_JSEQK, d))
+                word(mut rt, v)
+            } else {
+                let r: u32 = ex(mut c, mut rt, mut u, t, NOREG)
+                entries[i].push(jump2(mut c, mut rt, B_JSEQ, d, r))
+                c.next = save
+            }
+        }
+    }
+    let miss: u64 = jump(mut rt, B_JMP, 0)
+    for i in 0..n {
+        if i == dflt { land(mut rt, miss) }
+        land_all(mut rt, entries[i])
+        if table != 0 {
+            let to: u64 = rt.code.len()
+            let span: u64 = rt.code[table - 1] >> 32
+            // Offsets count from the table's start and are stored with a flag so that place 0 means "default".
+            for k in 0..span { if rt.code[table + k] == i.to_u64() + 1 { rt.code[table + k] = (1 << 63) | (to - table) } }
+        }
+        stmts(mut c, mut rt, mut u, u.ast.nodes[list_at(u, nd.b, i)].b)
+    }
+    if dflt == n { land(mut rt, miss) }
+    close_loop(mut c, mut rt)
+    if nd.c != 0 { leave_scope(mut c, u) }
+}
+
+fn gen_try(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node) {
+    clear_comp(mut c, mut rt)
+    let fin: bool = nd.c != 0
+    // [how, value] of the finally clause: 0 fell through, 1 throw, 2 return, 3.. a jump.
+    let g: u32 = if fin { tmps(mut c, 2) } else { 0 }
+    if fin { c.ctl.push(Ctl { kind: CTL_FINALLY, reg: g }) }
+    let start: u64 = rt.code.len()
+    block(mut c, mut rt, mut u, node_of(u, nd.a))
+    if nd.b != 0 {
+        let end: u64 = rt.code.len()
+        let over: u64 = jump(mut rt, B_JMP, 0)
+        let k: js.ast.Node = node_of(u, nd.b)
+        let save: u32 = c.next
+        let e: u32 = tmp(mut c)
+        if end > start { c.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target: rt.code.len().to_u32(), reg: e }) }
+        clear_comp(mut c, mut rt)
+        if k.b != 0 { enter_scope(mut c, mut rt, mut u, k.b, false) }
+        if k.a != 0 { assign(mut c, mut rt, mut u, k.a, e, true) }
+        block(mut c, mut rt, mut u, node_of(u, k.c))
+        if k.b != 0 { leave_scope(mut c, u) }
+        c.next = save
+        land(mut rt, over)
+    }
+    if !fin { return }
+    let x: Ctl = c.ctl.pop() ?? Ctl { kind: 0 }
+    load_const(mut c, mut rt, g, int(0))
+    let end: u64 = rt.code.len()
+    c.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target: end.to_u32(), reg: g | FINALLY })
+    land_all(mut rt, x.brk)
+    // The clause's own value doesn't replace the statement's.
+    let comp: u32 = c.comp
+    let hold: u32 = NOREG
+    if comp != NOREG { hold = tmp(mut c); move_to(mut c, mut rt, hold, comp) }
+    block(mut c, mut rt, mut u, node_of(u, nd.c))
+    if comp != NOREG { move_to(mut c, mut rt, comp, hold) }
+    // Returns: from this function's own code, or a generator told to return.
+    let no: u64 = jump(mut rt, B_JSNEK, g)
+    word(mut rt, int(2))
+    gen_return(mut c, mut rt, g + 1)
+    land(mut rt, no)
+    for i in 0..x.exits.len() {
+        let skip: u64 = jump(mut rt, B_JSNEK, g)
+        word(mut rt, int(i.to_i32() + 3))
+        jump_out(mut c, mut rt, x.exits[i].0.to_u64(), x.exits[i].1)
+        land(mut rt, skip)
+    }
+    emit(mut c, mut rt, B_ENDFIN, g, 0, 0)
+}
+
+// ---- Classes
+
+/// Compiles a class. `name` names an anonymous one. `decl` is the declaration's reference, 0 or NOREG.
+fn gen_class(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, name: u32, decl: u32, dst: u32) -> u32 {
+    let _: u32 = decl
+    let nd: js.ast.Node = node_of(u, n)
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let strict: bool = c.strict
+    c.strict = true
+    let f: u32 = tmps(mut c, 2)
+    enter_scope(mut c, mut rt, mut u, nd.d, false)
+    let count: u32 = list_len(u, nd.c)
+    let ctor: u32 = 0
+    for i in 0..count {
+        let p: js.ast.Node = node_of(u, list_at(u, nd.c, i))
+        if p.kind is .Prop && p.b != 0 && u.ast.nodes[p.b].kind is .Function && u.ast.fns[u.ast.nodes[p.b].a].is_ctor { ctor = u.ast.nodes[p.b].a }
+    }
+    let unit: u32 = rt.fns[c.id].unit
+    let own: u32 = if nd.a != 0 { let t: str = u.ast.names[nd.a].clone(); if t == "*default*" { A_default } else { atom_of(mut rt, mut u, nd.a) } } else { name }
+    let id: u32 = 0
+    if ctor != 0 { id = fn_id(mut rt, mut u, unit, ctor) } else {
+        rt.fns.push(FnInfo { unit, flags: FN_CTOR | FN_STRICT | (if nd.b != 0 { FN_DERIVED | FN_ARGS } else { 0 }) })
+        id = (rt.fns.len() - 1).to_u32()
+    }
+    rt.fns[id].name = own
+    rt.fns[id].class_scope = nd.d
+    let sup: u32 = NOREG
+    if nd.b != 0 { sup = ex(mut c, mut rt, mut u, nd.b, NOREG) }
+    mark(mut rt, nd.pos)
+    emitx(mut c, mut rt, B_CLASS, if nd.b != 0 { 1 } else { 0 }, f, if nd.b != 0 { sup } else { 0 }, env_reg(c))
+    word(mut rt, id.to_u64())
+    let proto: u32 = f + 1
+    // Static fields and blocks run last, in order: (register of the key, initializer's register or function).
+    let statics: Vec<(u32, u32, bool)> = []
+    for i in 0..count {
+        let p: js.ast.Node = node_of(u, list_at(u, nd.c, i))
+        if p.kind is .StaticBlock {
+            let r: u32 = closure(mut c, mut rt, mut u, p.a, 0, tmp(mut c))
+            emit(mut c, mut rt, B_SETHOME, r, f, 0)
+            statics.push((NOREG, r, true))
+            continue
+        }
+        let v: js.ast.Node = node_of(u, p.b)
+        if p.b != 0 && v.kind is .Function && u.ast.fns[v.a].is_ctor { continue }
+        let is_static: bool = (p.d & js.ast.PROP_STATIC) != 0
+        let field: bool = (p.d & js.ast.PROP_FIELD) != 0
+        let home: u32 = if is_static { f } else { proto }
+        let keep: u32 = c.next
+        let kr: u32 = tmp(mut c)
+        let kn: js.ast.Node = node_of(u, p.a)
+        let private: bool = kn.kind is .PrivateName && (p.d & js.ast.PROP_COMPUTED) == 0
+        let key: Option<u32> = if private { .None } else { prop_key(mut rt, u, p) }
+        let label: u32 = 0
+        if private { load_ref(mut c, mut rt, mut u, kn.b, kn.a, kr, 0); label = atom_of(mut rt, mut u, kn.a) }
+        else if key is .Some(k) { let kv: u64 = rt.key_value(k); load_const(mut c, mut rt, kr, kv); label = k }
+        else { ex(mut c, mut rt, mut u, p.a, kr); mark(mut rt, p.pos); emit(mut c, mut rt, B_TOKEY, kr, kr, 0) }
+        let get: bool = p.c == js.ast.PropKind.Get.tag().to_u32()
+        let set: bool = p.c == js.ast.PropKind.Set.tag().to_u32()
+        if field {
+            let r: u32 = tmp(mut c)
+            let kind: u32 = 0
+            if p.b == 0 { load_undef(mut c, mut rt, r); kind = 4 }
+            else {
+                let body: js.ast.Node = node_of(u, u.ast.fns[v.a].body)
+                if body.kind is .Num | .Str | .True | .False | .Null { ex(mut c, mut rt, mut u, u.ast.fns[v.a].body, r); kind = 4 }
+                else {
+                    closure(mut c, mut rt, mut u, v.a, 0, r)
+                    let fid: u32 = u.fn_ids[v.a]
+                    rt.fns[fid].flags = rt.fns[fid].flags | FN_FIELDS
+                    // An anonymous function in the initializer takes the field's name.
+                    if anonymous(u, u.ast.fns[v.a].body) { rt.fns[fid].name = label }
+                    emit(mut c, mut rt, B_SETHOME, r, home, 0)
+                }
+            }
+            if is_static { statics.push((kr, r, kind == 4)); continue }
+            emitx(mut c, mut rt, B_ADDFIELD, kind, f, kr, r)
+            c.next = keep
+            continue
+        }
+        let r: u32 = closure(mut c, mut rt, mut u, v.a, if get || set { 0 } else { label }, tmp(mut c))
+        if get || set || key is .None && !private { emitx(mut c, mut rt, B_SETNAME, if get { 1 } else { if set { 2 } else { 0 } }, r, kr, 0) }
+        emit(mut c, mut rt, B_SETHOME, r, home, 0)
+        let kind: u32 = if get { 2 } else { if set { 3 } else { 1 } }
+        mark(mut rt, p.pos)
+        if private {
+            if is_static { emitx(mut c, mut rt, B_DEFPRIV, kind, f, kr, r) } else { emitx(mut c, mut rt, B_ADDFIELD, kind, f, kr, r) }
+        } else if get || set { emitx(mut c, mut rt, B_DEFACC, if set { 1 } else { 0 }, home, kr, r) }
+        else { emit(mut c, mut rt, B_DEFMETHOD, home, kr, r) }
+        c.next = keep
+    }
+    // The class's own name, for code inside it.
+    let cs: js.ast.Scope = u.ast.scopes[nd.d].clone()
+    for b in cs.bindings { if b.kind is .Const { store_binding(mut c, mut rt, b, f) } }
+    for (kr, r, k) in statics {
+        mark(mut rt, nd.pos)
+        if kr == NOREG { emit(mut c, mut rt, B_CALLSTATIC, f, r, 0) }
+        else { emitx(mut c, mut rt, B_STATICF, if k { 4 } else { 0 }, f, kr, r) }
+    }
+    leave_scope(mut c, u)
+    c.strict = strict
+    move_to(mut c, mut rt, d, f)
+    c.next = save
+    d
+}

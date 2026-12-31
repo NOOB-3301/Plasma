@@ -11,15 +11,14 @@ pub struct Args {
     pub callee: u32 = 0    // the native function object, for its data values
 }
 
-/// A native: returns a value, or EXC after storing the error (`rt.throw_*` do both).
-pub type Native = fn(mut Rt, Args) -> u64
-
+/// A native function: returns a value, or EXC after storing the error (`rt.throw_*` do both).
 pub struct NativeInfo {
     pub f: fn(mut Rt, Args) -> u64
     pub name: u32 = 0      // atom, or a symbol for `[Symbol.x]`
     pub len: u32 = 0
     pub prefix: u8 = 0     // 1: name reads "get x", 2: "set x"
     pub ctor: bool = false
+    pub step: bool = false // `next` of a built-in iterator: loops call iter_step instead
 }
 
 /// A compiled or not yet compiled function; closures point at it by number.
@@ -54,7 +53,8 @@ pub const FN_NOPROTO: u32 = 128   // no `prototype` property
 pub const FN_THISCELL: u32 = 256  // an inner arrow needs this
 pub const FN_EVAL: u32 = 512      // code of an eval
 pub const FN_FIELDS: u32 = 1024   // synthetic class field initializer
-pub const FN_SIMPLE: u32 = 2048   // simple parameter list
+pub const FN_ARGS: u32 = 4096     // entry keeps all arguments: `arguments`, rest parameters
+pub const FN_DYNENV: u32 = 8192   // a sloppy direct eval can add names
 
 @derive(Copy)
 pub struct Handler {
@@ -74,6 +74,8 @@ pub struct Unit {
     pub outer_scope: u32 = 0
     pub module: u32 = 0
     pub fn_ids: Vec<u32> = []      // Ast.fns index -> rt.fns index, 0 = none yet
+    pub by_slot: Vec<Vec<u32>> = [] // scope -> environment slot -> binding, filled as needed
+    pub outer_derived: bool = false // direct eval inside a derived constructor
     pub line_base: u32 = 0         // lines to subtract (new Function wraps the source)
 }
 
@@ -98,12 +100,15 @@ pub struct Job {
 
 /// Something the host must do or show after a turn.
 pub enum HostEvent {
-    /// `import()` or a module graph needs this source: answer with `rt.module_loaded` or `rt.module_failed`.
-    LoadModule { url: str, module: u32 }
+    /// `import(specifier)` ran in `referrer`. Load the module and its graph, then call `rt.finish_import`
+    /// or `rt.fail_import` with the ticket. `kind` is the `type` attribute or "".
+    Import { specifier: str, referrer: str, kind: str, ticket: u32 }
     /// A promise was rejected and nobody handled it by the end of the turn.
     Unhandled { promise: u64, reason: u64 }
     /// ... and was handled after all.
-    Handled { promise: u64 }
+    Handled(u64)
+    /// A callback nobody waits for (a microtask, a cleanup) threw.
+    Uncaught(u64)
 }
 
 pub struct Rt {
@@ -113,7 +118,12 @@ pub struct Rt {
     pub code: Vec<u64> = []
     pub top: u64 = 0             // first free register; a nested call's window starts here
     pub poll: u64 = 0            // counts down at safepoints, 0 = look at want_gc and the budget
+    pub base: u64 = 0            // register 0 of the running frame
+    pub pc: u64 = 0              // its position in rt.code, up to date before anything that can throw
     pub epoch: u64 = 1           // see shape.blood
+    pub proto_elems: bool = false // some prototype has integer-keyed properties
+    pub iter_epoch: u64 = 0      // array iteration was found unpatched at this epoch
+    pub result: u64 = UNDEF      // what an ended entry frame, or a generator's return, gives
     pub exc: u64 = UNDEF
     pub gc: Heap
     pub want_gc: bool = false
@@ -144,7 +154,7 @@ pub struct Rt {
     pub units: Vec<Unit> = []
     pub handlers: Vec<Handler> = []
     pub positions: Vec<u64> = []   // pc | source position << 32, ascending within a function
-    pub ic_sites: Vec<u32> = []    // where inline caches sit in rt.code
+    pub ic_sites: Vec<u64> = []    // where inline caches sit in rt.code | SITE_* << 32
     pub consts: Vec<u64> = []      // heap values that rt.code refers to
     pub natives: Vec<NativeInfo> = []
     pub native_ids: Map<str, u32> = Map.new()
@@ -160,6 +170,13 @@ pub struct Rt {
     pub roots: Vec<u64> = []
     pub held: Vec<u64> = []
     pub held_free: Vec<u32> = []
+    joining: Vec<u64> = []         // arrays being joined, to stop at cycles
+    from_async: u64 = UNDEF        // Array.fromAsync's body, compiled on first use
+    species_epoch: u64 = 0         // array constructor lookups were found plain at this epoch
+    pub kept: Vec<u64> = []        // WeakRef targets read this turn
+    pub steppers: Vec<fn(mut Rt, u64) -> u64> = []
+    pub result_shape: u32 = 0      // of { value, done }
+    pub host_hooks: Vec<Option<HostHooks>> = []
     // Weak bookkeeping, filled while marking
     pub weak_seen: Vec<u32> = []
     pub mark_stack: Vec<u32> = []
@@ -174,16 +191,20 @@ pub struct Rt {
     pub job_head: u64 = 0
     pub rejected: Vec<u64> = []    // promises rejected without a handler this turn
     pub events: Vec<HostEvent> = []
+    pub syntax_at: str = ""        // url:line:column of the last SyntaxError from loading a source
+    pub var_names: Set<u32> = Set.new() // global names declared with var or function
     pub modules: Vec<Module> = []
     pub module_ids: Map<str, u32> = Map.new()
+    pub module_order: u32 = 0
+    pub metas: Map<u32, u32> = Map.new()  // module -> held import.meta
     // Limits
     pub depth: u64 = 0             // nested `run` calls on the machine stack
     pub steps: u64 = 0             // safepoints passed, in units of POLL
     pub max_steps: u64 = std.u64.MAX // stop with an uncatchable error after this many
     pub stopped: bool = false
     pub stack_limit: u64 = 10      // Error.stackTraceLimit
-    pub argc: u32 = 0
-    pub yielded: u32 = 0
+    pub yielded: bool = false      // the last `run` ended at a yield or await, not a return
+    pub key_lists: Vec<u32> = []   // count, then keys: object literals and templates
     /// The tab this engine belongs to. The engine only reads it to keep DOM wrappers alive.
     pub page: page.Page
 }
@@ -212,7 +233,7 @@ pub fn Rt.new(move page: page.Page) -> Rt {
     rt.trans_vals = Vec.filled(2048, 0)
     rt.stubs = Vec.filled(1024, Stub {})
     rt.fns.push(FnInfo {})
-    rt.modules.push(Module {})
+    rt.modules.push(Module { url: "" })
     rt.units.push(Unit { ast: js.ast.Ast {}, src: "", url: "" })
     rt.empty_str = rt.str_cell(0, 0, 0)
     for c in 0u64..256 {

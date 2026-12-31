@@ -1,0 +1,388 @@
+/// Names looked up at run time: globals, `with`, direct eval, and running scripts.
+namespace js
+
+const NO_LEXICAL: u32 = 0xFFFF_FFFF
+const LEX_CONST: u32 = 0x8000_0000
+
+/// The global lexical binding of a name: its index | LEX_CONST, or NO_LEXICAL.
+fn Rt.lexical(rt: Rt, k: u32) -> u32 { if rt.lexical_ids.get_view(k) is .Some(i) { i } else { NO_LEXICAL } }
+
+/// Reads the global at site `pc` past the cache, and fills it.
+@inline(never)
+fn Rt.get_global(mut rt: Rt, pc: u64) -> u64 {
+    let k: u32 = rt.code[pc].to_u32()
+    let l: u32 = rt.lexical(k)
+    if l != NO_LEXICAL {
+        let i: u64 = (l & ~LEX_CONST).to_u64()
+        if rt.lexicals[i] == TDZ { return rt.throw_tdz(k.to_u64()) }
+        rt.code[pc + 1] = (1 << 63) | i
+        return rt.lexicals[i]
+    }
+    let g: u64 = rt.global
+    let s: u32 = rt.shape_of(g)
+    let i: u32 = if is_index(k) { NONE } else { rt.find(s, k) }
+    if i != NONE {
+        let v: u64 = rt.heap[rt.slot_at(g, i)]
+        if v >= LAZY0 && v < CELL0 { v = rt.materialize(g, i); if v == EXC { return EXC } }
+        if v >= CELL0 { let f: u64 = rt.heap[ref_of(v) + 1]; return rt.call_getter(f, OBJ0 | g) }
+        // Making the value may have added globals, but a dictionary keeps its slots.
+        if rt.shape_of(g) == s { rt.code[pc + 1] = s.to_u64() | (i.to_u64() << 32) }
+        return v
+    }
+    let h: u64 = rt.has(g, k)
+    if h == EXC { return EXC }
+    if h == TRUE { return rt.get(OBJ0 | g, k) }
+    if (rt.code[pc] >> 32) == 1 { return UNDEF }
+    rt.throw_reference("${rt.key_text(k)} is not defined")
+}
+
+fn Rt.set_global(mut rt: Rt, pc: u64, v: u64, strict: bool) -> u64 { let k: u32 = rt.code[pc].to_u32(); rt.set_global_name(k, v, strict) }
+
+fn Rt.set_global_name(mut rt: Rt, k: u32, v: u64, strict: bool) -> u64 {
+    let l: u32 = rt.lexical(k)
+    if l != NO_LEXICAL {
+        let i: u64 = (l & ~LEX_CONST).to_u64()
+        if rt.lexicals[i] == TDZ { return rt.throw_tdz(k.to_u64()) }
+        if (l & LEX_CONST) != 0 { return rt.throw_type("Assignment to constant variable.") }
+        rt.lexicals[i] = v
+        return TRUE
+    }
+    let g: u64 = rt.global
+    if strict {
+        let h: u64 = rt.has(g, k)
+        if h == EXC { return EXC }
+        if h == FALSE { return rt.throw_reference("${rt.key_text(k)} is not defined") }
+    }
+    rt.set(OBJ0 | g, k, v, strict)
+}
+
+fn Rt.init_lexical(mut rt: Rt, k: u32, v: u64) {
+    let l: u32 = rt.lexical(k)
+    if l != NO_LEXICAL { rt.lexicals[l & ~LEX_CONST] = v }
+}
+
+// ---- Dynamic scope chain
+
+/// Where a name was found: an environment slot, an object, or nowhere.
+@derive(Copy)
+struct Found {
+    env: u64 = 0        // environment cell
+    slot: u32 = 0
+    obj: u64 = 0        // object index (with, eval variables)
+    with: bool = false
+    kind: js.ast.BindKind = .Var
+    exc: bool = false
+    lexical: bool = false
+}
+
+/// Walks scopes (from the syntax tree) and environments (cells) in step. `w` is name | scope << 32.
+fn Rt.resolve(mut rt: Rt, w: u64, env: u64) -> Found {
+    let k: u32 = w.to_u32()
+    let s: u32 = (w >> 32).to_u32()
+    let e: u64 = env
+    let unit: u32 = rt.running_unit(rt.base)
+    while true {
+        while s != 0 {
+            let f: u32 = rt.units[unit].ast.scopes[s].func
+            let has_env: bool = rt.units[unit].ast.scopes[s].env_slots > 0
+            if rt.units[unit].ast.scopes[s].is_with {
+                let o: u64 = rt.heap[e + 1]
+                let h: u64 = rt.has(ref_of(o), k)
+                if h == EXC { return Found { exc: true } }
+                if h == TRUE {
+                    let un: u64 = rt.get(o, SYM_unscopables)
+                    if un == EXC { return Found { exc: true } }
+                    let hidden: bool = false
+                    if is_obj(un) { let b: u64 = rt.get(un, k); if b == EXC { return Found { exc: true } }; hidden = rt.truthy(b) }
+                    if !hidden { return Found { obj: ref_of(o), with: true } }
+                }
+            } else if has_env {
+                for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
+                    let b: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
+                    if b.captured && rt.unit_atom(unit, b.name) == k { return Found { env: e, slot: b.slot, kind: b.kind } }
+                }
+            }
+            if has_env { e = rt.heap[e] & 0xFFFF_FFFF }
+            let fnode: js.ast.Fn = rt.units[unit].ast.fns[f]
+            if fnode.scope == s && f != 1 && fnode.has_eval && !fnode.is_strict {
+                let o: u64 = ref_of(rt.heap[e + 1])
+                if rt.has_own(o, k) == TRUE { return Found { obj: o } }
+                e = rt.heap[e] & 0xFFFF_FFFF
+            }
+            s = rt.units[unit].ast.scopes[s].parent
+        }
+        s = rt.units[unit].outer_scope
+        let up: u32 = rt.units[unit].outer_unit
+        if up == 0 { return Found {} }
+        unit = up
+    }
+    Found {}
+}
+
+fn Rt.unit_atom(mut rt: Rt, unit: u32, i: u32) -> u32 {
+    if rt.units[unit].atoms.len() > 0 && rt.units[unit].atoms[i] != 0 { return rt.units[unit].atoms[i] }
+    let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
+    let k: u32 = atom_of(mut rt, mut u, i)
+    rt.units[unit] = move u
+    k
+}
+
+/// `how`: 0 value, 1 for typeof, 2 for a call, which also leaves `this` in `rt.result`.
+fn Rt.dyn_get(mut rt: Rt, w: u64, env: u64, how: u32) -> u64 {
+    let k: u32 = w.to_u32()
+    rt.result = UNDEF
+    let f: Found = rt.resolve(w, env)
+    if f.exc { return EXC }
+    if f.env != 0 {
+        let v: u64 = rt.heap[f.env + 1 + f.slot.to_u64()]
+        if f.kind is .Import && v != TDZ { v = rt.heap[(v & 0xFFFF_FFFF) + 1 + (v >> 32)] }
+        if v == TDZ { return rt.throw_tdz(k.to_u64()) }
+        return v
+    }
+    if f.obj != 0 {
+        let v: u64 = rt.get(OBJ0 | f.obj, k)
+        if f.with { rt.result = OBJ0 | f.obj }
+        return v
+    }
+    let l: u32 = rt.lexical(k)
+    if l != NO_LEXICAL { let v: u64 = rt.lexicals[l & ~LEX_CONST]; return if v == TDZ { rt.throw_tdz(k.to_u64()) } else { v } }
+    let h: u64 = rt.has(rt.global, k)
+    if h == EXC { return EXC }
+    if h == FALSE { return if how == 1 { UNDEF } else { rt.throw_reference("${rt.key_text(k)} is not defined") } }
+    let v: u64 = rt.get(OBJ0 | rt.global, k)
+    rt.result = UNDEF
+    v
+}
+
+fn Rt.dyn_set(mut rt: Rt, w: u64, env: u64, v: u64, strict: bool) -> u64 {
+    let k: u32 = w.to_u32()
+    let f: Found = rt.resolve(w, env)
+    if f.exc { return EXC }
+    if f.env != 0 {
+        let at: u64 = f.env + 1 + f.slot.to_u64()
+        if rt.heap[at] == TDZ { return rt.throw_tdz(k.to_u64()) }
+        if f.kind is .FnName && !strict { return TRUE }
+        if f.kind is .Const | .Import | .FnName { return rt.throw_type("Assignment to constant variable.") }
+        rt.heap[at] = v
+        return TRUE
+    }
+    if f.obj != 0 {
+        if strict {
+            let h: u64 = rt.has(f.obj, k)
+            if h == EXC { return EXC }
+            if h == FALSE { return rt.throw_reference("${rt.key_text(k)} is not defined") }
+        }
+        return rt.set(OBJ0 | f.obj, k, v, strict)
+    }
+    rt.set_global_name(k, v, strict)
+}
+
+fn Rt.dyn_delete(mut rt: Rt, w: u64, env: u64) -> u64 {
+    let k: u32 = w.to_u32()
+    let f: Found = rt.resolve(w, env)
+    if f.exc { return EXC }
+    if f.env != 0 { return FALSE }
+    if f.obj != 0 { return rt.delete(f.obj, k) }
+    if rt.lexical(k) != NO_LEXICAL { return FALSE }
+    rt.delete(rt.global, k)
+}
+
+// ---- Scripts and eval
+
+/// Parses a source and keeps it. Answers the unit number, 0 after throwing a SyntaxError.
+fn Rt.load(mut rt: Rt, src: str, url: str, opts: js.ast.ParseOptions) -> u32 {
+    let ast: js.ast.Ast = js.parse.parse(src, opts) catch {
+        js.ast.SyntaxError { msg, pos } => {
+            let (line, col): (u32, u32) = text_line_col(src, pos)
+            let e: u64 = rt.new_error(C_SYNTAX_ERROR, msg)
+            rt.syntax_at = "$url:$line:$col"
+            rt.throw(e)
+            return 0
+        }
+    }
+    rt.units.push(Unit { ast, src: src.clone(), url: url.clone() })
+    (rt.units.len() - 1).to_u32()
+}
+
+fn text_line_col(src: str, pos: u32) -> (u32, u32) {
+    let b: [u8] = src
+    let line: u32 = 1
+    let at: u64 = 0
+    for i in 0..std.num.min(pos.to_u64(), b.len()) { if b[i] == '\n' { line += 1; at = i + 1 } }
+    (line, pos - at.to_u32() + 1)
+}
+
+/// The function object of a unit's top-level code.
+fn Rt.unit_function(mut rt: Rt, unit: u32, env: u64, cell: u64, flags: u32) -> u64 {
+    let f: js.ast.Fn = rt.units[unit].ast.fns[1]
+    let fl: u32 = flags | FN_METHOD | FN_NOPROTO | (if f.is_strict { FN_STRICT } else { 0 })
+    if rt.units[unit].ast.is_module { fl |= if rt.units[unit].ast.has_tla { FN_ASYNC } else { 0 } }
+    rt.fns.push(FnInfo { unit, node: 1, flags: fl, name: if (flags & FN_EVAL) != 0 { A_eval } else { 0 } })
+    let id: u32 = (rt.fns.len() - 1).to_u32()
+    rt.units[unit].fn_ids = Vec.filled(rt.units[unit].ast.fns.len(), 0)
+    rt.units[unit].fn_ids[1] = id
+    rt.new_closure(id, env, cell)
+}
+
+/// Runs a classic script. Answers its completion value, or EXC with the error in `rt.exc`. Jobs are not run:
+/// call `run_jobs` afterwards.
+pub fn Rt.run_script(mut rt: Rt, src: str, url: str) -> u64 {
+    let u: u32 = rt.load(src, url, js.ast.ParseOptions {})
+    if u == 0 { return EXC }
+    if rt.declare_globals(u, false) == EXC { return EXC }
+    let f: u64 = rt.unit_function(u, UNDEF, UNDEF, 0)
+    rt.call(f, OBJ0 | rt.global, [])
+}
+
+/// GlobalDeclarationInstantiation. `deletable` for eval code.
+fn Rt.declare_globals(mut rt: Rt, unit: u32, deletable: bool) -> u64 {
+    let g: u64 = rt.global
+    let bs: Vec<js.ast.Binding> = rt.units[unit].ast.scopes[1].bindings.clone()
+    for b in bs {
+        if deletable && b.slot != std.u32.MAX { continue }
+        let k: u32 = rt.unit_atom(unit, b.name)
+        if lexical(b.kind) {
+            if rt.lexical(k) != NO_LEXICAL { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") }
+            let d: Desc = rt.get_own(g, k)
+            if d.has != 0 && (d.attrs & C) == 0 { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") }
+            if d.has != 0 && rt.var_names.contains(k) { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") }
+        } else {
+            if rt.lexical(k) != NO_LEXICAL { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") }
+        }
+    }
+    for b in bs {
+        if deletable && b.slot != std.u32.MAX || lexical(b.kind) { continue }
+        let k: u32 = rt.unit_atom(unit, b.name)
+        let d: Desc = rt.get_own(g, k)
+        let ok: bool = d.has != 0 || rt.is_extensible_raw(g)
+        if b.kind is .Function && d.has != 0 && (d.attrs & C) == 0 { ok = (d.attrs & (ACC | W | E)) == (W | E) }
+        if !ok { return rt.throw_type("Cannot redefine property: ${rt.key_text(k)}") }
+    }
+    let base: u32 = W | E | (if deletable { C } else { 0 })
+    for b in bs {
+        if deletable && b.slot != std.u32.MAX { continue }
+        let k: u32 = rt.unit_atom(unit, b.name)
+        if lexical(b.kind) {
+            rt.lexicals.push(TDZ)
+            rt.lexical_ids.insert(k, (rt.lexicals.len() - 1).to_u32() | (if b.kind is .Const { LEX_CONST } else { 0 }))
+            continue
+        }
+        let d: Desc = rt.get_own(g, k)
+        if !deletable { let _new: bool = rt.var_names.insert(k) }
+        if d.has == 0 { rt.def(g, k, UNDEF, base) }
+        else if b.kind is .Function && ((d.attrs & C) != 0) { rt.def(g, k, UNDEF, base) }
+    }
+    TRUE
+}
+
+/// Code of `eval(src)` called by name from running code. `w`: scope | environment register << 32 | strict <<
+/// 48. `t`: this cell register | derived << 32.
+fn Rt.direct_eval(mut rt: Rt, src: u64, w: u64, t: u64, base: u64) -> u64 {
+    if !is_str(src) { return src }
+    let strict: bool = (w >> 48) != 0
+    let unit: u32 = rt.running_unit(base)
+    let f: u64 = rt.stack[base - 1]
+    let er: u64 = (w >> 32) & 0xFFFF
+    let env: u64 = if er == NOREG.to_u64() { rt.heap[ref_of(f) + 3] } else { rt.stack[base + er] }
+    // What the caller allows depends on the function around it.
+    let s: u32 = w.to_u32()
+    let method: bool = false
+    let in_fn: bool = false
+    let field: bool = false
+    let un: u32 = unit
+    let sc: u32 = s
+    while true {
+        while sc != 0 {
+            let fd: js.ast.Fn = rt.units[un].ast.fns[rt.units[un].ast.scopes[sc].func]
+            if rt.units[un].ast.scopes[sc].func != 1 && !fd.is_arrow { in_fn = true; method = fd.is_method || fd.is_ctor; break }
+            sc = rt.units[un].ast.scopes[fd.scope].parent
+        }
+        if in_fn || rt.units[un].outer_unit == 0 { break }
+        sc = rt.units[un].outer_scope
+        un = rt.units[un].outer_unit
+    }
+    if in_fn && (rt.fns[rt.units[un].fn_ids[rt.units[un].ast.scopes[sc].func]].flags & FN_FIELDS) != 0 { field = true }
+    let text: str = rt.to_utf8(src)
+    let u: u32 = rt.load(text, "eval", js.ast.ParseOptions { strict, in_function: in_fn, allow_super: method, eval: true })
+    if u == 0 { return EXC }
+    if field && rt.mentions_arguments(u) { return rt.throw_syntax("'arguments' is not allowed in class field initializer or static initialization block") }
+    rt.units[u].outer_unit = unit
+    rt.units[u].outer_scope = s
+    rt.units[u].outer_derived = (t >> 32) != 0
+    let sloppy: bool = !rt.units[u].ast.fns[1].is_strict
+    if sloppy && rt.eval_vars(u, unit, s, env) == EXC { return EXC }
+    let cell: u64 = if (t & 0xFFFF_FFFF) == NOREG.to_u64() { UNDEF } else { rt.stack[base + (t & 0xFFFF)] }
+    let g: u64 = rt.unit_function(u, env, cell, FN_EVAL)
+    rt.call(g, rt.stack[base], [])
+}
+
+fn Rt.mentions_arguments(rt: Rt, u: u32) -> bool {
+    for n in rt.units[u].ast.nodes { if n.kind is .Ident && rt.units[u].ast.names[n.a] == "arguments" { return true } }
+    false
+}
+
+/// Declares the variables of a sloppy direct eval where they belong: the nearest function's, or global.
+fn Rt.eval_vars(mut rt: Rt, u: u32, unit0: u32, s0: u32, env: u64) -> u64 {
+    let bs: Vec<js.ast.Binding> = rt.units[u].ast.scopes[1].bindings.clone()
+    let any: bool = false
+    for b in bs { if b.slot == std.u32.MAX { any = true } }
+    if !any { return TRUE }
+    let unit: u32 = unit0
+    let s: u32 = s0
+    let e: u64 = ref_of(env)
+    while true {
+        while s != 0 {
+            let f: u32 = rt.units[unit].ast.scopes[s].func
+            let fd: js.ast.Fn = rt.units[unit].ast.fns[f]
+            let var_scope: bool = fd.scope == s || fd.body_scope == s
+            // A let or const between the eval and the function clashes.
+            for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
+                let x: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
+                if !lexical(x.kind) || rt.units[unit].ast.is_module && f == 1 && x.kind is .Import { if !(x.kind is .Param && fd.body_scope != 0 && fd.body_scope != s && f != 1) { continue } }
+                let k: u32 = rt.unit_atom(unit, x.name)
+                for b in bs { if b.slot == std.u32.MAX && rt.unit_atom(u, b.name) == k { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") } }
+            }
+            if rt.units[unit].ast.scopes[s].env_slots > 0 { e = rt.heap[e] & 0xFFFF_FFFF }
+            if fd.scope == s && f != 1 {
+                if fd.is_strict || !fd.has_eval { return TRUE }
+                let o: u64 = ref_of(rt.heap[e + 1])
+                for b in bs {
+                    if b.slot != std.u32.MAX { continue }
+                    let k: u32 = rt.unit_atom(u, b.name)
+                    if rt.function_has(unit, fd, k) { continue }
+                    if rt.has_own(o, k) == FALSE { rt.def(o, k, UNDEF, WEC) }
+                }
+                return TRUE
+            }
+            let _: bool = var_scope
+            s = rt.units[unit].ast.scopes[s].parent
+        }
+        if rt.units[unit].outer_unit == 0 { break }
+        s = rt.units[unit].outer_scope
+        unit = rt.units[unit].outer_unit
+    }
+    rt.declare_globals(u, true)
+}
+
+/// Does the function itself declare the name as a variable or parameter?
+fn Rt.function_has(mut rt: Rt, unit: u32, f: js.ast.Fn, k: u32) -> bool {
+    for s in [f.scope, f.body_scope] {
+        if s == 0 { continue }
+        for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
+            let b: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
+            if !(b.kind is .FnName) && rt.unit_atom(unit, b.name) == k { return true }
+        }
+    }
+    false
+}
+
+/// `(0, eval)(src)`: global code.
+pub fn Rt.indirect_eval(mut rt: Rt, src: u64) -> u64 {
+    if !is_str(src) { return src }
+    let text: str = rt.to_utf8(src)
+    let u: u32 = rt.load(text, "eval", js.ast.ParseOptions { eval: true })
+    if u == 0 { return EXC }
+    if !rt.units[u].ast.fns[1].is_strict && rt.declare_globals(u, true) == EXC { return EXC }
+    let g: u64 = rt.unit_function(u, UNDEF, UNDEF, FN_EVAL)
+    rt.call(g, OBJ0 | rt.global, [])
+}

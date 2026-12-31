@@ -1,0 +1,1287 @@
+/// Bytecode for expressions.
+namespace js
+
+fn node_of(u: Unit, n: u32) -> js.ast.Node { u.ast.nodes[n] }
+fn list_len(u: Unit, l: u32) -> u32 { if l == 0 { 0 } else { u.ast.lists[l] } }
+fn list_at(u: Unit, l: u32, i: u32) -> u32 { u.ast.lists[l + 1 + i] }
+
+/// Compiles an expression. The value ends up in `dst`, or with NOREG in the register returned, which may be
+/// a variable's own.
+fn ex(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
+    let nd: js.ast.Node = node_of(u, n)
+    match nd.kind {
+        .Num => { let d: u32 = dest(mut c, dst); load_const(mut c, mut rt, d, num(u.ast.nums[nd.a])); d }
+        .Str => { let d: u32 = dest(mut c, dst); let v: u64 = str_const(mut rt, u, nd.a); load_const(mut c, mut rt, d, v); d }
+        .BigInt => {
+            let d: u32 = dest(mut c, dst)
+            let s: str = match u.ast.strs[nd.a] { .Utf8(t) => t.clone(), _ => "0" }
+            let v: u64 = rt.big_literal(s)
+            if v == EXC { c.unsupported = "BigInt"; return d }
+            load_const(mut c, mut rt, d, v)
+            d
+        }
+        .True => { let d: u32 = dest(mut c, dst); load_const(mut c, mut rt, d, TRUE); d }
+        .False => { let d: u32 = dest(mut c, dst); load_const(mut c, mut rt, d, FALSE); d }
+        .Null => { let d: u32 = dest(mut c, dst); load_const(mut c, mut rt, d, NULL); d }
+        .Regex => {
+            let d: u32 = dest(mut c, dst)
+            mark(mut rt, nd.pos)
+            let a: u64 = str_const(mut rt, u, nd.a)
+            let b: u64 = str_const(mut rt, u, nd.b)
+            rt.consts.push(a)
+            rt.consts.push(b)
+            emit(mut c, mut rt, B_REGEXP, d, 0, 0)
+            word(mut rt, a)
+            word(mut rt, b)
+            d
+        }
+        .Template => gen_template(mut c, mut rt, mut u, nd, dst)
+        .TaggedTemplate => gen_call(mut c, mut rt, mut u, n, dst)
+        .This => load_this(mut c, mut rt, nd.pos, dst)
+        .NewTarget => {
+            let d: u32 = dest(mut c, dst)
+            let cell: bool = c.thiscell != NOREG && (c.arrow || c.fnode == 1)
+            emitx(mut c, mut rt, B_LDNT, if cell { 1 } else { 0 }, d, if cell { c.thiscell } else { 0 }, 0)
+            d
+        }
+        .ImportMeta => { let d: u32 = dest(mut c, dst); emit(mut c, mut rt, B_IMPORTMETA, d, 0, 0); d }
+        .Ident => {
+            if u.ast.refs[nd.b] is .Global && nd.a != 0 && u.ast.names[nd.a] == "undefined" { let d: u32 = dest(mut c, dst); load_undef(mut c, mut rt, d); return d }
+            mark(mut rt, nd.pos)
+            load_ref(mut c, mut rt, mut u, nd.b, nd.a, dst, 0)
+        }
+        .Array => gen_array(mut c, mut rt, mut u, nd, dst)
+        .Object => gen_object(mut c, mut rt, mut u, nd, dst)
+        .Function => closure(mut c, mut rt, mut u, nd.a, 0, dst)
+        .Class => gen_class(mut c, mut rt, mut u, n, 0, NOREG, dst)
+        .Unary => gen_unary(mut c, mut rt, mut u, nd, dst)
+        .Update => gen_update(mut c, mut rt, mut u, nd, dst, true)
+        .Binary => gen_binary(mut c, mut rt, mut u, n, dst)
+        .Logical => gen_logical(mut c, mut rt, mut u, nd, dst)
+        .Assign => gen_assign(mut c, mut rt, mut u, nd, dst)
+        .Cond => {
+            let d: u32 = dest(mut c, dst)
+            let save: u32 = c.next
+            let no: Vec<u64> = []
+            cond(mut c, mut rt, mut u, nd.a, false, mut no)
+            c.next = save
+            ex(mut c, mut rt, mut u, nd.b, d)
+            c.next = save
+            let end: u64 = jump(mut rt, B_JMP, 0)
+            land_all(mut rt, no)
+            ex(mut c, mut rt, mut u, nd.c, d)
+            c.next = save
+            land(mut rt, end)
+            d
+        }
+        .Call => gen_call(mut c, mut rt, mut u, n, dst)
+        .New => {
+            let d: u32 = dest(mut c, dst)
+            let save: u32 = c.next
+            let w: u32 = tmps(mut c, HDR + 1)
+            ex(mut c, mut rt, mut u, nd.a, w + 3)
+            gen_args(mut c, mut rt, mut u, nd.b, w, d, B_NEW, B_NEWS, nd.pos)
+            c.next = save
+            d
+        }
+        .Member | .Index | .PrivateMember => gen_member(mut c, mut rt, mut u, n, dst, NOREG)
+        .Chain => {
+            let d: u32 = dest(mut c, dst)
+            let save: u32 = c.next
+            c.chains.push([])
+            ex(mut c, mut rt, mut u, nd.a, d)
+            c.next = save
+            let ends: Vec<u64> = c.chains.pop() ?? []
+            let over: u64 = jump(mut rt, B_JMP, 0)
+            land_all(mut rt, ends)
+            load_undef(mut c, mut rt, d)
+            land(mut rt, over)
+            d
+        }
+        .Sequence => {
+            let l: u32 = nd.a
+            let k: u32 = list_len(u, l)
+            for i in 0..k - 1 { effect(mut c, mut rt, mut u, list_at(u, l, i)) }
+            ex(mut c, mut rt, mut u, list_at(u, l, k - 1), dst)
+        }
+        .Yield => gen_yield(mut c, mut rt, mut u, nd, dst)
+        .Await => {
+            let d: u32 = tmp(mut c)
+            ex(mut c, mut rt, mut u, nd.a, d)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, B_AWAIT, d, 0, 0)
+            move_to(mut c, mut rt, dst, d)
+        }
+        .ImportCall => {
+            let d: u32 = dest(mut c, dst)
+            let save: u32 = c.next
+            let a: u32 = ex(mut c, mut rt, mut u, nd.a, tmp(mut c))
+            let b: u32 = NOREG
+            if nd.b != 0 { b = tmp(mut c); ex(mut c, mut rt, mut u, nd.b, b) }
+            emit(mut c, mut rt, B_IMPORT, d, a, b)
+            c.next = save
+            d
+        }
+        .PrivateName => load_ref(mut c, mut rt, mut u, nd.b, nd.a, dst, 0)
+        .Spread => ex(mut c, mut rt, mut u, nd.a, dst)
+        _ => { c.unsupported = "expression ${nd.kind}"; dest(mut c, dst) }
+    }
+}
+
+/// Compiles an expression whose value nobody uses.
+fn effect(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) {
+    let save: u32 = c.next
+    let nd: js.ast.Node = node_of(u, n)
+    match nd.kind {
+        .Update => { gen_update(mut c, mut rt, mut u, nd, NOREG, false) }
+        .Logical if !(nd.a.to_u8() == js.ast.Op.Nullish.tag()) => {
+            let end: Vec<u64> = []
+            cond(mut c, mut rt, mut u, nd.b, nd.a.to_u8() == js.ast.Op.Or.tag(), mut end)
+            c.next = save
+            effect(mut c, mut rt, mut u, nd.c)
+            land_all(mut rt, end)
+        }
+        .Cond => {
+            let no: Vec<u64> = []
+            cond(mut c, mut rt, mut u, nd.a, false, mut no)
+            c.next = save
+            effect(mut c, mut rt, mut u, nd.b)
+            let end: u64 = jump(mut rt, B_JMP, 0)
+            land_all(mut rt, no)
+            effect(mut c, mut rt, mut u, nd.c)
+            land(mut rt, end)
+        }
+        .Sequence => { for i in 0..list_len(u, nd.a) { effect(mut c, mut rt, mut u, list_at(u, nd.a, i)) } }
+        _ => { ex(mut c, mut rt, mut u, n, NOREG) }
+    }
+    c.next = save
+}
+
+/// `this`. In derived constructors, and in arrows and evals inside them, it may not be bound yet.
+fn load_this(mut c: Fc, mut rt: Rt, pos: u32, dst: u32) -> u32 {
+    if c.thiscell != NOREG && c.derived {
+        let d: u32 = dest(mut c, dst)
+        mark(mut rt, pos)
+        emit(mut c, mut rt, B_GETTHISC, d, c.thiscell, 0)
+        return d
+    }
+    if c.derived { mark(mut rt, pos); emit(mut c, mut rt, B_CHKTHIS, 0, 0, 0) }
+    move_to(mut c, mut rt, dst, 0)
+}
+
+/// Could running `n` assign one of this function's own variables? Looks at a limited number of nodes and
+/// says yes when it runs out.
+fn may_assign(u: Unit, n: u32, mut left: i32) -> bool {
+    if n == 0 { return false }
+    left -= 1
+    if left < 0 { return true }
+    let nd: js.ast.Node = u.ast.nodes[n]
+    match nd.kind {
+        .Num | .Str | .True | .False | .Null | .This | .Ident | .Function | .Regex | .Super | .BigInt | .PrivateName | .NewTarget => false
+        .Member | .PrivateMember | .Chain | .Spread => may_assign(u, nd.a, mut left)
+        .Unary => may_assign(u, nd.b, mut left)
+        .Index => may_assign(u, nd.a, mut left) || may_assign(u, nd.b, mut left)
+        .Binary | .Logical => may_assign(u, nd.b, mut left) || may_assign(u, nd.c, mut left)
+        .Cond => may_assign(u, nd.a, mut left) || may_assign(u, nd.b, mut left) || may_assign(u, nd.c, mut left)
+        .Call | .New => {
+            if may_assign(u, nd.a, mut left) { return true }
+            for i in 0..list_len(u, nd.b) { if may_assign(u, list_at(u, nd.b, i), mut left) { return true } }
+            false
+        }
+        .Array | .Template => {
+            let l: u32 = if nd.kind is .Array { nd.a } else { nd.c }
+            for i in 0..list_len(u, l) { if may_assign(u, list_at(u, l, i), mut left) { return true } }
+            false
+        }
+        .Object => {
+            for i in 0..list_len(u, nd.a) {
+                let p: js.ast.Node = u.ast.nodes[list_at(u, nd.a, i)]
+                if p.kind is .Prop { if may_assign(u, p.a, mut left) || may_assign(u, p.b, mut left) { return true } } else if may_assign(u, p.a, mut left) { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Compiles an operand that must keep its value while `later` runs.
+fn operand(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, later: u32) -> u32 {
+    let first: u32 = c.next
+    let r: u32 = ex(mut c, mut rt, mut u, n, NOREG)
+    if r >= first || later == 0 { return r }
+    let budget: i32 = 40
+    if !may_assign(u, later, mut budget) { return r }
+    let t: u32 = tmp(mut c)
+    move_to(mut c, mut rt, t, r)
+}
+
+const OPS: [js.ast.Op; 34] = [.Nop, .Add, .Sub, .Mul, .Div, .Mod, .Pow, .Shl, .Shr, .UShr, .BitAnd, .BitOr, .BitXor, .Eq, .Ne, .StrictEq, .StrictNe, .Lt, .Le, .Gt, .Ge, .In, .InstanceOf, .And, .Or, .Nullish, .Neg, .Plus, .Not, .BitNot, .TypeOf, .Void, .Delete, .Inc]
+/// The operator a node's tag stands for.
+fn op_of(tag: u32) -> js.ast.Op { if tag < 34 { OPS[tag] } else { .Dec } }
+
+fn arith_code(op: js.ast.Op) -> u32 {
+    match op {
+        .Add => OP_ADD, .Sub => OP_SUB, .Mul => OP_MUL, .Div => OP_DIV, .Mod => OP_MOD, .Pow => OP_POW
+        .Shl => OP_SHL, .Shr => OP_SHR, .UShr => OP_USHR, .BitAnd => OP_AND, .BitOr => OP_OR, .BitXor => OP_XOR
+        _ => 0
+    }
+}
+
+/// An integer literal that fits an instruction, else `.None`.
+fn small_int(u: Unit, n: u32) -> Option<i32> {
+    let nd: js.ast.Node = u.ast.nodes[n]
+    if nd.kind is .Num {
+        let v: u64 = num(u.ast.nums[nd.a])
+        if is_int(v) && as_int(v) >= -32768 && as_int(v) <= 32767 { return .Some(as_int(v)) }
+    }
+    .None
+}
+
+fn emit_arith(mut c: Fc, mut rt: Rt, u: Unit, op: js.ast.Op, d: u32, a: u32, right: u32, b: u32, pos: u32) {
+    mark(mut rt, pos)
+    if b == NOREG {
+        let i: i32 = small_int(u, right) ?? 0
+        if op is .Add { emit(mut c, mut rt, B_ADDI, d, a, i.to_u32() & 0xFFFF); return }
+        if op is .Sub { emitx(mut c, mut rt, B_INC, 1, d, a, (0 - i).to_u32() & 0xFFFF); return }
+        emitx(mut c, mut rt, B_BITI, arith_code(op), d, a, i.to_u32() & 0xFFFF)
+        return
+    }
+    match op {
+        .Add => emit(mut c, mut rt, B_ADD, d, a, b)
+        .Sub => emit(mut c, mut rt, B_SUB, d, a, b)
+        .Mul => emit(mut c, mut rt, B_MUL, d, a, b)
+        .Div => emit(mut c, mut rt, B_DIV, d, a, b)
+        .Mod => emit(mut c, mut rt, B_MOD, d, a, b)
+        _ => emitx(mut c, mut rt, B_ARITH, arith_code(op), d, a, b)
+    }
+}
+
+/// Can `a op literal` use the immediate form?
+fn immediate(u: Unit, op: js.ast.Op, right: u32) -> bool {
+    match op {
+        .Sub | .Add => small_int(u, right) is .Some(i) && i != -32768 && (op is .Add || i != 0)
+        .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor => small_int(u, right) is .Some(_)
+        _ => false
+    }
+}
+
+fn gen_binary(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
+    // Long chains lean left; walk down instead of recursing.
+    let spine: Vec<u32> = []
+    let at: u32 = n
+    while u.ast.nodes[at].kind is .Binary { spine.push(at); at = u.ast.nodes[at].b }
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let i: u64 = spine.len() - 1
+    let left: u32 = if u.ast.nodes[at].kind is .PrivateName { NOREG } else { operand(mut c, mut rt, mut u, at, u.ast.nodes[spine[i]].c) }
+    while true {
+        let nd: js.ast.Node = u.ast.nodes[spine[i]]
+        let op: js.ast.Op = op_of(nd.a)
+        let last: bool = i == 0
+        let keep: u32 = c.next
+        let to: u32 = if last { d } else { if left != NOREG && left >= save { left } else { tmp(mut c) } }
+        if left == NOREG {
+            let k: u32 = ex(mut c, mut rt, mut u, at, NOREG)
+            let o: u32 = ex(mut c, mut rt, mut u, nd.c, NOREG)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, B_INPRIV, to, k, o)
+        } else {
+            let right: u32 = NOREG
+            if !immediate(u, op, nd.c) { right = ex(mut c, mut rt, mut u, nd.c, NOREG) }
+            let cmp: u32 = match op { .Lt => 0, .Le => 1, .Gt => 2, .Ge => 3, .Eq => 4, .Ne => 5, .StrictEq => 6, .StrictNe => 7, _ => 99 }
+            if cmp != 99 { mark(mut rt, nd.pos); emitx(mut c, mut rt, B_CMP, cmp, to, left, right) }
+            else if op is .In { mark(mut rt, nd.pos); emit(mut c, mut rt, B_IN, to, left, right) }
+            else if op is .InstanceOf { mark(mut rt, nd.pos); emit(mut c, mut rt, B_INSTOF, to, left, right) }
+            else { emit_arith(mut c, mut rt, u, op, to, left, nd.c, right, nd.pos) }
+        }
+        if last { break }
+        left = to
+        c.next = if to >= keep { to + 1 } else { keep }
+        i -= 1
+        // The running value sits in a temporary, so nothing on the right can change it.
+    }
+    c.next = save
+    d
+}
+
+fn gen_logical(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    ex(mut c, mut rt, mut u, nd.b, d)
+    c.next = save
+    let end: u64 = jump(mut rt, match op_of(nd.a) { .And => B_JF, .Or => B_JT, _ => B_JNNULLISH }, d)
+    ex(mut c, mut rt, mut u, nd.c, d)
+    c.next = save
+    land(mut rt, end)
+    d
+}
+
+/// Compiles `n` as a condition: jumps (adding to `out`) when its truth is `on`, else falls through.
+fn cond(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, on: bool, mut out: Vec<u64>) {
+    let nd: js.ast.Node = node_of(u, n)
+    let save: u32 = c.next
+    match nd.kind {
+        .True | .False => { if (nd.kind is .True) == on { out.push(jump(mut rt, B_JMP, 0)) }; return }
+        .Unary if op_of(nd.a) is .Not => { cond(mut c, mut rt, mut u, nd.b, !on, mut out); return }
+        .Logical if !(op_of(nd.a) is .Nullish) => {
+            let and: bool = op_of(nd.a) is .And
+            if and != on {
+                // `a && b` false, or `a || b` true: either side decides.
+                cond(mut c, mut rt, mut u, nd.b, on, mut out)
+                cond(mut c, mut rt, mut u, nd.c, on, mut out)
+            } else {
+                let skip: Vec<u64> = []
+                cond(mut c, mut rt, mut u, nd.b, !on, mut skip)
+                cond(mut c, mut rt, mut u, nd.c, on, mut out)
+                land_all(mut rt, skip)
+            }
+            return
+        }
+        .Binary => { if cond_compare(mut c, mut rt, mut u, nd, on, mut out) { c.next = save; return } }
+        _ => {}
+    }
+    let r: u32 = ex(mut c, mut rt, mut u, n, NOREG)
+    out.push(jump(mut rt, if on { B_JT } else { B_JF }, r))
+    c.next = save
+}
+
+fn typeof_code(s: str) -> u32 {
+    match s { "undefined" => 0, "function" => 1, "object" => 2, "string" => 3, "number" => 4, "boolean" => 5, "symbol" => 6, "bigint" => 7, _ => 99 }
+}
+
+/// A comparison as a jump. False when `nd` isn't one.
+fn cond_compare(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, on: bool, mut out: Vec<u64>) -> bool {
+    let op: js.ast.Op = op_of(nd.a)
+    let l: js.ast.Node = node_of(u, nd.b)
+    let r: js.ast.Node = node_of(u, nd.c)
+    let equal: bool = op is .Eq | .StrictEq
+    if op is .Eq | .Ne | .StrictEq | .StrictNe {
+        // typeof x === "..."
+        if l.kind is .Unary && op_of(l.a) is .TypeOf && r.kind is .Str {
+            let code: u32 = match u.ast.strs[r.a] { .Utf8(s) => typeof_code(s), _ => 99 }
+            if code != 99 {
+                let a: u32 = typeof_operand(mut c, mut rt, mut u, l.b)
+                out.push(jump2(mut c, mut rt, if equal == on { B_JTYPE } else { B_JNTYPE }, a, code))
+                return true
+            }
+        }
+        let strict: bool = op is .StrictEq | .StrictNe
+        if !strict && (l.kind is .Null || r.kind is .Null) {
+            let a: u32 = ex(mut c, mut rt, mut u, if l.kind is .Null { nd.c } else { nd.b }, NOREG)
+            mark(mut rt, nd.pos)
+            out.push(jump(mut rt, if equal == on { B_JNULLISH } else { B_JNNULLISH }, a))
+            return true
+        }
+        let (k, o): (js.ast.Node, u32) = if constant(u, l) { (l, nd.c) } else { (r, nd.b) }
+        if strict && constant(u, k) {
+            let a: u32 = ex(mut c, mut rt, mut u, o, NOREG)
+            let v: u64 = match k.kind { .Null => NULL, .True => TRUE, .False => FALSE, .Num => num(u.ast.nums[k.a]), .Ident => UNDEF, _ => str_const(mut rt, u, k.a) }
+            if v >= STR0 && v < SYM0 { let _k: u32 = rt.key_of_str(v); rt.consts.push(v) }
+            out.push(jump(mut rt, if equal == on { B_JSEQK } else { B_JSNEK }, a))
+            word(mut rt, v)
+            return true
+        }
+        let a: u32 = operand(mut c, mut rt, mut u, nd.b, nd.c)
+        let b: u32 = ex(mut c, mut rt, mut u, nd.c, NOREG)
+        mark(mut rt, nd.pos)
+        out.push(jump2(mut c, mut rt, if strict { if equal == on { B_JSEQ } else { B_JSNE } } else { if equal == on { B_JEQ } else { B_JNE } }, a, b))
+        return true
+    }
+    let code: u64 = match op {
+        .Lt => if on { B_JLT } else { B_JNLT }
+        .Le => if on { B_JLE } else { B_JNLE }
+        .Gt => if on { B_JGT } else { B_JNGT }
+        .Ge => if on { B_JGE } else { B_JNGE }
+        _ => 0
+    }
+    if code == 0 { return false }
+    let a: u32 = operand(mut c, mut rt, mut u, nd.b, nd.c)
+    let b: u32 = ex(mut c, mut rt, mut u, nd.c, NOREG)
+    mark(mut rt, nd.pos)
+    out.push(jump2(mut c, mut rt, code, a, b))
+    true
+}
+
+/// A literal that `===` can compare by bits, or by text for a string.
+fn constant(u: Unit, nd: js.ast.Node) -> bool {
+    nd.kind is .Null | .True | .False | .Str | .Num || nd.kind is .Ident && u.ast.refs[nd.b] is .Global && u.ast.names[nd.a] == "undefined"
+}
+
+fn typeof_operand(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) -> u32 {
+    let nd: js.ast.Node = node_of(u, n)
+    if nd.kind is .Ident { load_ref(mut c, mut rt, mut u, nd.b, nd.a, NOREG, 1) } else { ex(mut c, mut rt, mut u, n, NOREG) }
+}
+
+fn gen_unary(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let op: js.ast.Op = op_of(nd.a)
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    match op {
+        .Void => { effect(mut c, mut rt, mut u, nd.b); load_undef(mut c, mut rt, d) }
+        .TypeOf => { let r: u32 = typeof_operand(mut c, mut rt, mut u, nd.b); emit(mut c, mut rt, B_TYPEOF, d, r, 0) }
+        .Delete => gen_delete(mut c, mut rt, mut u, nd.b, d)
+        .Neg if u.ast.nodes[nd.b].kind is .Num => load_const(mut c, mut rt, d, num(0.0 - u.ast.nums[u.ast.nodes[nd.b].a]))
+        _ => {
+            let r: u32 = ex(mut c, mut rt, mut u, nd.b, NOREG)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, match op { .Neg => B_NEG, .Plus => B_PLUS, .Not => B_NOT, _ => B_BITNOT }, d, r, 0)
+        }
+    }
+    c.next = save
+    d
+}
+
+fn gen_delete(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, d: u32) {
+    let nd: js.ast.Node = node_of(u, n)
+    let x: u32 = if c.strict { 1 } else { 0 }
+    match nd.kind {
+        .Chain => {
+            c.chains.push([])
+            gen_delete(mut c, mut rt, mut u, nd.a, d)
+            let ends: Vec<u64> = c.chains.pop() ?? []
+            let over: u64 = jump(mut rt, B_JMP, 0)
+            land_all(mut rt, ends)
+            load_const(mut c, mut rt, d, TRUE)
+            land(mut rt, over)
+        }
+        .Member | .Index => {
+            if u.ast.nodes[nd.a].kind is .Super {
+                load_this(mut c, mut rt, nd.pos, NOREG)
+                if nd.kind is .Index { ex(mut c, mut rt, mut u, nd.b, NOREG) }
+                mark(mut rt, nd.pos)
+                throw_error(mut c, mut rt, C_REFERENCE_ERROR, "Unsupported reference to 'super'")
+                return
+            }
+            let o: u32 = if nd.kind is .Index { operand(mut c, mut rt, mut u, nd.a, nd.b) } else { ex(mut c, mut rt, mut u, nd.a, NOREG) }
+            if nd.c != 0 { short_circuit(mut c, mut rt, o) }
+            if nd.kind is .Member {
+                mark(mut rt, nd.pos)
+                emitx(mut c, mut rt, B_DELP, x, d, o, 0)
+                word(mut rt, atom_of(mut rt, mut u, nd.b).to_u64())
+            } else {
+                let k: u32 = ex(mut c, mut rt, mut u, nd.b, NOREG)
+                mark(mut rt, nd.pos)
+                emitx(mut c, mut rt, B_DELI, x, d, o, k)
+            }
+        }
+        .Ident => {
+            if u.ast.refs[nd.b] is .Global | .Dynamic {
+                emit(mut c, mut rt, B_DELDYN, d, env_reg(c), 0)
+                word(mut rt, dyn_word(mut c, mut rt, mut u, nd.a))
+            } else { load_const(mut c, mut rt, d, FALSE) }
+        }
+        _ => { effect(mut c, mut rt, mut u, n); load_const(mut c, mut rt, d, TRUE) }
+    }
+}
+
+fn throw_error(mut c: Fc, mut rt: Rt, class: u32, msg: str) {
+    let m: u64 = rt.str(msg)
+    rt.consts.push(m)
+    emitx(mut c, mut rt, B_THROWERR, class, 0, 0, 0)
+    word(mut rt, m)
+}
+
+/// Emits `d = o.k`.
+fn get_name(mut c: Fc, mut rt: Rt, d: u32, o: u32, k: u32) {
+    emit(mut c, mut rt, B_GETP, d, o, 0)
+    word(mut rt, k.to_u64())
+    ic_site(mut rt, SITE_PROP)
+    cache(mut rt, 2)
+}
+
+/// Leaves the innermost optional chain when `r` is null or undefined.
+fn short_circuit(mut c: Fc, mut rt: Rt, r: u32) {
+    let at: u64 = jump(mut rt, B_JNULLISH, r)
+    let n: u64 = c.chains.len()
+    if n > 0 { c.chains[n - 1].push(at) }
+}
+
+/// `a.b`, `a[b]`, `a.#b`. With `call` set, the function goes to register `call` and `this` to the next.
+fn gen_member(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32, call: u32) -> u32 {
+    let nd: js.ast.Node = node_of(u, n)
+    let d: u32 = if call != NOREG { call } else { dest(mut c, dst) }
+    let save: u32 = c.next
+    if u.ast.nodes[nd.a].kind is .Super {
+        let t: u32 = load_this(mut c, mut rt, nd.pos, if call != NOREG { call + 1 } else { NOREG })
+        let k: u32 = super_key(mut c, mut rt, mut u, nd)
+        mark(mut rt, nd.pos)
+        emit(mut c, mut rt, B_GETSUPER, d, k, t)
+        c.next = save
+        return d
+    }
+    let o: u32 = NOREG
+    if nd.kind is .Member { o = ex(mut c, mut rt, mut u, nd.a, NOREG) }
+    else if nd.kind is .Index { o = operand(mut c, mut rt, mut u, nd.a, nd.b) }
+    else { o = ex(mut c, mut rt, mut u, nd.a, NOREG) }
+    if nd.c != 0 { short_circuit(mut c, mut rt, o) }
+    match nd.kind {
+        .Member => {
+            let k: u32 = atom_of(mut rt, mut u, nd.b)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, if call != NOREG { B_GETM } else { if k == A_length { B_GETLEN } else { B_GETP } }, d, o, 0)
+            word(mut rt, k.to_u64())
+            ic_site(mut rt, SITE_PROP)
+            cache(mut rt, 2)
+        }
+        .Index => {
+            if call != NOREG { move_to(mut c, mut rt, call + 1, o) }
+            // A constant string key is a plain property.
+            let kn: js.ast.Node = u.ast.nodes[nd.b]
+            if kn.kind is .Str {
+                let k: u32 = str_key(mut rt, u, kn.a)
+                if !is_index(k) && k != A_length {
+                    mark(mut rt, nd.pos)
+                    emit(mut c, mut rt, B_GETP, d, o, 0)
+                    word(mut rt, k.to_u64())
+                    ic_site(mut rt, SITE_PROP)
+                    cache(mut rt, 2)
+                    c.next = save
+                    return d
+                }
+            }
+            let k: u32 = ex(mut c, mut rt, mut u, nd.b, NOREG)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, B_GETI, d, o, k)
+        }
+        _ => {
+            if call != NOREG { move_to(mut c, mut rt, call + 1, o) }
+            let k: u32 = load_ref(mut c, mut rt, mut u, nd.d, nd.b, NOREG, 0)
+            mark(mut rt, nd.pos)
+            emit(mut c, mut rt, B_GETPRIV, d, o, k)
+        }
+    }
+    c.next = save
+    d
+}
+
+/// The key register of `super.x` or `super[x]`.
+fn super_key(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node) -> u32 {
+    let k: u32 = tmp(mut c)
+    if nd.kind is .Index { return ex(mut c, mut rt, mut u, nd.b, k) }
+    let a: u32 = atom_of(mut rt, mut u, nd.b)
+    let v: u64 = rt.key_value(a)
+    load_const(mut c, mut rt, k, v)
+    k
+}
+
+// ---- Calls
+
+fn has_spread(u: Unit, l: u32) -> bool {
+    for i in 0..list_len(u, l) { if u.ast.nodes[list_at(u, l, i)].kind is .Spread { return true } }
+    false
+}
+
+/// Compiles the arguments of the window at `w` and the call itself.
+fn gen_args(mut c: Fc, mut rt: Rt, mut u: Unit, l: u32, w: u32, d: u32, op: u64, spread: u64, pos: u32) {
+    if has_spread(u, l) {
+        let a: u32 = w + HDR + 1
+        c.next = a
+        tmp(mut c)
+        gen_list(mut c, mut rt, mut u, l, a)
+        mark(mut rt, pos)
+        emit(mut c, mut rt, spread, w, 0, d)
+        return
+    }
+    let n: u32 = list_len(u, l)
+    for i in 0..n {
+        c.next = w + HDR + 1 + i
+        let r: u32 = tmp(mut c)
+        ex(mut c, mut rt, mut u, list_at(u, l, i), r)
+    }
+    c.next = w + HDR + 1 + n
+    mark(mut rt, pos)
+    emit(mut c, mut rt, op, w, n, d)
+}
+
+fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
+    let nd: js.ast.Node = node_of(u, n)
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let w: u32 = tmps(mut c, HDR + 1)
+    let f: js.ast.Node = node_of(u, nd.a)
+    if f.kind is .Super {
+        emitx(mut c, mut rt, B_LDFN, 1, w + 3, if c.thiscell != NOREG { c.thiscell } else { NOREG }, 0)
+        gen_args(mut c, mut rt, mut u, nd.b, w, d, B_SUPER, B_SUPERS, nd.pos)
+        emit(mut c, mut rt, B_BINDTHIS, d, c.thiscell, 0)
+        c.next = save
+        return d
+    }
+    let eval: bool = gen_callee(mut c, mut rt, mut u, nd.a, w)
+    if nd.kind is .TaggedTemplate {
+        let t: js.ast.Node = node_of(u, nd.b)
+        let r: u32 = tmp(mut c)
+        gen_template_object(mut c, mut rt, mut u, t, r)
+        let k: u32 = list_len(u, t.c)
+        for i in 0..k {
+            c.next = w + HDR + 2 + i
+            let a: u32 = tmp(mut c)
+            ex(mut c, mut rt, mut u, list_at(u, t.c, i), a)
+        }
+        mark(mut rt, nd.pos)
+        emit(mut c, mut rt, B_CALL, w, k + 1, d)
+        c.next = save
+        return d
+    }
+    if nd.c != 0 { short_circuit(mut c, mut rt, w + 3) }
+    if eval && !has_spread(u, nd.b) {
+        gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALLEVAL, B_CALLS, nd.pos)
+        word(mut rt, c.scopes[c.scopes.len() - 1].to_u64() | (env_reg(c).to_u64() << 32) | ((if c.strict { 1 } else { 0 }) << 48))
+        word(mut rt, c.thiscell.to_u64() | ((if c.derived { 1 } else { 0 }) << 32))
+    } else { gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALL, B_CALLS, nd.pos) }
+    c.next = save
+    d
+}
+
+/// Puts the function in `w + 3` and `this` in `w + 4`. True for a possible direct eval.
+fn gen_callee(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, w: u32) -> bool {
+    let f: js.ast.Node = node_of(u, n)
+    match f.kind {
+        .Member | .Index | .PrivateMember => { gen_member(mut c, mut rt, mut u, n, NOREG, w + 3) }
+        .Chain => {
+            // `a?.b()` in parentheses keeps `this`.
+            c.chains.push([])
+            gen_callee(mut c, mut rt, mut u, f.a, w)
+            let ends: Vec<u64> = c.chains.pop() ?? []
+            let over: u64 = jump(mut rt, B_JMP, 0)
+            land_all(mut rt, ends)
+            load_undef(mut c, mut rt, w + 3)
+            load_undef(mut c, mut rt, w + 4)
+            land(mut rt, over)
+        }
+        .Ident => {
+            if u.ast.refs[f.b] is .Dynamic {
+                load_ref(mut c, mut rt, mut u, f.b, f.a, w + 3, 2)
+            } else {
+                mark(mut rt, f.pos)
+                load_ref(mut c, mut rt, mut u, f.b, f.a, w + 3, 0)
+                load_undef(mut c, mut rt, w + 4)
+            }
+            return u.ast.names[f.a] == "eval"
+        }
+        _ => {
+            ex(mut c, mut rt, mut u, n, w + 3)
+            load_undef(mut c, mut rt, w + 4)
+        }
+    }
+    false
+}
+
+// ---- Literals
+
+fn gen_array(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let n: u32 = list_len(u, nd.a)
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let plain: bool = n <= 32
+    for i in 0..n { let e: u32 = list_at(u, nd.a, i); if e == 0 || u.ast.nodes[e].kind is .Spread { plain = false; break } }
+    if plain {
+        let first: u32 = c.next
+        for i in 0..n { let r: u32 = tmp(mut c); ex(mut c, mut rt, mut u, list_at(u, nd.a, i), r); c.next = r + 1 }
+        emit(mut c, mut rt, B_MKARR, d, first, n)
+    } else {
+        // Elements may read the variable being assigned, so build in a temporary.
+        let t: u32 = tmp(mut c)
+        gen_list(mut c, mut rt, mut u, nd.a, t)
+        move_to(mut c, mut rt, d, t)
+    }
+    c.next = save
+    d
+}
+
+/// Builds an array from a list with holes and spreads in register `t`.
+fn gen_list(mut c: Fc, mut rt: Rt, mut u: Unit, l: u32, t: u32) {
+    emit(mut c, mut rt, B_MKARR, t, 0, 0)
+    for i in 0..list_len(u, l) {
+        let save: u32 = c.next
+        let e: u32 = list_at(u, l, i)
+        if e == 0 { emit(mut c, mut rt, B_AHOLE, t, 0, 0); continue }
+        let en: js.ast.Node = node_of(u, e)
+        if en.kind is .Spread {
+            let r: u32 = ex(mut c, mut rt, mut u, en.a, NOREG)
+            mark(mut rt, en.pos)
+            emit(mut c, mut rt, B_ASPREAD, t, r, 0)
+        } else {
+            let r: u32 = ex(mut c, mut rt, mut u, e, NOREG)
+            emit(mut c, mut rt, B_APUSH, t, r, 0)
+        }
+        c.next = save
+    }
+}
+
+/// Does this expression take the name of what it is assigned to?
+fn anonymous(u: Unit, n: u32) -> bool {
+    let nd: js.ast.Node = u.ast.nodes[n]
+    match nd.kind { .Function => u.ast.fns[nd.a].name == 0, .Class => nd.a == 0, _ => false }
+}
+
+/// Compiles a value that takes `name` (an atom) if it is an anonymous function or class.
+fn named(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, name: u32, dst: u32) -> u32 {
+    if anonymous(u, n) && name != 0 {
+        let nd: js.ast.Node = node_of(u, n)
+        if nd.kind is .Function { return closure(mut c, mut rt, mut u, nd.a, name, dst) }
+        return gen_class(mut c, mut rt, mut u, n, name, NOREG, dst)
+    }
+    ex(mut c, mut rt, mut u, n, dst)
+}
+
+/// The constant key of a property node, or `.None` for a computed one.
+fn prop_key(mut rt: Rt, u: Unit, p: js.ast.Node) -> Option<u32> {
+    if (p.d & js.ast.PROP_COMPUTED) != 0 { return .None }
+    let k: js.ast.Node = u.ast.nodes[p.a]
+    match k.kind {
+        .Str => .Some(str_key(mut rt, u, k.a))
+        .Num => {
+            let s: u64 = rt.num_str(u.ast.nums[k.a])
+            let a: u32 = rt.key_of_str(s)
+            if !is_index(a) { rt.atoms[a].flags = rt.atoms[a].flags | A_PERM }
+            .Some(a)
+        }
+        .BigInt => { let s: str = match u.ast.strs[k.a] { .Utf8(t) => t.clone(), _ => "0" }; .Some(rt.atom(s)) }
+        _ => .None
+    }
+}
+
+fn gen_object(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let n: u32 = list_len(u, nd.a)
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    if n == 0 { emit(mut c, mut rt, B_NEWOBJ, d, 4, 0); return d }
+    // Plain data properties with distinct constant names are stored in one step.
+    let keys: Vec<u32> = []
+    let plain: bool = n <= 60
+    if plain {
+        for i in 0..n {
+            let p: js.ast.Node = node_of(u, list_at(u, nd.a, i))
+            if !(p.kind is .Prop) || p.c != js.ast.PropKind.Init.tag().to_u32() || (p.d & (js.ast.PROP_COMPUTED | js.ast.PROP_PROTO)) != 0 { plain = false; break }
+            let k: u32 = prop_key(mut rt, u, p) ?? INDEX
+            if is_index(k) || keys.contains(k) { plain = false; break }
+            keys.push(k)
+        }
+    }
+    if plain {
+        let first: u32 = c.next
+        for i in 0..n {
+            let p: js.ast.Node = node_of(u, list_at(u, nd.a, i))
+            let r: u32 = tmp(mut c)
+            named(mut c, mut rt, mut u, p.b, keys[i], r)
+            c.next = r + 1
+        }
+        let l: u64 = rt.key_lists.len()
+        rt.key_lists.push(n)
+        for k in keys { rt.key_lists.push(k) }
+        emit(mut c, mut rt, B_MKOBJ, d, first, n)
+        ic_site(mut rt, SITE_LITERAL)
+        word(mut rt, l)
+        for i in 0..n {
+            let p: js.ast.Node = node_of(u, list_at(u, nd.a, i))
+            if needs_home(u, p) { emit(mut c, mut rt, B_SETHOME, first + i, d, 0) }
+        }
+        c.next = save
+        return d
+    }
+    let o: u32 = tmp(mut c)
+    emit(mut c, mut rt, B_NEWOBJ, o, n, 0)
+    for i in 0..n {
+        let keep: u32 = c.next
+        let p: js.ast.Node = node_of(u, list_at(u, nd.a, i))
+        if p.kind is .Spread {
+            let r: u32 = ex(mut c, mut rt, mut u, p.a, NOREG)
+            mark(mut rt, p.pos)
+            emit(mut c, mut rt, B_OSPREAD, o, r, 0)
+            c.next = keep
+            continue
+        }
+        if (p.d & js.ast.PROP_PROTO) != 0 {
+            let r: u32 = ex(mut c, mut rt, mut u, p.b, NOREG)
+            emit(mut c, mut rt, B_SETPROTO, o, r, 0)
+            c.next = keep
+            continue
+        }
+        let key: Option<u32> = prop_key(mut rt, u, p)
+        let accessor: bool = p.c != js.ast.PropKind.Init.tag().to_u32()
+        if key is .Some(k) && !is_index(k) && !accessor {
+            let r: u32 = named(mut c, mut rt, mut u, p.b, k, NOREG)
+            if needs_home(u, p) { emit(mut c, mut rt, B_SETHOME, r, o, 0) }
+            emit(mut c, mut rt, B_DEFP, o, r, 0)
+            word(mut rt, k.to_u64())
+            ic_site(mut rt, SITE_PROP)
+            cache(mut rt, 2)
+            c.next = keep
+            continue
+        }
+        let kr: u32 = tmp(mut c)
+        if key is .Some(k) { let v: u64 = rt.key_value(k); load_const(mut c, mut rt, kr, v) }
+        else { ex(mut c, mut rt, mut u, p.a, kr); mark(mut rt, p.pos); emit(mut c, mut rt, B_TOKEY, kr, kr, 0) }
+        let r: u32 = named(mut c, mut rt, mut u, p.b, if accessor { 0 } else { key ?? 0 }, NOREG)
+        if anonymous(u, p.b) && (key is .None || accessor) {
+            emitx(mut c, mut rt, B_SETNAME, if p.c == js.ast.PropKind.Get.tag().to_u32() { 1 } else { if accessor { 2 } else { 0 } }, r, kr, 0)
+        }
+        if needs_home(u, p) { emit(mut c, mut rt, B_SETHOME, r, o, 0) }
+        mark(mut rt, p.pos)
+        if accessor { emitx(mut c, mut rt, B_DEFACC, 2 | (if p.c == js.ast.PropKind.Set.tag().to_u32() { 1 } else { 0 }), o, kr, r) }
+        else { emit(mut c, mut rt, B_DEFI, o, kr, r) }
+        c.next = keep
+    }
+    move_to(mut c, mut rt, d, o)
+    c.next = save
+    d
+}
+
+/// Methods and accessors that mention `super` need to know the object they belong to.
+fn needs_home(u: Unit, p: js.ast.Node) -> bool {
+    let v: js.ast.Node = u.ast.nodes[p.b]
+    v.kind is .Function && ((p.d & js.ast.PROP_METHOD) != 0 || p.c != js.ast.PropKind.Init.tag().to_u32()) && (u.ast.fns[v.a].uses_this || u.ast.fns[v.a].has_eval)
+}
+
+fn gen_template(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let n: u32 = list_len(u, nd.c)
+    let first: u32 = c.next
+    let count: u32 = 0
+    for i in 0..n + 1 {
+        let s: u64 = str_const(mut rt, u, list_at(u, nd.a, i))
+        if rt.str_len(s) > 0 || n == 0 { let r: u32 = tmp(mut c); load_const(mut c, mut rt, r, s); count += 1 }
+        if i < n {
+            let r: u32 = tmp(mut c)
+            let e: u32 = list_at(u, nd.c, i)
+            let v: u32 = ex(mut c, mut rt, mut u, e, NOREG)
+            mark(mut rt, u.ast.nodes[e].pos)
+            emit(mut c, mut rt, B_TOSTR, r, v, 0)
+            c.next = r + 1
+            count += 1
+        }
+    }
+    emit(mut c, mut rt, B_CONCATN, d, first, count)
+    c.next = save
+    d
+}
+
+fn gen_template_object(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) {
+    let n: u32 = list_len(u, nd.a)
+    // The list holds places in rt.consts: cooked then raw strings.
+    let l: u64 = rt.key_lists.len()
+    rt.key_lists.push(n)
+    for i in 0..n * 2 {
+        let s: u32 = if i < n { list_at(u, nd.a, i) } else { list_at(u, nd.b, i - n) }
+        let v: u64 = if s == std.u32.MAX { UNDEF } else { str_const(mut rt, u, s) }
+        rt.key_lists.push(rt.consts.len().to_u32())
+        rt.consts.push(v)
+    }
+    emit(mut c, mut rt, B_TEMPLATE, dst, 0, 0)
+    word(mut rt, 0)
+    word(mut rt, l)
+}
+
+// ---- Assignment
+
+/// Can this expression write straight into the variable it is assigned to? Only when it writes its result
+/// as the last thing it does.
+fn writes_last(u: Unit, n: u32) -> bool {
+    u.ast.nodes[n].kind is .Num | .Str | .True | .False | .Null | .Binary | .Call | .New | .Member | .Index | .Unary | .Function | .Ident | .Array | .Object | .Template | .This | .PrivateMember
+}
+
+fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let t: js.ast.Node = node_of(u, nd.b)
+    let op: js.ast.Op = op_of(nd.a)
+    if op is .Nop {
+        match t.kind {
+            .Ident => {
+                let name: u32 = if t.d == 0 { atom_of(mut rt, mut u, t.a) } else { 0 }
+                if u.ast.refs[t.b] is .Local(slot) && writes_last(u, nd.c) && !(slot < c.argslots.len() && c.argslots[slot] != 0) {
+                    let (s, i): (u32, u32) = c.slots[slot]
+                    let b: js.ast.Binding = if s != 0 { u.ast.scopes[s].bindings[i] } else { js.ast.Binding { name: 0, kind: .Var, captured: false, slot, needs_tdz: false } }
+                    if !b.needs_tdz && !(b.kind is .Const | .FnName | .Import) {
+                        named(mut c, mut rt, mut u, nd.c, name, 1 + slot)
+                        return move_to(mut c, mut rt, dst, 1 + slot)
+                    }
+                }
+                let r: u32 = named(mut c, mut rt, mut u, nd.c, name, dst)
+                mark(mut rt, nd.pos)
+                store_ref(mut c, mut rt, mut u, t.b, t.a, r, false)
+                return r
+            }
+            .Member | .Index | .PrivateMember => {
+                let save: u32 = c.next
+                let d: u32 = dst
+                if d == NOREG { d = tmp(mut c); save = c.next }
+                let p: Place = place(mut c, mut rt, mut u, nd.b, nd.c)
+                let r: u32 = ex(mut c, mut rt, mut u, nd.c, NOREG)
+                mark(mut rt, nd.pos)
+                put_place(mut c, mut rt, p, r)
+                move_to(mut c, mut rt, d, r)
+                c.next = save
+                return d
+            }
+            _ => {
+                let r: u32 = ex(mut c, mut rt, mut u, nd.c, dst)
+                let save: u32 = c.next
+                mark(mut rt, nd.pos)
+                assign(mut c, mut rt, mut u, nd.b, r, false)
+                c.next = save
+                return r
+            }
+        }
+    }
+    let logical: bool = op is .And | .Or | .Nullish
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    if t.kind is .Ident {
+        if !logical {
+            // `x += e` on a plain local works in place.
+            let a: u32 = load_ref(mut c, mut rt, mut u, t.b, t.a, NOREG, 0)
+            let budget: i32 = 40
+            if a < save && may_assign(u, nd.c, mut budget) { let k: u32 = tmp(mut c); a = move_to(mut c, mut rt, k, a) }
+            let b: u32 = if immediate(u, op, nd.c) { NOREG } else { ex(mut c, mut rt, mut u, nd.c, NOREG) }
+            if u.ast.refs[t.b] is .Local(slot) && a == 1 + slot && c.slots[slot].0 != 0 {
+                let (s, i): (u32, u32) = c.slots[slot]
+                if !(u.ast.scopes[s].bindings[i].kind is .Const | .FnName) {
+                    emit_arith(mut c, mut rt, u, op, a, a, nd.c, b, nd.pos)
+                    c.next = save
+                    return move_to(mut c, mut rt, d, a)
+                }
+            }
+            emit_arith(mut c, mut rt, u, op, d, a, nd.c, b, nd.pos)
+            store_ref(mut c, mut rt, mut u, t.b, t.a, d, false)
+            c.next = save
+            return d
+        }
+        load_ref(mut c, mut rt, mut u, t.b, t.a, d, 0)
+        let end: u64 = jump(mut rt, match op { .And => B_JF, .Or => B_JT, _ => B_JNNULLISH }, d)
+        let name: u32 = if t.d == 0 { atom_of(mut rt, mut u, t.a) } else { 0 }
+        named(mut c, mut rt, mut u, nd.c, name, d)
+        store_ref(mut c, mut rt, mut u, t.b, t.a, d, false)
+        land(mut rt, end)
+        c.next = save
+        return d
+    }
+    let p: Place = place(mut c, mut rt, mut u, nd.b, nd.c)
+    let keep: u32 = c.next
+    if logical {
+        mark(mut rt, t.pos)
+        get_place(mut c, mut rt, p, d)
+        let end: u64 = jump(mut rt, match op { .And => B_JF, .Or => B_JT, _ => B_JNNULLISH }, d)
+        ex(mut c, mut rt, mut u, nd.c, d)
+        mark(mut rt, nd.pos)
+        put_place(mut c, mut rt, p, d)
+        land(mut rt, end)
+    } else {
+        let a: u32 = tmp(mut c)
+        mark(mut rt, t.pos)
+        get_place(mut c, mut rt, p, a)
+        let b: u32 = if immediate(u, op, nd.c) { NOREG } else { ex(mut c, mut rt, mut u, nd.c, NOREG) }
+        let r: u32 = tmp(mut c)
+        emit_arith(mut c, mut rt, u, op, r, a, nd.c, b, nd.pos)
+        mark(mut rt, nd.pos)
+        put_place(mut c, mut rt, p, r)
+        move_to(mut c, mut rt, d, r)
+    }
+    c.next = keep
+    c.next = save
+    d
+}
+
+/// Where a property assignment goes, worked out before the value.
+@derive(Copy)
+struct Place {
+    kind: u32        // 0 name, 1 key, 2 private, 3 super
+    obj: u32
+    key: u32         // a register, or for kind 0 the atom
+    strict: bool
+}
+
+fn place(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, later: u32) -> Place {
+    let nd: js.ast.Node = node_of(u, n)
+    if u.ast.nodes[nd.a].kind is .Super {
+        let t: u32 = load_this(mut c, mut rt, nd.pos, tmp(mut c))
+        let k: u32 = super_key(mut c, mut rt, mut u, nd)
+        return Place { kind: 3, obj: t, key: k, strict: c.strict }
+    }
+    let budget: i32 = 40
+    let again: i32 = 40
+    let risky: bool = later != 0 && may_assign(u, later, mut budget) || nd.kind is .Index && may_assign(u, nd.b, mut again)
+    let o: u32 = if risky { ex(mut c, mut rt, mut u, nd.a, tmp(mut c)) } else { ex(mut c, mut rt, mut u, nd.a, NOREG) }
+    match nd.kind {
+        .Member => Place { kind: 0, obj: o, key: atom_of(mut rt, mut u, nd.b), strict: c.strict }
+        .Index => {
+            let kn: js.ast.Node = u.ast.nodes[nd.b]
+            if kn.kind is .Str {
+                let k: u32 = str_key(mut rt, u, kn.a)
+                if !is_index(k) { return Place { kind: 0, obj: o, key: k, strict: c.strict } }
+            }
+            let k: u32 = if risky { ex(mut c, mut rt, mut u, nd.b, tmp(mut c)) } else { ex(mut c, mut rt, mut u, nd.b, NOREG) }
+            Place { kind: 1, obj: o, key: k, strict: c.strict }
+        }
+        _ => { let k: u32 = load_ref(mut c, mut rt, mut u, nd.d, nd.b, NOREG, 0); Place { kind: 2, obj: o, key: k, strict: true } }
+    }
+}
+
+fn get_place(mut c: Fc, mut rt: Rt, p: Place, d: u32) {
+    match p.kind {
+        0 => { emit(mut c, mut rt, if p.key == A_length { B_GETLEN } else { B_GETP }, d, p.obj, 0); word(mut rt, p.key.to_u64()); ic_site(mut rt, SITE_PROP); cache(mut rt, 2) }
+        1 => {
+            // The key is converted once for both the read and the write.
+            emit(mut c, mut rt, B_GETI, d, p.obj, p.key)
+        }
+        2 => emit(mut c, mut rt, B_GETPRIV, d, p.obj, p.key)
+        _ => emit(mut c, mut rt, B_GETSUPER, d, p.key, p.obj)
+    }
+}
+
+fn put_place(mut c: Fc, mut rt: Rt, p: Place, v: u32) {
+    let x: u32 = if p.strict { 1 } else { 0 }
+    match p.kind {
+        0 => { emitx(mut c, mut rt, B_SETP, x, p.obj, v, 0); word(mut rt, p.key.to_u64()); ic_site(mut rt, SITE_PROP); cache(mut rt, 2) }
+        1 => emitx(mut c, mut rt, B_SETI, x, p.obj, p.key, v)
+        2 => emit(mut c, mut rt, B_SETPRIV, p.obj, p.key, v)
+        _ => emitx(mut c, mut rt, B_SETSUPER, x, p.key, v, p.obj)
+    }
+}
+
+fn gen_update(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32, used: bool) -> u32 {
+    let step: u32 = if op_of(nd.a) is .Inc { 1 } else { 0xFFFF }
+    let t: js.ast.Node = node_of(u, nd.b)
+    let prefix: bool = nd.c != 0 || !used
+    let d: u32 = if used { dest(mut c, dst) } else { NOREG }
+    let save: u32 = c.next
+    mark(mut rt, nd.pos)
+    if t.kind is .Ident {
+        let r: u32 = load_ref(mut c, mut rt, mut u, t.b, t.a, NOREG, 0)
+        let local: bool = false
+        if u.ast.refs[t.b] is .Local(slot) && r == 1 + slot && c.slots[slot].0 != 0 {
+            let (s, i): (u32, u32) = c.slots[slot]
+            local = !(u.ast.scopes[s].bindings[i].kind is .Const | .FnName)
+        }
+        let v: u32 = if local { r } else { tmp(mut c) }
+        if !prefix { emit(mut c, mut rt, B_TONUM, d, r, 0) }
+        // `x = x++` ends with the old value.
+        if !prefix && local && d == r { c.next = save; return d }
+        emit(mut c, mut rt, B_INC, v, if prefix { r } else { d }, step)
+        if !local { store_ref(mut c, mut rt, mut u, t.b, t.a, v, false) }
+        if prefix && used { move_to(mut c, mut rt, d, v) }
+        c.next = save
+        return if used { d } else { v }
+    }
+    let p: Place = place(mut c, mut rt, mut u, nd.b, 0)
+    let a: u32 = tmp(mut c)
+    get_place(mut c, mut rt, p, a)
+    if !prefix { emit(mut c, mut rt, B_TONUM, a, a, 0); if d != NOREG { emit(mut c, mut rt, B_MOV, d, a, 0) } }
+    let v: u32 = tmp(mut c)
+    emit(mut c, mut rt, B_INC, v, a, step)
+    put_place(mut c, mut rt, p, v)
+    if prefix && used { move_to(mut c, mut rt, d, v) }
+    c.next = save
+    if used { d } else { v }
+}
+
+/// Gives `target` the value in `r`: a name, a property or a pattern. `init` when it is a declaration.
+fn assign(mut c: Fc, mut rt: Rt, mut u: Unit, target: u32, r: u32, init: bool) {
+    let nd: js.ast.Node = node_of(u, target)
+    let save: u32 = c.next
+    match nd.kind {
+        .Ident => store_ref(mut c, mut rt, mut u, nd.b, nd.a, r, init)
+        .Member | .Index | .PrivateMember => { let p: Place = place(mut c, mut rt, mut u, target, 0); mark(mut rt, nd.pos); put_place(mut c, mut rt, p, r) }
+        .Default => { let v: u32 = with_default(mut c, mut rt, mut u, nd, r); assign(mut c, mut rt, mut u, nd.a, v, init) }
+        .ObjectPattern => object_pattern(mut c, mut rt, mut u, nd, r, init)
+        .ArrayPattern => array_pattern(mut c, mut rt, mut u, nd, r, init)
+        _ => { c.unsupported = "assignment target ${nd.kind}" }
+    }
+    c.next = save
+}
+
+/// The value in `r`, or the default when it is undefined.
+fn with_default(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32) -> u32 {
+    let v: u32 = tmp(mut c)
+    move_to(mut c, mut rt, v, r)
+    let over: u64 = jump(mut rt, B_JNUNDEF, v)
+    let t: js.ast.Node = node_of(u, nd.a)
+    let name: u32 = if t.kind is .Ident && t.d == 0 { atom_of(mut rt, mut u, t.a) } else { 0 }
+    named(mut c, mut rt, mut u, nd.b, name, v)
+    land(mut rt, over)
+    c.next = v + 1
+    v
+}
+
+/// The place of a pattern element that is a property: evaluated before the value is fetched.
+fn early_place(mut c: Fc, mut rt: Rt, mut u: Unit, target: u32) -> Option<Place> {
+    let t: u32 = if u.ast.nodes[target].kind is .Default { u.ast.nodes[target].a } else { target }
+    if u.ast.nodes[t].kind is .Member | .Index | .PrivateMember { return .Some(place(mut c, mut rt, mut u, t, 0)) }
+    .None
+}
+
+fn finish_element(mut c: Fc, mut rt: Rt, mut u: Unit, target: u32, p: Option<Place>, r: u32, init: bool) {
+    if p is .Some(pl) {
+        let nd: js.ast.Node = node_of(u, target)
+        let v: u32 = if nd.kind is .Default { with_default(mut c, mut rt, mut u, nd, r) } else { r }
+        put_place(mut c, mut rt, pl, v)
+    } else { assign(mut c, mut rt, mut u, target, r, init) }
+}
+
+fn object_pattern(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32, init: bool) {
+    let n: u32 = list_len(u, nd.a)
+    let rest: bool = n > 0 && u.ast.nodes[list_at(u, nd.a, n - 1)].kind is .Rest
+    if n == 0 || rest { mark(mut rt, nd.pos); emitx(mut c, mut rt, B_CHKOBJ, 1, r, 0, 0) }
+    // With a rest element the keys stay in consecutive registers.
+    let keys: u32 = c.next
+    if rest { tmps(mut c, n - 1) }
+    for i in 0..n {
+        let save: u32 = c.next
+        let e: u32 = list_at(u, nd.a, i)
+        let p: js.ast.Node = node_of(u, e)
+        if p.kind is .Rest {
+            let pl: Option<Place> = early_place(mut c, mut rt, mut u, p.a)
+            let v: u32 = tmp(mut c)
+            if n > 255 { c.unsupported = "a pattern this large" }
+            emitx(mut c, mut rt, B_OREST, n - 1, v, r, keys)
+            finish_element(mut c, mut rt, mut u, p.a, pl, v, init)
+            c.next = save
+            continue
+        }
+        let key: Option<u32> = prop_key(mut rt, u, p)
+        let kr: u32 = NOREG
+        if key is .Some(k) {
+            if rest { let v: u64 = rt.key_value(k); load_const(mut c, mut rt, keys + i, v) }
+            if is_index(k) { kr = tmp(mut c); load_const(mut c, mut rt, kr, int(index_of(k).to_i32())) }
+        } else {
+            kr = if rest { keys + i } else { tmp(mut c) }
+            ex(mut c, mut rt, mut u, p.a, kr)
+            mark(mut rt, p.pos)
+            emit(mut c, mut rt, B_TOKEY, kr, kr, 0)
+        }
+        let pl: Option<Place> = early_place(mut c, mut rt, mut u, p.b)
+        // A plain variable can take the property directly.
+        let tn: js.ast.Node = node_of(u, p.b)
+        let v: u32 = NOREG
+        if tn.kind is .Ident && u.ast.refs[tn.b] is .Local(slot) && init && !(slot < c.argslots.len() && c.argslots[slot] != 0) && 1 + slot != r { v = 1 + slot }
+        if v == NOREG { v = tmp(mut c) }
+        mark(mut rt, p.pos)
+        if kr != NOREG { emit(mut c, mut rt, B_GETI, v, r, kr) }
+        else {
+            let k: u32 = key ?? 0
+            emit(mut c, mut rt, if k == A_length { B_GETLEN } else { B_GETP }, v, r, 0)
+            word(mut rt, k.to_u64())
+            ic_site(mut rt, SITE_PROP)
+            cache(mut rt, 2)
+        }
+        finish_element(mut c, mut rt, mut u, p.b, pl, v, init)
+        c.next = save
+    }
+}
+
+fn array_pattern(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32, init: bool) {
+    let it: u32 = tmps(mut c, 2)
+    mark(mut rt, nd.pos)
+    emit(mut c, mut rt, B_GETITER, it, r, 0)
+    let start: u64 = rt.code.len()
+    let how: u32 = tmps(mut c, 2)
+    for i in 0..list_len(u, nd.a) {
+        let save: u32 = c.next
+        let e: u32 = list_at(u, nd.a, i)
+        let en: js.ast.Node = node_of(u, e)
+        let rest: bool = en.kind is .Rest
+        let pl: Option<Place> = if e == 0 { .None } else { early_place(mut c, mut rt, mut u, if rest { en.a } else { e }) }
+        let v: u32 = tmp(mut c)
+        mark(mut rt, if e == 0 { nd.pos } else { en.pos })
+        emit(mut c, mut rt, if rest { B_ITERREST } else { B_ITERSTEP }, it, v, 0)
+        if e != 0 { finish_element(mut c, mut rt, mut u, if rest { en.a } else { e }, pl, v, init) }
+        c.next = save
+    }
+    let end: u64 = rt.code.len()
+    emit(mut c, mut rt, B_ITERCLOSE, it, 0, 0)
+    let over: u64 = jump(mut rt, B_JMP, 0)
+    iter_guard(mut c, mut rt, start, end, how, it)
+    land(mut rt, over)
+}
+
+/// The handler that closes iterator `it` when the code from `start` to `end` ends early.
+fn iter_guard(mut c: Fc, mut rt: Rt, start: u64, end: u64, how: u32, it: u32) {
+    c.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target: rt.code.len().to_u32(), reg: how | FINALLY })
+    if c.is_gen {
+        let no: u64 = jump(mut rt, B_JSNEK, how)
+        word(mut rt, int(2))
+        emit(mut c, mut rt, B_ITERCLOSE, it, 0, 0)
+        gen_return(mut c, mut rt, how + 1)
+        land(mut rt, no)
+    }
+    emit(mut c, mut rt, B_ITERCLOSEQ, it, 0, 0)
+    emit(mut c, mut rt, B_ENDFIN, how, 0, 0)
+}
+
+// ---- Generators
+
+fn gen_yield(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    if nd.b != 0 { return gen_delegate(mut c, mut rt, mut u, nd, dst) }
+    let save: u32 = c.next
+    let v: u32 = tmps(mut c, 2)
+    if nd.a == 0 { load_undef(mut c, mut rt, v) } else { ex(mut c, mut rt, mut u, nd.a, v) }
+    mark(mut rt, nd.pos)
+    if c.is_async {
+        emit(mut c, mut rt, B_AWAIT, v, 0, 0)
+        emitx(mut c, mut rt, B_YIELD, 1, v, 0, 0)
+        async_resume(mut c, mut rt, v)
+    } else { emit(mut c, mut rt, B_YIELD, v, 0, 0) }
+    if dst != NOREG { c.next = save; return move_to(mut c, mut rt, dst, v) }
+    c.next = save + 1
+    v
+}
+
+/// After a raw yield in an async generator: acts on how it was resumed (`v + 1`).
+fn async_resume(mut c: Fc, mut rt: Rt, v: u32) {
+    let ok: u64 = jump(mut rt, B_JSEQK, v + 1)
+    word(mut rt, int(0))
+    let ret: u64 = jump(mut rt, B_JSEQK, v + 1)
+    word(mut rt, int(2))
+    emit(mut c, mut rt, B_THROW, v, 0, 0)
+    land(mut rt, ret)
+    emit(mut c, mut rt, B_AWAIT, v, 0, 0)
+    gen_return(mut c, mut rt, v)
+    land(mut rt, ok)
+}
+
+fn gen_delegate(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+    let d: u32 = dest(mut c, dst)
+    let save: u32 = c.next
+    let it: u32 = tmps(mut c, 2)
+    let src: u32 = ex(mut c, mut rt, mut u, nd.a, NOREG)
+    mark(mut rt, nd.pos)
+    emitx(mut c, mut rt, B_GETITER, if c.is_async { 1 } else { 0 }, it, src, 0)
+    // Resumed with (value, how); how starts as "next".
+    let v: u32 = tmps(mut c, 2)
+    load_undef(mut c, mut rt, v)
+    load_const(mut c, mut rt, v + 1, int(0))
+    let res: u32 = tmps(mut c, 2)
+    let top: u64 = rt.code.len()
+    mark(mut rt, nd.pos)
+    emit(mut c, mut rt, B_DELEGATE, it, v, res)
+    let none: u64 = jump(mut rt, B_JMP, 0)     // taken when the iterator has no `return`
+    if c.is_async { emit(mut c, mut rt, B_AWAIT, res, 0, 0) }
+    emit(mut c, mut rt, B_CHKOBJ, res, 0, 0)
+    let done: u64 = jump2(mut c, mut rt, B_ITERDONE, res, 0)
+    if c.is_async {
+        get_name(mut c, mut rt, v, res, A_value)
+        emitx(mut c, mut rt, B_YIELD, 1, v, 0, 0)
+        let plain: u64 = jump(mut rt, B_JSNEK, v + 1)
+        word(mut rt, int(2))
+        // A return is awaited first; a failure there counts as a throw into the inner iterator.
+        let s: u64 = rt.code.len()
+        emit(mut c, mut rt, B_AWAIT, v, 0, 0)
+        jump_to(mut rt, B_JMP, 0, top)
+        let e: u64 = rt.code.len()
+        c.handlers.push(Handler { start: s.to_u32(), end: e.to_u32(), target: e.to_u32(), reg: v })
+        load_const(mut c, mut rt, v + 1, int(1))
+        land(mut rt, plain)
+    } else { emitx(mut c, mut rt, B_YIELD, 3, res, 0, 0); move_to(mut c, mut rt, v, res); move_to(mut c, mut rt, v + 1, res + 1) }
+    jump_to(mut rt, B_JMP, 0, top)
+    land(mut rt, none)
+    if c.is_async { emit(mut c, mut rt, B_AWAIT, v, 0, 0) }
+    gen_return(mut c, mut rt, v)
+    land(mut rt, done)
+    get_name(mut c, mut rt, d, res, A_value)
+    // Done after a `return`: this generator returns too.
+    let ok: u64 = jump(mut rt, B_JSNEK, v + 1)
+    word(mut rt, int(2))
+    gen_return(mut c, mut rt, d)
+    land(mut rt, ok)
+    c.next = save
+    d
+}

@@ -31,14 +31,14 @@ pub const K_RAW: u64 = 11      // payload = count, then words the collector must
 pub const K_OBJECT: u64 = 32
 pub const K_ARRAY: u64 = 33    // [2] length (raw)
 pub const K_ARGS: u64 = 34     // [2] mapped environment info or UNDEF
-pub const K_FUNC: u64 = 35     // [2] function id (raw) [3] environment cell [4] K_THIS cell, home object or UNDEF [5] class fields
+pub const K_FUNC: u64 = 35     // [2] function id | code place << 32 (raw) [3] environment cell [4] K_THIS cell, home object or UNDEF [5] class fields
 pub const K_NATIVE: u64 = 36   // [2] native id (raw) [3] [4] data values
 pub const K_BOUND: u64 = 37    // [2] target [3] this [4] K_VALUES of arguments
 pub const K_PROXY: u64 = 38    // [2] target or NULL when revoked [3] handler [4] raw: 1 callable, 2 constructor
 pub const K_PRIM: u64 = 39     // [2] wrapped primitive (Boolean, Number, String, Symbol, BigInt objects)
 pub const K_ERROR: u64 = 40    // [2] captured stack positions or UNDEF
 pub const K_PROMISE: u64 = 41  // [2] state (raw) [3] result [4] reactions
-pub const K_GEN: u64 = 42      // see generator.blood
+pub const K_GEN: u64 = 42      // [2] state (raw) [3] saved frame [4] promise or request queue [5] kind (raw), see coroutine.blood
 pub const K_MAP: u64 = 43      // [2] K_TABLE
 pub const K_SET: u64 = 44
 pub const K_WEAKMAP: u64 = 45
@@ -57,7 +57,6 @@ pub const K_GLOBAL: u64 = 57
 pub const K_OTHER: u64 = 58    // [2] [3] [4] free for built-ins
 
 // Object flags, shifted into place in word 0.
-pub const F_NOEXT: u64 = 0x100_0000_0000        // not extensible
 pub const F_PROTO: u64 = 0x200_0000_0000        // is some object's prototype: changes bump the epoch
 pub const F_CALLABLE: u64 = 0x400_0000_0000
 pub const F_CTOR: u64 = 0x800_0000_0000         // has [[Construct]]
@@ -69,10 +68,11 @@ pub const F_SEALED_ELEMS: u64 = 0x1_0000_0000_0000 // dense elements are not con
 pub const F_LEN_RO: u64 = 0x2_0000_0000_0000    // array length is not writable
 pub const F_ISHTMLDDA: u64 = 0x4_0000_0000_0000
 pub const F_CLASS: u64 = 0x8_0000_0000_0000     // class constructor: can't be called without new
-pub const F_HTRACE: u64 = 0x10_0000_0000_0000
+/// Writes to this object's properties are watched: array iteration depends on them.
+pub const F_WATCH: u64 = 0x20_0000_0000_0000
 
 /// Words before the inline property slots, by object kind.
-const BASES: [u8; 27] = [2, 3, 3, 6, 5, 5, 5, 3, 3, 5, 9, 3, 3, 3, 3, 3, 4, 6, 3, 5, 3, 3, 6, 6, 4, 2, 5]
+const BASES: [u8; 27] = [2, 3, 3, 6, 5, 5, 5, 3, 3, 5, 6, 3, 3, 3, 3, 3, 4, 6, 3, 5, 3, 3, 6, 6, 4, 2, 5]
 
 @inline(always)
 pub fn kind_base(kind: u64) -> u64 { BASES[kind - K_OBJECT].to_u64() }

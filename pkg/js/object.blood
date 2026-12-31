@@ -269,7 +269,7 @@ pub fn Rt.set_on(mut rt: Rt, start: u64, k: u32, x: u64, recv: u64) -> u64 {
                 let v: u64 = rt.heap[at]
                 if v >= CELL0 { return rt.call_setter(v, recv, x) }
                 if (rt.attrs_at(s, i) & W) == 0 { return FALSE }
-                if same && o == start { rt.heap[at] = x; return TRUE }
+                if same && o == start { rt.heap[at] = x; if (w & F_WATCH) != 0 { rt.iter_epoch = 0 }; return TRUE }
                 break
             }
         }
@@ -329,6 +329,7 @@ pub fn Rt.def(mut rt: Rt, o: u64, k: u32, v: u64, attrs: u32) {
     let i: u32 = rt.find(rt.shape_of(o), k)
     if i == NONE { rt.add_prop(o, k, v, attrs); return }
     rt.set_attrs(o, i, attrs)
+    if rt.has_flag(o, F_WATCH) { rt.iter_epoch = 0 }
     let at: u64 = rt.slot_at(o, i)
     rt.heap[at] = v
 }

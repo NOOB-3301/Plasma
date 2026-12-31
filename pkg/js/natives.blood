@@ -24,15 +24,21 @@ pub struct Member {
 pub struct Class {
     pub name: str
     pub parent: u32 = 0                                   // class to extend, 0 = none
-    pub ctor: fn(mut Rt, Args) -> u64 = illegal_constructor
+    pub ctor: fn(mut Rt, Args) -> u64
     pub len: u32 = 0
     /// Adds members: called once with the constructor and the prototype (object indexes).
-    pub init: fn(mut Rt, u64, u64) -> () = no_members
+    pub init: fn(mut Rt, u64, u64) -> ()
     pub hidden: bool = false                              // not a global name
     pub proto_kind: u64 = K_OBJECT
 }
 
-fn no_members(mut rt: Rt, ctor: u64, proto: u64) { let _: (u64, u64) = (ctor, proto) }
+/// A class with a constructor and a function that adds its members. Change `parent`, `hidden` or
+/// `proto_kind` on the result when needed: `Class { parent: C_ERROR, ..Class.new(..) }`.
+pub fn Class.new(name: str, len: u32, ctor: fn(mut Rt, Args) -> u64, init: fn(mut Rt, u64, u64) -> ()) -> Class {
+    Class { name: name.clone(), len, ctor, init }
+}
+
+pub fn no_members(mut rt: Rt, ctor: u64, proto: u64) { let _: (u64, u64) = (ctor, proto) }
 
 pub fn illegal_constructor(mut rt: Rt, a: Args) -> u64 {
     let _: Args = a
@@ -211,7 +217,7 @@ fn Rt.materialize_fn(mut rt: Rt, o: u64) {
         rt.add_prop(o, A_name, s, C)
         return
     }
-    let f: FnInfo = rt.fns[rt.heap[o + 2]]
+    let f: FnInfo = rt.fns[rt.fn_of(o)]
     rt.add_prop(o, A_length, uint(f.length.to_u64()), C)
     // An anonymous class has no own name unless one was inferred.
     let s: u64 = rt.key_str(f.name)

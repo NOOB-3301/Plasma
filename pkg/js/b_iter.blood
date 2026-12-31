@@ -1,0 +1,436 @@
+/// Iterator, iterator helpers, and the methods of generator objects.
+namespace js
+
+fn generator_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "next", f: gen_next, len: 1 },
+        .{ name: "return", f: gen_return_method, len: 1 },
+        .{ name: "throw", f: gen_throw, len: 1 },
+    ])
+}
+fn async_generator_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "next", f: asyncgen_next, len: 1 },
+        .{ name: "return", f: asyncgen_return, len: 1 },
+        .{ name: "throw", f: asyncgen_throw, len: 1 },
+    ])
+}
+fn iterator_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "drop", f: iterator_drop, len: 1 },
+        .{ name: "every", f: iterator_every, len: 1 },
+        .{ name: "filter", f: iterator_filter, len: 1 },
+        .{ name: "find", f: iterator_find, len: 1 },
+        .{ name: "flatMap", f: iterator_flat_map, len: 1 },
+        .{ name: "forEach", f: iterator_for_each, len: 1 },
+        .{ name: "map", f: iterator_map, len: 1 },
+        .{ name: "reduce", f: iterator_reduce, len: 1 },
+        .{ name: "some", f: iterator_some, len: 1 },
+        .{ name: "take", f: iterator_take, len: 1 },
+        .{ name: "toArray", f: iterator_to_array },
+    ])
+}
+fn helper_members(mut rt: Rt, o: u64) { rt.members(o, [.{ name: "next", f: helper_next }, .{ name: "return", f: helper_return }]) }
+fn wrapped_members(mut rt: Rt, o: u64) { rt.members(o, [.{ name: "next", f: wrapped_next }, .{ name: "return", f: wrapped_return }]) }
+fn sync_async_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "next", f: sync_async_next, len: 1 },
+        .{ name: "return", f: sync_async_return, len: 1 },
+        .{ name: "throw", f: sync_async_throw, len: 1 },
+    ])
+}
+
+fn iterator_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt == UNDEF || a.nt == (OBJ0 | a.callee.to_u64()) { return rt.throw_type("Abstract class Iterator not directly constructable") }
+    let p: u64 = rt.proto_from(a.nt, C_ITERATOR)
+    if p == 0 { EXC } else { OBJ0 | rt.new_kind(K_OBJECT, p, 2) }
+}
+fn iterator_init(mut rt: Rt, c: u64, p: u64) {
+    rt.method(p, "@@iterator", 0, return_this)
+    iterator_members(mut rt, p)
+    rt.method(c, "from", 1, iterator_from)
+    rt.method(c, "concat", 0, iterator_concat)
+    // Accessors, so that assigning on an iterator made from this prototype works.
+    rt.weird_accessor(p, SYM_toStringTag, "%tag")
+    rt.weird_accessor(p, A_constructor, "%ctor")
+}
+/// `get` answers a fixed value, `set` creates the property on the receiver.
+fn Rt.weird_accessor(mut rt: Rt, p: u64, k: u32, name: str) {
+    let v: u64 = if k == A_constructor { OBJ0 | rt.ctors[C_ITERATOR].to_u64() } else { rt.key_str(A_Iterator) }
+    let g: u64 = rt.closure("$name.get", 0, weird_get, v, UNDEF)
+    let s: u64 = rt.closure("$name.set", 1, weird_set, OBJ0 | p, SYM0 | k.to_u64())
+    for (f, pre) in [(g, "get "), (s, "set ")] { let n: u64 = rt.fn_name_of(k, pre); rt.def(ref_of(f), A_name, n, C) }
+    let i: u32 = rt.find(rt.shape_of(p), k)
+    if i != NONE { rt.remove_prop(p, i) }
+    rt.def_accessor(p, k, g, s, C)
+}
+fn weird_get(mut rt: Rt, a: Args) -> u64 { rt.data(a, 0) }
+fn weird_set(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("Iterator.prototype setter called on non-object") }
+    if a.this == rt.data(a, 0) { return rt.throw_type("Cannot assign to this property on Iterator.prototype") }
+    let k: u32 = rt.data(a, 1).to_u32()
+    let d: Desc = rt.get_own(ref_of(a.this), k)
+    if d.exc { return EXC }
+    let r: u64 = if d.has == 0 { rt.create_data(ref_of(a.this), k, rt.arg(a, 0)) } else { rt.set(a.this, k, rt.arg(a, 0), true) }
+    if r == EXC { EXC } else { UNDEF }
+}
+
+/// `this` as (iterator, next) in two registers at the top, for as long as the native runs. NONE64 on error.
+fn Rt.direct(mut rt: Rt, v: u64) -> u64 {
+    let a: u64 = rt.top
+    if a + 72 > rt.stack.len() { if !rt.grow_stack(a + 72) { return std.u64.MAX } }
+    let n: u64 = rt.get(v, A_next)
+    if n == EXC { return std.u64.MAX }
+    rt.stack[a] = v
+    rt.stack[a + 1] = n
+    rt.top = a + 2
+    a
+}
+/// Closes `it` because an argument was bad, then throws `msg`.
+fn Rt.bad_argument(mut rt: Rt, it: u64, msg: str, range: bool) -> u64 {
+    if range { rt.throw_range(msg) } else { rt.throw_type(msg) }
+    rt.close_quiet(it)
+    EXC
+}
+/// Calls `it.return()` while an error is pending.
+fn Rt.close_quiet(mut rt: Rt, it: u64) {
+    let e: u64 = rt.exc
+    rt.root(e)
+    let m: u64 = rt.get(it, A_return)
+    if m != EXC && !is_nullish(m) { let _r: u64 = rt.call(m, it, []) }
+    rt.exc = e
+}
+fn Rt.need_object(mut rt: Rt, v: u64, name: str) -> bool { if is_obj(v) { return true }; rt.throw_type("Iterator.prototype.$name called on non-object"); false }
+
+// ---- Lazy helpers. A helper is a K_OTHER object: [2] a K_VALUES cell of
+// [kind, iterator, next, function or count, index, inner iterator, inner next, state].
+
+const H_KIND: u64 = 1
+const H_ITER: u64 = 2
+const H_NEXT: u64 = 3
+const H_ARG: u64 = 4
+const H_INDEX: u64 = 5
+const H_INNER: u64 = 6
+const H_INNER_NEXT: u64 = 7
+const H_STATE: u64 = 8     // 0 fresh, 1 running, 2 done, 3 started
+const HK_MAP: u64 = 0
+const HK_FILTER: u64 = 1
+const HK_TAKE: u64 = 2
+const HK_DROP: u64 = 3
+const HK_FLATMAP: u64 = 4
+const HK_CONCAT: u64 = 5
+
+fn Rt.new_helper(mut rt: Rt, kind: u64, it: u64, next: u64, x: u64) -> u64 {
+    let c: u64 = rt.alloc_exact(8 | (K_VALUES << 32), 8, UNDEF)
+    rt.heap[c + H_KIND] = kind
+    rt.heap[c + H_ITER] = it
+    rt.heap[c + H_NEXT] = next
+    rt.heap[c + H_ARG] = x
+    rt.heap[c + H_INDEX] = int(0)
+    rt.heap[c + H_STATE] = 0
+    let p: u64 = ref_of(rt.intrinsic(I_HELPER_PROTO))
+    let o: u64 = rt.new_kind(K_OTHER, p, 0)
+    rt.heap[o + 2] = CELL0 | c
+    rt.heap[o + 3] = int(1)
+    OBJ0 | o
+}
+fn Rt.helper_with_fn(mut rt: Rt, a: Args, kind: u64, name: str) -> u64 {
+    if !rt.need_object(a.this, name) { return EXC }
+    if !rt.is_callable(rt.arg(a, 0)) { return rt.bad_argument(a.this, "${rt.describe(rt.arg(a, 0))} is not a function", false) }
+    let n: u64 = rt.get(a.this, A_next)
+    if n == EXC { EXC } else { rt.new_helper(kind, a.this, n, rt.arg(a, 0)) }
+}
+fn iterator_map(mut rt: Rt, a: Args) -> u64 { rt.helper_with_fn(a, HK_MAP, "map") }
+fn iterator_filter(mut rt: Rt, a: Args) -> u64 { rt.helper_with_fn(a, HK_FILTER, "filter") }
+fn iterator_flat_map(mut rt: Rt, a: Args) -> u64 { rt.helper_with_fn(a, HK_FLATMAP, "flatMap") }
+fn Rt.helper_with_count(mut rt: Rt, a: Args, kind: u64, name: str) -> u64 {
+    if !rt.need_object(a.this, name) { return EXC }
+    let x: u64 = rt.to_number(rt.arg(a, 0))
+    if x == EXC { rt.close_quiet(a.this); return EXC }
+    let n: f64 = f64_of(x)
+    if n != n || n.trunc() < 0.0 { return rt.bad_argument(a.this, "${rt.describe(rt.arg(a, 0))} must be positive", true) }
+    let next: u64 = rt.get(a.this, A_next)
+    if next == EXC { EXC } else { rt.new_helper(kind, a.this, next, num(n.trunc())) }
+}
+fn iterator_take(mut rt: Rt, a: Args) -> u64 { rt.helper_with_count(a, HK_TAKE, "take") }
+fn iterator_drop(mut rt: Rt, a: Args) -> u64 { rt.helper_with_count(a, HK_DROP, "drop") }
+
+/// One step of the iterator stored in two words of a cell: a value, ABSENT, or EXC.
+fn Rt.step_pair(mut rt: Rt, c: u64, at: u64) -> u64 {
+    let a: u64 = rt.top
+    if a + 72 > rt.stack.len() { if !rt.grow_stack(a + 72) { return EXC } }
+    rt.stack[a] = rt.heap[c + at]
+    rt.stack[a + 1] = rt.heap[c + at + 1]
+    rt.top = a + 2
+    let v: u64 = rt.iter_next(a)
+    rt.top = a
+    v
+}
+
+fn Rt.helper_step(mut rt: Rt, c: u64) -> u64 {
+    let kind: u64 = rt.heap[c + H_KIND]
+    let f: u64 = rt.heap[c + H_ARG]
+    let first: bool = rt.heap[c + H_INDEX] == int(0)
+    if kind == HK_TAKE {
+        let left: f64 = f64_of(f)
+        if left == 0.0 { let m: u64 = rt.close_plain(rt.heap[c + H_ITER]); return if m == EXC { EXC } else { ABSENT } }
+        rt.heap[c + H_ARG] = num(left - 1.0)
+        return rt.step_pair(c, H_ITER)
+    }
+    if kind == HK_DROP {
+        let left: f64 = f64_of(f)
+        while left > 0.0 { left -= 1.0; rt.heap[c + H_ARG] = num(left); let v: u64 = rt.step_pair(c, H_ITER); if v == EXC || v == ABSENT { return v } }
+        return rt.step_pair(c, H_ITER)
+    }
+    while true {
+        if rt.heap[c + H_INNER] != UNDEF {
+            let v: u64 = rt.step_pair(c, H_INNER)
+            if v == EXC { rt.heap[c + H_INNER] = UNDEF; if kind == HK_FLATMAP { rt.close_quiet(rt.heap[c + H_ITER]) }; return EXC }
+            if v != ABSENT { return v }
+            rt.heap[c + H_INNER] = UNDEF
+        }
+        if kind == HK_CONCAT {
+            // [2] is an array of (iterable, its method) pairs.
+            let list: u64 = ref_of(rt.heap[c + H_ITER])
+            let i: u64 = as_int(rt.heap[c + H_INDEX]).to_u64()
+            if i * 2 >= rt.array_len(list) { return ABSENT }
+            rt.heap[c + H_INDEX] = int(i.to_i32() + 1)
+            let it: u64 = rt.call(rt.elem_raw(list, i * 2 + 1), rt.elem_raw(list, i * 2), [])
+            if it == EXC { return EXC }
+            if !is_obj(it) { return rt.throw_type("${rt.describe(it)} is not an object") }
+            rt.heap[c + H_INNER] = it
+            let n: u64 = rt.get(it, A_next)
+            if n == EXC { rt.heap[c + H_INNER] = UNDEF; return EXC }
+            rt.heap[c + H_INNER_NEXT] = n
+            continue
+        }
+        let v: u64 = rt.step_pair(c, H_ITER)
+        if v == EXC || v == ABSENT { return v }
+        let mark: u64 = rt.root_mark()
+        rt.root(v)
+        let i: u64 = rt.heap[c + H_INDEX]
+        rt.heap[c + H_INDEX] = num(f64_of(i) + 1.0)
+        let r: u64 = rt.call(f, UNDEF, [v, i])
+        rt.unroot_to(mark)
+        if r == EXC { rt.close_quiet(rt.heap[c + H_ITER]); return EXC }
+        if kind == HK_MAP { return r }
+        if kind == HK_FILTER { if rt.truthy(r) { return v }; continue }
+        let it: u64 = rt.flattenable(r, false)
+        if it != EXC {
+            rt.heap[c + H_INNER] = it
+            let n: u64 = rt.get(it, A_next)
+            if n == EXC { rt.heap[c + H_INNER] = UNDEF; it = EXC } else { rt.heap[c + H_INNER_NEXT] = n }
+        }
+        if it == EXC { rt.close_quiet(rt.heap[c + H_ITER]); return EXC }
+    }
+    let _: bool = first
+    ABSENT
+}
+
+/// GetIteratorFlattenable: the iterator object of `v`, or EXC.
+fn Rt.flattenable(mut rt: Rt, v: u64, strings: bool) -> u64 {
+    if !is_obj(v) && !(strings && is_str(v)) { return rt.throw_type("${rt.describe(v)} is not an object") }
+    let m: u64 = rt.get(v, SYM_iterator)
+    if m == EXC { return EXC }
+    if is_nullish(m) { return v }
+    if !rt.is_callable(m) { return rt.throw_not_callable(m) }
+    let it: u64 = rt.call(m, v, [])
+    if it != EXC && !is_obj(it) { return rt.throw_type("${rt.describe(it)} is not an object") }
+    it
+}
+
+fn Rt.helper_cell(mut rt: Rt, v: u64) -> u64 {
+    if rt.is_kind(v, K_OTHER) && rt.heap[ref_of(v) + 3] == int(1) { return ref_of(rt.heap[ref_of(v) + 2]) }
+    rt.throw_type("Iterator Helper method called on incompatible receiver ${rt.describe(v)}")
+    0
+}
+fn helper_next(mut rt: Rt, a: Args) -> u64 {
+    let c: u64 = rt.helper_cell(a.this)
+    if c == 0 { return EXC }
+    let st: u64 = rt.heap[c + H_STATE]
+    if st == 1 { return rt.throw_type("Generator is already running") }
+    if st == 2 { return rt.iter_result(UNDEF, true) }
+    rt.heap[c + H_STATE] = 1
+    let v: u64 = rt.helper_step(c)
+    rt.heap[c + H_STATE] = if v == EXC || v == ABSENT { 2 } else { 3 }
+    if v == EXC { return EXC }
+    if v == ABSENT { rt.iter_result(UNDEF, true) } else { rt.iter_result(v, false) }
+}
+fn helper_return(mut rt: Rt, a: Args) -> u64 {
+    let c: u64 = rt.helper_cell(a.this)
+    if c == 0 { return EXC }
+    let st: u64 = rt.heap[c + H_STATE]
+    if st == 1 { return rt.throw_type("Generator is already running") }
+    if st != 2 {
+        rt.heap[c + H_STATE] = 1
+        let ok: u64 = TRUE
+        if rt.heap[c + H_INNER] != UNDEF {
+            ok = rt.close_plain(rt.heap[c + H_INNER])
+            if ok == EXC && rt.heap[c + H_KIND] != HK_CONCAT { rt.close_quiet(rt.heap[c + H_ITER]); rt.heap[c + H_STATE] = 2; return EXC }
+        }
+        if ok != EXC && rt.heap[c + H_KIND] != HK_CONCAT { ok = rt.close_plain(rt.heap[c + H_ITER]) }
+        rt.heap[c + H_STATE] = 2
+        if ok == EXC { return EXC }
+    }
+    rt.iter_result(UNDEF, true)
+}
+/// IteratorClose with a normal completion.
+fn Rt.close_plain(mut rt: Rt, it: u64) -> u64 {
+    let m: u64 = rt.get(it, A_return)
+    if m == EXC { return EXC }
+    if is_nullish(m) { return TRUE }
+    let r: u64 = rt.call(m, it, [])
+    if r == EXC { return EXC }
+    if is_obj(r) { TRUE } else { rt.throw_type("${rt.describe(r)} is not an object") }
+}
+
+// ---- Helpers that run to the end
+
+/// Runs `f` on each value of `this`; a FALSE answer stops and closes, EXC closes quietly.
+fn Rt.consume(mut rt: Rt, a: Args, f: (mut Rt, u64, u64) -> u64) -> u64 {
+    let at: u64 = rt.direct(a.this)
+    if at == std.u64.MAX { return EXC }
+    let i: u64 = 0
+    while true {
+        let v: u64 = rt.iter_next(at)
+        if v == EXC { return EXC }
+        if v == ABSENT { return TRUE }
+        rt.root(v)
+        let r: u64 = f(mut rt, v, i)
+        rt.unroot_to(rt.root_mark() - 1)
+        if r == EXC { rt.iter_close_quiet(at); return EXC }
+        if r == FALSE { return if rt.iter_close(at) == EXC { EXC } else { FALSE } }
+        i += 1
+    }
+    TRUE
+}
+fn Rt.consume_with(mut rt: Rt, a: Args, name: str) -> bool {
+    if !rt.need_object(a.this, name) { return false }
+    if !rt.is_callable(rt.arg(a, 0)) { rt.bad_argument(a.this, "${rt.describe(rt.arg(a, 0))} is not a function", false); return false }
+    true
+}
+fn iterator_every(mut rt: Rt, a: Args) -> u64 {
+    if !rt.consume_with(a, "every") { return EXC }
+    rt.consume(a) { rt, v, i => let r: u64 = rt.call(rt.arg(a, 0), UNDEF, [v, uint(i)]); if r == EXC { EXC } else { bool(rt.truthy(r)) } }
+}
+fn iterator_some(mut rt: Rt, a: Args) -> u64 {
+    if !rt.consume_with(a, "some") { return EXC }
+    let r: u64 = rt.consume(a) { rt, v, i => let r: u64 = rt.call(rt.arg(a, 0), UNDEF, [v, uint(i)]); if r == EXC { EXC } else { bool(!rt.truthy(r)) } }
+    if r == EXC { EXC } else { r ^ 1 }
+}
+fn iterator_find(mut rt: Rt, a: Args) -> u64 {
+    if !rt.consume_with(a, "find") { return EXC }
+    let hit: u64 = UNDEF
+    let r: u64 = rt.consume(a) { rt, v, i => let r: u64 = rt.call(rt.arg(a, 0), UNDEF, [v, uint(i)]); if r == EXC { EXC } else { if rt.truthy(r) { hit = v; FALSE } else { TRUE } } }
+    if r == EXC { EXC } else { hit }
+}
+fn iterator_for_each(mut rt: Rt, a: Args) -> u64 {
+    if !rt.consume_with(a, "forEach") { return EXC }
+    let r: u64 = rt.consume(a) { rt, v, i => if rt.call(rt.arg(a, 0), UNDEF, [v, uint(i)]) == EXC { EXC } else { TRUE } }
+    if r == EXC { EXC } else { UNDEF }
+}
+fn iterator_reduce(mut rt: Rt, a: Args) -> u64 {
+    if !rt.consume_with(a, "reduce") { return EXC }
+    let acc: u64 = if a.n > 1 { rt.arg(a, 1) } else { HOLE }
+    let hold: u64 = rt.array_with(1)
+    rt.root(hold)
+    let r: u64 = rt.consume(a) { rt, v, i =>
+        if acc == HOLE { acc = v } else { acc = rt.call(rt.arg(a, 0), UNDEF, [acc, v, uint(i)]) }
+        if acc == EXC { EXC } else { rt.put_elem(ref_of(hold), 0, acc); TRUE }
+    }
+    if r == EXC { return EXC }
+    if acc == HOLE { rt.throw_type("Reduce of a done iterator with no initial value") } else { acc }
+}
+fn iterator_to_array(mut rt: Rt, a: Args) -> u64 {
+    if !rt.need_object(a.this, "toArray") { return EXC }
+    let o: u64 = rt.array_with(4)
+    rt.root(o)
+    let r: u64 = rt.consume(a) { rt, v, i => rt.array_push(o, v); let _: u64 = i; TRUE }
+    if r == EXC { EXC } else { o }
+}
+
+// ---- Iterator.from and Iterator.concat
+
+fn iterator_from(mut rt: Rt, a: Args) -> u64 {
+    let it: u64 = rt.flattenable(rt.arg(a, 0), true)
+    if it == EXC { return EXC }
+    rt.root(it)
+    let n: u64 = rt.get(it, A_next)
+    if n == EXC { return EXC }
+    rt.root(n)
+    let c: u64 = OBJ0 | rt.ctor(C_ITERATOR)
+    let is: u64 = rt.ordinary_has_instance(c, it)
+    if is != FALSE { return if is == EXC { EXC } else { it } }
+    let p: u64 = ref_of(rt.intrinsic(I_WRAP_PROTO))
+    let o: u64 = rt.new_kind(K_OTHER, p, 0)
+    rt.heap[o + 2] = it
+    rt.heap[o + 3] = int(2)
+    rt.heap[o + 4] = n
+    OBJ0 | o
+}
+fn Rt.wrapped(mut rt: Rt, v: u64) -> bool {
+    if rt.is_kind(v, K_OTHER) && rt.heap[ref_of(v) + 3] == int(2) { return true }
+    rt.throw_type("Wrap for valid iterator method called on incompatible receiver")
+    false
+}
+fn wrapped_next(mut rt: Rt, a: Args) -> u64 { if !rt.wrapped(a.this) { EXC } else { rt.call(rt.heap[ref_of(a.this) + 4], rt.heap[ref_of(a.this) + 2], []) } }
+fn wrapped_return(mut rt: Rt, a: Args) -> u64 {
+    if !rt.wrapped(a.this) { return EXC }
+    let it: u64 = rt.heap[ref_of(a.this) + 2]
+    let m: u64 = rt.get(it, A_return)
+    if m == EXC { return EXC }
+    if is_nullish(m) { rt.iter_result(UNDEF, true) } else { rt.call(m, it, []) }
+}
+fn iterator_concat(mut rt: Rt, a: Args) -> u64 {
+    let list: u64 = rt.array_with(a.n.to_u64() * 2)
+    rt.root(list)
+    for i in 0..a.n {
+        let v: u64 = rt.arg(a, i)
+        if !is_obj(v) { return rt.throw_type("${rt.describe(v)} is not an object") }
+        let m: u64 = rt.get(v, SYM_iterator)
+        if m == EXC { return EXC }
+        if !rt.is_callable(m) { return rt.throw_type("${rt.describe(v)} is not iterable") }
+        rt.array_push(list, v)
+        rt.array_push(list, m)
+    }
+    rt.new_helper(HK_CONCAT, list, UNDEF, UNDEF)
+}
+
+// ---- %AsyncFromSyncIteratorPrototype%
+
+fn sync_async_next(mut rt: Rt, a: Args) -> u64 { rt.sync_async(a, M_NEXT) }
+fn sync_async_return(mut rt: Rt, a: Args) -> u64 { rt.sync_async(a, M_RETURN) }
+fn sync_async_throw(mut rt: Rt, a: Args) -> u64 { rt.sync_async(a, M_THROW) }
+
+fn Rt.sync_async(mut rt: Rt, a: Args, how: u64) -> u64 {
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    let it: u64 = rt.heap[ref_of(a.this) + 3]
+    let args: Vec<u64> = rt.args_vec(a, 0)
+    let r: u64 = UNDEF
+    if how == M_NEXT { r = rt.call(rt.heap[ref_of(a.this) + 4], it, args) }
+    else {
+        let m: u64 = rt.get(it, if how == M_RETURN { A_return } else { A_throw })
+        if m == EXC { r = EXC }
+        else if is_nullish(m) {
+            if how == M_RETURN { let x: u64 = rt.iter_result(rt.arg(a, 0), true); rt.resolve_promise(p, x); return p }
+            if rt.close_plain(it) != EXC { rt.throw_type("The iterator does not provide a 'throw' method") }
+            r = EXC
+        } else { r = rt.call(m, it, args) }
+    }
+    if r != EXC && !is_obj(r) { r = rt.throw_type("${rt.describe(r)} is not an object") }
+    let done: u64 = if r == EXC { EXC } else { rt.get(r, A_done) }
+    let v: u64 = if done == EXC { EXC } else { rt.get(r, A_value) }
+    if v == EXC { return rt.reject_pending(p) }
+    let d: bool = rt.truthy(done)
+    let w: u64 = rt.promise_for(v)
+    if w == EXC { if !d && how != M_RETURN { rt.close_quiet(it) }; return rt.reject_pending(p) }
+    let ok: u64 = rt.closure("%unwrap", 1, unwrap_value, bool(d), UNDEF)
+    let bad: u64 = if d || how == M_RETURN { UNDEF } else { rt.closure("%closeAndThrow", 1, close_and_throw, it, UNDEF) }
+    rt.react(w, R_PROMISE, ok, bad, p)
+    p
+}
+/// Rejects `p` with the pending error and answers `p`.
+fn Rt.reject_pending(mut rt: Rt, p: u64) -> u64 { if rt.stopped { return EXC }; let e: u64 = rt.take_exc(); rt.reject_promise(p, e); p }
+fn unwrap_value(mut rt: Rt, a: Args) -> u64 { rt.iter_result(rt.arg(a, 0), rt.data(a, 0) == TRUE) }
+fn close_and_throw(mut rt: Rt, a: Args) -> u64 { rt.exc = rt.arg(a, 0); rt.close_quiet(rt.data(a, 0)); EXC }

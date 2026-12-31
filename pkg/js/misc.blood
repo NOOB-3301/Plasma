@@ -1,0 +1,473 @@
+/// Instructions that are rare or long: called out of line from `run`.
+namespace js
+
+/// Runs one instruction. Answers how many extra words it read, or NONE when it threw.
+@inline(never)
+@overflow(wrap)
+fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
+    let a: u64 = base + ((w >> 16) & 0xFFFF)
+    let b: u64 = base + ((w >> 32) & 0xFFFF)
+    let c: u64 = base + (w >> 48)
+    let x: u32 = ((w >> 8) & 0xFF).to_u32()
+    let strict: bool = (x & 1) != 0
+    let v: u64 = UNDEF
+    let words: u32 = 0
+    let store: bool = true
+    match w & 0xFF {
+        B_EVALENV => {
+            let o: u64 = rt.new_kind(K_OBJECT, 0, 4)
+            let e: u64 = rt.alloc_exact(rt.env_of(w, b, base) | (K_ENV << 32) | (1 << 40), 1, OBJ0 | o)
+            v = CELL0 | e
+        }
+        B_MODENV => { v = rt.heap[ref_of(rt.stack[base - 1]) + 3] }
+        B_WITHENV => {
+            let o: u64 = rt.to_object(rt.stack[c])
+            if o == EXC { return NONE }
+            let e: u64 = rt.alloc_exact(rt.env_of(w, b, base) | (K_ENV << 32) | (1 << 40), 1, o)
+            v = CELL0 | e
+        }
+        B_CONSTERR => {
+            rt.throw_type("Assignment to constant variable.")
+            return NONE
+        }
+        B_INITG => { rt.init_lexical(rt.code[pc].to_u32(), rt.stack[a]); words = 1; store = false }
+        B_GETDYN => {
+            words = 1
+            v = rt.dyn_get(rt.code[pc], rt.env_of(w, b, base), x)
+            if x == 2 { rt.stack[a + 1] = rt.result }
+        }
+        B_SETDYN => { words = 1; store = false; v = rt.dyn_set(rt.code[pc], rt.env_of(w, b, base), rt.stack[a], strict) }
+        B_DELDYN => { words = 1; v = rt.dyn_delete(rt.code[pc], rt.env_of(w, b, base)) }
+        B_DEFI => { store = false; let k: u32 = rt.to_key(rt.stack[b]); v = if k == KEY_EXC { EXC } else { rt.def(ref_of(rt.stack[a]), k, rt.stack[c], WEC); TRUE } }
+        B_DEFACC => { store = false; let k: u32 = rt.key_of_prim(rt.stack[b]); v = rt.def_half(ref_of(rt.stack[a]), k, rt.stack[c], strict, C | (if (x & 2) != 0 { E } else { 0 })) }
+        B_DEFMETHOD => { store = false; let k: u32 = rt.key_of_prim(rt.stack[b]); v = rt.define_or_throw(ref_of(rt.stack[a]), k, data_desc(rt.stack[c], WC)) }
+        B_GETSUPER => {
+            let h: u64 = rt.super_base(base)
+            if h == EXC { return NONE }
+            let k: u32 = rt.to_key(rt.stack[b])
+            if k == KEY_EXC { return NONE }
+            v = if h == NULL { rt.get_prim(NULL, k) } else { rt.get_from(ref_of(h), k, rt.stack[c]) }
+        }
+        B_SETSUPER => {
+            store = false
+            let h: u64 = rt.super_base(base)
+            if h == EXC { return NONE }
+            let k: u32 = rt.to_key(rt.stack[a])
+            if k == KEY_EXC { return NONE }
+            v = if h == NULL { rt.set_prim(NULL, k, UNDEF) } else { rt.set_on(ref_of(h), k, rt.stack[b], rt.stack[c]) }
+            if v == FALSE && strict { v = rt.throw_type("Cannot assign to read only property '${rt.key_text(k)}' of object") }
+        }
+        B_GETPRIV => { v = rt.get_private(rt.stack[b], rt.stack[c].to_u32()) }
+        B_SETPRIV => { store = false; v = rt.set_private(rt.stack[a], rt.stack[b].to_u32(), rt.stack[c]) }
+        B_DEFPRIV => { store = false; if !rt.add_private(ref_of(rt.stack[a]), rt.stack[b].to_u32(), rt.stack[c], x.to_u64()) { return NONE } }
+        B_INPRIV => {
+            let o: u64 = rt.stack[c]
+            if !is_obj(o) { rt.throw_type("Cannot use 'in' operator to search for '${rt.key_text(rt.stack[b].to_u32())}' in ${rt.describe(o)}"); return NONE }
+            v = bool(rt.find(rt.shape_of(ref_of(o)), rt.stack[b].to_u32()) != NONE)
+        }
+        B_NEWPRIV => { words = 1; v = rt.new_private(rt.code[pc].to_u32()) }
+        B_DELP | B_DELI => {
+            let o: u64 = rt.stack[b]
+            let k: u32 = 0
+            if (w & 0xFF) == B_DELP { k = rt.code[pc].to_u32(); words = 1 } else if !is_nullish(o) { k = rt.to_key(rt.stack[c]); if k == KEY_EXC { return NONE } }
+            let t: u64 = if is_nullish(o) { rt.throw_type("Cannot convert undefined or null to object") } else { rt.to_object(o) }
+            if t == EXC { return NONE }
+            v = rt.delete(ref_of(t), k)
+            if v == FALSE && strict { v = rt.throw_type("Cannot delete property '${rt.key_text(k)}' of ${rt.describe(o)}") }
+        }
+        B_IN => { v = rt.has_value(rt.stack[b], rt.stack[c]) }
+        B_INSTOF => { v = rt.instance_of(rt.stack[b], rt.stack[c]) }
+        B_TOKEY => {
+            v = rt.stack[b]
+            if is_obj(v) { v = rt.to_primitive(v, HINT_STRING) }
+            if v != EXC && !is_sym(v) && !is_int(v) { v = rt.prim_str(v) }
+        }
+        B_TOSTR => { v = rt.to_str(rt.stack[b]) }
+        B_CONCATN => { v = rt.concat_all(b, w >> 48) }
+        B_AHOLE => {
+            store = false
+            let o: u64 = ref_of(rt.stack[a])
+            let n: u64 = rt.array_len(o)
+            rt.reserve_elems(o, n + 1)
+            rt.heap[o + 2] = n + 1
+        }
+        B_ASPREAD => { store = false; v = rt.spread_into(rt.stack[a], rt.stack[b]) }
+        B_OSPREAD => { store = false; v = rt.copy_props(ref_of(rt.stack[a]), rt.stack[b], []) }
+        B_OREST => {
+            let skip: Vec<u32> = []
+            for i in 0..x.to_u64() { skip.push(rt.key_of_prim(rt.stack[c + i])) }
+            let o: u64 = rt.new_object()
+            rt.stack[a] = o
+            v = if rt.copy_props(ref_of(o), rt.stack[b], skip) == EXC { EXC } else { o }
+        }
+        B_SETPROTO => { store = false; let p: u64 = rt.stack[b]; if is_obj(p) || p == NULL { rt.set_proto_raw(ref_of(rt.stack[a]), if p == NULL { 0 } else { ref_of(p) }) } }
+        B_SETHOME => { store = false; rt.heap[ref_of(rt.stack[a]) + 4] = rt.stack[b] }
+        B_CLASS => {
+            words = 1
+            store = false
+            let env: u64 = if (w >> 48) == NOREG.to_u64() { rt.heap[ref_of(rt.stack[base - 1]) + 3] } else { rt.stack[c] }
+            v = rt.make_class(rt.code[pc].to_u32(), if strict { rt.stack[b] } else { ABSENT }, env, a)
+        }
+        B_ADDFIELD => { store = false; rt.add_class_field(ref_of(rt.stack[a]), rt.stack[b], rt.stack[c], x.to_u64()) }
+        B_STATICF => { store = false; if !rt.define_field(rt.stack[a], rt.stack[b], rt.stack[c], x.to_u64()) { return NONE } }
+        B_CALLSTATIC => { store = false; v = rt.call(rt.stack[b], rt.stack[a], []) }
+        B_SETNAME => {
+            store = false
+            let f: u64 = ref_of(rt.stack[a])
+            let k: u32 = rt.key_of_prim(rt.stack[b])
+            let class: bool = rt.kind(f) == K_FUNC && (rt.fns[rt.fn_of(f)].flags & FN_CTOR) != 0
+            if class && rt.has_own(f, A_name) == TRUE { return 0 }
+            let s: u64 = rt.fn_name_of(k, if x == 1 { "get " } else { if x == 2 { "set " } else { "" } })
+            rt.def(f, A_name, s, C)
+        }
+        B_REGEXP => { words = 2; v = rt.new_regexp(rt.code[pc], rt.code[pc + 1]) }
+        B_TEMPLATE => {
+            words = 2
+            v = rt.code[pc]
+            if v == 0 { v = rt.template_object(rt.code[pc + 1]); rt.code[pc] = v; rt.consts.push(v) }
+        }
+        B_CALLEVAL => {
+            words = 2
+            let nb: u64 = a + 4
+            let argc: u64 = (w >> 32) & 0xFFFF
+            v = if rt.stack[nb - 1] == rt.intrinsics[I_EVAL] { rt.direct_eval(if argc == 0 { UNDEF } else { rt.stack[nb + 1] }, rt.code[pc], rt.code[pc + 1], base) } else { rt.call_window(nb, argc, UNDEF) }
+            if v == EXC { return NONE }
+            rt.stack[c] = v
+            store = false
+        }
+        B_BINDTHIS => {
+            store = false
+            let r: u64 = rt.stack[a]
+            let f: u64 = rt.stack[base - 1]
+            if (w >> 32) & 0xFFFF != NOREG.to_u64() {
+                let cell: u64 = ref_of(rt.stack[b])
+                if rt.heap[cell + 1] != TDZ { rt.throw_reference("Super constructor may only be called once"); return NONE }
+                rt.heap[cell + 1] = r
+                f = rt.heap[cell + 3]
+            } else {
+                if rt.stack[base] != TDZ { rt.throw_reference("Super constructor may only be called once"); return NONE }
+                rt.stack[base] = r
+            }
+            if !rt.init_fields(r, ref_of(f)) { return NONE }
+        }
+        B_RETCTOR => {
+            v = rt.stack[b]
+            if !is_obj(v) {
+                if v != UNDEF { rt.throw_type("Derived constructors may only return object or undefined"); return NONE }
+                v = if (w >> 48) == NOREG.to_u64() { rt.stack[base] } else { rt.heap[ref_of(rt.stack[c]) + 1] }
+                if v == TDZ { rt.throw_unbound_this(); return NONE }
+            }
+        }
+        B_DEFCTOR => {
+            let f: u64 = rt.stack[base - 1]
+            let k: u64 = ref_of(rt.stack[rt.top - 1])
+            let args: Vec<u64> = []
+            for i in 0..(rt.heap[k] & 0xFFFF_FFFF) { args.push(rt.heap[k + 1 + i]) }
+            let p: u64 = rt.get_proto(ref_of(f))
+            if !rt.is_constructor(p) { rt.throw_type("Super constructor ${rt.describe(p)} of anonymous class is not a constructor"); return NONE }
+            v = rt.construct(p, args, rt.stack[base - 2])
+            if v == EXC { return NONE }
+            rt.stack[a] = v
+            if !rt.init_fields(v, ref_of(f)) { return NONE }
+        }
+        B_THROWERR => { rt.throw_new(x, rt.const_text(rt.code[pc])); return NONE }
+        B_THISSLOPPY => {
+            store = false
+            let t: u64 = rt.stack[base]
+            if is_nullish(t) { rt.stack[base] = OBJ0 | rt.global } else if !is_obj(t) { rt.stack[base] = rt.to_object(t) }
+        }
+        B_MKTHIS => {
+            let f: u64 = ref_of(rt.stack[base - 1])
+            let fl: u32 = rt.fns[rt.fn_of(f)].flags
+            let have: u64 = rt.heap[f + 4]
+            if (fl & (FN_ARROW | FN_EVAL)) != 0 && (have >> 48) == TAG_CELL {
+                rt.stack[base] = rt.heap[ref_of(have) + 1]
+                v = have
+            } else {
+                let t: u64 = rt.alloc_exact(K_THIS << 32, 3, UNDEF)
+                rt.heap[t + 1] = rt.stack[base]
+                rt.heap[t + 2] = if (fl & (FN_GEN | FN_ASYNC)) != 0 { UNDEF } else { rt.stack[base - 2] }
+                rt.heap[t + 3] = OBJ0 | f
+                v = CELL0 | t
+            }
+        }
+        B_GETTHISC => { v = rt.heap[ref_of(rt.stack[b]) + 1]; if v == TDZ { v = rt.throw_unbound_this() } }
+        B_CHKTHIS => { store = false; if rt.stack[base] == TDZ { v = rt.throw_unbound_this() } }
+        B_LDFN => {
+            if x == 0 { v = rt.stack[base - 1] } else {
+                let f: u64 = rt.stack[base - 1]
+                rt.stack[a - 1] = rt.stack[base - 2]
+                if (w >> 32) & 0xFFFF != NOREG.to_u64() { let t: u64 = ref_of(rt.stack[b]); f = rt.heap[t + 3]; rt.stack[a - 1] = rt.heap[t + 2] }
+                v = rt.get_proto(ref_of(f))
+            }
+        }
+        B_LDNT => { v = if x == 1 { rt.heap[ref_of(rt.stack[b]) + 2] } else { rt.stack[base - 2] }; if rt.is_kind(v, K_GEN) { v = UNDEF } }
+        B_ARGS => {
+            let n: u32 = rt.code[pc].to_u32()
+            v = rt.make_arguments(base, (w >> 32) & 0xFFFF != 0, if (w >> 32) & 0xFFFF != 0 { rt.stack[c] } else { UNDEF }, pc, n)
+            words = n + 2
+        }
+        B_REST => {
+            let k: u64 = ref_of(rt.stack[rt.top - 1])
+            let n: u64 = rt.heap[k] & 0xFFFF_FFFF
+            let from: u64 = (w >> 32) & 0xFFFF
+            let m: u64 = if n > from { n - from } else { 0 }
+            v = rt.array_with(m)
+            let e: u64 = rt.elems(ref_of(v))
+            for i in 0..m { rt.heap[e + 1 + i] = rt.heap[k + 1 + from + i] }
+            rt.heap[ref_of(v) + 2] = m
+        }
+        B_PLUS => { v = rt.to_number(rt.stack[b]) }
+        B_BITNOT => { v = rt.unary_slow(B_BITNOT, rt.stack[b]) }
+        B_TYPEOF => { v = rt.type_of(rt.stack[b]) }
+        B_GETITER => { store = false; v = rt.get_iterator(rt.stack[b], a, strict) }
+        B_ITERSTEP => {
+            store = false
+            if rt.stack[a] == UNDEF { rt.stack[b] = UNDEF } else {
+                v = rt.iter_next(a)
+                if v != EXC { rt.stack[b] = if v == ABSENT { UNDEF } else { v } }
+            }
+        }
+        B_ITERREST => {
+            store = false
+            let o: u64 = rt.array_with(4)
+            rt.stack[b] = o
+            while rt.stack[a] != UNDEF {
+                let i: u64 = rt.iter_next(a)
+                if i == EXC { return NONE }
+                if i != ABSENT { rt.array_push(o, i) }
+            }
+        }
+        B_ITERCALL => {
+            store = false
+            rt.iter_expose(a)
+            let it: u64 = rt.stack[a]
+            v = rt.call(rt.stack[a + 1], it, [])
+            if v == EXC { rt.stack[a] = UNDEF } else { rt.stack[b] = v }
+        }
+        B_ITERCLOSE => { store = false; v = rt.iter_close(a) }
+        B_ITERCLOSEQ => { store = false; rt.iter_close_quiet(a) }
+        B_CHKOBJ => {
+            store = false
+            let o: u64 = rt.stack[a]
+            if x == 1 { if is_nullish(o) { rt.throw_type("Cannot destructure '${rt.describe(o)}' as it is ${rt.describe(o)}."); return NONE } }
+            else if !is_obj(o) { rt.throw_type("Iterator result ${rt.describe(o)} is not an object"); return NONE }
+        }
+        B_FORIN => { v = rt.forin_start(rt.stack[b]) }
+        B_INITASYNC => { store = false; rt.start_async() }
+        B_IMPORT => { v = rt.import_call(rt.stack[b], if (w >> 48) == NOREG.to_u64() { UNDEF } else { rt.stack[c] }, rt.running_unit(base)) }
+        B_IMPORTMETA => { v = rt.import_meta(rt.running_unit(base)) }
+        _ => { rt.throw_syntax("unsupported: instruction ${OP_NAMES[w & 0xFF]}"); return NONE }
+    }
+    if v == EXC { return NONE }
+    if store { rt.stack[a] = v }
+    words
+}
+
+fn Rt.const_text(mut rt: Rt, v: u64) -> str { rt.to_utf8(v) }
+
+fn Rt.running_unit(rt: Rt, base: u64) -> u32 { rt.fns[rt.fn_of(ref_of(rt.stack[base - 1]))].unit }
+
+/// The environment cell a `b` operand names: a register's, or the function's own for NOREG.
+@inline
+fn Rt.env_of(rt: Rt, w: u64, b: u64, base: u64) -> u64 {
+    if ((w >> 32) & 0xFFFF) == NOREG.to_u64() { ref_of(rt.heap[ref_of(rt.stack[base - 1]) + 3]) } else { ref_of(rt.stack[b]) }
+}
+
+fn Rt.throw_unbound_this(mut rt: Rt) -> u64 { rt.throw_reference("Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+
+@inline(never)
+fn Rt.throw_tdz(mut rt: Rt, name: u64) -> u64 { rt.throw_reference("Cannot access '${rt.key_text(name.to_u32())}' before initialization") }
+
+/// Where `super.x` starts looking: the prototype of the home object, NULL, or EXC.
+fn Rt.super_base(mut rt: Rt, base: u64) -> u64 {
+    let f: u64 = ref_of(rt.stack[base - 1])
+    let h: u64 = rt.heap[f + 4]
+    if (h >> 48) == TAG_CELL { f = ref_of(rt.heap[ref_of(h) + 3]); h = rt.heap[f + 4] }
+    // Class constructors: the home object is the prototype.
+    if (rt.fns[rt.fn_of(f)].flags & FN_CTOR) != 0 { h = rt.get(OBJ0 | f, A_prototype) }
+    if !is_obj(h) { return NULL }
+    rt.get_proto(ref_of(h))
+}
+
+@inline(never)
+fn Rt.unary_slow(mut rt: Rt, op: u64, x: u64) -> u64 {
+    let v: u64 = rt.to_numeric(x)
+    if v == EXC { return EXC }
+    if is_big(v) { return rt.big_unary(op.to_u32(), v) }
+    if op == B_NEG { num(-f64_of(v)) } else { int(~f64_to_i32(f64_of(v))) }
+}
+
+/// `x + k` as a number; `plain` when it comes from `x - literal` rather than `x++`.
+fn Rt.inc_value(mut rt: Rt, x: u64, k: i64, plain: bool) -> u64 {
+    let v: u64 = rt.to_numeric(x)
+    if v == EXC { return EXC }
+    if is_big(v) && plain { return rt.arith(OP_ADD, v, int(0)) }
+    if is_big(v) { return rt.big_unary(if k > 0 { B_INC.to_u32() } else { B_ADDI.to_u32() }, v) }
+    num(f64_of(v) + k.to_f64())
+}
+
+@inline(never)
+fn Rt.add_int(mut rt: Rt, x: u64, k: i32) -> u64 { rt.add_values(x, int(k)) }
+
+fn Rt.concat_all(mut rt: Rt, from: u64, n: u64) -> u64 {
+    if n == 1 { return rt.stack[from] }
+    let len: u64 = 0
+    let flat: bool = true
+    for i in 0..n {
+        let c: u64 = ref_of(rt.stack[from + i])
+        len += rt.heap[c] & 0xFFFF_FFFF
+        if (rt.heap[c] & (S_WIDE | S_ROPE)) != 0 { flat = false }
+    }
+    if flat && len > 0 && len <= 4096 {
+        let off: u64 = rt.bytes.len()
+        rt.grow_bytes(len)
+        let at: u64 = off
+        for i in 0..n { let t: Text = rt.flat_text(ref_of(rt.stack[from + i])); rt.copy_text(t, at, false); at += t.len }
+        if len == 1 { return rt.char_str(rt.bytes[off].to_u32()) }
+        return rt.str_cell(len, 0, off)
+    }
+    let s: u64 = rt.stack[from]
+    for i in 1..n { s = rt.concat(s, rt.stack[from + i]); if s == EXC { return EXC } }
+    s
+}
+
+/// The `arguments` object. `pc` points at the map: a count, then for each parameter which environment and
+/// slot it lives in, then the register of the scope's environment.
+fn Rt.make_arguments(mut rt: Rt, base: u64, mapped: bool, penv: u64, pc: u64, n: u32) -> u64 {
+    let k: u64 = ref_of(rt.stack[rt.top - 1])
+    let argc: u64 = rt.heap[k] & 0xFFFF_FFFF
+    let o: u64 = rt.new_kind(K_ARGS, ref_of(rt.intrinsics[I_OBJECT_PROTO]), 3)
+    if argc > 0 { let e: u64 = rt.reserve_elems(o, argc); for i in 0..argc { rt.heap[e + 1 + i] = rt.heap[k + 1 + i] } }
+    let f: u64 = rt.stack[base - 1]
+    rt.def(o, A_length, uint(argc), WC)
+    if (rt.fns[rt.fn_of(ref_of(f))].flags & FN_STRICT) == 0 && !mapped || mapped { rt.def(o, A_callee, f, WC) }
+    else { let t: u64 = rt.intrinsic(I_THROWER); rt.def_accessor(o, A_callee, t, t, 0) }
+    let vals: u64 = rt.intrinsic(I_ARRAY_VALUES)
+    rt.def(o, SYM_iterator, vals, WC)
+    if mapped {
+        let m: u64 = if argc < n.to_u64() { argc } else { n.to_u64() }
+        let c: u64 = rt.alloc_exact((m + 2) | (K_VALUES << 32), m + 2, 0)
+        rt.heap[c + 1] = penv
+        let er: u64 = rt.code[pc + 1 + n.to_u64()]
+        rt.heap[c + 2] = if er == NOREG.to_u64() { UNDEF } else { rt.stack[base + er] }
+        for i in 0..m { rt.heap[c + 3 + i] = rt.code[pc + 1 + i] }
+        rt.heap[o + 2] = CELL0 | c
+        rt.set_flag(o, F_EXOTIC)
+    }
+    OBJ0 | o
+}
+
+/// CopyDataProperties: own enumerable properties of `src` except `skip`.
+pub fn Rt.copy_props(mut rt: Rt, o: u64, src: u64, skip: Vec<u32>) -> u64 {
+    if is_nullish(src) { return TRUE }
+    let from: u64 = rt.to_object(src)
+    if from == EXC { return EXC }
+    let s: u64 = ref_of(from)
+    let mark: u64 = rt.root_mark()
+    rt.root(from)
+    // Plain objects: copy slot by slot.
+    let .Some(ks) = rt.own_keys(s) else { return EXC }
+    let simple: bool = !rt.has_flag(s, F_EXOTIC)
+    for k in ks {
+        if skip.contains(k) { continue }
+        if simple && !is_index(k) && k != A_length {
+            let i: u32 = rt.find(rt.shape_of(s), k)
+            if i == NONE || (rt.attrs_at(rt.shape_of(s), i) & E) == 0 { continue }
+            let v: u64 = rt.heap[rt.slot_at(s, i)]
+            if v < LAZY0 { rt.def(o, k, v, WEC); continue }
+        }
+        let d: Desc = rt.get_own(s, k)
+        if d.exc { return EXC }
+        if d.has == 0 || (d.attrs & E) == 0 { continue }
+        let v: u64 = if (d.attrs & ACC) == 0 && simple { d.value } else { rt.get(from, k) }
+        if v == EXC { return EXC }
+        rt.def(o, k, v, WEC)
+    }
+    rt.unroot_to(mark)
+    TRUE
+}
+
+fn Rt.template_object(mut rt: Rt, l: u64) -> u64 {
+    let n: u64 = rt.key_lists[l].to_u64()
+    let cooked: u64 = rt.array_with(n)
+    let raw: u64 = rt.array_with(n)
+    for i in 0..n {
+        let v: u64 = rt.consts[rt.key_lists[l + 1 + i]]
+        rt.array_push(cooked, v)
+        let r: u64 = rt.consts[rt.key_lists[l + 1 + n + i]]
+        rt.array_push(raw, r)
+    }
+    rt.def(ref_of(cooked), A_raw, raw, 0)
+    rt.freeze_raw(ref_of(raw), 3)
+    rt.freeze_raw(ref_of(cooked), 3)
+    cooked
+}
+
+/// Seals (2) or freezes (3) an ordinary object without running scripts.
+fn Rt.freeze_raw(mut rt: Rt, o: u64, level: u32) {
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    rt.set_level(o, level)
+    if rt.has_flag(o, F_SPARSE) {
+        for i in rt.elem_keys(o) {
+            let a: u32 = rt.elem_attrs(o, i.to_u64())
+            let v: u64 = rt.elem_raw(o, i.to_u64())
+            rt.sparse_put(o, i.to_u64(), v, if level == 3 && v < CELL0 { a & E } else { a & ~C })
+        }
+    } else { rt.set_flag(o, if level == 3 { F_FROZEN_ELEMS | F_SEALED_ELEMS } else { F_SEALED_ELEMS }) }
+    if level == 3 && rt.kind(o) == K_ARRAY { rt.set_flag(o, F_LEN_RO) }
+}
+
+/// Makes a class: the constructor in register `a`, its prototype in the next.
+fn Rt.make_class(mut rt: Rt, id: u32, sup: u64, env: u64, a: u64) -> u64 {
+    let pp: u64 = ref_of(rt.intrinsics[I_OBJECT_PROTO])
+    let cp: u64 = ref_of(rt.intrinsics[I_FUNCTION_PROTO])
+    if sup != ABSENT {
+        if sup == NULL { pp = 0 } else {
+            if !rt.is_constructor(sup) { return rt.throw_type("Class extends value ${rt.describe(sup)} is not a constructor or null") }
+            let p: u64 = rt.get(sup, A_prototype)
+            if p == EXC { return EXC }
+            if !is_obj(p) && p != NULL { return rt.throw_type("Class extends value does not have valid prototype property ${rt.describe(p)}") }
+            pp = if p == NULL { 0 } else { ref_of(p) }
+            cp = ref_of(sup)
+        }
+    }
+    let f: u64 = rt.new_closure(id, env, UNDEF)
+    let o: u64 = ref_of(f)
+    if cp != ref_of(rt.intrinsics[I_FUNCTION_PROTO]) { rt.set_proto_raw(o, cp) }
+    let proto: u64 = rt.new_kind(K_OBJECT, pp, 4)
+    rt.materialize_fn(o)
+    rt.def(o, A_prototype, OBJ0 | proto, 0)
+    rt.def(proto, A_constructor, f, WC)
+    rt.stack[a] = f
+    rt.stack[a + 1] = OBJ0 | proto
+    TRUE
+}
+
+/// Appends key, initializer and kind to a class's list of instance elements.
+fn Rt.add_class_field(mut rt: Rt, f: u64, key: u64, v: u64, kind: u64) {
+    let list: u64 = rt.heap[f + 5]
+    let n: u64 = 0
+    let c: u64 = 0
+    if list != UNDEF {
+        c = ref_of(list)
+        n = rt.heap[c] & 0xFFFF_FFFF
+        while n > 0 && rt.heap[c + n - 2] == HOLE { n -= 3 }
+    }
+    if list == UNDEF || n + 3 > (rt.heap[c] & 0xFFFF_FFFF) {
+        let size: u64 = n * 2 + 6
+        let m: u64 = rt.alloc_exact(size | (K_VALUES << 32), size, HOLE)
+        for i in 0..n { rt.heap[m + 1 + i] = rt.heap[c + 1 + i] }
+        rt.heap[f + 5] = CELL0 | m
+        c = m
+    }
+    rt.heap[c + 1 + n] = key
+    rt.heap[c + 2 + n] = v
+    rt.heap[c + 3 + n] = kind
+}
+
+/// A regular expression literal. Implemented with the RegExp built-in.
+fn Rt.new_regexp(mut rt: Rt, source: u64, flags: u64) -> u64 {
+    let c: u64 = rt.ctor(C_REGEXP)
+    rt.construct(OBJ0 | c, [source, flags], OBJ0 | c)
+}

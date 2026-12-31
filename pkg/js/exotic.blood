@@ -161,7 +161,7 @@ fn Rt.exotic_delete(mut rt: Rt, o: u64, k: u32) -> u64 {
             if !rt.typed_owns_key(k) { return ABSENT }
             bool(!is_index(k) || index_of(k) >= rt.typed_len(o))
         }
-        K_ARGS => { if (rt.args_mapped(o, k) != HOLE) && (rt.elem_attrs(o, index_of(k)) & C) != 0 { rt.args_unmap(o, k) } ABSENT }
+        K_ARGS => { if (rt.args_mapped(o, k) != HOLE) && (rt.elem_attrs(o, index_of(k)) & C) != 0 { rt.args_unmap(o, k) }; ABSENT }
         K_MODNS => {
             if rt.is_symbol_key(k) { return ABSENT }
             bool(!rt.modns_has(o, k))
@@ -180,7 +180,7 @@ fn Rt.exotic_delete(mut rt: Rt, o: u64, k: u32) -> u64 {
 fn Rt.exotic_keys(mut rt: Rt, o: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     match rt.kind(o) {
-        K_PRIM => { let s: u64 = rt.heap[o + 2]; if is_str(s) { for i in 0..rt.str_len(s) { out.push(index_key(i)) } out.push(A_length) } }
+        K_PRIM => { let s: u64 = rt.heap[o + 2]; if is_str(s) { for i in 0..rt.str_len(s) { out.push(index_key(i)) }; out.push(A_length) } }
         K_TYPED => { for i in 0..rt.typed_len(o) { out.push(index_key(i)) } }
         K_MODNS => { out = rt.modns_keys(o) }
         K_HOST => {
@@ -282,6 +282,16 @@ pub fn Rt.typed_len(rt: Rt, o: u64) -> u64 {
     if off + n * size > have { 0 } else { n }
 }
 
+/// Is the view detached, or past the end of its shrunken buffer?
+pub fn Rt.typed_out_of_bounds(rt: Rt, o: u64) -> bool {
+    let b: u64 = rt.view_buffer(o)
+    if b == 0 { return true }
+    let n: u64 = rt.heap[o + 4]
+    let off: u64 = rt.heap[o + 3]
+    let have: u64 = rt.buffers[b].len()
+    if n == LEN_TRACK { off > have } else { off + n * elem_bytes(rt.heap[o + 5]) > have }
+}
+
 fn Rt.typed_owns_key(mut rt: Rt, k: u32) -> bool {
     if is_index(k) { return true }
     if (rt.atoms[k].flags & A_SYMBOL) != 0 { return false }
@@ -367,7 +377,7 @@ pub fn Rt.typed_set(mut rt: Rt, o: u64, i: u64, v: u64) -> u64 {
     let t: u64 = rt.heap[o + 5]
     let w: u64 = 0
     if is_int(v) && t < T_F32 && t != T_U8C { w = as_int(v).to_i64().to_u64() }
-    else { let .Some(x) = rt.elem_bits(v, t) else { return EXC } w = x }
+    else { let .Some(x) = rt.elem_bits(v, t) else { return EXC }; w = x }
     if i >= rt.typed_len(o) { return TRUE }
     let size: u64 = elem_bytes(t)
     let b: u64 = rt.view_buffer(o)

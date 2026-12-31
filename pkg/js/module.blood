@@ -1,0 +1,516 @@
+/// Modules. The host fetches sources and resolves names; the engine links and evaluates:
+///
+///     let m = rt.add_module(url, source)                 // 0 when it threw a SyntaxError
+///     for (at, i, name) in rt.missing_requests(m) { rt.link_request(at, i, id_of(resolve(name, at))) }
+///     let done = rt.evaluate_module(m)                   // a promise
+///
+/// Repeat the loop until nothing is missing. `import()` arrives as `HostEvent.Import`.
+namespace js
+
+const MODULE_VALUES: u64 = 5
+const MV_ENV: u64 = 0
+const MV_NS: u64 = 1
+const MV_ERROR: u64 = 2
+const MV_PROMISE: u64 = 3
+const MV_BODY: u64 = 4
+
+const MS_NEW: u32 = 0
+const MS_LINKING: u32 = 1
+const MS_LINKED: u32 = 2
+const MS_EVALUATING: u32 = 3
+const MS_ASYNC: u32 = 4        // evaluating-async
+const MS_DONE: u32 = 5
+
+pub struct Module {
+    pub url: str
+    pub unit: u32 = 0
+    pub status: u32 = 0
+    pub targets: Vec<u32> = []     // by request: module id, 0 = missing
+    pub values: [u64; 5] = [UNDEF, UNDEF, UNDEF, UNDEF, UNDEF]
+    pub failed: bool = false
+    pub synthetic: bool = false    // only a default export, in slot 0 of its environment
+    ns_keys: Vec<u32> = []
+    ns_places: Vec<u64> = []
+    // Evaluation
+    index: u32 = 0
+    low: u32 = 0
+    cycle: u32 = 0
+    order: u32 = 0                 // when it became async, 0 = not
+    pending: u32 = 0
+    parents: Vec<u32> = []
+}
+
+/// Parses and registers a module. 0 when it has a syntax error, which is thrown.
+pub fn Rt.add_module(mut rt: Rt, url: str, src: str) -> u32 {
+    let u: u32 = rt.load(src, url, js.ast.ParseOptions { module: true, strict: true })
+    if u == 0 { return 0 }
+    let n: u64 = rt.units[u].ast.requests.len()
+    rt.modules.push(Module { url: url.clone(), unit: u, targets: Vec.filled(n, 0) })
+    let id: u32 = (rt.modules.len() - 1).to_u32()
+    rt.units[u].module = id
+    rt.module_ids.insert(url.clone(), id)
+    id
+}
+
+/// A module whose only export is `default`, for JSON and the like.
+pub fn Rt.add_value_module(mut rt: Rt, url: str, v: u64) -> u32 {
+    let e: u64 = rt.alloc_exact((K_ENV << 32) | (1 << 40), 1, v)
+    rt.modules.push(Module { url: url.clone(), synthetic: true, status: MS_DONE, values: [CELL0 | e, UNDEF, UNDEF, UNDEF, UNDEF] })
+    let id: u32 = (rt.modules.len() - 1).to_u32()
+    rt.module_ids.insert(url.clone(), id)
+    id
+}
+
+/// The module registered for a URL, or 0.
+pub fn Rt.find_module(rt: Rt, url: str) -> u32 { if rt.module_ids.get_view(url) is .Some(i) { i } else { 0 } }
+
+/// Requests in the graph of `m` that have no module yet: (module, request index, specifier).
+pub fn Rt.missing_requests(rt: Rt, m: u32) -> Vec<(u32, u32, str)> {
+    let out: Vec<(u32, u32, str)> = []
+    let seen: Set<u32> = Set.new()
+    let todo: Vec<u32> = [m]
+    while todo.len() > 0 {
+        let x: u32 = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if !seen.insert(x) { continue }
+        for i in 0..rt.modules[x].targets.len() {
+            let t: u32 = rt.modules[x].targets[i]
+            if t == 0 { out.push((x, i.to_u32(), rt.units[rt.modules[x].unit].ast.requests[i].clone())) } else { todo.push(t) }
+        }
+    }
+    out
+}
+
+/// The `type` attribute of a request, or "".
+pub fn Rt.request_type(rt: Rt, m: u32, i: u32) -> str { rt.units[rt.modules[m].unit].ast.request_types[i].clone() }
+pub fn Rt.link_request(mut rt: Rt, m: u32, i: u32, target: u32) { rt.modules[m].targets[i] = target }
+
+// ---- Linking
+
+/// Where an export lives.
+enum Export {
+    At { place: u64 }         // environment cell | slot << 32
+    Whole { module: u32 }     // a namespace object
+    Missing
+    Ambiguous
+}
+
+/// ResolveExport. `name` is an atom.
+fn Rt.resolve_export(mut rt: Rt, m: u32, name: u32, mut seen: Vec<(u32, u32)>) -> Export {
+    for (a, b) in seen { if a == m && b == name { return .Missing } }
+    seen.push((m, name))
+    let env: u64 = ref_of(rt.modules[m].values[MV_ENV])
+    if rt.modules[m].synthetic { return if name == A_default { .At(env) } else { .Missing } }
+    let u: u32 = rt.modules[m].unit
+    let es: Vec<js.ast.ExportEntry> = rt.units[u].ast.exports.clone()
+    for e in es {
+        if e.exported == 0 || rt.unit_atom(u, e.exported) != name { continue }
+        if e.module == std.u32.MAX {
+            // A local binding, which may itself be an import.
+            for i in rt.units[u].ast.imports.clone() {
+                if i.local != e.local { continue }
+                let t: u32 = rt.modules[m].targets[i.module]
+                if i.imported == 0 { return .Whole(t) }
+                let k: u32 = rt.unit_atom(u, i.imported)
+                return rt.resolve_export(t, k, mut seen)
+            }
+            for b in rt.units[u].ast.scopes[1].bindings { if b.name == e.local { return .At(env | (b.slot.to_u64() << 32)) } }
+            return .Missing
+        }
+        let t: u32 = rt.modules[m].targets[e.module]
+        if e.imported == 0 { return .Whole(t) }
+        let k: u32 = rt.unit_atom(u, e.imported)
+        return rt.resolve_export(t, k, mut seen)
+    }
+    if name == A_default { return .Missing }
+    let star: Export = .Missing
+    for e in es {
+        if e.exported != 0 { continue }
+        let t: u32 = rt.modules[m].targets[e.module]
+        let r: Export = rt.resolve_export(t, name, mut seen)
+        match r {
+            .Ambiguous => return .Ambiguous
+            .Missing => {}
+            _ => {
+                let same: bool = match star {
+                    .Missing => true
+                    .At(p) => (if r is .At(q) { p == q } else { false })
+                    .Whole(p) => (if r is .Whole(q) { p == q } else { false })
+                    _ => false
+                }
+                if !same { return .Ambiguous }
+                star = r
+            }
+        }
+    }
+    star
+}
+
+/// Every name a module exports.
+fn Rt.export_names(mut rt: Rt, m: u32, mut seen: Vec<u32>, mut out: Vec<u32>) {
+    if seen.contains(m) { return }
+    seen.push(m)
+    if rt.modules[m].synthetic { if !out.contains(A_default) { out.push(A_default) }; return }
+    let u: u32 = rt.modules[m].unit
+    let es: Vec<js.ast.ExportEntry> = rt.units[u].ast.exports.clone()
+    for e in es { if e.exported != 0 { let k: u32 = rt.unit_atom(u, e.exported); if !out.contains(k) { out.push(k) } } }
+    for e in es {
+        if e.exported != 0 { continue }
+        let more: Vec<u32> = []
+        rt.export_names(rt.modules[m].targets[e.module], mut seen, mut more)
+        for k in more { if k != A_default && !out.contains(k) { out.push(k) } }
+    }
+}
+
+/// The namespace object of a module.
+pub fn Rt.namespace(mut rt: Rt, m: u32) -> u64 {
+    if rt.modules[m].values[MV_NS] != UNDEF { return rt.modules[m].values[MV_NS] }
+    let names: Vec<u32> = []
+    rt.export_names(m, mut [], mut names)
+    let keys: Vec<(u64, u32)> = []
+    for k in names { let v: u64 = rt.key_str(k); keys.push((v, k)) }
+    // By UTF-16 order: a simple insertion sort is enough.
+    for i in 1..keys.len() {
+        let j: u64 = i
+        while j > 0 && rt.str_cmp(keys[j - 1].0, keys[j].0) > 0 { let t: (u64, u32) = keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = t; j -= 1 }
+    }
+    let o: u64 = rt.new_kind(K_MODNS, 0, 1)
+    rt.heap[o + 2] = m.to_u64()
+    let v: u64 = OBJ0 | o
+    rt.modules[m].values[MV_NS] = v
+    let tag: u64 = rt.key_str(A_Module)
+    rt.def(o, SYM_toStringTag, tag, 0)
+    rt.set_level(o, 1)
+    rt.set_flag(o, F_EXOTIC)
+    for (_, k) in keys {
+        let r: Export = rt.resolve_export(m, k, mut [])
+        let p: u64 = rt.export_place(r)
+        if p == 0 { continue }
+        rt.modules[m].ns_keys.push(k)
+        rt.modules[m].ns_places.push(p)
+        if !is_index(k) { rt.atoms[k].flags = rt.atoms[k].flags | A_PERM }
+    }
+    v
+}
+
+fn Rt.export_place(mut rt: Rt, r: Export) -> u64 {
+    match r {
+        .At(p) => p
+        .Whole(t) => {
+            let ns: u64 = rt.namespace(t)
+            let e: u64 = rt.alloc_exact((K_ENV << 32) | (1 << 40), 1, ns)
+            rt.consts.push(CELL0 | e)
+            e
+        }
+        _ => 0
+    }
+}
+
+fn Rt.modns_own(mut rt: Rt, o: u64, k: u32) -> Desc {
+    let m: u64 = rt.heap[o + 2]
+    for i in 0..rt.modules[m].ns_keys.len() {
+        if rt.modules[m].ns_keys[i] == k {
+            let p: u64 = rt.modules[m].ns_places[i]
+            let v: u64 = rt.heap[(p & 0xFFFF_FFFF) + 1 + (p >> 32)]
+            if v == TDZ { rt.throw_tdz(k.to_u64()); return Desc { exc: true } }
+            return data_desc(v, W | E)
+        }
+    }
+    Desc {}
+}
+fn Rt.modns_has(rt: Rt, o: u64, k: u32) -> bool { rt.modules[rt.heap[o + 2]].ns_keys.contains(k) }
+fn Rt.modns_keys(rt: Rt, o: u64) -> Vec<u32> { rt.modules[rt.heap[o + 2]].ns_keys.clone() }
+
+/// Links a graph whose requests all have modules: false after throwing a SyntaxError.
+pub fn Rt.link_module(mut rt: Rt, m: u32) -> bool {
+    let order: Vec<u32> = []
+    let todo: Vec<u32> = [m]
+    while todo.len() > 0 {
+        let x: u32 = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if rt.modules[x].status != MS_NEW { continue }
+        rt.modules[x].status = MS_LINKING
+        order.push(x)
+        rt.make_module_env(x)
+        for t in rt.modules[x].targets { if rt.modules[t].status == MS_NEW { todo.push(t) } }
+    }
+    for x in order {
+        if !rt.link_imports(x) {
+            for y in order { rt.modules[y].status = MS_NEW }
+            return false
+        }
+    }
+    for x in order { rt.modules[x].status = MS_LINKED }
+    true
+}
+
+fn Rt.make_module_env(mut rt: Rt, m: u32) {
+    let u: u32 = rt.modules[m].unit
+    let n: u64 = rt.units[u].ast.scopes[1].env_slots.to_u64()
+    let e: u64 = rt.alloc_exact((K_ENV << 32) | (n << 40), n, UNDEF)
+    for b in rt.units[u].ast.scopes[1].bindings { if b.captured && lexical(b.kind) { rt.heap[e + 1 + b.slot.to_u64()] = TDZ } }
+    rt.modules[m].values[MV_ENV] = CELL0 | e
+    let f: u64 = rt.unit_function(u, CELL0 | e, UNDEF, 0)
+    rt.modules[m].values[MV_BODY] = f
+}
+
+fn Rt.link_imports(mut rt: Rt, m: u32) -> bool {
+    let u: u32 = rt.modules[m].unit
+    let e: u64 = ref_of(rt.modules[m].values[MV_ENV])
+    // Every indirect export must exist.
+    for x in rt.units[u].ast.exports.clone() {
+        if x.exported == 0 || x.module == std.u32.MAX { continue }
+        let k: u32 = rt.unit_atom(u, x.exported)
+        let r: Export = rt.resolve_export(m, k, mut [])
+        if !rt.found_export(r, m, x.module, k) { return false }
+    }
+    for i in rt.units[u].ast.imports.clone() {
+        let slot: u32 = NONE
+        for b in rt.units[u].ast.scopes[1].bindings { if b.name == i.local && b.kind is .Import { slot = b.slot } }
+        let t: u32 = rt.modules[m].targets[i.module]
+        let r: Export = .Whole(t)
+        if i.imported != 0 {
+            let k: u32 = rt.unit_atom(u, i.imported)
+            r = rt.resolve_export(t, k, mut [])
+            if !rt.found_export(r, m, i.module, k) { return false }
+        }
+        let p: u64 = rt.export_place(r)
+        if slot != NONE { rt.heap[e + 1 + slot.to_u64()] = p }
+    }
+    // Functions exist before any module of the graph runs.
+    for d in rt.units[u].ast.scopes[1].fn_decls.clone() {
+        let nd: js.ast.Node = rt.units[u].ast.nodes[d]
+        if rt.units[u].ast.refs[nd.b] is .Env { slot, .. } {
+            let f: u64 = rt.decl_closure(u, nd.a, CELL0 | e)
+            rt.heap[e + 1 + slot.to_u64()] = f
+        }
+    }
+    true
+}
+
+fn Rt.found_export(mut rt: Rt, r: Export, m: u32, request: u32, k: u32) -> bool {
+    if r is .Missing | .Ambiguous {
+        let from: str = rt.units[rt.modules[m].unit].ast.requests[request].clone()
+        let name: str = rt.key_text(k)
+        if r is .Missing { rt.throw_syntax("The requested module '$from' does not provide an export named '$name'") }
+        else { rt.throw_syntax("The requested module '$from' contains conflicting star exports for name '$name'") }
+        return false
+    }
+    true
+}
+
+fn Rt.decl_closure(mut rt: Rt, unit: u32, f: u32, env: u64) -> u64 {
+    let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
+    let id: u32 = fn_id(mut rt, mut u, unit, f)
+    rt.units[unit] = move u
+    rt.new_closure(id, env, UNDEF)
+}
+
+// ---- Evaluation, after the specification's cyclic module algorithm
+
+/// Links and runs a module graph. Answers a promise for its completion; `EXC` when linking failed.
+pub fn Rt.evaluate_module(mut rt: Rt, m0: u32) -> u64 {
+    let m: u32 = m0
+    if !rt.link_module(m) { return EXC }
+    if rt.modules[m].status >= MS_ASYNC && !rt.modules[m].synthetic { m = rt.modules[m].cycle }
+    if rt.modules[m].synthetic { return rt.resolved_promise(UNDEF) }
+    if rt.modules[m].status >= MS_ASYNC && rt.is_kind(rt.modules[m].values[MV_PROMISE], K_PROMISE) { return rt.modules[m].values[MV_PROMISE] }
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    let stack: Vec<u32> = []
+    let next: u32 = 1
+    if rt.modules[m].status == MS_DONE {
+        if rt.modules[m].failed { rt.reject_promise(p, rt.modules[m].values[MV_ERROR]) } else { rt.resolve_promise(p, UNDEF) }
+    } else if !rt.evaluate_inner(m, mut stack, mut next) {
+        let e: u64 = rt.take_exc()
+        for x in stack { rt.modules[x].status = MS_DONE; rt.modules[x].failed = true; rt.modules[x].values[MV_ERROR] = e; rt.modules[x].cycle = x }
+        rt.reject_promise(p, e)
+    } else if rt.modules[m].order == 0 { rt.resolve_promise(p, UNDEF) }
+    rt.modules[m].values[MV_PROMISE] = p
+    rt.roots.truncate(rt.roots.len() - 1)
+    p
+}
+
+fn Rt.evaluate_inner(mut rt: Rt, m: u32, mut stack: Vec<u32>, mut next: u32) -> bool {
+    let st: u32 = rt.modules[m].status
+    if st == MS_ASYNC || st == MS_DONE {
+        if rt.modules[m].failed { rt.exc = rt.modules[m].values[MV_ERROR]; return false }
+        return true
+    }
+    if st == MS_EVALUATING { return true }
+    rt.modules[m].status = MS_EVALUATING
+    rt.modules[m].index = next
+    rt.modules[m].low = next
+    rt.modules[m].pending = 0
+    next += 1
+    stack.push(m)
+    let targets: Vec<u32> = rt.modules[m].targets.clone()
+    let seen: Vec<u32> = []
+    for t0 in targets {
+        let t: u32 = t0
+        if !rt.evaluate_inner(t, mut stack, mut next) { return false }
+        if rt.modules[t].synthetic { continue }
+        if rt.modules[t].status == MS_EVALUATING { if rt.modules[t].low < rt.modules[m].low { rt.modules[m].low = rt.modules[t].low } }
+        else {
+            t = rt.modules[t].cycle
+            if rt.modules[t].failed { rt.exc = rt.modules[t].values[MV_ERROR]; return false }
+        }
+        if rt.modules[t].order != 0 && rt.modules[t].status != MS_DONE && !seen.contains(t) {
+            seen.push(t)
+            rt.modules[m].pending += 1
+            rt.modules[t].parents.push(m)
+        }
+    }
+    let tla: bool = rt.units[rt.modules[m].unit].ast.has_tla
+    if rt.modules[m].pending > 0 || tla {
+        rt.module_order += 1
+        rt.modules[m].order = rt.module_order
+        if rt.modules[m].pending == 0 { rt.run_async_module(m) }
+    } else {
+        let f: u64 = rt.modules[m].values[MV_BODY]
+        if rt.call(f, UNDEF, []) == EXC { return false }
+    }
+    if rt.modules[m].low == rt.modules[m].index {
+        while true {
+            let x: u32 = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            rt.modules[x].status = if rt.modules[x].order == 0 { MS_DONE } else { MS_ASYNC }
+            rt.modules[x].cycle = m
+            if x == m { break }
+        }
+    }
+    true
+}
+
+fn Rt.run_async_module(mut rt: Rt, m: u32) {
+    let f: u64 = rt.modules[m].values[MV_BODY]
+    let p: u64 = rt.call(f, UNDEF, [])
+    rt.on_settled(p, "module", module_ran, module_threw, int(m.to_i32()))
+}
+
+fn module_ran(mut rt: Rt, a: Args) -> u64 { rt.module_finished(as_int(rt.data(a, 0)).to_u32()); UNDEF }
+fn module_threw(mut rt: Rt, a: Args) -> u64 { rt.module_broke(as_int(rt.data(a, 0)).to_u32(), rt.arg(a, 0)); UNDEF }
+
+fn Rt.module_finished(mut rt: Rt, m: u32) {
+    if rt.modules[m].status == MS_DONE { return }
+    rt.modules[m].status = MS_DONE
+    rt.settle_module(m, false, UNDEF)
+    // Parents that waited only for this one, in the order they became async.
+    let ready: Vec<u32> = []
+    rt.gather_ready(m, mut ready)
+    ready.sort_by { a, b => rt.modules[a].order.cmp(rt.modules[b].order) }
+    for x in ready {
+        if rt.modules[x].status == MS_DONE { continue }
+        if rt.units[rt.modules[x].unit].ast.has_tla { rt.run_async_module(x); continue }
+        let f: u64 = rt.modules[x].values[MV_BODY]
+        if rt.call(f, UNDEF, []) == EXC { let e: u64 = rt.take_exc(); rt.module_broke(x, e) }
+        else { rt.modules[x].status = MS_DONE; rt.settle_module(x, false, UNDEF) }
+    }
+}
+
+fn Rt.gather_ready(mut rt: Rt, m: u32, mut out: Vec<u32>) {
+    let ps: Vec<u32> = rt.modules[m].parents.clone()
+    for p in ps {
+        if out.contains(p) || rt.modules[rt.modules[p].cycle].failed { continue }
+        rt.modules[p].pending -= 1
+        if rt.modules[p].pending == 0 {
+            out.push(p)
+            if !rt.units[rt.modules[p].unit].ast.has_tla { rt.gather_ready(p, mut out) }
+        }
+    }
+}
+
+fn Rt.module_broke(mut rt: Rt, m: u32, e: u64) {
+    if rt.modules[m].status == MS_DONE { return }
+    rt.modules[m].status = MS_DONE
+    rt.modules[m].failed = true
+    rt.modules[m].values[MV_ERROR] = e
+    rt.settle_module(m, true, e)
+    let ps: Vec<u32> = rt.modules[m].parents.clone()
+    for p in ps { rt.module_broke(p, e) }
+}
+
+/// Settles the promise of an evaluation that started at `m`, if one did.
+fn Rt.settle_module(mut rt: Rt, m: u32, failed: bool, e: u64) {
+    let p: u64 = rt.modules[m].values[MV_PROMISE]
+    if rt.is_kind(p, K_PROMISE) { if failed { rt.reject_promise(p, e) } else { rt.resolve_promise(p, UNDEF) } }
+}
+
+// ---- import() and import.meta
+
+fn Rt.import_call(mut rt: Rt, spec: u64, options: u64, unit: u32) -> u64 {
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    let kind: str = ""
+    let s: u64 = rt.to_str(spec)
+    if s != EXC && options != UNDEF { if rt.import_kind(options) is .Some(k) { kind = k } else { s = EXC } }
+    rt.roots.truncate(rt.roots.len() - 1)
+    if s == EXC {
+        if rt.stopped { return EXC }
+        let e: u64 = rt.take_exc()
+        rt.reject_promise(p, e)
+        return p
+    }
+    let un: u32 = unit
+    while rt.units[un].outer_unit != 0 { un = rt.units[un].outer_unit }
+    let ticket: u32 = rt.persist(p)
+    rt.events.push(.Import { specifier: rt.to_utf8(s), referrer: rt.units[un].url.clone(), kind, ticket })
+    p
+}
+
+/// The `type` in `{ with: { type: "json" } }`; `.None` when it threw.
+fn Rt.import_kind(mut rt: Rt, o: u64) -> Option<str> {
+    if !is_obj(o) { rt.throw_type("The second argument of import() must be an object"); return .None }
+    let w: u64 = rt.get(o, A_with)
+    if w == EXC { return .None }
+    if w == UNDEF { return .Some("") }
+    if !is_obj(w) { rt.throw_type("The 'with' option must be an object"); return .None }
+    let kind: str = ""
+    for k in rt.own_keys(ref_of(w))? {
+        if rt.is_symbol_key(k) { continue }
+        let d: Desc = rt.get_own(ref_of(w), k)
+        if d.exc { return .None }
+        if d.has == 0 || (d.attrs & E) == 0 { continue }
+        let v: u64 = rt.get(w, k)
+        if v == EXC { return .None }
+        if !is_str(v) { rt.throw_type("Import attribute value must be a string"); return .None }
+        if k != A_type { rt.throw_type("Import attribute '${rt.key_text(k)}' is not supported"); return .None }
+        kind = rt.to_utf8(v)
+    }
+    .Some(kind)
+}
+
+/// Completes an `import()`: evaluates `m`, whose graph is loaded, and settles the promise the script holds.
+pub fn Rt.finish_import(mut rt: Rt, ticket: u32, m: u32) {
+    let p: u64 = rt.held_value(ticket)
+    rt.release(ticket)
+    let done: u64 = rt.evaluate_module(m)
+    if done == EXC { let e: u64 = rt.take_exc(); rt.reject_promise(p, e); return }
+    let info: u64 = rt.new_array([p, int(m.to_i32())])
+    rt.on_settled(done, "import", import_ran, import_threw, info)
+}
+fn import_ran(mut rt: Rt, a: Args) -> u64 {
+    let info: u64 = rt.data(a, 0)
+    let m: u32 = as_int(rt.elem_raw(ref_of(info), 1)).to_u32()
+    let ns: u64 = rt.namespace(m)
+    rt.resolve_promise(rt.elem_raw(ref_of(info), 0), ns)
+    UNDEF
+}
+fn import_threw(mut rt: Rt, a: Args) -> u64 { rt.reject_promise(rt.elem_raw(ref_of(rt.data(a, 0)), 0), rt.arg(a, 0)); UNDEF }
+
+/// Fails an `import()` with an error value.
+pub fn Rt.fail_import(mut rt: Rt, ticket: u32, e: u64) { let p: u64 = rt.held_value(ticket); rt.release(ticket); rt.reject_promise(p, e) }
+
+/// `import.meta`: made once per module, with `url`. Hosts can add to it through `rt.module_meta`.
+fn Rt.import_meta(mut rt: Rt, unit: u32) -> u64 { let m: u32 = rt.units[unit].module; rt.module_meta(m) }
+
+pub fn Rt.module_meta(mut rt: Rt, m: u32) -> u64 {
+    if rt.metas.get_view(m) is .Some(h) { return rt.held[h] }
+    let o: u64 = rt.object_with(4)
+    rt.set_proto_raw(ref_of(o), 0)
+    let url: u64 = rt.str(rt.modules[m].url)
+    rt.put(o, A_url, url)
+    let h: u32 = rt.persist(o)
+    rt.metas.insert(m, h)
+    o
+}

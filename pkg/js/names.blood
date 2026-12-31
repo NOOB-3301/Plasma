@@ -157,23 +157,25 @@ pub const A_GeneratorFunction: u32 = 153
 pub const A_AsyncFunction: u32 = 154
 pub const A_AsyncGeneratorFunction: u32 = 155
 pub const A_concat: u32 = 156
+pub const A_Module: u32 = 157
+pub const A_Arguments: u32 = 158
 
 // Well-known symbols follow the names.
-pub const SYM_iterator: u32 = 157
-pub const SYM_asyncIterator: u32 = 158
-pub const SYM_hasInstance: u32 = 159
-pub const SYM_toPrimitive: u32 = 160
-pub const SYM_toStringTag: u32 = 161
-pub const SYM_species: u32 = 162
-pub const SYM_isConcatSpreadable: u32 = 163
-pub const SYM_unscopables: u32 = 164
-pub const SYM_match: u32 = 165
-pub const SYM_matchAll: u32 = 166
-pub const SYM_replace: u32 = 167
-pub const SYM_search: u32 = 168
-pub const SYM_split: u32 = 169
+pub const SYM_iterator: u32 = 159
+pub const SYM_asyncIterator: u32 = 160
+pub const SYM_hasInstance: u32 = 161
+pub const SYM_toPrimitive: u32 = 162
+pub const SYM_toStringTag: u32 = 163
+pub const SYM_species: u32 = 164
+pub const SYM_isConcatSpreadable: u32 = 165
+pub const SYM_unscopables: u32 = 166
+pub const SYM_match: u32 = 167
+pub const SYM_matchAll: u32 = 168
+pub const SYM_replace: u32 = 169
+pub const SYM_search: u32 = 170
+pub const SYM_split: u32 = 171
 
-const NAMES: [str; 156] = [
+const NAMES: [str; 158] = [
     "true", "false", "null", "undefined", "length", "name", "prototype", "constructor", "message", "stack", "cause",
     "errors", "toString", "valueOf", "toJSON", "then", "next", "done", "value", "return", "throw", "get", "set",
     "enumerable", "configurable", "writable", "callee", "caller", "arguments", "index", "input", "groups",
@@ -191,6 +193,6 @@ const NAMES: [str; 156] = [
     "unicode", "unicodeSets", "sticky", "hasIndices", "byteLength", "byteOffset", "buffer", "reason", "status",
     "fulfilled", "rejected", "url", "NaN", "Infinity", "stackTraceLimit", "toLocaleString", "__proto__",
     "description", "test", "with", "type", "using", "Generator", "AsyncGenerator", "GeneratorFunction",
-    "AsyncFunction", "AsyncGeneratorFunction", "concat",
+    "AsyncFunction", "AsyncGeneratorFunction", "concat", "Module", "Arguments",
 ]
 const SYMBOL_NAMES: [str; 13] = ["Symbol.iterator", "Symbol.asyncIterator", "Symbol.hasInstance", "Symbol.toPrimitive", "Symbol.toStringTag", "Symbol.species", "Symbol.isConcatSpreadable", "Symbol.unscopables", "Symbol.match", "Symbol.matchAll", "Symbol.replace", "Symbol.search", "Symbol.split"]

@@ -63,7 +63,7 @@ fn Rt.intern(mut rt: Rt, v: u64) -> u32 {
         let s: [u8] = rt.latin1(t)
         let n: u64 = 0
         let ok: bool = s[0] != '0' || t.len == 1
-        for c in s { if c < '0' || c > '9' { ok = false; break } n = n * 10 + (c - '0').to_u64() }
+        for c in s { if c < '0' || c > '9' { ok = false; break }; n = n * 10 + (c - '0').to_u64() }
         if ok && n < 0x7FFF_FFFF { return n.to_u32() | INDEX }
         if ok && n < 0xFFFF_FFFF { big = A_BIGINDEX }
         rt.heap[i] = rt.heap[i] | S_NOTINDEX

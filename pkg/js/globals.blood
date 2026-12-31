@@ -1,0 +1,234 @@
+/// Class numbers, intrinsic objects and the global object.
+namespace js
+
+// Classes in registration order. Built-ins outside the core fill in the ones marked "library".
+pub const C_OBJECT: u32 = 1
+pub const C_FUNCTION: u32 = 2
+pub const C_ERROR: u32 = 3
+pub const C_TYPE_ERROR: u32 = 4
+pub const C_RANGE_ERROR: u32 = 5
+pub const C_SYNTAX_ERROR: u32 = 6
+pub const C_REFERENCE_ERROR: u32 = 7
+pub const C_EVAL_ERROR: u32 = 8
+pub const C_URI_ERROR: u32 = 9
+pub const C_AGGREGATE_ERROR: u32 = 10
+pub const C_ARRAY: u32 = 11
+pub const C_BOOLEAN: u32 = 12
+pub const C_SYMBOL: u32 = 13
+pub const C_ITERATOR: u32 = 14
+pub const C_PROMISE: u32 = 15
+pub const C_MAP: u32 = 16
+pub const C_SET: u32 = 17
+pub const C_WEAKMAP: u32 = 18
+pub const C_WEAKSET: u32 = 19
+pub const C_WEAKREF: u32 = 20
+pub const C_FINREG: u32 = 21
+pub const C_PROXY: u32 = 22
+pub const C_STRING: u32 = 23        // library from here on
+pub const C_NUMBER: u32 = 24
+pub const C_BIGINT: u32 = 25
+pub const C_REGEXP: u32 = 26
+pub const C_DATE: u32 = 27
+pub const C_ARRAYBUFFER: u32 = 28
+pub const C_SHAREDARRAYBUFFER: u32 = 29
+pub const C_DATAVIEW: u32 = 30
+pub const C_TYPEDARRAY: u32 = 31    // %TypedArray%, not a global
+pub const C_INT8ARRAY: u32 = 32     // then the element types in T_* order
+
+// Intrinsics: `rt.intrinsic(I_*)` makes one when first asked.
+pub const I_OBJECT_PROTO: u64 = 0
+pub const I_FUNCTION_PROTO: u64 = 1
+pub const I_THROWER: u64 = 2
+pub const I_ARRAY_VALUES: u64 = 3
+pub const I_ITER_NEXT: u64 = 4
+pub const I_ITER_PROTO: u64 = 5
+pub const I_ASYNC_ITER_PROTO: u64 = 6
+pub const I_ARRAY_ITER_PROTO: u64 = 7
+pub const I_MAP_ITER_PROTO: u64 = 8
+pub const I_SET_ITER_PROTO: u64 = 9
+pub const I_STRING_ITER_PROTO: u64 = 10
+pub const I_SYNC_ASYNC_PROTO: u64 = 11
+pub const I_GEN_PROTO: u64 = 12
+pub const I_GENFN_PROTO: u64 = 13
+pub const I_ASYNCGEN_PROTO: u64 = 14
+pub const I_ASYNCGENFN_PROTO: u64 = 15
+pub const I_ASYNCFN_PROTO: u64 = 16
+pub const I_EVAL: u64 = 17
+pub const I_HAS_INSTANCE: u64 = 18
+pub const I_PROMISE_THEN: u64 = 19
+pub const I_HELPER_PROTO: u64 = 20
+pub const I_WRAP_PROTO: u64 = 21
+const INTRINSICS: u64 = 22
+
+/// Native number of Function.prototype.call, which the interpreter runs itself.
+const NATIVE_CALL: u64 = 1
+
+@inline
+pub fn Rt.intrinsic(mut rt: Rt, i: u64) -> u64 {
+    if rt.intrinsics[i] == UNDEF { rt.make_intrinsic(i) }
+    rt.intrinsics[i]
+}
+
+fn Rt.setup_globals(mut rt: Rt) {
+    rt.intrinsics = Vec.filled(INTRINSICS, UNDEF)
+    rt.obj_shapes = Vec.filled(64, 0)
+    // Object.prototype and Function.prototype come first: everything hangs off them.
+    let op: u64 = rt.new_kind(K_OBJECT, 0, 0)
+    rt.intrinsics[I_OBJECT_PROTO] = OBJ0 | op
+    rt.become_proto(op)
+    rt.natives.push(NativeInfo { f: no_op })
+    rt.natives.push(NativeInfo { f: fn_call, len: 1 })
+    let fp: u64 = rt.new_kind(K_NATIVE, op, 0)
+    rt.heap[fp] = rt.heap[fp] | F_CALLABLE | F_LAZYFN
+    rt.heap[fp + 2] = 0
+    rt.intrinsics[I_FUNCTION_PROTO] = OBJ0 | fp
+    rt.become_proto(fp)
+    rt.setup_roots()
+    let g: u64 = rt.new_kind(K_GLOBAL, op, 0)
+    rt.global = g
+    rt.to_dict(g)
+    rt.def(g, A_globalThis, OBJ0 | g, WC)
+    rt.def(g, A_undefined, UNDEF, 0)
+    rt.def(g, A_NaN, NAN, 0)
+    rt.def(g, A_Infinity, num(std.f64.INFINITY), 0)
+    rt.add_class(Class { hidden: true, ..Class.new("", 0, illegal_constructor, no_members) })
+    rt.add_class(Class.new("Object", 1, object_ctor, object_init))
+    rt.protos[C_OBJECT] = op.to_u32()
+    rt.add_class(Class.new("Function", 1, function_ctor, function_init))
+    rt.protos[C_FUNCTION] = fp.to_u32()
+    rt.add_class(Class.new("Error", 1, error_ctor, error_init))
+    for n in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"] {
+        rt.add_class(Class { parent: C_ERROR, ..Class.new(n, 1, native_error_ctor, native_error_init) })
+    }
+    rt.add_class(Class { parent: C_ERROR, ..Class.new("AggregateError", 2, native_error_ctor, native_error_init) })
+    rt.add_class(Class { proto_kind: K_ARRAY, ..Class.new("Array", 1, array_ctor, array_init) })
+    rt.add_class(Class { proto_kind: K_PRIM, ..Class.new("Boolean", 1, boolean_ctor, boolean_init) })
+    rt.add_class(Class.new("Symbol", 0, symbol_ctor, symbol_init))
+    rt.add_class(Class.new("Iterator", 0, iterator_ctor, iterator_init))
+    rt.add_class(Class.new("Promise", 1, promise_ctor, promise_init))
+    rt.add_class(Class.new("Map", 0, map_ctor, map_init))
+    rt.add_class(Class.new("Set", 0, set_ctor, set_init))
+    rt.add_class(Class.new("WeakMap", 0, weakmap_ctor, weakmap_init))
+    rt.add_class(Class.new("WeakSet", 0, weakset_ctor, weakset_init))
+    rt.add_class(Class.new("WeakRef", 1, weakref_ctor, weakref_init))
+    rt.add_class(Class.new("FinalizationRegistry", 1, finreg_ctor, finreg_init))
+    rt.add_class(Class.new("Proxy", 2, proxy_ctor, proxy_init))
+    rt.add_library()
+    rt.lazy_value(g, "Reflect", make_reflect, WC)
+    rt.method(g, "eval", 1, global_eval)
+}
+
+fn no_op(mut rt: Rt, a: Args) -> u64 { let _: (u64, u32) = (rt.top, a.n); UNDEF }
+
+fn Rt.make_intrinsic(mut rt: Rt, i: u64) {
+    let op: u64 = ref_of(rt.intrinsics[I_OBJECT_PROTO])
+    let fp: u64 = ref_of(rt.intrinsics[I_FUNCTION_PROTO])
+    match i {
+        I_THROWER => {
+            let f: u64 = rt.closure("%thrower", 0, throw_restricted, UNDEF, UNDEF)
+            rt.intrinsics[i] = f
+            rt.freeze_raw(ref_of(f), 3)
+        }
+        I_ARRAY_VALUES => { let f: u64 = rt.get(OBJ0 | rt.proto(C_ARRAY), rt.atom("values")); if rt.intrinsics[i] == UNDEF { rt.intrinsics[i] = f } }
+        I_ITER_PROTO => { rt.intrinsics[i] = OBJ0 | rt.proto(C_ITERATOR) }
+        I_ASYNC_ITER_PROTO => {
+            let o: u64 = rt.new_kind(K_OBJECT, op, 0)
+            rt.method(o, "@@asyncIterator", 0, return_this)
+            rt.intrinsics[i] = OBJ0 | o
+        }
+        I_ITER_NEXT | I_ARRAY_ITER_PROTO => {
+            let o: u64 = rt.iter_proto("Array Iterator", array_iter_next)
+            rt.intrinsics[I_ARRAY_ITER_PROTO] = o
+            let n: u64 = rt.get(o, A_next)
+            rt.intrinsics[I_ITER_NEXT] = n
+        }
+        I_MAP_ITER_PROTO => { let o: u64 = rt.iter_proto("Map Iterator", map_iter_next); rt.intrinsics[i] = o }
+        I_SET_ITER_PROTO => { let o: u64 = rt.iter_proto("Set Iterator", set_iter_next); rt.intrinsics[i] = o }
+        I_STRING_ITER_PROTO => { let o: u64 = rt.iter_proto("String Iterator", string_iter_next); rt.intrinsics[i] = o }
+        I_SYNC_ASYNC_PROTO => {
+            let p: u64 = ref_of(rt.intrinsic(I_ASYNC_ITER_PROTO))
+            let o: u64 = rt.new_kind(K_OBJECT, p, 0)
+            sync_async_members(mut rt, o)
+            rt.intrinsics[i] = OBJ0 | o
+        }
+        I_GEN_PROTO | I_GENFN_PROTO => {
+            let p: u64 = ref_of(rt.intrinsic(I_ITER_PROTO))
+            let (g, f): (u64, u64) = rt.function_family(p, "Generator", generator_members)
+            rt.intrinsics[I_GEN_PROTO] = g
+            rt.intrinsics[I_GENFN_PROTO] = f
+            rt.hidden_ctor(f, "GeneratorFunction", generator_function_ctor)
+        }
+        I_ASYNCGEN_PROTO | I_ASYNCGENFN_PROTO => {
+            let p: u64 = ref_of(rt.intrinsic(I_ASYNC_ITER_PROTO))
+            let (g, f): (u64, u64) = rt.function_family(p, "AsyncGenerator", async_generator_members)
+            rt.intrinsics[I_ASYNCGEN_PROTO] = g
+            rt.intrinsics[I_ASYNCGENFN_PROTO] = f
+            rt.hidden_ctor(f, "AsyncGeneratorFunction", async_generator_function_ctor)
+        }
+        I_ASYNCFN_PROTO => {
+            let f: u64 = rt.new_kind(K_OBJECT, fp, 0)
+            rt.tag(f, "AsyncFunction")
+            rt.intrinsics[i] = OBJ0 | f
+            rt.hidden_ctor(OBJ0 | f, "AsyncFunction", async_function_ctor)
+        }
+        I_EVAL => { let f: u64 = rt.get(OBJ0 | rt.global, A_eval); rt.intrinsics[i] = f }
+        I_HAS_INSTANCE => {
+            let f: u64 = rt.closure("[Symbol.hasInstance]", 1, fn_has_instance, UNDEF, UNDEF)
+            rt.intrinsics[i] = f
+        }
+        I_PROMISE_THEN => { let p: u64 = rt.proto(C_PROMISE); if rt.intrinsics[i] == UNDEF { let f: u64 = rt.get(OBJ0 | p, A_then); rt.intrinsics[i] = f } }
+        I_HELPER_PROTO => {
+            let p: u64 = ref_of(rt.intrinsic(I_ITER_PROTO))
+            let o: u64 = rt.new_kind(K_OBJECT, p, 0)
+            helper_members(mut rt, o)
+            rt.tag(o, "Iterator Helper")
+            rt.intrinsics[i] = OBJ0 | o
+        }
+        I_WRAP_PROTO => {
+            let p: u64 = ref_of(rt.intrinsic(I_ITER_PROTO))
+            let o: u64 = rt.new_kind(K_OBJECT, p, 0)
+            wrapped_members(mut rt, o)
+            rt.intrinsics[i] = OBJ0 | o
+        }
+        _ => {}
+    }
+}
+
+fn Rt.iter_proto(mut rt: Rt, tag: str, next: fn(mut Rt, Args) -> u64) -> u64 {
+    let p: u64 = ref_of(rt.intrinsic(I_ITER_PROTO))
+    let o: u64 = rt.new_kind(K_OBJECT, p, 0)
+    rt.natives.push(NativeInfo { f: next, name: A_next, step: true })
+    let f: u64 = rt.native_object((rt.natives.len() - 1).to_u32())
+    rt.def(o, A_next, f, WC)
+    rt.tag(o, tag)
+    OBJ0 | o
+}
+
+/// The prototype of generator objects and of the functions that make them.
+fn Rt.function_family(mut rt: Rt, parent: u64, tag: str, list: fn(mut Rt, u64) -> ()) -> (u64, u64) {
+    let fp: u64 = ref_of(rt.intrinsics[I_FUNCTION_PROTO])
+    let g: u64 = rt.new_kind(K_OBJECT, parent, 0)
+    let f: u64 = rt.new_kind(K_OBJECT, fp, 0)
+    list(mut rt, g)
+    rt.tag(g, tag)
+    rt.def(g, A_constructor, OBJ0 | f, C)
+    rt.def(f, A_prototype, OBJ0 | g, C)
+    rt.tag(f, "${tag}Function")
+    (OBJ0 | g, OBJ0 | f)
+}
+
+/// The constructor of a function family (`GeneratorFunction`), reachable only through its prototype.
+fn Rt.hidden_ctor(mut rt: Rt, proto: u64, name: str, f: fn(mut Rt, Args) -> u64) {
+    let k: u32 = rt.atom(name)
+    rt.natives.push(NativeInfo { f, name: k, len: 1, ctor: true })
+    let c: u64 = rt.native_object((rt.natives.len() - 1).to_u32())
+    let o: u64 = ref_of(c)
+    rt.materialize_fn(o)
+    let fc: u64 = rt.ctor(C_FUNCTION)
+    rt.set_proto_raw(o, fc)
+    rt.def(o, A_prototype, proto, 0)
+    rt.def(ref_of(proto), A_constructor, c, C)
+}
+
+pub fn return_this(mut rt: Rt, a: Args) -> u64 { let _: u64 = rt.top; a.this }
+fn global_eval(mut rt: Rt, a: Args) -> u64 { rt.indirect_eval(rt.arg(a, 0)) }

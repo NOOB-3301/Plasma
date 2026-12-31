@@ -1,0 +1,188 @@
+/// What property sites do when their inline cache misses.
+///
+/// A site's words after the instruction: `name | where << 32`, `shape | holder << 32` (for writes: `| new
+/// shape << 32`), `epoch`. `where` is an offset in the object's cell, or IC_FAR | place in the slots cell.
+namespace js
+
+const IC_FAR: u32 = 0x4000_0000
+
+/// Where slot `i` of an object with shape `s` is, as a cache stores it.
+@inline
+@overflow(wrap)
+fn Rt.ic_place(rt: Rt, s: u32, i: u32) -> u32 {
+    let sh: Shape = rt.shapes[s]
+    if i < sh.ninline { sh.base + i } else { IC_FAR | (i - sh.ninline + 1) }
+}
+
+fn Rt.set_op(mut rt: Rt, ip: u64, op: u64) { rt.code[ip] = (rt.code[ip] & ~0xFF) | op }
+
+/// Reads the property of site `ip` from `v` and refills its cache.
+@inline(never)
+@overflow(wrap)
+fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
+    let k: u32 = rt.code[ip + 1].to_u32()
+    let op: u64 = rt.code[ip] & 0xFF
+    let method: bool = op == B_GETM || op == B_GETMP
+    if !is_obj(v) {
+        if !is_nullish(v) {
+            if is_str(v) && k == A_length { return uint(rt.str_len(v)) }
+            let p: u64 = rt.proto_of_prim(v)
+            return rt.get_cached(p, k, v)
+        }
+        return rt.get_prim(v, k)
+    }
+    let o: u64 = ref_of(v)
+    let s: u32 = rt.shape_of(o)
+    // Shapes this site doesn't hold may be known elsewhere.
+    let e: Stub = rt.stubs[stub_index(s, k)]
+    if e.shape == s && e.key == k && (e.holder == 0 || e.epoch == rt.epoch) {
+        let h: u64 = if e.holder == 0 { o } else { e.holder.to_u64() }
+        let x: u64 = rt.heap[if e.at < IC_FAR { h + e.at.to_u64() } else { (rt.heap[h + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
+        rt.fill_get(ip, s, e.at, e.holder, method, x)
+        if x < LAZY0 { return x }
+        if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
+    }
+    let w: u64 = rt.heap[o]
+    if (w & F_EXOTIC) != 0 || (w & F_LAZYFN) != 0 && (k == A_length || k == A_name || k == A_prototype) { return rt.get_from(o, k, v) }
+    let h: u64 = o
+    while h != 0 {
+        if h != o && (rt.has_flag(h, F_EXOTIC) || rt.has_flag(h, F_LAZYFN) && (k == A_length || k == A_name || k == A_prototype)) { return rt.get_from(o, k, v) }
+        if k == A_length && rt.kind(h) == K_ARRAY { return rt.get_from(o, k, v) }
+        let hs: u32 = rt.shape_of(h)
+        let i: u32 = rt.find(hs, k)
+        if i != NONE {
+            let x: u64 = rt.heap[rt.slot_at(h, i)]
+            if x >= LAZY0 && x < CELL0 { x = rt.materialize(h, i); if x == EXC { return EXC } }
+            let at: u32 = rt.ic_place(hs, i)
+            let holder: u32 = if h == o { 0 } else { h.to_u32() }
+            // An own property of a changing dictionary is fine: removing one gives the object a new shape.
+            rt.fill_get(ip, s, at, holder, method, x)
+            rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at, holder, epoch: rt.epoch }
+            if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
+            return x
+        }
+        h = rt.proto_of(h)
+    }
+    UNDEF
+}
+
+@inline
+@overflow(wrap)
+fn stub_index(s: u32, k: u32) -> u64 { ((s * 0x9E37_79B1 ^ k * 0x85EB_CA6B) >> 20).to_u64() & 1023 }
+
+@inline
+fn Rt.fill_get(mut rt: Rt, ip: u64, s: u32, at: u32, holder: u32, method: bool, x: u64) {
+    rt.code[ip + 1] = (rt.code[ip + 1] & 0xFFFF_FFFF) | (at.to_u64() << 32)
+    rt.code[ip + 2] = s.to_u64() | (holder.to_u64() << 32)
+    rt.code[ip + 3] = rt.epoch
+    let near: bool = at < IC_FAR && holder == 0 && x < LAZY0
+    if method { rt.set_op(ip, if holder != 0 && x < LAZY0 { B_GETMP } else { B_GETM }) } else { rt.set_op(ip, if near { B_GETPOWN } else { B_GETP }) }
+}
+
+/// A lookup from a prototype with a primitive receiver, through the shared cache.
+fn Rt.get_cached(mut rt: Rt, p: u64, k: u32, recv: u64) -> u64 {
+    let s: u32 = rt.shape_of(p)
+    let e: Stub = rt.stubs[stub_index(s, k)]
+    if e.shape == s && e.key == k && e.holder == p.to_u32() && e.epoch == rt.epoch {
+        let x: u64 = rt.heap[if e.at < IC_FAR { p + e.at.to_u64() } else { (rt.heap[p + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
+        if x < LAZY0 { return x }
+    }
+    let i: u32 = rt.find(s, k)
+    let r: u64 = rt.get_prim(recv, k)
+    if i != NONE && !rt.has_flag(p, F_LAZYFN) && rt.shape_of(p) == s { rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: rt.ic_place(s, i), holder: p.to_u32(), epoch: rt.epoch } }
+    r
+}
+
+/// Writes the property of site `ip` on `v` and refills its cache.
+@inline(never)
+@overflow(wrap)
+fn Rt.set_miss(mut rt: Rt, ip: u64, v: u64, x: u64) -> u64 {
+    let k: u32 = rt.code[ip + 1].to_u32()
+    let op: u64 = rt.code[ip] & 0xFF
+    let strict: bool = (rt.code[ip] & 0x100) != 0
+    if !is_obj(v) { return rt.set(v, k, x, strict) }
+    let o: u64 = ref_of(v)
+    let s: u32 = rt.shape_of(o)
+    if op == B_DEFP { rt.def(o, k, x, WEC) }
+    else {
+        if rt.has_flag(o, F_EXOTIC | F_LAZYFN) || rt.kind(o) == K_ARRAY && k == A_length { return rt.set(v, k, x, strict) }
+        let i: u32 = rt.find(s, k)
+        if i != NONE && (rt.attrs_at(s, i) & (W | ACC)) == W && !rt.has_flag(o, F_WATCH) {
+            let at: u32 = rt.ic_place(s, i)
+            rt.heap[rt.slot_at(o, i)] = x
+            rt.code[ip + 1] = k.to_u64() | (at.to_u64() << 32)
+            rt.code[ip + 2] = s.to_u64()
+            rt.set_op(ip, if at < IC_FAR { B_SETPOWN } else { B_SETP })
+            return TRUE
+        }
+        let r: u64 = rt.set(v, k, x, strict)
+        if r == EXC { return EXC }
+    }
+    // Did that add a property by moving to the next shape? Then the next object can do the same, as long
+    // as no prototype changes.
+    let n: u32 = rt.shape_of(o)
+    if n != s && (rt.shapes[s].flags & SH_DICT) == 0 && (rt.shapes[n].flags & SH_DICT) == 0 && rt.shapes[n].count == rt.shapes[s].count + 1 && rt.shapes[n].proto == rt.shapes[s].proto && rt.transition(s, k, WEC) == n {
+        rt.code[ip + 1] = k.to_u64() | (rt.ic_place(n, rt.shapes[s].count).to_u64() << 32)
+        rt.code[ip + 2] = s.to_u64() | (n.to_u64() << 32)
+        rt.code[ip + 3] = rt.epoch
+        rt.set_op(ip, if op == B_DEFP { B_DEFP } else { B_SETP })
+    }
+    TRUE
+}
+
+/// `v[key] = x`.
+fn Rt.set_value(mut rt: Rt, v: u64, key: u64, x: u64, strict: bool) -> u64 {
+    if is_nullish(v) {
+        let what: str = if v == NULL { "null" } else { "undefined" }
+        if is_obj(key) { return rt.throw_type("Cannot set properties of $what") }
+        let k: u32 = rt.key_of_prim(key)
+        return rt.throw_type("Cannot set properties of $what (setting '${rt.key_text(k)}')")
+    }
+    let k: u32 = rt.to_key(key)
+    if k == KEY_EXC { return EXC }
+    rt.set(v, k, x, strict)
+}
+
+/// The shape of an object literal, remembered at its site.
+fn Rt.literal_shape(mut rt: Rt, pc: u64, n: u64) -> u64 {
+    let l: u64 = rt.code[pc] & 0xFFFF_FFFF
+    let room: u64 = rt.cell_words(n + 2) - 2
+    let s: u32 = rt.root_shape(ref_of(rt.intrinsics[I_OBJECT_PROTO]), 2, room)
+    for i in 0..n {
+        let k: u32 = rt.key_lists[l + 1 + i]
+        let t: u32 = rt.transition(s, k, WEC)
+        s = if t != 0 { t } else { rt.extend_shape(s, k, WEC) }
+    }
+    rt.code[pc] = l | (s.to_u64() << 32)
+    s.to_u64()
+}
+
+/// After marking: forgets cached shapes and prototypes that died.
+fn Rt.sweep_caches(mut rt: Rt) {
+    for i in 0..rt.ic_sites.len() {
+        let site: u64 = rt.ic_sites[i]
+        let at: u64 = site & 0xFFFF_FFFF
+        let w: u64 = rt.code[at]
+        if site >> 32 == SITE_GLOBAL {
+            if (w >> 63) == 0 && rt.shape_marks_dead(w.to_u32()) { rt.code[at] = 0 }
+            continue
+        }
+        if site >> 32 == SITE_LITERAL {
+            if rt.shape_marks_dead((w >> 32).to_u32()) { rt.code[at] = w & 0xFFFF_FFFF }
+            continue
+        }
+        if w == 0 { continue }
+        let op: u64 = rt.code[at - 2] & 0xFF
+        let other: u32 = (w >> 32).to_u32()
+        let dead: bool = rt.shape_marks_dead(w.to_u32())
+        if op == B_SETP || op == B_SETPOWN || op == B_DEFP { dead = dead || rt.shape_marks_dead(other) }
+        else { dead = dead || other != 0 && !rt.is_marked(other.to_u64()) }
+        if dead { rt.code[at] = 0 }
+    }
+}
+
+const SITE_PROP: u64 = 0
+const SITE_LITERAL: u64 = 1
+const SITE_GLOBAL: u64 = 2
+
+fn Rt.shape_marks_dead(rt: Rt, s: u32) -> bool { s != 0 && (rt.shapes[s].flags & SH_FREE) != 0 }

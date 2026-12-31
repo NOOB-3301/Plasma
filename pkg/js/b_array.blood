@@ -1,0 +1,886 @@
+/// Array and its prototype. Methods work on any array-like; dense arrays take shorter paths where no
+/// script can run in between.
+namespace js
+
+fn array_static_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "from", f: array_from, len: 1 },
+        .{ name: "fromAsync", f: array_from_async, len: 1 },
+        .{ name: "isArray", f: array_is_array, len: 1 },
+        .{ name: "of", f: array_of },
+        .{ name: "@@species", f: return_this, kind: 1 },
+    ])
+}
+fn array_members(mut rt: Rt, o: u64) {
+    rt.members(o, [
+        .{ name: "at", f: array_at, len: 1 },
+        .{ name: "concat", f: array_concat, len: 1 },
+        .{ name: "copyWithin", f: array_copy_within, len: 2 },
+        .{ name: "entries", f: array_entries },
+        .{ name: "every", f: array_every, len: 1 },
+        .{ name: "fill", f: array_fill, len: 1 },
+        .{ name: "filter", f: array_filter, len: 1 },
+        .{ name: "find", f: array_find, len: 1 },
+        .{ name: "findIndex", f: array_find_index, len: 1 },
+        .{ name: "findLast", f: array_find_last, len: 1 },
+        .{ name: "findLastIndex", f: array_find_last_index, len: 1 },
+        .{ name: "flat", f: array_flat },
+        .{ name: "flatMap", f: array_flat_map, len: 1 },
+        .{ name: "forEach", f: array_for_each, len: 1 },
+        .{ name: "includes", f: array_includes, len: 1 },
+        .{ name: "indexOf", f: array_index_of, len: 1 },
+        .{ name: "join", f: array_join, len: 1 },
+        .{ name: "keys", f: array_keys },
+        .{ name: "lastIndexOf", f: array_last_index_of, len: 1 },
+        .{ name: "map", f: array_map, len: 1 },
+        .{ name: "pop", f: array_pop },
+        .{ name: "push", f: array_push_method, len: 1 },
+        .{ name: "reduce", f: array_reduce, len: 1 },
+        .{ name: "reduceRight", f: array_reduce_right, len: 1 },
+        .{ name: "reverse", f: array_reverse },
+        .{ name: "shift", f: array_shift },
+        .{ name: "slice", f: array_slice, len: 2 },
+        .{ name: "some", f: array_some, len: 1 },
+        .{ name: "sort", f: array_sort, len: 1 },
+        .{ name: "splice", f: array_splice, len: 2 },
+        .{ name: "toLocaleString", f: array_to_locale_string },
+        .{ name: "toReversed", f: array_to_reversed },
+        .{ name: "toSorted", f: array_to_sorted, len: 1 },
+        .{ name: "toSpliced", f: array_to_spliced, len: 2 },
+        .{ name: "toString", f: array_to_string },
+        .{ name: "unshift", f: array_unshift, len: 1 },
+        .{ name: "values", f: array_values },
+        .{ name: "with", f: array_with_method, len: 2 },
+    ])
+}
+const UNSCOPABLE: [str; 16] = ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"]
+
+fn array_init(mut rt: Rt, c: u64, p: u64) {
+    array_static_members(mut rt, c)
+    array_members(mut rt, p)
+    let vals: u64 = rt.get(OBJ0 | p, A_values)
+    rt.intrinsics[I_ARRAY_VALUES] = vals
+    rt.def(p, SYM_iterator, vals, WC)
+    let u: u64 = rt.new_kind(K_OBJECT, 0, UNSCOPABLE.len())
+    for n in UNSCOPABLE { rt.put_named(OBJ0 | u, n, TRUE) }
+    rt.def(p, SYM_unscopables, OBJ0 | u, C)
+}
+
+fn array_ctor(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = if a.nt == UNDEF { rt.proto(C_ARRAY) } else { rt.proto_from(a.nt, C_ARRAY) }
+    if p == 0 { return EXC }
+    let r: u64 = rt.new_array_from(p)
+    if a.n == 1 {
+        let v: u64 = rt.arg(a, 0)
+        if is_num(v) {
+            let x: f64 = f64_of(v)
+            if x < 0.0 || x > 4294967295.0 || x != x.trunc() { return rt.throw_range("Invalid array length") }
+            if x <= 4096.0 { rt.reserve_elems(ref_of(r), x.to_u64()) }
+            rt.heap[ref_of(r) + 2] = x.to_u64()
+            return r
+        }
+    }
+    rt.reserve_elems(ref_of(r), a.n.to_u64())
+    for i in 0..a.n { rt.array_push(r, rt.arg(a, i)) }
+    r
+}
+
+/// An empty array with a given prototype.
+fn Rt.new_array_from(mut rt: Rt, p: u64) -> u64 {
+    if p == rt.proto(C_ARRAY) { return rt.array_with(0) }
+    let o: u64 = rt.new_kind(K_ARRAY, p, 0)
+    rt.heap[o + 2] = 0
+    OBJ0 | o
+}
+
+/// ArraySpeciesCreate.
+fn Rt.species(mut rt: Rt, o: u64, n: u64) -> u64 {
+    let is: u64 = rt.is_array(o)
+    if is == EXC { return EXC }
+    if is == FALSE { return rt.sized_array(n) }
+    // The usual case: a plain array of a class nobody touched.
+    let i: u64 = ref_of(o)
+    if rt.kind(i) == K_ARRAY && rt.proto_of(i) == rt.proto(C_ARRAY) && rt.species_epoch == rt.epoch && rt.shapes[rt.shape_of(i)].count == 0 { return rt.sized_array(n) }
+    let c: u64 = rt.get(o, A_constructor)
+    if c == EXC { return EXC }
+    let ac: u64 = OBJ0 | rt.ctor(C_ARRAY)
+    if is_obj(c) {
+        let s: u64 = rt.get(c, SYM_species)
+        if s == EXC { return EXC }
+        if c == ac && s == ac { rt.species_epoch = rt.epoch }
+        c = if s == NULL { UNDEF } else { s }
+    }
+    if c == UNDEF || c == ac { return rt.sized_array(n) }
+    if !rt.is_constructor(c) { return rt.throw_type("object.constructor[Symbol.species] is not a constructor") }
+    rt.construct(c, [uint(n)], c)
+}
+fn Rt.sized_array(mut rt: Rt, n: u64) -> u64 {
+    if n > 4294967295 { return rt.throw_range("Invalid array length") }
+    let r: u64 = rt.array_with(if n <= 4096 { n } else { 0 })
+    rt.heap[ref_of(r) + 2] = n
+    r
+}
+
+/// `this` as an object and its length: every method starts here. The object is rooted.
+@derive(Copy)
+struct Like {
+    o: u64
+    n: u64
+}
+fn Rt.like(mut rt: Rt, v: u64) -> Option<Like> {
+    let o: u64 = rt.to_object(v)
+    if o == EXC { return .None }
+    rt.root(o)
+    let n: u64 = rt.length_of(o)?
+    .Some(Like { o, n })
+}
+
+/// A dense array whose elements may be read and written directly: its cell, else 0. Holes may be there.
+@inline
+fn Rt.dense(rt: Rt, o: u64) -> u64 {
+    let i: u64 = ref_of(o)
+    if rt.kind(i) != K_ARRAY || rt.has_flag(i, F_SPARSE | F_FROZEN_ELEMS | F_SEALED_ELEMS | F_LEN_RO | F_PROTO) { return 0 }
+    let c: u64 = rt.elems(i)
+    if c == 0 || rt.array_len(i) > (rt.heap[c] & 0xFFFF_FFFF) { 0 } else { c }
+}
+
+/// `o[i]` when present, else HOLE; EXC when that threw.
+@inline
+fn Rt.get_present(mut rt: Rt, o: u64, i: u64) -> u64 {
+    if i < MAX_INDEX && !rt.has_flag(ref_of(o), F_EXOTIC) {
+        let v: u64 = rt.elem_raw(ref_of(o), i)
+        if v != HOLE && v < CELL0 { return v }
+    }
+    let k: u32 = rt.index_name(i)
+    let h: u64 = rt.has(ref_of(o), k)
+    if h == EXC { return EXC }
+    if h == FALSE { HOLE } else { rt.get(o, k) }
+}
+fn Rt.index_name(mut rt: Rt, i: u64) -> u32 { if i < MAX_INDEX { index_key(i) } else { rt.key_of_prim(uint(i)) } }
+
+fn Rt.put_at(mut rt: Rt, o: u64, i: u64, v: u64) -> u64 { let k: u32 = rt.index_name(i); rt.set(o, k, v, true) }
+fn Rt.create_at(mut rt: Rt, o: u64, i: u64, v: u64) -> u64 { let k: u32 = rt.index_name(i); rt.create_data(ref_of(o), k, v) }
+fn Rt.delete_at(mut rt: Rt, o: u64, i: u64) -> u64 {
+    let k: u32 = rt.index_name(i)
+    let r: u64 = rt.delete(ref_of(o), k)
+    if r == FALSE { rt.throw_type("Cannot delete property '${rt.key_text(k)}' of ${rt.describe(o)}") } else { r }
+}
+fn Rt.set_len(mut rt: Rt, o: u64, n: u64) -> u64 { rt.set(o, A_length, uint(n), true) }
+
+fn array_is_array(mut rt: Rt, a: Args) -> u64 { rt.is_array(rt.arg(a, 0)) }
+
+/// A new object from `this` when it is a constructor, else an array.
+fn Rt.from_ctor(mut rt: Rt, c: u64, args: [u64]) -> u64 { if rt.is_constructor(c) && c != (OBJ0 | rt.ctor(C_ARRAY)) { rt.construct(c, args, c) } else { rt.array_with(0) } }
+
+fn array_of(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.from_ctor(a.this, [uint(a.n.to_u64())])
+    if o == EXC { return EXC }
+    rt.root(o)
+    for i in 0..a.n { if rt.create_at(o, i.to_u64(), rt.arg(a, i)) == EXC { return EXC } }
+    if rt.set_len(o, a.n.to_u64()) == EXC { EXC } else { o }
+}
+
+fn array_from(mut rt: Rt, a: Args) -> u64 {
+    let src: u64 = rt.arg(a, 0)
+    let f: u64 = rt.arg(a, 1)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    if is_nullish(src) { return rt.throw_type("${rt.describe(src)} is not iterable") }
+    let m: u64 = rt.get(src, SYM_iterator)
+    if m == EXC { return EXC }
+    let this: u64 = rt.arg(a, 2)
+    if !is_nullish(m) {
+        if !rt.is_callable(m) { return rt.throw_type("${rt.describe(m)} is not a function") }
+        let o: u64 = rt.from_ctor(a.this, [])
+        if o == EXC { return EXC }
+        rt.root(o)
+        let i: u64 = 0
+        let r: u64 = rt.iterate(src) { rt, x =>
+            let v: u64 = if f == UNDEF { x } else { rt.call(f, this, [x, uint(i)]) }
+            let ok: u64 = if v == EXC { EXC } else { rt.create_at(o, i, v) }
+            i += 1
+            ok
+        }
+        if r == EXC { return EXC }
+        return if rt.set_len(o, i) == EXC { EXC } else { o }
+    }
+    let .Some(l) = rt.like(src) else { return EXC }
+    let o: u64 = rt.from_ctor(a.this, [uint(l.n)])
+    if o == EXC { return EXC }
+    rt.root(o)
+    for i in 0..l.n {
+        let v: u64 = rt.get_index(l.o, i)
+        if v == EXC { return EXC }
+        if f != UNDEF { v = rt.call(f, this, [v, uint(i)]); if v == EXC { return EXC } }
+        if rt.create_at(o, i, v) == EXC { return EXC }
+    }
+    if rt.set_len(o, l.n) == EXC { EXC } else { o }
+}
+
+/// Written in JavaScript terms: an async function over `for await`.
+fn array_from_async(mut rt: Rt, a: Args) -> u64 {
+    if rt.from_async == UNDEF {
+        let f: u64 = rt.compile_builtin("(async function fromAsync(C, isC, items, f, t) { if (f !== undefined && typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); if (items == null) throw new TypeError(items + ' is not iterable'); const am = items[Symbol.asyncIterator]; const sm = am == null ? items[Symbol.iterator] : undefined; let i = 0; if (am != null || sm != null) { const r = isC ? new C() : []; for await (const x of am != null ? { [Symbol.asyncIterator]: () => am.call(items) } : { [Symbol.iterator]: () => sm.call(items) }) { let v = x; if (f) v = await f.call(t, v, i); Object.defineProperty(r, i, { value: v, writable: true, enumerable: true, configurable: true }); i++; } r.length = i; return r; } const l = Object(items); const n = Math.min(Math.max(Math.trunc(Number(l.length)) || 0, 0), 9007199254740991); const r = isC ? new C(n) : Array(n); for (; i < n; i++) { let v = await l[i]; if (f) v = await f.call(t, v, i); Object.defineProperty(r, i, { value: v, writable: true, enumerable: true, configurable: true }); } r.length = n; return r; })")
+        if f == EXC { return EXC }
+        rt.from_async = rt.persist_value(f)
+    }
+    rt.call(rt.from_async, UNDEF, [a.this, bool(rt.is_constructor(a.this)), rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2)])
+}
+
+/// A function written in JavaScript, for built-ins that are mostly awaiting.
+fn Rt.compile_builtin(mut rt: Rt, src: str) -> u64 {
+    let u: u32 = rt.load(src, "native", js.ast.ParseOptions { strict: true })
+    if u == 0 { return EXC }
+    let f: u64 = rt.unit_function(u, UNDEF, UNDEF, 0)
+    rt.call(f, UNDEF, [])
+}
+fn Rt.persist_value(mut rt: Rt, v: u64) -> u64 { let _: u32 = rt.persist(v); v }
+
+fn array_at(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    let i: f64 = if x < 0.0 { x + l.n.to_f64() } else { x }
+    if i < 0.0 || i >= l.n.to_f64() { UNDEF } else { rt.get_index(l.o, i.to_u64()) }
+}
+
+fn array_concat(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    rt.root(o)
+    let r: u64 = rt.species(o, 0)
+    if r == EXC { return EXC }
+    rt.root(r)
+    let n: u64 = 0
+    for i in 0..a.n + 1 {
+        let e: u64 = if i == 0 { o } else { rt.arg(a, i - 1) }
+        let spread: u64 = FALSE
+        if is_obj(e) {
+            let s: u64 = rt.get(e, SYM_isConcatSpreadable)
+            if s == EXC { return EXC }
+            spread = if s == UNDEF { rt.is_array(e) } else { bool(rt.truthy(s)) }
+            if spread == EXC { return EXC }
+        }
+        if spread == FALSE {
+            if n >= 9007199254740991 { return rt.throw_type("Pushing elements past Number.MAX_SAFE_INTEGER") }
+            if rt.create_at(r, n, e) == EXC { return EXC }
+            n += 1
+            continue
+        }
+        let c: u64 = rt.packed(e)
+        let len: u64 = if c != 0 { rt.array_len(ref_of(e)) } else { let .Some(l) = rt.length_of(e) else { return EXC }; l }
+        if n + len > 9007199254740991 { return rt.throw_type("Pushing elements past Number.MAX_SAFE_INTEGER") }
+        if c != 0 && rt.is_kind(r, K_ARRAY) && rt.array_len(ref_of(r)) == n && !rt.has_flag(ref_of(r), F_SPARSE | F_FROZEN_ELEMS | F_SEALED_ELEMS | F_LEN_RO) && n + len < MAX_INDEX {
+            let d: u64 = rt.reserve_elems(ref_of(r), n + len)
+            for k in 0..len { rt.heap[d + 1 + n + k] = rt.heap[c + 1 + k] }
+            rt.heap[ref_of(r) + 2] = n + len
+            n += len
+            continue
+        }
+        for k in 0..len {
+            let v: u64 = rt.get_present(e, k)
+            if v == EXC { return EXC }
+            if v != HOLE && rt.create_at(r, n + k, v) == EXC { return EXC }
+        }
+        n += len
+    }
+    if rt.set_len(r, n) == EXC { EXC } else { r }
+}
+
+fn array_copy_within(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some(to0) = rt.rel_index(rt.arg(a, 0), l.n, 0) else { return EXC }
+    let .Some(from0) = rt.rel_index(rt.arg(a, 1), l.n, 0) else { return EXC }
+    let .Some(end) = rt.rel_index(rt.arg(a, 2), l.n, l.n) else { return EXC }
+    let count: u64 = std.num.min(if end > from0 { end - from0 } else { 0 }, l.n - to0)
+    let back: bool = from0 < to0 && to0 < from0 + count
+    for i in 0..count {
+        let k: u64 = if back { count - 1 - i } else { i }
+        let v: u64 = rt.get_present(l.o, from0 + k)
+        if v == EXC { return EXC }
+        if (if v == HOLE { rt.delete_at(l.o, to0 + k) } else { rt.put_at(l.o, to0 + k, v) }) == EXC { return EXC }
+    }
+    l.o
+}
+
+fn Rt.array_iter(mut rt: Rt, a: Args, class: u64) -> u64 {
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { EXC } else { rt.new_iter(class, o, int(0), UNDEF) }
+}
+fn array_entries(mut rt: Rt, a: Args) -> u64 { rt.array_iter(a, IT_ARRAY_ENTRIES) }
+fn array_keys(mut rt: Rt, a: Args) -> u64 { rt.array_iter(a, IT_ARRAY_KEYS) }
+fn array_values(mut rt: Rt, a: Args) -> u64 { rt.array_iter(a, IT_ARRAY_VALUES) }
+
+fn array_fill(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), l.n, 0) else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 2), l.n, l.n) else { return EXC }
+    let v: u64 = rt.arg(a, 0)
+    if rt.kind(ref_of(l.o)) == K_ARRAY && l.n == rt.array_len(ref_of(l.o)) && l.n <= DENSE_FREE * 16 && !rt.has_flag(ref_of(l.o), F_SPARSE) { rt.reserve_elems(ref_of(l.o), l.n) }
+    let c: u64 = rt.dense(l.o)
+    if c != 0 && rt.array_len(ref_of(l.o)) == l.n && rt.is_extensible_raw(ref_of(l.o)) && !rt.proto_elems { for i in from..to { rt.heap[c + 1 + i] = v }; return l.o }
+    for i in from..to { if rt.put_at(l.o, i, v) == EXC { return EXC } }
+    l.o
+}
+
+/// The callback of a method, checked.
+fn Rt.callback(mut rt: Rt, a: Args) -> bool {
+    let f: u64 = rt.arg(a, 0)
+    if rt.is_callable(f) { return true }
+    rt.throw_not_callable(f)
+    false
+}
+
+fn array_every(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    for i in 0..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v == HOLE { continue }
+        let r: u64 = rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o])
+        if r == EXC { return EXC }
+        if !rt.truthy(r) { return FALSE }
+    }
+    TRUE
+}
+fn array_some(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    for i in 0..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v == HOLE { continue }
+        let r: u64 = rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o])
+        if r == EXC { return EXC }
+        if rt.truthy(r) { return TRUE }
+    }
+    FALSE
+}
+fn array_for_each(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    for i in 0..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v != HOLE && rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o]) == EXC { return EXC }
+    }
+    UNDEF
+}
+fn array_map(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let r: u64 = rt.species(l.o, l.n)
+    if r == EXC { return EXC }
+    rt.root(r)
+    for i in 0..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v == HOLE { continue }
+        let x: u64 = rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o])
+        if x == EXC || rt.create_at(r, i, x) == EXC { return EXC }
+    }
+    r
+}
+fn array_filter(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let r: u64 = rt.species(l.o, 0)
+    if r == EXC { return EXC }
+    rt.root(r)
+    let n: u64 = 0
+    for i in 0..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v == HOLE { continue }
+        let mark: u64 = rt.root_mark()
+        rt.root(v)
+        let x: u64 = rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o])
+        rt.unroot_to(mark)
+        if x == EXC { return EXC }
+        if rt.truthy(x) { if rt.create_at(r, n, v) == EXC { return EXC }; n += 1 }
+    }
+    r
+}
+
+/// The four find methods: the value or the index, from either end.
+fn Rt.find_in(mut rt: Rt, a: Args, index: bool, last: bool) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    for j in 0..l.n {
+        let i: u64 = if last { l.n - 1 - j } else { j }
+        let v: u64 = rt.get_index(l.o, i)
+        if v == EXC { return EXC }
+        let mark: u64 = rt.root_mark()
+        rt.root(v)
+        let r: u64 = rt.call(rt.arg(a, 0), rt.arg(a, 1), [v, uint(i), l.o])
+        rt.unroot_to(mark)
+        if r == EXC { return EXC }
+        if rt.truthy(r) { return if index { uint(i) } else { v } }
+    }
+    if index { int(-1) } else { UNDEF }
+}
+fn array_find(mut rt: Rt, a: Args) -> u64 { rt.find_in(a, false, false) }
+fn array_find_index(mut rt: Rt, a: Args) -> u64 { rt.find_in(a, true, false) }
+fn array_find_last(mut rt: Rt, a: Args) -> u64 { rt.find_in(a, false, true) }
+fn array_find_last_index(mut rt: Rt, a: Args) -> u64 { rt.find_in(a, true, true) }
+
+/// FlattenIntoArray. Answers the next index, or `.None` when it threw.
+fn Rt.flatten_into(mut rt: Rt, to: u64, from: u64, n: u64, at0: u64, depth: f64, f: u64, this: u64) -> Option<u64> {
+    let at: u64 = at0
+    if rt.depth >= MAX_DEPTH { rt.throw_range("Maximum call stack size exceeded"); return .None }
+    for i in 0..n {
+        let v: u64 = rt.get_present(from, i)
+        if v == EXC { return .None }
+        if v == HOLE { continue }
+        if f != UNDEF { v = rt.call(f, this, [v, uint(i), from]); if v == EXC { return .None } }
+        let mark: u64 = rt.root_mark()
+        rt.root(v)
+        let arr: u64 = if depth > 0.0 { rt.is_array(v) } else { FALSE }
+        if arr == EXC { return .None }
+        if arr == TRUE {
+            let m: u64 = rt.length_of(v)?
+            rt.depth += 1
+            let r: Option<u64> = rt.flatten_into(to, v, m, at, depth - 1.0, UNDEF, UNDEF)
+            rt.depth -= 1
+            at = r?
+        } else {
+            if rt.create_at(to, at, v) == EXC { return .None }
+            at += 1
+        }
+        rt.unroot_to(mark)
+    }
+    .Some(at)
+}
+fn array_flat(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let d: f64 = 1.0
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }; d = x }
+    let r: u64 = rt.species(l.o, 0)
+    if r == EXC { return EXC }
+    rt.root(r)
+    if rt.flatten_into(r, l.o, l.n, 0, d, UNDEF, UNDEF) is .None { EXC } else { r }
+}
+fn array_flat_map(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let r: u64 = rt.species(l.o, 0)
+    if r == EXC { return EXC }
+    rt.root(r)
+    if rt.flatten_into(r, l.o, l.n, 0, 1.0, rt.arg(a, 0), rt.arg(a, 1)) is .None { EXC } else { r }
+}
+
+fn array_includes(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n == 0 { return FALSE }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), l.n, 0) else { return EXC }
+    for i in from..l.n {
+        let v: u64 = rt.get_index(l.o, i)
+        if v == EXC { return EXC }
+        if rt.same_value_zero(v, rt.arg(a, 0)) { return TRUE }
+    }
+    FALSE
+}
+fn array_index_of(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n == 0 { return int(-1) }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), l.n, 0) else { return EXC }
+    for i in from..l.n {
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v != HOLE && rt.strict_eq(v, rt.arg(a, 0)) { return uint(i) }
+    }
+    int(-1)
+}
+fn array_last_index_of(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n == 0 { return int(-1) }
+    let x: f64 = l.n.to_f64() - 1.0
+    if a.n > 1 {
+        let .Some(f) = rt.to_integer(rt.arg(a, 1)) else { return EXC }
+        x = if f >= 0.0 { std.f64.min(f, x) } else { l.n.to_f64() + f }
+    }
+    if x < 0.0 { return int(-1) }
+    let i: u64 = x.to_u64() + 1
+    while i > 0 {
+        i -= 1
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v != HOLE && rt.strict_eq(v, rt.arg(a, 0)) { return uint(i) }
+    }
+    int(-1)
+}
+
+/// Joins elements as strings; `locale` calls their toLocaleString.
+fn Rt.join(mut rt: Rt, l: Like, sep: u64, locale: bool) -> u64 {
+    // An array inside itself joins as "".
+    for x in rt.joining { if x == l.o { return rt.empty_str } }
+    if rt.depth + rt.joining.len() >= MAX_DEPTH { return rt.throw_range("Maximum call stack size exceeded") }
+    rt.joining.push(l.o)
+    let r: u64 = rt.join_parts(l, sep, locale)
+    rt.joining.truncate(rt.joining.len() - 1)
+    r
+}
+fn Rt.join_parts(mut rt: Rt, l: Like, sep: u64, locale: bool) -> u64 {
+    let s: u64 = rt.empty_str
+    let mark: u64 = rt.root_mark()
+    for i in 0..l.n {
+        if i > 0 && rt.str_len(sep) > 0 { s = rt.concat(s, sep); if s == EXC { return EXC } }
+        let v: u64 = rt.get_index(l.o, i)
+        if v == EXC { return EXC }
+        if is_nullish(v) { continue }
+        if !is_str(v) {
+            rt.unroot_to(mark)
+            rt.root(s)
+            rt.root(sep)
+            if locale {
+                let f: u64 = rt.get(v, A_toLocaleString)
+                if f == EXC { return EXC }
+                if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+                v = rt.call(f, v, [])
+                if v == EXC { return EXC }
+            }
+            v = rt.to_str(v)
+            if v == EXC { return EXC }
+        }
+        s = rt.concat(s, v)
+        if s == EXC { return EXC }
+    }
+    rt.unroot_to(mark)
+    s
+}
+fn array_join(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let sep: u64 = rt.arg(a, 0)
+    if sep == UNDEF { sep = rt.char_str(44) } else { sep = rt.to_str(sep); if sep == EXC { return EXC } }
+    rt.root(sep)
+    rt.join(l, sep, false)
+}
+fn array_to_locale_string(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let sep: u64 = rt.char_str(44)
+    rt.join(l, sep, true)
+}
+fn array_to_string(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    rt.root(o)
+    let f: u64 = rt.get(o, A_join)
+    if f == EXC { return EXC }
+    if rt.is_callable(f) { return rt.call(f, o, []) }
+    object_to_string(mut rt, a)
+}
+
+fn array_pop(mut rt: Rt, a: Args) -> u64 {
+    if is_obj(a.this) && rt.dense(a.this) != 0 && !rt.proto_elems {
+        let o: u64 = ref_of(a.this)
+        let n: u64 = rt.array_len(o)
+        if n == 0 { return UNDEF }
+        let at: u64 = rt.elems(o) + n
+        let v: u64 = rt.heap[at]
+        rt.heap[at] = HOLE
+        rt.heap[o + 2] = n - 1
+        return if v == HOLE { UNDEF } else { v }
+    }
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n == 0 { return if rt.set_len(l.o, 0) == EXC { EXC } else { UNDEF } }
+    let v: u64 = rt.get_index(l.o, l.n - 1)
+    if v == EXC { return EXC }
+    rt.root(v)
+    if rt.delete_at(l.o, l.n - 1) == EXC || rt.set_len(l.o, l.n - 1) == EXC { EXC } else { v }
+}
+fn array_push_method(mut rt: Rt, a: Args) -> u64 {
+    if is_obj(a.this) {
+        let o: u64 = ref_of(a.this)
+        if rt.kind(o) == K_ARRAY && !rt.has_flag(o, F_SPARSE | F_FROZEN_ELEMS | F_SEALED_ELEMS | F_LEN_RO | F_PROTO) && !rt.proto_elems && rt.is_extensible_raw(o) && rt.array_len(o) < DENSE_FREE * 1024 {
+            let n: u64 = rt.array_len(o)
+            let c: u64 = rt.elems(o)
+            if n <= DENSE_FREE || c != 0 && n <= (rt.heap[c] & 0xFFFF_FFFF) {
+                for i in 0..a.n { rt.array_push(a.this, rt.stack[a.base + i]) }
+                return uint(n + a.n.to_u64())
+            }
+        }
+    }
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n + a.n.to_u64() > 9007199254740991 { return rt.throw_type("Pushing ${a.n} elements on an array-like of length ${l.n} is disallowed by ECMA-262") }
+    for i in 0..a.n { if rt.put_at(l.o, l.n + i.to_u64(), rt.arg(a, i)) == EXC { return EXC } }
+    if rt.set_len(l.o, l.n + a.n.to_u64()) == EXC { EXC } else { uint(l.n + a.n.to_u64()) }
+}
+
+fn Rt.reduce(mut rt: Rt, a: Args, right: bool) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let acc: u64 = if a.n > 1 { rt.arg(a, 1) } else { HOLE }
+    for j in 0..l.n {
+        let i: u64 = if right { l.n - 1 - j } else { j }
+        let v: u64 = rt.get_present(l.o, i)
+        if v == EXC { return EXC }
+        if v == HOLE { continue }
+        if acc == HOLE { acc = v; continue }
+        acc = rt.call(rt.arg(a, 0), UNDEF, [acc, v, uint(i), l.o])
+        if acc == EXC { return EXC }
+    }
+    if acc == HOLE { rt.throw_type("Reduce of empty array with no initial value") } else { acc }
+}
+fn array_reduce(mut rt: Rt, a: Args) -> u64 { rt.reduce(a, false) }
+fn array_reduce_right(mut rt: Rt, a: Args) -> u64 { rt.reduce(a, true) }
+
+fn array_reverse(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let c: u64 = rt.packed(l.o)
+    if c != 0 && rt.dense(l.o) != 0 {
+        for i in 0..l.n / 2 { let x: u64 = rt.heap[c + 1 + i]; rt.heap[c + 1 + i] = rt.heap[c + l.n - i]; rt.heap[c + l.n - i] = x }
+        return l.o
+    }
+    for i in 0..l.n / 2 {
+        let j: u64 = l.n - 1 - i
+        let x: u64 = rt.get_present(l.o, i)
+        if x == EXC { return EXC }
+        rt.root(x)
+        let y: u64 = rt.get_present(l.o, j)
+        if y == EXC { return EXC }
+        rt.root(y)
+        if y != HOLE { if rt.put_at(l.o, i, y) == EXC { return EXC } }
+        else if x != HOLE { if rt.delete_at(l.o, i) == EXC { return EXC } }
+        if x != HOLE { if rt.put_at(l.o, j, x) == EXC { return EXC } }
+        else if y != HOLE { if rt.delete_at(l.o, j) == EXC { return EXC } }
+    }
+    l.o
+}
+
+/// Moves `count` elements from `from` to `to` within an object, holes included.
+fn Rt.move_range(mut rt: Rt, o: u64, from: u64, to: u64, count: u64) -> bool {
+    let c: u64 = rt.dense(o)
+    let n: u64 = if c != 0 { rt.array_len(ref_of(o)) } else { 0 }
+    if c != 0 && !rt.proto_elems && from + count <= n && to + count <= (rt.heap[c] & 0xFFFF_FFFF) {
+        rt.heap.copy_within(c + 1 + to, c + 1 + from, count)
+        if to + count > n { rt.heap[ref_of(o) + 2] = to + count }
+        return true
+    }
+    for j in 0..count {
+        let i: u64 = if to > from { count - 1 - j } else { j }
+        let v: u64 = rt.get_present(o, from + i)
+        if v == EXC { return false }
+        if (if v == HOLE { rt.delete_at(o, to + i) } else { rt.put_at(o, to + i, v) }) == EXC { return false }
+    }
+    true
+}
+
+fn array_shift(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n == 0 { return if rt.set_len(l.o, 0) == EXC { EXC } else { UNDEF } }
+    let v: u64 = rt.get_index(l.o, 0)
+    if v == EXC { return EXC }
+    rt.root(v)
+    if !rt.move_range(l.o, 1, 0, l.n - 1) || rt.delete_at(l.o, l.n - 1) == EXC || rt.set_len(l.o, l.n - 1) == EXC { EXC } else { v }
+}
+fn array_unshift(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let k: u64 = a.n.to_u64()
+    if k > 0 {
+        if l.n + k > 9007199254740991 { return rt.throw_type("Invalid array length") }
+        if rt.dense(l.o) != 0 && rt.is_extensible_raw(ref_of(l.o)) { rt.reserve_elems(ref_of(l.o), l.n + k) }
+        if !rt.move_range(l.o, 0, k, l.n) { return EXC }
+        for i in 0..a.n { if rt.put_at(l.o, i.to_u64(), rt.arg(a, i)) == EXC { return EXC } }
+    }
+    if rt.set_len(l.o, l.n + k) == EXC { EXC } else { uint(l.n + k) }
+}
+
+fn array_slice(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), l.n, 0) else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 1), l.n, l.n) else { return EXC }
+    let n: u64 = if to > from { to - from } else { 0 }
+    let r: u64 = rt.species(l.o, n)
+    if r == EXC { return EXC }
+    rt.root(r)
+    let c: u64 = rt.packed(l.o)
+    if c != 0 && rt.array_len(ref_of(l.o)) >= to && n > 0 && rt.dense(r) != 0 && rt.array_len(ref_of(r)) == n {
+        let d: u64 = rt.elems(ref_of(r))
+        for i in 0..n { rt.heap[d + 1 + i] = rt.heap[c + 1 + from + i] }
+        return r
+    }
+    for i in 0..n {
+        let v: u64 = rt.get_present(l.o, from + i)
+        if v == EXC { return EXC }
+        if v != HOLE && rt.create_at(r, i, v) == EXC { return EXC }
+    }
+    if rt.set_len(r, n) == EXC { EXC } else { r }
+}
+
+/// Start and delete count of splice and toSpliced.
+fn Rt.splice_args(mut rt: Rt, a: Args, n: u64) -> Option<(u64, u64)> {
+    let from: u64 = rt.rel_index(rt.arg(a, 0), n, 0)?
+    let del: u64 = if a.n == 0 { 0 } else { n - from }
+    if a.n > 1 {
+        let x: f64 = rt.to_integer(rt.arg(a, 1))?
+        del = if x <= 0.0 { 0 } else { if x > (n - from).to_f64() { n - from } else { x.to_u64() } }
+    }
+    .Some((from, del))
+}
+fn array_splice(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some((from, del)) = rt.splice_args(a, l.n) else { return EXC }
+    let add: u64 = if a.n > 2 { a.n.to_u64() - 2 } else { 0 }
+    if l.n + add - del > 9007199254740991 { return rt.throw_type("Invalid array length") }
+    let r: u64 = rt.species(l.o, del)
+    if r == EXC { return EXC }
+    rt.root(r)
+    for i in 0..del {
+        let v: u64 = rt.get_present(l.o, from + i)
+        if v == EXC { return EXC }
+        if v != HOLE && rt.create_at(r, i, v) == EXC { return EXC }
+    }
+    if rt.set_len(r, del) == EXC { return EXC }
+    let tail: u64 = l.n - from - del
+    if add != del {
+        if add > del && rt.dense(l.o) != 0 && rt.is_extensible_raw(ref_of(l.o)) { rt.reserve_elems(ref_of(l.o), l.n + add - del) }
+        if !rt.move_range(l.o, from + del, from + add, tail) { return EXC }
+        let i: u64 = l.n
+        while i > l.n + add - del && add < del { i -= 1; if rt.delete_at(l.o, i) == EXC { return EXC } }
+    }
+    for i in 0..add { if rt.put_at(l.o, from + i, rt.arg(a, i.to_u32() + 2)) == EXC { return EXC } }
+    if rt.set_len(l.o, l.n + add - del) == EXC { EXC } else { r }
+}
+
+/// Sorts the values in `rt.roots[mark..mark + n]`, stable. False when the comparison threw.
+fn Rt.sort_roots(mut rt: Rt, mark: u64, n: u64, f: u64) -> bool {
+    let undef: u64 = 0
+    // Undefined goes last without being compared.
+    let m: u64 = 0
+    for i in 0..n { let v: u64 = rt.roots[mark + i]; if v == UNDEF { undef += 1 } else { rt.roots[mark + m] = v; m += 1 } }
+    for i in m..n { rt.roots[mark + i] = UNDEF }
+    let keys: u64 = mark
+    if f == UNDEF {
+        // Compare as strings, made once.
+        keys = rt.root_mark()
+        for i in 0..m { let s: u64 = rt.to_str(rt.roots[mark + i]); if s == EXC { return false }; rt.root(s) }
+    }
+    let idx: Vec<u32> = []
+    for i in 0..m { idx.push(i.to_u32()) }
+    let buf: Vec<u32> = idx.clone()
+    let width: u64 = 1
+    // Short runs by insertion, then merges.
+    let run: u64 = 8
+    let s: u64 = 0
+    while s < m {
+        let e: u64 = std.num.min(s + run, m)
+        for i in s + 1..e {
+            let x: u32 = idx[i]
+            let j: u64 = i
+            while j > s {
+                let c: i32 = rt.sort_order(keys, idx[j - 1], x, f)
+                if c == EXC_ORDER { return false }
+                if c <= 0 { break }
+                idx[j] = idx[j - 1]
+                j -= 1
+            }
+            idx[j] = x
+        }
+        s += run
+    }
+    width = run
+    while width < m {
+        let lo: u64 = 0
+        while lo < m {
+            let mid: u64 = std.num.min(lo + width, m)
+            let hi: u64 = std.num.min(lo + width * 2, m)
+            let i: u64 = lo
+            let j: u64 = mid
+            for k in lo..hi {
+                let left: bool = i < mid
+                if left && j < hi {
+                    let c: i32 = rt.sort_order(keys, idx[i], idx[j], f)
+                    if c == EXC_ORDER { return false }
+                    left = c <= 0
+                }
+                if left { buf[k] = idx[i]; i += 1 } else { buf[k] = idx[j]; j += 1 }
+            }
+            lo = hi
+        }
+        std.mem.swap(mut idx, mut buf)
+        width *= 2
+    }
+    let out: Vec<u64> = []
+    for i in idx { out.push(rt.roots[mark + i.to_u64()]) }
+    for i in 0..m { rt.roots[mark + i] = out[i] }
+    true
+}
+fn Rt.sort_order(mut rt: Rt, keys: u64, i: u32, j: u32, f: u64) -> i32 {
+    let x: u64 = rt.roots[keys + i.to_u64()]
+    let y: u64 = rt.roots[keys + j.to_u64()]
+    if f == UNDEF { return rt.str_cmp(x, y) }
+    let r: u64 = rt.call(f, UNDEF, [x, y])
+    if r == EXC { return EXC_ORDER }
+    if is_int(r) { let k: i32 = as_int(r); return if k < 0 { -1 } else { if k > 0 { 1 } else { 0 } } }
+    let .Some(d) = rt.to_f64(r) else { return EXC_ORDER }
+    if d < 0.0 { -1 } else { if d > 0.0 { 1 } else { 0 } }
+}
+
+fn array_sort(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_type("The comparison function must be either a function or undefined") }
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let mark: u64 = rt.root_mark()
+    let n: u64 = 0
+    for i in 0..l.n { let v: u64 = rt.get_present(l.o, i); if v == EXC { return EXC }; if v != HOLE { rt.root(v); n += 1 } }
+    if !rt.sort_roots(mark, n, f) { return EXC }
+    for i in 0..n { if rt.put_at(l.o, i, rt.roots[mark + i]) == EXC { return EXC } }
+    for i in n..l.n { let v: u64 = rt.get_present(l.o, i); if v == EXC { return EXC }; if v != HOLE && rt.delete_at(l.o, i) == EXC { return EXC } }
+    l.o
+}
+
+/// A copy of an array-like as a plain array, holes read as undefined. The copy is rooted.
+fn Rt.copy_like(mut rt: Rt, l: Like) -> u64 {
+    if l.n > 4294967295 { return rt.throw_range("Invalid array length") }
+    let r: u64 = rt.array_with(std.num.min(l.n, 4096))
+    rt.root(r)
+    for i in 0..l.n { let v: u64 = rt.get_index(l.o, i); if v == EXC { return EXC }; rt.array_push(r, v) }
+    r
+}
+fn array_to_sorted(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_type("The comparison function must be either a function or undefined") }
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let r: u64 = rt.copy_like(l)
+    if r == EXC { return EXC }
+    let mark: u64 = rt.root_mark()
+    for i in 0..l.n { rt.root(rt.elem_raw(ref_of(r), i)) }
+    if !rt.sort_roots(mark, l.n, f) { return EXC }
+    let c: u64 = rt.elems(ref_of(r))
+    for i in 0..l.n { rt.heap[c + 1 + i] = rt.roots[mark + i] }
+    r
+}
+fn array_to_reversed(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    if l.n > 4294967295 { return rt.throw_range("Invalid array length") }
+    let r: u64 = rt.array_with(std.num.min(l.n, 4096))
+    rt.root(r)
+    for i in 0..l.n { let v: u64 = rt.get_index(l.o, l.n - 1 - i); if v == EXC { return EXC }; rt.array_push(r, v) }
+    r
+}
+fn array_to_spliced(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some((from, del)) = rt.splice_args(a, l.n) else { return EXC }
+    let add: u64 = if a.n > 2 { a.n.to_u64() - 2 } else { 0 }
+    let n: u64 = l.n + add - del
+    if n > 9007199254740991 { return rt.throw_type("Invalid array length") }
+    if n > 4294967295 { return rt.throw_range("Invalid array length") }
+    let r: u64 = rt.array_with(std.num.min(n, 4096))
+    rt.root(r)
+    for i in 0..n {
+        let v: u64 = if i < from { rt.get_index(l.o, i) } else { if i < from + add { rt.arg(a, (i - from).to_u32() + 2) } else { rt.get_index(l.o, i + del - add) } }
+        if v == EXC { return EXC }
+        rt.array_push(r, v)
+    }
+    r
+}
+fn array_with_method(mut rt: Rt, a: Args) -> u64 {
+    let .Some(l) = rt.like(a.this) else { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    let i: f64 = if x < 0.0 { x + l.n.to_f64() } else { x }
+    if i < 0.0 || i >= l.n.to_f64() { return rt.throw_range("Invalid index : ${x}") }
+    if l.n > 4294967295 { return rt.throw_range("Invalid array length") }
+    let r: u64 = rt.array_with(std.num.min(l.n, 4096))
+    rt.root(r)
+    for k in 0..l.n { let v: u64 = if k == i.to_u64() { rt.arg(a, 1) } else { rt.get_index(l.o, k) }; if v == EXC { return EXC }; rt.array_push(r, v) }
+    r
+}

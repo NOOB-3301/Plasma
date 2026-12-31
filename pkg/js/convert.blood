@@ -186,8 +186,8 @@ pub fn Rt.loose_eq(mut rt: Rt, a: u64, b: u64) -> u64 {
         if is_obj(x) && is_obj(y) { return FALSE }
         if is_bool(x) { x = int(if x == TRUE { 1 } else { 0 }); continue }
         if is_bool(y) { y = int(if y == TRUE { 1 } else { 0 }); continue }
-        if is_obj(x) { x = rt.to_primitive(x, HINT_DEFAULT); if x == EXC { return EXC } continue }
-        if is_obj(y) { y = rt.to_primitive(y, HINT_DEFAULT); if y == EXC { return EXC } continue }
+        if is_obj(x) { x = rt.to_primitive(x, HINT_DEFAULT); if x == EXC { return EXC }; continue }
+        if is_obj(y) { y = rt.to_primitive(y, HINT_DEFAULT); if y == EXC { return EXC }; continue }
         if is_sym(x) || is_sym(y) { return FALSE }
         if is_big(x) || is_big(y) {
             if is_big(x) && is_big(y) { return bool(rt.big_cmp(x, y) == 0) }
