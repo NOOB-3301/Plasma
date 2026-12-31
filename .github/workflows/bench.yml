@@ -1,0 +1,147 @@
+# Tests and benchmarks on real machines, Plasma beside Chromium. Started by hand only: it uses up runner minutes.
+name: bench
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs of each measurement
+        default: "10"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.28
+  RUNS: ${{ inputs.runs }}
+  E2E_TELEMETRY_DISABLED: "1"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Blood, pinned
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: tools/build.sh linux
+      - name: Self-test
+        run: dist/plasma-linux-x64 selftest
+      - name: Install the apps, the e2e package and Chromium
+        run: |
+          (cd npm/plasma-e2e && npm install --no-audit --no-fund && npm run build)
+          (cd testapp/shop && npm ci && npm run build)
+          (cd bench && npm ci && npx playwright install --with-deps chromium)
+      - name: Example commands of the skill
+        run: tools/check-skill.sh
+      - name: Blood tests
+        if: ${{ !cancelled() }}
+        run: blood test
+      - name: e2e suite on Plasma
+        if: ${{ !cancelled() }}
+        working-directory: testapp/shop
+        env:
+          PLASMA_PATH: ${{ github.workspace }}/dist/plasma-linux-x64
+        run: npx e2e run --target plasma
+      - name: e2e suite on Chromium
+        if: ${{ !cancelled() }}
+        working-directory: testapp/shop
+        run: npx e2e run --target chromium
+      - name: Layout, text and roles against Chromium
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          mkdir -p bench/results
+          for app in static shop; do
+            node bench/oracle/dump-all.mjs --only $app-
+            node bench/oracle/dump-plasma.mjs --only $app- || true
+          done
+          node bench/oracle/compare.mjs bench/oracle/dumps bench/oracle/dumps-plasma | tee bench/results/oracle-linux.txt
+      - name: Benchmark
+        if: ${{ !cancelled() }}
+        env:
+          PLASMA_PATH: ${{ github.workspace }}/dist/plasma-linux-x64
+        run: |
+          node bench/run.mjs --only chromium,plasma --runs "$RUNS" --workers 1,2 --label ci-linux
+          cat bench/results/ci-linux.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: |
+            bench/results/
+            bench/oracle/dumps*/
+            dist/plasma-linux-x64
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Blood, pinned
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      # The program people download is linked on Linux; this is the only place where that file meets a Mac.
+      - name: Link the shipped program as on Linux
+        continue-on-error: true
+        id: shipped
+        run: |
+          brew install lld
+          PLASMA_LD64="$(brew --prefix lld)/bin/ld64.lld" BLOOD_CC="$PWD/tools/macos/cc.sh" blood build plasma.main --opt 2 --target aarch64-apple-darwin -o dist/plasma-shipped
+          codesign --verify --verbose dist/plasma-shipped
+          dist/plasma-shipped selftest
+      - name: Build with Apple's own tools
+        run: tools/build.sh macos
+      - name: Self-test
+        run: dist/plasma-darwin-arm64 selftest
+      - name: Install the apps, the e2e package and Chromium
+        run: |
+          (cd npm/plasma-e2e && npm install --no-audit --no-fund && npm run build)
+          (cd testapp/shop && npm ci && npm run build)
+          (cd bench && npm ci && npx playwright install chromium)
+      - name: Example commands of the skill
+        run: tools/check-skill.sh
+      - name: Install as a user would
+        if: ${{ !cancelled() }}
+        run: |
+          tools/package.sh
+          unzip -q dist/plasma-macos-arm64.zip -d "$RUNNER_TEMP/release"
+          HOME="$RUNNER_TEMP/home" sh "$RUNNER_TEMP/release/plasma/install.sh"
+      - name: e2e suite on Plasma
+        if: ${{ !cancelled() }}
+        working-directory: testapp/shop
+        env:
+          PLASMA_PATH: ${{ github.workspace }}/dist/plasma-darwin-arm64
+        run: npx e2e run --target plasma
+      - name: e2e suite on Chromium
+        if: ${{ !cancelled() }}
+        working-directory: testapp/shop
+        run: npx e2e run --target chromium
+      - name: Benchmark
+        if: ${{ !cancelled() }}
+        env:
+          PLASMA_PATH: ${{ github.workspace }}/dist/plasma-darwin-arm64
+        run: |
+          node bench/run.mjs --only chromium,plasma --runs "$RUNS" --workers 1,2 --label ci-macos
+          cat bench/results/ci-macos.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Did the shipped program work?
+        if: ${{ !cancelled() }}
+        run: test "${{ steps.shipped.outcome }}" = success
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos
+          path: |
+            bench/results/
+            dist/

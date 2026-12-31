@@ -1,21 +1,25 @@
 // Measures browsers side by side and writes bench/results/<label>.json and .md.
-//   node bench/run.mjs [--runs 5] [--only chromium,plasma] [--skip-e2e] [--workers 1,2,4] [--label chromium]
+//   node bench/run.mjs [--runs 10] [--only chromium,plasma] [--skip-e2e] [--workers 1,2,4] [--label chromium]
 // Needs `npm ci` in bench/, `npm ci && npm run build` in testapp/shop. A browser that isn't there is listed as such.
 // Run it on a quiet machine: other work shows up as spread, and the load average is written down with the results.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { cpus, loadavg, release, totalmem } from "node:os";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpus, loadavg, release, tmpdir, totalmem } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { buildPage } from "./js/page.mjs";
 import { startApps } from "./oracle/apps.mjs";
+import { serveDir } from "./static-server.mjs";
+import { ariaSnapshot, count } from "./tokens.mjs";
 
 const root = join(import.meta.dirname, ".."), shop = join(root, "testapp/shop");
 const arg = (name, or) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? or : process.argv[i + 1]; };
-const RUNS = Number(arg("runs", 5)), only = arg("only", "").split(",").filter(Boolean), WORKERS = arg("workers", "1,2,4").split(",").map(Number);
+const RUNS = Number(arg("runs", 10)), only = arg("only", "").split(",").filter(Boolean), WORKERS = arg("workers", "1,2,4").split(",").map(Number);
 const PAGES = [["article", "static", "/article.html"], ["tables", "static", "/tables.html"], ["dashboard", "static", "/dashboard.html"], ["shop orders", "shop", "/api/test/start?as=ada&next=/orders"], ["shop products", "shop", "/api/test/start?as=ada&next=/products"]];
 
 // --- the browsers -----------------------------------------------------------------------------------------------
 // `files`: what a user must have on disk. `start()`: a new process, ready for `open(url)`, which resolves once the page
-// has loaded, and leaves the page open. `pid`: the root of its processes. `e2e`: a target of testapp/shop/e2e.config.ts.
+// has loaded, and leaves the page open, as a new page or in place of the last one with `same`. `script(url)`: the lines
+// a page wrote to its console. `blank()`: ms for an empty page. `pid`: the root of its processes. `e2e`: a target of testapp/shop/e2e.config.ts.
 const BROWSERS = {
   chromium: {
     title: "Chromium headless shell, Playwright", e2e: ["chromium", "chromium-dev"],
@@ -33,17 +37,41 @@ const BROWSERS = {
       const { chromium } = await import("playwright");
       const server = await chromium.launchServer(), browser = await chromium.connect(server.wsEndpoint());
       const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-      return { pid: server.process().pid, open: async (url) => { const page = await context.newPage(); await page.goto(url, { waitUntil: "load" }); }, stop: () => server.close() };
+      return { pid: server.process().pid, open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
+        blank: () => timed(() => context.newPage()),
+        script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); }, stop: () => server.close() };
     },
   },
   plasma: {
     title: "Plasma", e2e: ["plasma", "plasma-dev"],
     async find() {
-      const bin = ["dist/plasma", `dist/plasma-${process.platform}-${process.arch}`].map((f) => join(root, f)).find(existsSync);
+      const bin = [process.env.PLASMA, "dist/plasma", `dist/plasma-${process.platform}-${process.arch}`].filter(Boolean).map((f) => resolve(root, f)).find(existsSync);
       return bin ? { files: bin, bin, version: spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.trim() } : { missing: "no dist/plasma yet" };
     },
-    // One process for each dump until the background session exists; then `start` should open one and keep its pages.
-    async once({ bin }, url) { const r = await run(bin, ["debug", "dump", url]); if (r.code !== 0) throw new Error(r.out.split("\n")[0]); },
+    // What an agent does: one `plasma` command each time, talking to a background session. Its times hold the start of
+    // that command, and `open` returns when the page is at rest, later than the `load` event the others wait for.
+    async start({ bin }) {
+      const session = `bench-${process.pid}-${++sessions}`;
+      const cmd = async (...words) => { const r = await run(bin, [...words, "--session", session]); if (r.code !== 0) throw new Error(`${words.join(" ")}: ${r.out.trim().split("\n").slice(0, 2).join(" ")}`); return r.out; };
+      let any = false;
+      return {
+        cmd, get pid() { return pidOf(session); }, stop: () => cmd("close"),
+        async open(url, same) { await cmd(...(any && !same ? ["tabs", "new", url] : ["open", url])); any = true; },
+        // Inside one process, so that this is the page alone.
+        async blank() { const r = spawnSync(bin, ["run", "--time", "-"], { input: "tabs new about:blank\n".repeat(3), encoding: "utf8" }); return Number([...r.stdout.matchAll(/\((\d+) x 10 us\)/g)].at(-1)[1]) / 100; },
+        async script(url) { await cmd("open", url); return cmd("log", "console", "--last", "50"); },
+      };
+    },
+    async tokens(b, urls) {
+      const s = await b.start(await b.find()), url = `${urls.shop}${PAGES[3][2]}`, aria = {};
+      try {
+        const steps = [["open", url], ["do", "click", "r3.Actions", "--then", "click", 'menuitem "Refund"'], ["check", "text", "Order 1003 refunded"]], out = [];
+        for (const words of steps) out.push(count(`plasma ${words.join(" ")}`) + count(await s.cmd(...words)));
+        for (const mode of ["ai", "default"]) aria[mode] = await ariaSnapshot(url, mode).then(count, (e) => ({ failed: e.message.split("\n")[0] }));
+        await s.cmd("open", url);
+        return { firstLook: count(await s.cmd("look")), wholePage: count(await s.cmd("look", "--all")), refund: out.reduce((a, b) => a + b), refundSteps: out, playwrightAria: aria };
+      } finally { await s.stop(); }
+    },
   },
   // SLOT agent-browser: Vercel's agent-browser. Fill in find() and start() (its command line around its own browser).
   "agent-browser": { title: "agent-browser", find: async () => ({ missing: "slot, not measured" }) },
@@ -51,6 +79,12 @@ const BROWSERS = {
   lightpanda: { title: "Lightpanda", find: async () => ({ missing: "slot, not measured" }) },
   // SLOT others: copy one of the above.
 };
+
+let sessions = 0;
+function pidOf(session) {
+  const list = spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" }).stdout.split("\n");
+  return Number(list.find((l) => l.includes(`serve --session ${session}`))?.trim().split(" ")[0]);
+}
 
 // --- measuring --------------------------------------------------------------------------------------------------
 const run = (cmd, args, opts = {}) => new Promise((done) => {
@@ -83,18 +117,20 @@ async function measure(name, b, urls) {
     r.firstPage = await repeat(async () => { let s; const t = await timed(async () => { s = await b.start(found); await s.open(`${urls.static}/index.html`); }); await s.stop(); return t; });
     r.load = {};
     const s = await b.start(found);
-    for (const [title, app, path] of PAGES) { await s.open(urls[app] + path); r.load[title] = await repeat(() => timed(() => s.open(urls[app] + path))); }
+    for (const [title, app, path] of PAGES) { await s.open(urls[app] + path, true); r.load[title] = await repeat(() => timed(() => s.open(urls[app] + path, true))); }
+    r.blank = await repeat(() => s.blank());
+    const react = [];
+    for (let i = 0; i < Math.min(RUNS, 5); i++) react.push(await s.script(`${urls.react}/`));
+    const pick = (re) => stats(react.map((t) => Number(t.match(re)[1])));
+    r.react = { first30: pick(/first 30 rows\s+([\d.]+)/), first1000: pick(/first 1000 rows\s+([\d.]+)/), update1000: pick(/([\d.]+) ms median/) };
     await s.stop();
+    if (b.tokens) r.tokens = await b.tokens(b, urls);
     for (const count of [1, 10]) r[`memory${count}`] = await repeat(async () => {
       const m = await b.start(found);
       for (let i = 0; i < count; i++) await m.open(`${urls.shop}${PAGES[3][2]}`);
       await new Promise((done) => setTimeout(done, 1000));
       const bytes = pss(m.pid); await m.stop(); return bytes;
     }, Math.min(RUNS, 3));
-  } else if (b.once) {
-    r.firstPage = await repeat(() => timed(() => b.once(found, `${urls.static}/index.html`)));
-    r.load = {};
-    for (const [title, app, path] of PAGES) r.load[title] = await repeat(() => timed(() => b.once(found, urls[app] + path))).catch((e) => ({ failed: e.message }));
   }
   return r;
 }
@@ -116,6 +152,10 @@ async function suite(target) {
 
 const result = { date: new Date().toISOString(), commit: spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim(), machine: { cpu: cpus()[0].model, cores: cpus().length, memory: totalmem(), system: `${process.platform} ${release()} ${process.arch}`, node: process.version, loadBefore: loadavg() }, runs: RUNS, browsers: {}, e2e: {} };
 const { urls, stop } = await startApps(["static", "shop"]);
+const reactDir = mkdtempSync(join(tmpdir(), "plasma-react-"));
+await buildPage(reactDir);
+const reactServer = await serveDir(reactDir);
+urls.react = reactServer.url;
 try {
   for (const [name, b] of Object.entries(BROWSERS)) {
     if (only.length && !only.includes(name)) continue;
@@ -124,7 +164,7 @@ try {
     if (!process.argv.includes("--skip-e2e") && !result.browsers[name].missing) for (const t of b.e2e ?? []) { console.error(`measuring the e2e suite on ${t}`); result.e2e[t] = await suite(t); }
   }
   if (only.includes("jsdom")) result.e2e.jsdom = await suite("jsdom"); // no browser at all: what e2e, Node and the app cost
-} finally { await stop(); }
+} finally { await reactServer.close(); await stop(); rmSync(reactDir, { recursive: true, force: true }); }
 result.machine.loadAfter = loadavg();
 
 // --- the table --------------------------------------------------------------------------------------------------
@@ -133,8 +173,16 @@ const ms = (v) => (v >= 10000 ? `${(v / 1000).toFixed(1)} s` : `${v.toFixed(v < 
 const list = Object.values(result.browsers), measured = list.filter((b) => !b.missing);
 const row = (title, cell, of = measured) => `| ${title} | ${of.map((b) => cell(b) || "-").join(" | ")} |`;
 let md = `# Benchmark, ${result.date.slice(0, 10)}, commit ${result.commit}\n\n${result.machine.cpu}, ${result.machine.cores} cores, ${mb(result.machine.memory)} memory, ${result.machine.system}, Node ${result.machine.node}. Load average before ${result.machine.loadBefore[0].toFixed(1)}, after ${result.machine.loadAfter[0].toFixed(1)}. Median of ${RUNS} runs (3 for memory and suites), then the lowest and highest.\n\n`;
-if (measured.length) md += [row("", (b) => `${b.title}${b.version ? `, ${b.version}` : ""}`), `|---${"|---".repeat(measured.length)}|`, row("On disk", (b) => mb(b.disk)), row("Start to first page", (b) => show(b.firstPage, ms)), row("Memory, 1 page", (b) => show(b.memory1, mb)), row("Memory, 10 pages", (b) => show(b.memory10, mb)), ...PAGES.map(([t]) => row(`Load ${t}`, (b) => show(b.load?.[t], ms)))].join("\n") + "\n\n";
+if (measured.length) md += [row("", (b) => `${b.title}${b.version ? `, ${b.version}` : ""}`), `|---${"|---".repeat(measured.length)}|`, row("On disk", (b) => mb(b.disk)), row("Start to first page", (b) => show(b.firstPage, ms)), row("Memory, 1 page", (b) => show(b.memory1, mb)), row("Memory, 10 pages", (b) => show(b.memory10, mb)), row("Empty page", (b) => show(b.blank, ms)), ...PAGES.map(([t]) => row(`Load ${t}`, (b) => show(b.load?.[t], ms))), row("React, first 30 rows", (b) => show(b.react?.first30, ms)), row("React, first 1,000 rows", (b) => show(b.react?.first1000, ms)), row("React, re-render of 1,000 rows", (b) => show(b.react?.update1000, ms))].join("\n") + "\n\n";
 if (Object.keys(result.e2e).length) md += [`| Shop e2e suite | ${WORKERS.map((w) => `${w} worker${w > 1 ? "s" : ""}`).join(" | ")} | Tests |`, `|---${"|---".repeat(WORKERS.length + 1)}|`, ...Object.entries(result.e2e).map(([t, r]) => `| ${t} | ${WORKERS.map((w) => show(r[w], ms)).join(" | ")} | ${r.tests ?? ""} |`)].join("\n") + "\n\n";
+const p = result.browsers.plasma;
+if (p?.disk) {
+  const hit = (what, value, limit, unit) => `| ${what} | ${unit(limit)} | ${value === null ? "?" : unit(value)} | ${value === null ? "not measured" : value < limit ? "met" : "**missed**"} |`;
+  md += ["## Plasma against its targets", "", "| | Target, under | Median | |", "|---|---|---|---|", hit("Program", p.disk, 10e6, mb), hit("Start to first page", p.firstPage.median, 10, ms), hit("Empty page", p.blank.median, 1, ms), hit("10 pages (shop orders)", p.memory10.median, 60e6, mb), hit("React, first 30 rows", p.react.first30.median, 5.9, ms), hit("React, re-render of 1,000 rows", p.react.update1000.median, 50, ms)].join("\n") + "\n\n";
+  const t = p.tokens, aria = (v) => (typeof v === "number" ? `${v} tokens` : `could not be made here (${v.failed})`);
+  md += `## Tokens\n\nCounted with the o200k tokenizer (Claude's own isn't public; the proportions carry over, the counts not exactly).\n\n- Orders page, first look: ${t.firstLook}; with nothing left out: ${t.wholePage}.\n- Open, refund an order, check it, commands included: ${t.refund} (${t.refundSteps.join(" + ")}).\n- Playwright's ARIA snapshot of the same page: ${aria(t.playwrightAria.ai)} in the mode made for agents, ${aria(t.playwrightAria.default)} in the plain one. Its own page script, run under jsdom rather than in Chromium.\n\n`;
+  md += "Plasma's load times hold the start of a `plasma` command, and it waits until the page is at rest, not for the `load` event: the shop's pages have a 250 ms timer (a debounced search box) that it waits for.\n\n";
+}
 for (const b of list.filter((x) => x.missing)) md += `- ${b.title}: ${b.missing}\n`;
 const out = join(root, "bench/results"), label = arg("label", result.date.slice(0, 10));
 mkdirSync(out, { recursive: true });

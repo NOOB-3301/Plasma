@@ -63,9 +63,9 @@ fn topic_text(topic: str) -> Option<str> {
               + line      new; - line: gone
               focus ...   where the keyboard is now
               url a -> b  the address changed
-              net ...     requests the action made that failed or wrote something: method, path, status
-              error ...   uncaught errors and console.error
-            "nothing changed" means just that: the click arrived and the page did nothing.
+              net #7 ...  a request the action caused, its status, and the answer if it failed; log net 7 shows all of it
+              error ...   an uncaught error or console.error
+            "(nothing changed on the page)" means just that: the click arrived and the page did nothing.
             (17 more rows: look table) names the command that shows the rest. look <target> --from <n> goes on from there.
 
             """)
