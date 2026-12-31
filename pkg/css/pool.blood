@@ -11,7 +11,23 @@ pub struct Pool {
     pub contents: Vec<Vec<ContentItem>> = [[]]
     pub grids: Vec<GridStyle> = [GridStyle {}]
     pub maths: Vec<Vec<MathOp>> = [[]]
+    pub motions: Vec<Motion> = [Motion {}]
     priv text_index: Map<str, u32> = Map.new()
+}
+
+/// The `transition-*` and `animation-*` values as text, comma-separated layers, times in seconds.
+@derive(Eq)
+pub struct Motion {
+    pub props: str = "all"
+    pub durations: str = "0s"
+    pub delays: str = "0s"
+    pub easings: str = "ease"
+    pub names: str = "none"
+    pub anim_durations: str = "0s"
+    pub anim_delays: str = "0s"
+    pub iterations: str = "1"
+    pub directions: str = "normal"
+    pub fills: str = "none"
 }
 
 /// One step of a length formula in postfix order. Lengths are resolved to px; percentages wait for layout.
@@ -44,6 +60,7 @@ pub fn Pool.backgrounds(p: Pool, id: u32) -> view Vec<Background> { p.bg_lists[i
 pub fn Pool.transform(p: Pool, id: u32) -> view Vec<TransformOp> { p.transforms[id] }
 /// `content: ""` is one empty text, so it still makes a box.
 pub fn Pool.content(p: Pool, id: u32) -> view Vec<ContentItem> { p.contents[id] }
+pub fn Pool.motion(p: Pool, id: u32) -> view Motion { p.motions[id] }
 /// Index 0 gives the initial grid properties.
 pub fn Pool.grid(p: Pool, id: u32) -> view GridStyle { p.grids[id] }
 
@@ -98,6 +115,7 @@ pub fn Pool.add_backgrounds(mut p: Pool, move x: Vec<Background>) -> u32 { put(m
 pub fn Pool.add_transform(mut p: Pool, move x: Vec<TransformOp>) -> u32 { put(mut p.transforms, move x) }
 pub fn Pool.add_content(mut p: Pool, move x: Vec<ContentItem>) -> u32 { put(mut p.contents, move x) }
 pub fn Pool.add_grid(mut p: Pool, move x: GridStyle) -> u32 { put(mut p.grids, move x) }
+pub fn Pool.add_motion(mut p: Pool, move x: Motion) -> u32 { put(mut p.motions, move x) }
 pub fn Pool.add_math(mut p: Pool, move x: Vec<MathOp>) -> Len {
     Len { kind: .Math, px: put(mut p.maths, move x).to_f32() }
 }

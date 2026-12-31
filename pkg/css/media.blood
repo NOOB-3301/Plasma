@@ -1,0 +1,340 @@
+/// Media queries, `@supports` conditions and container queries.
+namespace css
+
+/// A parsed condition. Lengths keep their units: `em` means the initial font size in media queries.
+@derive(Eq)
+pub enum Cond {
+    Never                          // unknown feature or syntax: false, and so is its negation
+    Always
+    Not(Vec<Cond>)                 // exactly one
+    And(Vec<Cond>)
+    Or(Vec<Cond>)
+    Kind(u8)                       // media type: 0 all, 1 screen, 2 print, 3 anything else
+    Feature { name: str, op: u8, v: FeatureVal }   // op: 0 just the name, 1 =, 2 <, 3 <=, 4 >, 5 >=
+}
+
+@derive(Eq)
+pub enum FeatureVal { None, Num(f64), Px(f64), Word(str) }
+
+@derive(Copy)
+enum Tri { Yes, No, Unknown }
+
+/// Parses a media query list. An empty one is always true; a broken query is `not all`.
+pub fn parse_media(text: view str) -> Cond {
+    let c = Cur.new(text)
+    if c.done() { return .Always }
+    let out: Vec<Cond> = []
+    loop {
+        let from = c.i
+        let q = media_query(mut c)
+        let t = c.peek_ws()
+        if q is .Some(x) && t.kind is .Comma | .Eof { out.push(x) }
+        else {
+            c.i = from
+            while !(c.peek().kind is .Comma | .Eof) { c.skip_one() }
+            out.push(.Never)
+        }
+        if !c.eat_kind(.Comma) { break }
+    }
+    .Or(move out)
+}
+
+priv fn media_query(mut c: Cur) -> Option<Cond> {
+    let t = c.peek_ws()
+    let negate = false
+    if t.kind is .Ident {
+        if c.eat("not") {
+            if c.peek_ws().kind is .LParen | .Function { return .Some(.Not([in_parens(mut c, false)?])) }
+            negate = true
+        } else { let _ = c.eat("only") }
+        let m = c.peek_ws()
+        if !(m.kind is .Ident) { return .None }
+        let w = lower(c.val(m))
+        c.bump()
+        let k: u8 = match w { "all" => 0, "screen" => 1, "print" => 2, "and" | "or" | "not" | "only" | "layer" => return .None, _ => 3 }
+        let all: Vec<Cond> = [.Kind(k)]
+        while c.eat("and") { all.push(if c.eat("not") { .Not([in_parens(mut c, false)?]) } else { in_parens(mut c, false)? }) }
+        let r = Cond.And(move all)
+        return .Some(if negate { .Not([move r]) } else { move r })
+    }
+    condition(mut c, false)
+}
+
+/// `(a) and (b)`, `not (a)`, `(a) or (b)`.
+fn condition(mut c: Cur, container: bool) -> Option<Cond> {
+    if c.eat("not") { return .Some(.Not([in_parens(mut c, container)?])) }
+    let first = in_parens(mut c, container)?
+    if c.is_next("and") {
+        let all: Vec<Cond> = [move first]
+        while c.eat("and") { all.push(in_parens(mut c, container)?) }
+        return .Some(.And(move all))
+    }
+    if c.is_next("or") {
+        let all: Vec<Cond> = [move first]
+        while c.eat("or") { all.push(in_parens(mut c, container)?) }
+        return .Some(.Or(move all))
+    }
+    .Some(move first)
+}
+fn Cur.is_next(mut c: Cur, w: str) -> bool {
+    c.ws()
+    c.is_ident(w)
+}
+
+priv fn in_parens(mut c: Cur, container: bool) -> Option<Cond> {
+    let t = c.peek_ws()
+    if t.kind is .Function {
+        // style(), scroll-state() and whatever comes next: known syntax, never true here.
+        c.skip_one()
+        return .Some(.Never)
+    }
+    if !(t.kind is .LParen) { return .None }
+    let from = c.i
+    c.bump()
+    let u = c.peek_ws()
+    if u.kind is .LParen || c.is_ident("not") || (u.kind is .Function && !at_math(mut c)) {
+        let r = condition(mut c, container)
+        if r is .Some(x) && c.close() { return .Some(x) }
+    } else {
+        let r = feature(mut c)
+        if r is .Some(x) && c.close() { return .Some(x) }
+    }
+    // General enclosed: skip to the matching bracket.
+    c.i = from
+    c.skip_one()
+    .Some(.Never)
+}
+
+priv fn feature_val(mut c: Cur) -> Option<FeatureVal> {
+    let t = c.peek_ws()
+    match t.kind {
+        .Ident => {
+            c.bump()
+            .Some(.Word(lower(c.val(t))))
+        }
+        .Number => {
+            c.bump()
+            if c.eat_delim('/') {
+                let u = c.peek_ws()
+                if !(u.kind is .Number) || u.num == 0.0 { return .None }
+                c.bump()
+                return .Some(.Num(t.num / u.num))
+            }
+            .Some(.Num(t.num))
+        }
+        .Dim => {
+            let u = unit_named(c.raw(t))?
+            c.bump()
+            match u.ty() {
+                .Len => .Some(.Px(LenCtx {}.px(t.num, u)))
+                .Res => .Some(.Num(t.num * (u.fixed() ?? 1.0)))
+                _ => .None
+            }
+        }
+        .Function => {
+            let (n, ty) = parse_math(mut c)?
+            let (px, _) = n.linear(LenCtx {})?
+            match ty { .Len => .Some(.Px(px)), .Num => .Some(.Num(px)), _ => .None }
+        }
+        _ => .None
+    }
+}
+
+/// <, <=, >, >= or = as `Feature.op`.
+priv fn relation(mut c: Cur) -> u8 {
+    if c.eat_delim('=') { return 1 }
+    let less = c.eat_delim('<')
+    if !less && !c.eat_delim('>') { return 0 }
+    let eq = c.peek().kind is .Delim && c.peek().ch == '='
+    if eq { c.bump() }
+    if less { if eq { 3 } else { 2 } } else if eq { 5 } else { 4 }
+}
+priv fn flip(op: u8) -> u8 { match op { 2 => 4, 3 => 5, 4 => 2, 5 => 3, _ => op } }
+
+priv fn feature(mut c: Cur) -> Option<Cond> {
+    let t = c.peek_ws()
+    if t.kind is .Ident {
+        let name = lower(c.val(t))
+        let start = c.i
+        c.bump()
+        if c.eat_kind(.Colon) {
+            let v = feature_val(mut c)?
+            if name.starts_with("min-") { return .Some(.Feature { name: name[4..].clone(), op: 5, v: v }) }
+            if name.starts_with("max-") { return .Some(.Feature { name: name[4..].clone(), op: 3, v: v }) }
+            if name.starts_with("-webkit-min-") { return .Some(.Feature { name: name[12..].clone(), op: 5, v: v }) }
+            if name.starts_with("-webkit-max-") { return .Some(.Feature { name: name[12..].clone(), op: 3, v: v }) }
+            return .Some(.Feature { name: move name, op: 1, v: v })
+        }
+        let op = relation(mut c)
+        if op == 0 { return .Some(.Feature { name: move name, op: 0, v: .None }) }
+        return .Some(.Feature { name: move name, op: op, v: feature_val(mut c)? })
+    }
+    // 400px <= width [<= 700px]
+    let a = feature_val(mut c)?
+    let op = relation(mut c)
+    if op == 0 { return .None }
+    let n = c.peek_ws()
+    if !(n.kind is .Ident) { return .None }
+    let name = lower(c.val(n))
+    c.bump()
+    let lo = Cond.Feature { name: name.clone(), op: flip(op), v: a }
+    let op2 = relation(mut c)
+    if op2 == 0 { return .Some(move lo) }
+    if op2 == 1 || op == 1 || (op < 4) != (op2 < 4) { return .None }
+    .Some(.And([move lo, .Feature { name: move name, op: op2, v: feature_val(mut c)? }]))
+}
+
+/// The sizes a container query sees. Negative = not known, because the container has no size containment there.
+@derive(Copy, Eq)
+pub struct Box2 { pub w: f64, pub h: f64 }
+
+pub fn Cond.holds(q: Cond, e: Env) -> bool { q.eval(e, .None) is .Yes }
+fn Cond.holds_in(q: Cond, e: Env, b: Box2) -> bool { q.eval(e, .Some(b)) is .Yes }
+
+priv fn tri(b: bool) -> Tri { if b { .Yes } else { .No } }
+
+priv fn Cond.eval(q: Cond, e: Env, cont: Option<Box2>) -> Tri {
+    match q {
+        .Always => .Yes
+        .Never => .Unknown
+        .Kind(k) => match k { 0 => .Yes, 1 => tri(!e.print), 2 => tri(e.print), _ => .No }
+        .Not(xs) => match xs[0].eval(e, cont) { .Yes => .No, .No => .Yes, .Unknown => .Unknown }
+        .And(xs) => {
+            let r: Tri = .Yes
+            for x in xs { match x.eval(e, cont) { .No => return .No, .Unknown => { r = .Unknown }, .Yes => () } }
+            r
+        }
+        .Or(xs) => {
+            let r: Tri = .No
+            for x in xs { match x.eval(e, cont) { .Yes => return .Yes, .Unknown => { r = .Unknown }, .No => () } }
+            r
+        }
+        .Feature { name, op, v } => if cont is .Some(b) { container_feature(name, op, v, b) } else { media_feature(name, op, v, e) }
+    }
+}
+
+priv fn compare(have: f64, op: u8, want: f64) -> Tri {
+    tri(match op { 0 => have != 0.0, 1 => abs(have - want) < 0.0005, 2 => have < want, 3 => have <= want + 0.0005, 4 => have > want, _ => have >= want - 0.0005 })
+}
+priv fn number_of(v: FeatureVal) -> Option<f64> { match v { .Num(x) | .Px(x) => .Some(x), .None => .Some(0.0), .Word(_) => .None } }
+
+/// `on` and `off` are the words for a two-valued feature; with no value it asks for `on`.
+priv fn choice(v: FeatureVal, op: u8, have: str, off: str) -> Tri {
+    if op == 0 { return tri(have != off) }
+    if op == 1 { if v is .Word(w) { return tri(w == have) } }
+    .Unknown
+}
+
+priv fn media_feature(name: str, op: u8, v: FeatureVal, e: Env) -> Tri {
+    let w = e.width.to_f64()
+    let h = e.height.to_f64()
+    let sized: Option<f64> = match name {
+        "width" | "device-width" => .Some(w), "height" | "device-height" => .Some(h)
+        "aspect-ratio" | "device-aspect-ratio" => .Some(if h == 0.0 { 0.0 } else { w / h })
+        "resolution" | "device-pixel-ratio" => .Some(e.dpr.to_f64())
+        "color" => .Some(8.0), "color-index" | "monochrome" | "grid" => .Some(0.0)
+        _ => .None
+    }
+    if sized is .Some(x) {
+        let .Some(y) = number_of(v) else { return .Unknown }
+        if v is .Num(n) && n != 0.0 && (name.ends_with("width") || name.ends_with("height")) { return .Unknown }
+        return compare(x, op, y)
+    }
+    match name {
+        "orientation" => choice(v, op, if h >= w { "portrait" } else { "landscape" }, "")
+        "prefers-color-scheme" => choice(v, op, if e.dark { "dark" } else { "light" }, "")
+        "prefers-reduced-motion" => choice(v, op, if e.reduced_motion { "reduce" } else { "no-preference" }, "no-preference")
+        "prefers-contrast" => choice(v, op, if e.more_contrast { "more" } else { "no-preference" }, "no-preference")
+        "prefers-reduced-transparency" | "prefers-reduced-data" => choice(v, op, "no-preference", "no-preference")
+        "forced-colors" => choice(v, op, if e.forced_colors { "active" } else { "none" }, "none")
+        "inverted-colors" => choice(v, op, "none", "none")
+        "hover" | "any-hover" => choice(v, op, if e.hover { "hover" } else { "none" }, "none")
+        "pointer" | "any-pointer" => choice(v, op, if e.fine_pointer { "fine" } else { "coarse" }, "none")
+        "scripting" => choice(v, op, "enabled", "none")
+        "update" => choice(v, op, if e.print { "none" } else { "fast" }, "none")
+        "overflow-block" => choice(v, op, if e.print { "paged" } else { "scroll" }, "none")
+        "overflow-inline" => choice(v, op, if e.print { "none" } else { "scroll" }, "none")
+        "color-gamut" => choice(v, op, "srgb", "")
+        "dynamic-range" | "video-dynamic-range" => choice(v, op, "standard", "")
+        "display-mode" => choice(v, op, "browser", "")
+        "scan" => choice(v, op, "progressive", "")
+        "nav-controls" => choice(v, op, "back", "none")
+        "transform-3d" => compare(1.0, op, number_of(v) ?? 1.0)
+        _ => .Unknown
+    }
+}
+
+priv fn container_feature(name: str, op: u8, v: FeatureVal, b: Box2) -> Tri {
+    let have: Option<f64> = match name {
+        "width" | "inline-size" => if b.w < 0.0 { .None } else { .Some(b.w) }
+        "height" | "block-size" => if b.h < 0.0 { .None } else { .Some(b.h) }
+        "aspect-ratio" => if b.h <= 0.0 || b.w < 0.0 { .None } else { .Some(b.w / b.h) }
+        "orientation" => {
+            if b.h < 0.0 || b.w < 0.0 { return .Unknown }
+            return choice(v, op, if b.h >= b.w { "portrait" } else { "landscape" }, "")
+        }
+        _ => .None
+    }
+    let .Some(x) = have else { return .Unknown }
+    let .Some(y) = number_of(v) else { return .Unknown }
+    compare(x, op, y)
+}
+
+/// Evaluates an `@supports` condition.
+pub fn supports(t: Props, text: view str, mut atoms: dom.Atoms) -> bool {
+    let c = Cur.new(text)
+    let r = supports_cond(t, mut c, mut atoms)
+    c.done() && r is .Some(true)
+}
+
+/// None for broken syntax.
+priv fn supports_cond(t: Props, mut c: Cur, mut atoms: dom.Atoms) -> Option<bool> {
+    if c.eat("not") { return .Some(!supports_in(t, mut c, mut atoms)?) }
+    let r = supports_in(t, mut c, mut atoms)?
+    if c.is_next("and") {
+        while c.eat("and") { let b = supports_in(t, mut c, mut atoms)?; r = r && b }
+    } else if c.is_next("or") {
+        while c.eat("or") { let b = supports_in(t, mut c, mut atoms)?; r = r || b }
+    }
+    .Some(r)
+}
+
+priv fn supports_in(t: Props, mut c: Cur, mut atoms: dom.Atoms) -> Option<bool> {
+    let k = c.peek_ws()
+    let from = c.i
+    if k.kind is .Function {
+        let name = lower(c.val(k))
+        c.skip_one()
+        let inner = c.span(from + 1, c.i - 1).to_owned()
+        return .Some(match name {
+            "selector" => {
+                // Vendor pseudo-elements parse without meaning support.
+                !inner.contains("::-webkit-") && parse_selectors(inner, mut atoms).is_some()
+            }
+            "font-tech" | "font-format" => lower(inner) == "woff2" || lower(inner) == "truetype" || lower(inner) == "opentype" || lower(inner) == "woff"
+            _ => false
+        })
+    }
+    if !(k.kind is .LParen) { return .None }
+    c.bump()
+    let u = c.peek_ws()
+    if u.kind is .Ident {
+        // (property: value)
+        let j = c.i + 1
+        while c.toks[j].kind is .Space { j += 1 }
+        if c.toks[j].kind is .Colon {
+            c.i = from
+            c.skip_one()
+            let value = c.span(j + 1, c.i - 1).to_owned()
+            let p = t.find(c.val(u))
+            if p is .None { return .Some(false) }
+            let tmp: Vec<Decl> = []
+            return .Some(parse_decl(t, p, c.val(u), value, false, mut atoms, mut tmp) || (p is .Custom))
+        }
+    }
+    let r = supports_cond(t, mut c, mut atoms)
+    if r.is_some() && c.close() { return r }
+    c.i = from
+    c.skip_one()
+    .Some(false)
+}

@@ -1,0 +1,75 @@
+namespace css
+
+/// Parses a sheet and writes its rules back, one per line.
+priv fn sheet_text(s: str) -> str {
+    let r = Rules.new()
+    let a = dom.Atoms.new()
+    let id = r.add_sheet(s.clone(), Sheet {}, "", mut a)
+    let out = ""
+    for k in r.sheets[id].rules.clone() {
+        if out.len() > 0 { out.push("\n") }
+        out.push(r.css_text(k, mut a))
+    }
+    out
+}
+
+test "rules parse and print" {
+    assert sheet_text("a{color:red;margin:0 auto}b , c > d{}") == "a { color: red; margin: 0px auto; }\nb, c > d { }"
+    assert sheet_text("/* x */ @media (min-width: 10px) { a { top: 1px } }") == "@media (min-width: 10px) {\n  a { top: 1px; }\n}"
+    assert sheet_text("a { color: red; b: 1; color: url(x;y) } }stray{x:y} p { left: 0 }") == "a { color: red; }\np { left: 0px; }"
+    assert sheet_text("@charset \"utf-8\"; @unknown { a { top: 0 } } a;b{top:0} c{top:0") == "c { top: 0px; }"
+    assert sheet_text("a:nope { top: 0 } b { top: 0; } <!-- i{left:0} -->") == "b { top: 0px; }\ni { left: 0px; }"
+    assert sheet_text("a { background: url(a.png?;}\"'); top: 0 } u { top: 0 }") == "u { top: 0px; }" || sheet_text("a { background: url(a.png?;}\"'); top: 0 } u { top: 0 }").ends_with("u { top: 0px; }")
+}
+
+test "nested rules" {
+    assert sheet_text(".a { color: red; &:hover { top: 1px } .b & { left: 0 } @media print { top: 2px; i { top: 3px } } bottom: 4px }") == ".a {\n  color: red;\n  &:hover { top: 1px; }\n  .b & { left: 0px; }\n  @media print {\n    top: 2px;\n    & i { top: 3px; }\n  }\n  bottom: 4px;\n}"
+}
+
+test "keyframes, font faces and layers" {
+    assert sheet_text("@keyframes spin{from{top:0}50%,75%{top:1px}to{top:2px}}") == "@keyframes spin {\n  from { top: 0px; }\n  50%,75% { top: 1px; }\n  to { top: 2px; }\n}"
+    let r = Rules.new()
+    let a = dom.Atoms.new()
+    let id = r.add_sheet("@layer base, x.y; @import 'a.css' layer(lib) screen; @import url(b.css); @font-face{font-family:'Inter';src:url(i.woff2) format('woff2')} @layer x { a{top:0} } @import 'late.css';", Sheet { url: "http://h/s.css" }, "", mut a)
+    assert r.imports.len() == 2 && r.imports[0].url == "a.css" && r.imports[1].url == "b.css" && r.imports[0].base == "http://h/s.css"
+    let f = r.sheets[id].rules[3]
+    assert r.list[f].kind is .FontFace && r.list[f].descs[1].1 == "url(i.woff2) format('woff2')"
+    let _ = r.settle(Env { width: 500.0 })
+    let names = ""
+    for l in r.layers { names.push("${l.name},") }
+    assert names == ",base,x,y,lib,"
+    assert r.layers[1].rank < r.layers[3].rank && r.layers[3].rank < r.layers[2].rank && r.layers[2].rank < r.layers[4].rank && r.layers[4].rank < r.layers[0].rank
+}
+
+test "inserting and deleting rules" {
+    let r = Rules.new()
+    let a = dom.Atoms.new()
+    let id = r.add_sheet("a{top:0} @media print{b{top:0}}", Sheet {}, "", mut a)
+    let n = r.insert_rule(id, 0, "c{top:0}", 2, mut a)?
+    assert r.list[n].order == 4
+    let m = r.insert_rule(id, 0, "d{top:0}", 0, mut a)?
+    assert r.list[m].order == 1 && r.list[n].order == 5
+    let k = r.insert_rule(id, r.sheets[id].rules[2], "e{top:0}", 1, mut a)?
+    assert r.list[k].order == 5 && r.list[n].order == 6
+    let bad = try r.insert_rule(id, 0, "nonsense", 0, mut a)
+    assert bad.is_err() && (try r.insert_rule(id, 0, "a{}", 9, mut a)).is_err() && (try r.insert_rule(id, 0, "@import 'x';", 1, mut a)).is_err()
+    r.delete_rule(id, 0, 0)?
+    assert r.css_text(r.sheets[id].rules[0], mut a) == "a { top: 0px; }"
+    assert r.set_property(r.sheets[id].rules[0], "left", "1px", true, mut a) && r.css_text(r.sheets[id].rules[0], mut a) == "a { top: 0px; left: 1px !important; }"
+    assert r.set_selector_text(r.sheets[id].rules[0], "q , r", mut a) && r.selector_text(r.sheets[id].rules[0], a) == "q, r"
+}
+
+test "media queries" {
+    let e = Env { width: 800.0, height: 600.0 }
+    let yes = ["", "all", "screen", "(min-width: 640px)", "(width >= 800px)", "(400px < width <= 800px)", "screen and (min-width:40em) and (max-width: 60em)", "print, screen", "not print", "not all and (monochrome)", "(orientation: landscape)", "(prefers-color-scheme: light)", "(hover)", "(hover: hover)", "(pointer: fine)", "not (width < 100px)", "(min-aspect-ratio: 4/3)", "(prefers-reduced-motion: no-preference)", "only screen", "(min-width: calc(100px + 1em))", "((width > 1px) or (width < 0px)) and (color)", "(-webkit-min-device-pixel-ratio: 1)"]
+    for q in yes { assert parse_media(q).holds(e) }
+    let no = ["print", "not screen", "(min-width: 801px)", "(width < 800px)", "(unknown)", "not (unknown)", "(min-width: 5)", "tv", "and", "screen and", "(prefers-reduced-motion)", "(prefers-color-scheme: dark)", "screen (width)", "(orientation: portrait)", "(max-width:)", "min-width: 10px"]
+    for q in no { assert !parse_media(q).holds(e) }
+}
+
+test "supports conditions" {
+    let t = Props.new()
+    let a = dom.Atoms.new()
+    for q in ["(display: grid)", "(display:grid) and (not (display:nope))", "selector(:has(a))", "(--x: 1)", "(color: color-mix(in lab, red, red))", "not (foo: bar)", "((display:grid) or (x:y))", "(margin: var(--x))"] { assert supports(t, q, mut a) }
+    for q in ["(foo: bar)", "display: grid", "(display: grid) and (zz: y)", "selector(:nope)", "(-moz-orient: inline)", "(display:grid) and (x:y) or (a:b)"] { assert !supports(t, q, mut a) }
+}

@@ -1,0 +1,63 @@
+namespace css
+
+/// What a property reads back as after it was set in an empty block; "!" if refused.
+priv fn rt(t: Props, name: str, value: str) -> str {
+    let a = dom.Atoms.new()
+    let d = Decls {}
+    if !d.set(t, name, value, false, mut a) { return "!" }
+    d.get(t, name, a)
+}
+priv fn check_all(cases: Vec<(str, str, str)>) -> str {
+    let t = Props.new()
+    let bad = ""
+    for (name, value, want) in cases {
+        let got = rt(t, name, value)
+        if got != want { bad.push("$name: $value -> $got, not $want\n") }
+    }
+    bad
+}
+
+test "longhands read back" {
+    let bad = check_all([
+        ("display", "FLEX", "flex"), ("display", "inline flow-root", "inline-block"), ("display", "flexx", "!"), ("width", "10PX", "10px"), ("width", "-1px", "!"), ("width", "0", "0px"), ("width", "5", "!")
+        ("width", "calc(100% - 10px)", "calc(100% - 10px)"), ("width", "fit-content", "fit-content"), ("width", "-webkit-fill-available", "stretch"), ("margin-left", "-3em", "-3em"), ("color", "RED", "red"), ("color", "#FFF", "rgb(255, 255, 255)")
+        ("opacity", "50%", "0.5"), ("z-index", "3", "3"), ("z-index", "3.5", "!"), ("z-index", "auto", "auto"), ("font-family", "Segoe UI, 'Arial', SERIF, \"serif\"", "\"Segoe UI\", Arial, serif, \"serif\"")
+        ("font-weight", "bold", "bold"), ("font-weight", "1001", "!"), ("line-height", "1.5", "1.5"), ("line-height", "-1", "!"), ("aspect-ratio", "16/9", "16 / 9"), ("aspect-ratio", "auto 1", "auto 1 / 1")
+        ("border-top-left-radius", "4px 4px", "4px"), ("border-top-left-radius", "4px 5px", "4px 5px"), ("transform", "translateX(10px) rotate(45deg)", "translateX(10px) rotate(45deg)"), ("transform", "translate(1px,2%)", "translate(1px, 2%)"), ("transform", "foo(1)", "!")
+        ("align-items", "last baseline", "last baseline"), ("justify-content", "space-between", "space-between"), ("align-items", "auto", "!"), ("content", "'a' attr(x) counter(c, decimal)", "\"a\" attr(x) counter(c, decimal)"), ("content", "none", "none")
+        ("transition-duration", ".3s , 150MS", "0.3s, 150ms"), ("transition-duration", "3", "!"), ("will-change", "Transform, opacity", "transform, opacity"), ("text-decoration-line", "line-through underline", "underline line-through")
+        ("grid-template-columns", "repeat(2, minmax(0, 1fr))", "repeat(2, minmax(0px, 1fr))"), ("grid-template-columns", "[a] 1fr [b c] auto [d]", "[a] 1fr [b c] auto [d]"), ("grid-template-columns", "repeat(auto-fill, minmax(10rem, 1fr))", "repeat(auto-fill, minmax(10rem, 1fr))")
+        ("grid-template-areas", "'a a' 'b .'", "\"a a\" \"b .\""), ("grid-template-areas", "'a b' 'b a'", "!"), ("grid-row-start", "span 2", "span 2"), ("grid-row-start", "0", "!"), ("cursor", "pointer", "pointer"), ("cursor", "url(x.png) 1 2, auto", "url(\"x.png\") 1 2, auto")
+        ("filter", "blur( 4px )  drop-shadow(0 0 1px red)", "blur(4px) drop-shadow(0 0 1px red)"), ("counter-increment", "a b 2", "a 1 b 2"), ("rotate", "x 45deg", "x 45deg"), ("scale", "1.5", "1.5"), ("translate", "10px 0", "10px 0px"), ("unknown", "1", "!")
+        ("background-size", "cover, 10px auto", "cover, 10px auto"), ("background-repeat", "repeat no-repeat", "repeat-x"), ("object-position", "left 10px top", "left 10px top"), ("font-size", "larger", "larger"), ("letter-spacing", "normal", "normal"), ("--x", " a  b ", "a  b")
+        ("color", "inherit", "inherit"), ("color", "inherit red", "!"), ("width", "var(--w)", "var(--w)"), ("width", "var(x)", "!"), ("width", "calc(1px + var( --w , 2px))", "calc(1px + var( --w , 2px))"), ("pointer-events", "NONE", "none"), ("list-style-type", "'- '", "\"- \"")
+        ("box-shadow", "0 1px 2px rgba(0,0,0,.1), inset 0 0 red", "rgba(0, 0, 0, 0.1) 0px 1px 2px 0px, red 0px 0px 0px 0px inset"), ("background-image", "linear-gradient(to right, red 10%, 50%, blue)", "linear-gradient(to right, red 10%, 50%, blue)")
+        ("background-image", "linear-gradient(90deg in oklab, red 0% 50%, blue)", "linear-gradient(90deg in oklab, red 0%, red 50%, blue)"), ("background-image", "radial-gradient(circle at top, red, blue)", "radial-gradient(circle at center top, red, blue)"), ("background-image", "linear-gradient(red)", "linear-gradient(red)"), ("background-image", "linear-gradient(red blue)", "!")
+    ])
+    assert bad == ""
+}
+
+test "shorthands expand and come back" {
+    let bad = check_all([
+        ("margin", "1px 2px", "1px 2px"), ("margin", "1px 2px 1px 2px", "1px 2px"), ("margin", "auto", "auto"), ("margin", "1px 2px 3px 4px 5px", "!"), ("padding", "-1px", "!"), ("border", "1px solid red", "1px solid red"), ("border", "0", "0px"), ("border", "none", "none"), ("border", "red red", "!")
+        ("border-radius", "1px 2px / 3px", "1px 2px / 3px"), ("border-radius", "9999px", "9999px"), ("flex", "1", "1 1 0%"), ("flex", "none", "0 0 auto"), ("flex", "auto", "1 1 auto"), ("flex", "2 3 10px", "2 3 10px"), ("flex", "10px", "1 1 10px"), ("flex-flow", "column wrap", "column wrap"), ("gap", "1rem", "1rem"), ("gap", "1px 2px", "1px 2px")
+        ("background", "red", "red"), ("background", "none", "none"), ("background", "url(a.png) no-repeat center / cover, blue", "url(\"a.png\") center center / cover no-repeat, blue"), ("background", "red, blue", "!"), ("font", "italic bold 12px/1.5 Arial, sans-serif", "italic bold 12px / 1.5 Arial, sans-serif"), ("font", "12px", "!")
+        ("grid-area", "a", "a"), ("grid-area", "1 / 2 / 3 / 4", "1 / 2 / 3 / 4"), ("grid-row", "1 / span 2", "1 / span 2"), ("grid-column", "span 2 / span 2", "span 2 / span 2"), ("grid-template", "auto 1fr / 200px 1fr", "auto 1fr / 200px 1fr"), ("grid-template", "'a a' 40px 'b c' 1fr / 1fr 2fr", "\"a a\" 40px \"b c\" 1fr / 1fr 2fr")
+        ("transition", "opacity .3s ease-in-out 1s, color 0.2s", "opacity 0.3s ease-in-out 1s, color 0.2s"), ("transition", "all 150ms cubic-bezier(0.4,0,.2,1)", "150ms cubic-bezier(0.4, 0, 0.2, 1)"), ("transition", "none", "none"), ("animation", "spin 1s linear infinite", "1s linear infinite spin"), ("list-style", "none", "none"), ("text-decoration", "underline dotted red", "underline dotted red")
+        ("place-items", "center", "center"), ("overflow", "hidden auto", "hidden auto"), ("inset", "0", "0px"), ("white-space", "pre-wrap", "pre-wrap"), ("outline", "2px solid transparent", "transparent solid 2px"), ("columns", "2 100px", "100px 2"), ("inset-inline", "1px 2px", "1px 2px"), ("text-wrap", "balance", "balance"), ("container", "side / inline-size", "side / inline-size")
+        ("margin", "inherit", "inherit"), ("padding", "calc(var(--spacing) * 4)", "calc(var(--spacing) * 4)")
+    ])
+    assert bad == ""
+}
+
+test "a style attribute as CSSOM sees it" {
+    let t = Props.new()
+    let a = dom.Atoms.new()
+    let d = Decls.parse(t, "color: red; COLOR : blue !important; color: green; margin: 1px; margin-top: 2px; bogus: 1; --a:b;;width:;{x} height: 3px", mut a)
+    assert d.css_text(t, a) == "color: blue !important; margin: 2px 1px 1px; --a: b;"
+    assert d.important(t, "color", a) && d.get(t, "margin", a) == "2px 1px 1px" && d.get(t, "margin-top", a) == "2px"
+    assert d.set(t, "color", "white", false, mut a) && d.css_text(t, a) == "color: white; margin: 2px 1px 1px; --a: b;"
+    assert !d.set(t, "color", "nope", false, mut a) && d.remove(t, "margin", a) == "2px 1px 1px" && d.remove(t, "margin", a) == ""
+    assert d.set(t, "color", "", false, mut a) && d.css_text(t, a) == "--a: b;"
+    assert d.set(t, "padding", "var(--p)", false, mut a) && d.get(t, "padding-top", a) == "" && d.names(t, a).len() == 5
+}

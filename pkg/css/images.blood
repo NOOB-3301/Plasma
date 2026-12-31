@@ -1,0 +1,337 @@
+/// `<image>` values and grid tracks.
+namespace css
+
+/// `url()`, a gradient or `image-set()` (its first usable choice). `none` is the caller's business.
+fn image(mut c: Cur) -> Option<Val> {
+    if url(mut c) is .Some(u) { return .Some(u) }
+    let t = c.peek_ws()
+    if !(t.kind is .Function) { return .None }
+    let start = c.i
+    let name = lower(c.val(t))
+    let r = match name {
+        "image-set" | "-webkit-image-set" => {
+            c.bump()
+            image_set(mut c)
+        }
+        "linear-gradient" | "radial-gradient" | "conic-gradient" | "repeating-linear-gradient" | "repeating-radial-gradient" | "repeating-conic-gradient" | "-webkit-linear-gradient" | "-webkit-repeating-linear-gradient" | "-webkit-radial-gradient" | "-webkit-repeating-radial-gradient" => {
+            c.bump()
+            gradient(mut c, name)
+        }
+        _ => .None
+    }
+    if r.is_none() { c.i = start }
+    r
+}
+
+priv fn image_set(mut c: Cur) -> Option<Val> {
+    let best: Option<Val> = .None
+    loop {
+        let t = c.peek_ws()
+        let v: Option<Val> = if t.kind is .Str {
+            c.bump()
+            .Some(.Url(c.val(t)))
+        } else { image(mut c) }
+        if v.is_none() { return .None }
+        while !(c.peek_ws().kind is .Comma | .RParen | .Eof) { c.skip_one() }
+        if best.is_none() { best = v }
+        if !c.eat_kind(.Comma) { break }
+    }
+    if !c.close() { return .None }
+    best
+}
+
+priv fn side_bits(mut c: Cur) -> u8 {
+    if c.eat("top") { 1 } else if c.eat("right") { 2 } else if c.eat("bottom") { 4 } else if c.eat("left") { 8 } else { 0 }
+}
+
+/// `in oklab`, `in oklch longer hue`: the words after `in`.
+priv fn blend_space(mut c: Cur, mut g: GradVal) -> bool {
+    if g.space.len() > 0 || !c.is_ident("in") { return true }
+    c.bump()
+    let out = ""
+    loop {
+        let t = c.peek_ws()
+        if !(t.kind is .Ident) { break }
+        let w = lower(c.val(t))
+        if out.len() == 0 { if space_named(w).is_none() { return false } }
+        else { match w { "shorter" | "longer" | "increasing" | "decreasing" | "hue" => (), _ => break } }
+        if out.len() > 0 { out.push(" ") }
+        out.push(w)
+        c.bump()
+    }
+    g.space = move out
+    g.space.len() > 0
+}
+
+priv fn gradient(mut c: Cur, name: str) -> Option<Val> {
+    let g = GradVal { webkit: name.starts_with("-webkit-"), repeating: name.contains("repeating-") }
+    g.kind = if name.ends_with("linear-gradient") { 0 } else if name.ends_with("radial-gradient") { 1 } else { 2 }
+    c.ws()
+    if !blend_space(mut c, mut g) { return .None }
+    c.ws()
+    let head = g.space.len() > 0
+    if g.kind == 0 {
+        if angle(mut c) is .Some(a) {
+            g.angle = .Some(move a)
+            head = true
+        } else {
+            let to = c.eat("to")
+            if to || g.webkit {
+                let a = side_bits(mut c)
+                let b = side_bits(mut c)
+                if to && a == 0 { return .None }
+                if a != 0 {
+                    head = true
+                    let both = a | b
+                    if b != 0 && (both == 5 || both == 10 || a == b) { return .None }
+                    // The old syntax names the side the gradient starts from.
+                    g.corner = if g.webkit { (if both & 1 != 0 { 4u8 } else { 0 }) | (if both & 4 != 0 { 1u8 } else { 0 }) | (if both & 2 != 0 { 8u8 } else { 0 }) | (if both & 8 != 0 { 2u8 } else { 0 }) } else { both }
+                }
+            }
+        }
+    } else if g.kind == 1 {
+        loop {
+            c.ws()
+            if !g.shape && c.eat("circle") {
+                g.circle = true
+                g.shape = true
+            } else if !g.shape && c.eat("ellipse") { g.shape = true }
+            else if c.eat("closest-side") || (g.webkit && c.eat("contain")) { g.size = .ClosestSide }
+            else if c.eat("farthest-side") { g.size = .FarthestSide }
+            else if c.eat("closest-corner") { g.size = .ClosestCorner }
+            else if c.eat("farthest-corner") || (g.webkit && c.eat("cover")) { g.size = .FarthestCorner }
+            else if g.rx.is_none() && !(c.peek().kind is .Function && !at_math(mut c)) {
+                let .Some(x) = raw_length(mut c, true, true) else { break }
+                g.rx = .Some(move x)
+                g.size = .Explicit
+                if raw_length(mut c, true, true) is .Some(y) { g.ry = .Some(move y) }
+            } else { break }
+            head = true
+        }
+        if g.rx.is_some() && g.ry.is_none() { g.circle = true }
+        if g.circle && g.ry.is_some() { return .None }
+        if c.eat("at") {
+            g.pos = .Some(position(mut c)?)
+            head = true
+        } else if g.webkit && !head {
+            if position(mut c) is .Some(p) {
+                g.pos = .Some(move p)
+                head = true
+            }
+        }
+    } else {
+        if c.eat("from") {
+            g.angle = .Some(angle(mut c)?)
+            head = true
+        }
+        if c.eat("at") {
+            g.pos = .Some(position(mut c)?)
+            head = true
+        }
+    }
+    let had = g.space.len() > 0
+    c.ws()
+    if !blend_space(mut c, mut g) { return .None }
+    if !had && g.space.len() > 0 { head = true }
+    if head && !c.eat_kind(.Comma) { return .None }
+    let colors: u64 = 0
+    loop {
+        let at_: Option<Val> = stop_at(mut c, g.kind)
+        let color = parse_color(mut c)
+        if color is .Some(v) {
+            colors += 1
+            if at_.is_none() { at_ = stop_at(mut c, g.kind) }
+            let second = stop_at(mut c, g.kind)
+            g.stops.push(StopVal { color: .Some(v.clone()), at: move at_ })
+            if second.is_some() { g.stops.push(StopVal { color: .Some(move v), at: move second }) }
+        } else {
+            // A midpoint has to stand between two colors.
+            if at_.is_none() || g.stops.len() == 0 || g.stops[g.stops.len() - 1].color.is_none() { return .None }
+            g.stops.push(StopVal { color: .None, at: move at_ })
+        }
+        if !c.eat_kind(.Comma) { break }
+    }
+    if colors < 1 || g.stops[g.stops.len() - 1].color.is_none() { return .None }
+    if !c.close() { return .None }
+    .Some(.Grad(Box.new(move g)))
+}
+
+priv fn stop_at(mut c: Cur, kind: u8) -> Option<Val> {
+    if kind == 2 { if angle(mut c) is .Some(a) { return .Some(a) } }
+    if c.peek_ws().kind is .Function && !at_math(mut c) { return .None }
+    raw_length(mut c, true, false)
+}
+
+/// `[a b]` line names, appended to `names`.
+fn line_names(mut c: Cur, mut names: Vec<str>) -> bool {
+    while c.peek_ws().kind is .LBrack {
+        c.bump()
+        loop {
+            let t = c.peek_ws()
+            if t.kind is .Ident {
+                names.push(c.val(t))
+                c.bump()
+            } else { break }
+        }
+        if !(c.peek_ws().kind is .RBrack) { return false }
+        c.bump()
+    }
+    true
+}
+
+/// One end of a track: a length, percentage, `fr` or keyword.
+priv fn breadth(mut c: Cur, flex: bool) -> Option<Val> {
+    if c.eat("auto") { return .Some(.Text("auto")) }
+    if c.eat("min-content") { return .Some(.Text("min-content")) }
+    if c.eat("max-content") { return .Some(.Text("max-content")) }
+    let t = c.peek_ws()
+    if t.kind is .Dim && c.named(t, "fr") {
+        if !flex || t.num < 0.0 { return .None }
+        c.bump()
+        return .Some(.Dim(t.num.to_f32(), .Fr))
+    }
+    if at_math(mut c) {
+        let start = c.i
+        if parse_math(mut c) is .Some((.Dim(x, .Fr), _)) { return .Some(.Dim(x.to_f32(), .Fr)) }
+        c.i = start
+    }
+    raw_length(mut c, true, true)
+}
+
+/// A track size without the names before it.
+fn track_size(mut c: Cur) -> Option<TrackVal> {
+    if c.eat_fn("minmax") {
+        let a = breadth(mut c, false)?
+        if !c.eat_kind(.Comma) { return .None }
+        let b = breadth(mut c, true)?
+        if !c.close() { return .None }
+        return .Some(TrackVal { min: move a, max: move b, minmax: true })
+    }
+    if c.eat_fn("fit-content") {
+        let a = raw_length(mut c, true, true)?
+        if !c.close() { return .None }
+        return .Some(TrackVal { min: .Text("auto"), max: move a, fit: true })
+    }
+    let b = breadth(mut c, true)?
+    if b is .Dim(_, .Fr) { return .Some(TrackVal { min: .Text("auto"), max: move b }) }
+    .Some(TrackVal { min: b.clone(), max: move b })
+}
+
+/// `template` allows line names, `repeat()` and `subgrid`.
+fn track_list(mut c: Cur, template: bool) -> Option<Val> {
+    let out = TracksVal {}
+    if template && c.eat("subgrid") {
+        out.subgrid = true
+        if !line_names(mut c, mut out.end_names) { return .None }
+        return .Some(.Tracks(Box.new(move out)))
+    }
+    let names: Vec<str> = []
+    loop {
+        if template && !line_names(mut c, mut names) { return .None }
+        let t = c.peek_ws()
+        if t.kind is .Eof | .Comma | .RParen || (t.kind is .Delim && t.ch == '/') || t.kind is .Str { break }
+        if template && c.eat_fn("repeat") {
+            let r = RepeatVal { at: out.tracks.len(), count: 0, tracks: [] }
+            if c.eat("auto-fill") {} else if c.eat("auto-fit") { r.fit = true }
+            else {
+                let .Num(k) = integer(mut c)? else { return .None }
+                if k < 1.0 { return .None }
+                r.count = (if k > 10000.0 { 10000.0 } else { k }).to_u32()
+            }
+            if !c.eat_kind(.Comma) { return .None }
+            let inner: Vec<str> = []
+            loop {
+                if !line_names(mut c, mut inner) { return .None }
+                if c.peek_ws().kind is .RParen | .Eof { break }
+                let tr = track_size(mut c)?
+                tr.names = std.mem.take(mut inner)
+                r.tracks.push(move tr)
+            }
+            r.end_names = move inner
+            if r.tracks.len() == 0 || !c.close() { return .None }
+            if r.count == 0 { for q in out.repeats { if q.count == 0 { return .None } } }
+            // Names before the repetition go with its first track.
+            if names.len() > 0 {
+                let first = std.mem.take(mut names)
+                first.append_cloned(r.tracks[0].names)
+                r.tracks[0].names = move first
+            }
+            out.repeats.push(move r)
+            continue
+        }
+        let tr = track_size(mut c)?
+        tr.names = std.mem.take(mut names)
+        out.tracks.push(move tr)
+    }
+    if out.tracks.len() == 0 && out.repeats.len() == 0 { return .None }
+    out.end_names = move names
+    .Some(.Tracks(Box.new(move out)))
+}
+
+/// The strings of `grid-template-areas`; every named area must be a rectangle.
+fn areas(mut c: Cur) -> Option<Val> {
+    let rows: Vec<Vec<str>> = []
+    while c.peek_ws().kind is .Str {
+        let t = c.next()
+        rows.push(area_row(c.val(t))?)
+    }
+    check_areas(move rows)
+}
+
+fn area_row(s: str) -> Option<Vec<str>> {
+    let row: Vec<str> = []
+    for w in s.split(" ") {
+        if w.len() == 0 { continue }
+        row.push(if w.byte(0) == '.' { "." } else { w.clone() })
+    }
+    if row.len() == 0 { .None } else { .Some(move row) }
+}
+
+fn check_areas(move rows: Vec<Vec<str>>) -> Option<Val> {
+    if rows.len() == 0 { return .None }
+    for r in rows { if r.len() != rows[0].len() { return .None } }
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() {
+            let name: view str = rows[y][x]
+            if name == "." { continue }
+            // At the first cell of an area, measure it and look for strays.
+            if (x > 0 && rows[y][x - 1] == name) || (y > 0 && rows[y - 1][x] == name) { continue }
+            let x2 = x
+            while x2 < rows[y].len() && rows[y][x2] == name { x2 += 1 }
+            let y2 = y
+            while y2 < rows.len() && rows[y2][x] == name { y2 += 1 }
+            let count: u64 = 0
+            for r in rows { for cell in r { if cell == name { count += 1 } } }
+            if count != (x2 - x) * (y2 - y) { return .None }
+            for yy in y..y2 { for xx in x..x2 { if rows[yy][xx] != name { return .None } } }
+        }
+    }
+    .Some(.Areas(move rows))
+}
+
+/// `auto`, `3`, `span 2`, `name`, `name 2`, `span name`.
+fn grid_line(mut c: Cur) -> Option<Val> {
+    if c.eat("auto") { return .Some(.Line(Box.new(GridLine {}))) }
+    let span = false
+    let n: Option<i32> = .None
+    let name: Option<str> = .None
+    loop {
+        let t = c.peek_ws()
+        if !span && t.kind is .Ident && c.named(t, "span") {
+            span = true
+            c.bump()
+        } else if n.is_none() && (t.kind is .Number || t.kind is .Function) {
+            let .Num(x) = integer(mut c)? else { return .None }
+            if x == 0.0 { return .None }
+            n = .Some(x.to_i32())
+        } else if name.is_none() && t.kind is .Ident {
+            if c.named(t, "auto") { return .None }
+            name = .Some(c.val(t))
+            c.bump()
+        } else { break }
+    }
+    if n.is_none() && name.is_none() { return .None }
+    if span && (n ?? 1) < 1 { return .None }
+    let k: LineKind = if name.is_some() { if span { .NamedSpan } else { .Named } } else if span { .Span } else { .Line }
+    .Some(.Line(Box.new(GridLine { kind: k, n: n ?? (if span || k is .Named { 1 } else { 0 }), name: name ?? "" })))
+}

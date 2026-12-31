@@ -1,0 +1,391 @@
+/// `getComputedStyle`: resolved values as text, spelled as Chromium spells them.
+///
+/// Most values come from the declaration that won, written out with its lengths and colors resolved. The rest
+/// depend on layout, or on how properties influence each other, and come from `Computed`.
+namespace css
+
+/// What layout knows about a box, in px. Give it for elements that have one.
+pub struct Used {
+    pub width: f32 = 0.0           // of the border box
+    pub height: f32 = 0.0
+    pub margin: Edges<f32> = Edges.all(0.0f32)
+    pub padding: Edges<f32> = Edges.all(0.0f32)
+    pub inset: Edges<f32> = Edges.all(0.0f32)      // counts for positioned boxes
+    pub columns: Vec<f32> = []     // grid track sizes
+    pub rows: Vec<f32> = []
+}
+
+/// The value of `name` for an element or one of its pseudo-elements; "" for unknown properties and for elements
+/// outside the document. Call `update` first; pass `used` when the element has a box.
+pub fn Styles.computed_value(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, name: str, used: Option<view Used>) -> str {
+    let id = if which is .None { s.ensure(mut doc, n) } else { s.pseudo(mut doc, n, which) }
+    if id == 0 { return "" }
+    let p = s.rules.props.find(name)
+    if p is .Custom {
+        let .Some(a) = doc.atoms.lookup(name) else { return "" }
+        return s.vars.get(s.meta[id].vars, a).to_owned()
+    }
+    if p is .None | .All { return "" }
+    s.value_of(mut doc, n, which, id, p, used)
+}
+
+/// The longhands `getComputedStyle` lists, in alphabetical order, vendor-prefixed ones last.
+pub fn computed_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 2..LONGHANDS.to_u64() { out.push(PROPS[i].name.clone()) }
+    out.sort_by { a, b => sort_name(a).cmp(sort_name(b)) }
+    out
+}
+priv fn sort_name(s: str) -> str { if s.starts_with("-") { "~$s" } else { s.clone() } }
+
+priv fn Styles.value_of(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, id: u32, p: P, used: Option<view Used>) -> str {
+    if p.is_shorthand() {
+        let vs: Vec<str> = []
+        for l in s.rules.props.longhands_of(p).to_owned() {
+            if l is .TextDecorationColor && s.winner(mut doc, n, which, id, l).is_none() { vs.push("currentcolor"); continue }
+            vs.push(s.value_of(mut doc, n, which, id, l, used))
+        }
+        if vs.len() == 0 { return "" }
+        match p {
+            // These are written out in full.
+            .Border => {
+                for g in 0u64..3 { for i in 1u64..4 { if vs[g * 4 + i] != vs[g * 4] { return "" } } }
+                return "${vs[0]} ${vs[4]} ${vs[8]}"
+            }
+            .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .Outline | .ColumnRule | .ListStyle | .FlexFlow | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd => return std.text.join(vs, " ")
+            .Background => {
+                let lists: Vec<Vec<str>> = [split_commas(v) for v in vs]
+                let out = ""
+                let k = lists[0].len()
+                for i in 0..k {
+                    if i > 0 { out.push(", ") }
+                    if i + 1 == k { out.push(vs[8]); out.push(" ") }
+                    out.push("${lists[0][i]} ${lists[4][i % lists[4].len()]} ${lists[5][i % lists[5].len()]} ${lists[1][i % lists[1].len()]} ${lists[2][i % lists[2].len()]} / ${lists[3][i % lists[3].len()]} ${lists[6][i % lists[6].len()]} ${lists[7][i % lists[7].len()]}")
+                }
+                return out
+            }
+            _ => ()
+        }
+        return assemble(s.rules.props, p, vs)
+    }
+    let c = s.list[id]
+    let q = p.physical(c.inh.direction is .Rtl)
+    let out = ""
+    let shown = !(c.display is .None | .Contents)
+    // Sizes and offsets of what has a box.
+    if used is .Some(u) && shown {
+        let inline = c.display is .Inline && !is_replaced(doc, n)
+        match q {
+            .Width | .Height => {
+                if inline { return "auto" }
+                let wide_ = q is .Width
+                let x = (if wide_ { u.width } else { u.height }).to_f64()
+                if c.box_sizing is .ContentBox {
+                    x -= (if wide_ { u.padding.left + u.padding.right + c.border_width.left + c.border_width.right } else { u.padding.top + u.padding.bottom + c.border_width.top + c.border_width.bottom }).to_f64()
+                }
+                push_px(mut out, if x < 0.0 { 0.0 } else { x })
+                return out
+            }
+            .MarginTop => { push_px(mut out, u.margin.top.to_f64()); return out }
+            .MarginRight => { push_px(mut out, u.margin.right.to_f64()); return out }
+            .MarginBottom => { push_px(mut out, u.margin.bottom.to_f64()); return out }
+            .MarginLeft => { push_px(mut out, u.margin.left.to_f64()); return out }
+            .PaddingTop => { push_px(mut out, u.padding.top.to_f64()); return out }
+            .PaddingRight => { push_px(mut out, u.padding.right.to_f64()); return out }
+            .PaddingBottom => { push_px(mut out, u.padding.bottom.to_f64()); return out }
+            .PaddingLeft => { push_px(mut out, u.padding.left.to_f64()); return out }
+            .Top | .Right | .Bottom | .Left => {
+                if !(c.position is .Static) {
+                    push_px(mut out, (match q { .Top => u.inset.top, .Right => u.inset.right, .Bottom => u.inset.bottom, _ => u.inset.left }).to_f64())
+                    return out
+                }
+            }
+            .GridTemplateColumns | .GridTemplateRows => {
+                let ts: view Vec<f32> = if q is .GridTemplateColumns { u.columns } else { u.rows }
+                if ts.len() > 0 && c.display is .Grid | .InlineGrid {
+                    for i in 0..ts.len() { if i > 0 { out.push(" ") }; push_px(mut out, ts[i].to_f64()) }
+                    return out
+                }
+            }
+            .TransformOrigin => {
+                push_px(mut out, s.pool.px(c.transform_x, u.width).to_f64())
+                out.push(" ")
+                push_px(mut out, s.pool.px(c.transform_y, u.height).to_f64())
+                return out
+            }
+            .PerspectiveOrigin => {
+                push_px(mut out, u.width.to_f64() / 2.0)
+                out.push(" ")
+                push_px(mut out, u.height.to_f64() / 2.0)
+                return out
+            }
+            _ => ()
+        }
+    }
+    match q {
+        .Display => { out.push(display_name(c.display)); return out }
+        .Position => { out.push(q.keyword_at(c.position.index().to_u8())); return out }
+        .Float => { out.push(q.keyword_at(c.float.index().to_u8())); return out }
+        .OverflowX => { out.push(q.keyword_at(c.overflow_x.index().to_u8())); return out }
+        .OverflowY => { out.push(q.keyword_at(c.overflow_y.index().to_u8())); return out }
+        .FontSize => { push_px(mut out, c.inh.font_size.to_f64()); return out }
+        .FontWeight => { out.push_u64(c.inh.font_weight.to_u64()); return out }
+        .FontStretch => { return "100%" }
+        .LineHeight => {
+            match c.inh.line_height.kind {
+                .Normal => { out.push("normal") }
+                .Pct => push_px(mut out, c.inh.line_height.pct.to_f64() * c.inh.font_size.to_f64() / 100.0)
+                _ => push_px(mut out, c.inh.line_height.px.to_f64())
+            }
+            return out
+        }
+        .LetterSpacing => { if c.inh.letter_spacing == 0.0 { return "normal" }; push_px(mut out, c.inh.letter_spacing.to_f64()); return out }
+        .WordSpacing => { push_px(mut out, c.inh.word_spacing.to_f64()); return out }
+        .TextAlign => { let k = c.inh.text_align.index().to_u8(); let v = s.winner(mut doc, n, which, id, q); if v is .Some((.Kw(j), _)) && j > 5 && j < 9 { out.push(q.keyword_at(j)) } else { out.push(q.keyword_at(k)) }; return out }
+        .BorderTopWidth => { push_px(mut out, c.border_width.top.to_f64()); return out }
+        .BorderRightWidth => { push_px(mut out, c.border_width.right.to_f64()); return out }
+        .BorderBottomWidth => { push_px(mut out, c.border_width.bottom.to_f64()); return out }
+        .BorderLeftWidth => { push_px(mut out, c.border_width.left.to_f64()); return out }
+        .OutlineWidth => { push_px(mut out, c.outline_width.to_f64()); return out }
+        .Opacity => { push_num(mut out, c.opacity.to_f64()); return out }
+        .MinWidth | .MinHeight => {
+            let l = if q is .MinWidth { c.min_width } else { c.min_height }
+            if l.kind is .Auto { return if s.is_item(doc, n, which) { "auto" } else { "0px" } }
+        }
+        .Transform => {
+            let v = s.winner(mut doc, n, which, id, q)
+            if v is .Some((w, x)) && w is .Seq(fs) {
+                let (bw, bh) = if used is .Some(u) { (u.width.to_f64(), u.height.to_f64()) } else { (0.0f64, 0.0f64) }
+                push_matrix(mut out, fs, x, bw, bh)
+                return out
+            }
+            return "none"
+        }
+        .Content => { if s.winner(mut doc, n, which, id, q).is_none() { return if which is .Before | .After { "none" } else { "normal" } } }
+        .Color => { return s.color_text(mut doc, n, which, id, q, c.inh.color) }
+        .BackgroundColor => return s.color_text(mut doc, n, which, id, q, c.background_color)
+        .BorderTopColor => return s.color_text(mut doc, n, which, id, q, c.border_color.top)
+        .BorderRightColor => return s.color_text(mut doc, n, which, id, q, c.border_color.right)
+        .BorderBottomColor => return s.color_text(mut doc, n, which, id, q, c.border_color.bottom)
+        .BorderLeftColor => return s.color_text(mut doc, n, which, id, q, c.border_color.left)
+        .OutlineColor => return s.color_text(mut doc, n, which, id, q, c.outline_color)
+        .TextDecorationColor | .WebkitTextFillColor | .TextEmphasisColor | .ColumnRuleColor | .WebkitTextStrokeColor => return s.color_text(mut doc, n, which, id, q, c.inh.color)
+        .ColumnRuleWidth | .WebkitTextStrokeWidth => {
+            if q is .ColumnRuleWidth { let st = s.winner(mut doc, n, which, id, .ColumnRuleStyle); if st is .Some((.Kw(k), _)) && k > 1 {} else { return "0px" } }
+        }
+        _ => ()
+    }
+    let v = s.winner(mut doc, n, which, id, q)
+    if v is .Some((w, x)) {
+        match w {
+            .Default | .Initial => { out.push(initial_text(q)) }
+            _ => push_val(mut out, q, w, Out { computed: true, len: x, current: c.inh.color, dark: c.inh.color_scheme_dark })
+        }
+        if out.len() == 0 { out.push(initial_text(q)) }
+        return out
+    }
+    initial_text(q)
+}
+
+/// Initial values as they come out of `getComputedStyle`.
+priv fn initial_text(p: P) -> str {
+    match p {
+        .FontFamily => "\"Times New Roman\"", .ColumnRuleWidth => "0px", .StopColor | .FloodColor => "rgb(0, 0, 0)", .BackgroundSize => "auto"
+        .TransformOrigin | .ObjectPosition | .PerspectiveOrigin => "50% 50%"
+        _ => p.initial()
+    }
+}
+
+priv fn display_name(d: Display) -> str { P.Display.keyword_at(d.index().to_u8()) }
+
+/// Elements whose content comes from elsewhere, so that even inline ones have a size.
+pub fn is_replaced(d: dom.Doc, n: u32) -> bool {
+    let t = d.nodes[n].name
+    if d.nodes[n].ns == dom.Ns.Svg { return t == dom.names.SVG }
+    t == dom.names.IMG || t == dom.names.VIDEO || t == dom.names.CANVAS || t == dom.names.IFRAME || t == dom.names.EMBED || t == dom.names.OBJECT || t == dom.names.INPUT || t == dom.names.TEXTAREA || t == dom.names.SELECT || t == dom.names.AUDIO || t == dom.names.PROGRESS || t == dom.names.METER
+}
+
+priv fn Styles.is_item(s: Styles, doc: dom.Doc, n: u32, which: Pseudo) -> bool {
+    let p = if which is .None { doc.flat_parent(n) } else { n }
+    p != 0 && s.of[p] != 0 && s.meta[s.of[p]].items
+}
+
+/// A color as text. Colors written in newer notations keep them, the others are `rgb()`.
+priv fn Styles.color_text(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, id: u32, p: P, known: u32) -> str {
+    let out = ""
+    if s.winner(mut doc, n, which, id, p) is .Some((v, _)) {
+        let c = s.list[id].inh
+        if v is .Current && !(p is .Color) { return s.color_text(mut doc, n, which, id, .Color, c.color) }
+        if v is .ColorFn(_) {
+            if resolve_color(v, c.color, c.color_scheme_dark) is .Some(x) { push_colorf(mut out, x); return out }
+        }
+        if v is .Rgba(_) | .Named(_) { push_rgba(mut out, color_rgba(v, c.color, c.color_scheme_dark) ?? known); return out }
+    } else if !(p is .Color | .BackgroundColor | .StopColor | .FloodColor | .LightingColor) {
+        // Not declared: `currentcolor`.
+        return s.color_text(mut doc, n, which, id, .Color, s.list[id].inh.color)
+    }
+    push_rgba(mut out, known)
+    out
+}
+
+/// The declared value that decides a physical longhand, variables filled in, and what its lengths are relative to.
+/// Follows inheritance. None = the initial value.
+priv fn Styles.winner(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, id: u32, p: P) -> Option<(Val, LenCtx)> {
+    let style = id
+    let node = n
+    let pseudo = which
+    loop {
+        let own = s.own_winner(mut doc, node, pseudo, style, p)
+        let c = s.list[style]
+        let x = s.len_ctx(doc, node, c.inh.font_size, c.inh.font, false)
+        x.rem = s.rem
+        x.lh = if c.inh.line_height.kind is .Pct { x.em * c.inh.line_height.pct.to_f64() / 100.0 } else { c.inh.line_height.px.to_f64() }
+        let up = p.inherited()
+        if own is .Some(v) {
+            match v {
+                .Inherit => { up = true }
+                .Unset | .Revert | .RevertLayer => ()
+                .Initial | .Default => return .None
+                _ => return .Some((v, x))
+            }
+        }
+        if !up { return .None }
+        if pseudo is .None { node = doc.flat_parent(node) } else { pseudo = .None }
+        if node == 0 { return .None }
+        style = s.ensure(mut doc, node)
+        if style == 0 { return .None }
+    }
+}
+
+priv fn Styles.own_winner(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo, id: u32, p: P) -> Option<Val> {
+    s.collect(mut doc, n, all_bloom(), which)
+    let m = s.settle_hits(mut doc, 0)
+    let inline = which is .None && s.read_inline(mut doc, n)
+    let none = Decls {}
+    let ds: view Decls = if inline { if s.inline.get_view(n) is .Some(i) { i.decls } else { none } } else { none }
+    let rtl = s.list[id].inh.direction is .Rtl
+    let vref = s.meta[id].vars
+    let list = s.matched[m].list.clone()
+    let motion = s.list[id].motion
+    let first = true
+    loop {
+        let flags: u8 = B_IMPORTANT
+        let runs = if first { passes(s.rules.blocks, list, ds, flags) } else { passes(s.rules.blocks, list, none, flags) }
+        if motion != 0 && first { for b in end_blocks(s.pool.motions[motion], s.frames) { runs.push(Pass { block: b, important: false }) } }
+        let out: Option<Val> = .None
+        let from: u32 = 0
+        for r in runs {
+            let decls: view Vec<Decl> = if r.block == 0 { ds.list } else { s.rules.blocks[r.block].decls.list }
+            for i in 0..decls.len() {
+                let d: view Decl = decls[i]
+                if d.important != r.important || d.p is .Custom { continue }
+                if d.p is .All {
+                    if !(p is .Direction | .UnicodeBidi) { out = .Some(d.v.clone()); from = r.block }
+                    continue
+                }
+                if d.v is .Var(_) {
+                    if d.p.physical(rtl) != p && !(d.p.is_shorthand() && covers(s.rules.props, d.p, p, rtl)) { continue }
+                    let k = s.vars.substitute(decl_key(r.block, i), d, vref, s.rules.props, doc.atoms)
+                    let sub: view Vec<Decl> = s.vars.list(k)
+                    from = r.block
+                    if sub.len() == 0 { out = .Some(.Unset) }
+                    for q in sub { if q.p.physical(rtl) == p { out = .Some(q.v.clone()) } }
+                } else if d.p.physical(rtl) == p { out = .Some(d.v.clone()); from = r.block }
+            }
+        }
+        if out is .Some(.Revert | .RevertLayer) {
+            list = below(list, from, out is .Some(.RevertLayer))
+            first = false
+            continue
+        }
+        return out
+    }
+}
+priv fn covers(t: Props, short: P, p: P, rtl: bool) -> bool {
+    for l in t.longhands_of(short) { if l.physical(rtl) == p { return true } }
+    false
+}
+
+/// `matrix(..)` or `matrix3d(..)` for a list of transform functions; percentages are of the given box.
+priv fn push_matrix(mut out: str, fs: Vec<Val>, x: LenCtx, w: f64, h: f64) {
+    let m = identity()
+    let flat = true
+    for f in fs {
+        let .Func(name, a) = f else { continue }
+        let t = identity()
+        match name {
+            "translate" | "translate3d" => {
+                t[12] = tf_px(a[0], x, w)
+                if a.len() > 1 { t[13] = tf_px(a[1], x, h) }
+                if a.len() > 2 { t[14] = tf_px(a[2], x, 0.0); flat = false }
+            }
+            "translatex" => { t[12] = tf_px(a[0], x, w) }
+            "translatey" => { t[13] = tf_px(a[0], x, h) }
+            "translatez" => { t[14] = tf_px(a[0], x, 0.0); flat = false }
+            "scale" => { t[0] = tf_num(a[0], x); t[5] = tf_num(a[if a.len() > 1 { 1 } else { 0 }], x) }
+            "scale3d" => { t[0] = tf_num(a[0], x); t[5] = tf_num(a[1], x); t[10] = tf_num(a[2], x); flat = false }
+            "scalex" => { t[0] = tf_num(a[0], x) }
+            "scaley" => { t[5] = tf_num(a[0], x) }
+            "scalez" => { t[10] = tf_num(a[0], x); flat = false }
+            "rotate" | "rotatez" => { rotate_to(mut t, 0.0, 0.0, 1.0, deg_of(a[0]).to_f64()); if name == "rotatez" { flat = flat && true } }
+            "rotatex" => { rotate_to(mut t, 1.0, 0.0, 0.0, deg_of(a[0]).to_f64()); flat = false }
+            "rotatey" => { rotate_to(mut t, 0.0, 1.0, 0.0, deg_of(a[0]).to_f64()); flat = false }
+            "rotate3d" => { rotate_to(mut t, tf_num(a[0], x), tf_num(a[1], x), tf_num(a[2], x), deg_of(a[3]).to_f64()); flat = false }
+            "skew" => { t[4] = tan_deg(deg_of(a[0])); if a.len() > 1 { t[1] = tan_deg(deg_of(a[1])) } }
+            "skewx" => { t[4] = tan_deg(deg_of(a[0])) }
+            "skewy" => { t[1] = tan_deg(deg_of(a[0])) }
+            "matrix" => { t[0] = tf_num(a[0], x); t[1] = tf_num(a[1], x); t[4] = tf_num(a[2], x); t[5] = tf_num(a[3], x); t[12] = tf_num(a[4], x); t[13] = tf_num(a[5], x) }
+            "matrix3d" => { for i in 0u64..16 { t[i] = tf_num(a[i], x) }; flat = false }
+            "perspective" => { if !(a[0] is .Text(_)) { let d = tf_px(a[0], x, 0.0); t[11] = -1.0 / (if d < 1.0 { 1.0 } else { d }); flat = false } }
+            _ => ()
+        }
+        m = times(m, t)
+    }
+    if flat {
+        out.push("matrix(")
+        for k in [0u64, 1u64, 4u64, 5u64, 12u64, 13u64] { if k > 0 { out.push(", ") }; push_num(mut out, tidy_zero(m[k])) }
+    } else {
+        out.push("matrix3d(")
+        for k in 0u64..16 { if k > 0 { out.push(", ") }; push_num(mut out, tidy_zero(m[k])) }
+    }
+    out.push(")")
+}
+priv fn tidy_zero(x: f64) -> f64 { if x < 1e-10 && x > -1e-10 { 0.0 } else { x } }
+priv fn identity() -> [f64; 16] { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+/// Column-major product.
+priv fn times(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let r = identity()
+    for col in 0u64..4 { for row in 0u64..4 {
+        r[col * 4 + row] = a[row] * b[col * 4] + a[4 + row] * b[col * 4 + 1] + a[8 + row] * b[col * 4 + 2] + a[12 + row] * b[col * 4 + 3]
+    } }
+    r
+}
+priv fn tan_deg(d: f32) -> f64 { std.f64.tan(d.to_f64() * std.f64.PI / 180.0) }
+priv fn rotate_to(mut t: [f64; 16], ax: f64, ay: f64, az: f64, deg: f64) {
+    let len = (ax * ax + ay * ay + az * az).sqrt()
+    if len == 0.0 { return }
+    let (x, y, z) = (ax / len, ay / len, az / len)
+    let r = deg * std.f64.PI / 180.0
+    let s = std.f64.sin(r)
+    let c = std.f64.cos(r)
+    let k = 1.0 - c
+    t[0] = x * x * k + c
+    t[1] = y * x * k + z * s
+    t[2] = x * z * k - y * s
+    t[4] = x * y * k - z * s
+    t[5] = y * y * k + c
+    t[6] = y * z * k + x * s
+    t[8] = x * z * k + y * s
+    t[9] = y * z * k - x * s
+    t[10] = z * z * k + c
+}
+priv fn tf_num(v: Val, x: LenCtx) -> f64 { match v { .Num(n) => n.to_f64(), .Math(m) => if m.view().linear(x) is .Some((n, _)) { n } else { 0.0 }, _ => 0.0 } }
+priv fn tf_px(v: Val, x: LenCtx, base: f64) -> f64 {
+    if val_len(v, x) is .Some((px, pct)) { return px + pct * base / 100.0 }
+    if v is .Math(m) {
+        let ops: Vec<MathOp> = []
+        m.view().emit(x, mut ops)
+        return eval_math(ops, base.to_f32()).to_f64()
+    }
+    0.0
+}

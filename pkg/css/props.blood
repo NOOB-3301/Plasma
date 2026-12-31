@@ -297,7 +297,7 @@ const PROPS: [PropInfo; 473] = [
     PropInfo { name: "background-position-x", syn: .Special, initial: "0%" },
     PropInfo { name: "background-position-y", syn: .Special, initial: "0%" },
     PropInfo { name: "background-size", syn: .Special, initial: "auto" },
-    PropInfo { name: "background-repeat", syn: .Special, initial: "repeat" },
+    PropInfo { name: "background-repeat", syn: .Special, keywords: "repeat repeat-x repeat-y no-repeat space round", initial: "repeat" },
     PropInfo { name: "background-attachment", syn: .KwList, keywords: "scroll fixed local", initial: "scroll" },
     PropInfo { name: "background-origin", syn: .KwList, keywords: "border-box padding-box content-box", initial: "padding-box" },
     PropInfo { name: "background-clip", syn: .KwList, keywords: "border-box padding-box content-box text", initial: "border-box" },
@@ -322,7 +322,7 @@ const PROPS: [PropInfo; 473] = [
     PropInfo { name: "grid-template-areas", syn: .Special, initial: "none" },
     PropInfo { name: "grid-auto-columns", syn: .Special, initial: "auto" },
     PropInfo { name: "grid-auto-rows", syn: .Special, initial: "auto" },
-    PropInfo { name: "grid-auto-flow", syn: .Special, initial: "row" },
+    PropInfo { name: "grid-auto-flow", syn: .Special, keywords: "row column row-dense column-dense", initial: "row" },
     PropInfo { name: "grid-row-start", syn: .Special, initial: "auto" },
     PropInfo { name: "grid-row-end", syn: .Special, initial: "auto" },
     PropInfo { name: "grid-column-start", syn: .Special, initial: "auto" },
@@ -377,7 +377,7 @@ const PROPS: [PropInfo; 473] = [
     PropInfo { name: "contain-intrinsic-width", syn: .Text, initial: "none", flags: 4 },
     PropInfo { name: "contain-intrinsic-height", syn: .Text, initial: "none", flags: 4 },
     PropInfo { name: "container-type", syn: .Kw, keywords: "normal inline-size size", initial: "normal" },
-    PropInfo { name: "container-name", syn: .Special, initial: "none", flags: 4 },
+    PropInfo { name: "container-name", syn: .Special, initial: "none" },
     PropInfo { name: "column-count", syn: .Int, keywords: "auto", initial: "auto" },
     PropInfo { name: "column-width", syn: .LenPos, keywords: "auto", initial: "auto" },
     PropInfo { name: "column-fill", syn: .Kw, keywords: "balance auto", initial: "balance", flags: 4 },
@@ -825,6 +825,7 @@ const ALIASES: [(str, str); 113] = [
 pub struct Props {
     priv by_name: Map<str, u16> = Map.new()
     priv longhands: Vec<Vec<P>> = []       // by shorthand
+    priv shorts: Vec<Vec<P>> = []          // by longhand: the shorthands that set it, widest first
 }
 
 pub fn Props.new() -> Props {
@@ -840,7 +841,17 @@ pub fn Props.new() -> Props {
         if s.len() > 0 { for w in s.split(" ") { v.push(P.of((m.get_cloned_str(w) ?? 0).to_u64())) } }
         longs.push(move v)
     }
-    Props { by_name: move m, longhands: move longs }
+    let shorts: Vec<Vec<P>> = []
+    for i in 0..LOGICALS.to_u64() { shorts.push([]) }
+    for k in 0..longs.len() {
+        let s = P.of(k + LOGICALS.to_u64())
+        for l in longs[k] {
+            let at = l.index()
+            shorts[at].push(s)
+        }
+    }
+    for v in mut shorts { v.sort_by { a, b => longs[b.index() - LOGICALS.to_u64()].len().cmp(longs[a.index() - LOGICALS.to_u64()].len()) } }
+    Props { by_name: move m, longhands: move longs, shorts: move shorts }
 }
 
 /// The property with this name in any case, aliases included. `P.Custom` for `--x`, `P.None` if unknown.
@@ -861,6 +872,12 @@ pub fn Props.find(t: Props, name: str) -> P {
 pub fn Props.longhands_of(t: Props, p: P) -> view Vec<P> {
     let i = p.index()
     if i < LOGICALS.to_u64() { t.longhands[0] } else { t.longhands[i - LOGICALS.to_u64()] }
+}
+
+/// The shorthands that set a longhand, the ones that set most first.
+pub fn Props.shorthands_with(t: Props, p: P) -> view Vec<P> {
+    let i = p.index()
+    if i < LOGICALS.to_u64() { t.shorts[i] } else { t.shorts[0] }
 }
 
 @inline

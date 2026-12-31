@@ -1,0 +1,235 @@
+/// Rules by what their last compound asks for, so that an element only looks at rules that can match it, and
+/// what in the tree each rule depends on, so that a change only touches elements it can matter to.
+namespace css
+
+/// One selector of one rule.
+struct Entry {
+    rule: u32
+    sel: u32
+    spec: u32
+    pseudo: Pseudo
+    simple: bool = false       // the bucket already says it all
+    on: bool = true            // its conditions hold, container ones aside
+    slotted: bool = false      // `::slotted()`: about children of the host
+    scope: u32 = 0             // the ShadowRoot of its sheet
+    host: u32 = 0
+    next: u32 = 0
+    /// Bits of the ancestor filter that classes, ids and tags of ancestors must have set.
+    need: [u64; 2] = [0, 0]
+}
+
+/// A set of names seen on ancestors: no bit, no such ancestor.
+@derive(Copy, Eq)
+struct Bloom { a: u64 = 0, b: u64 = 0 }
+
+@inline
+priv fn bit_of(kind: u32, atom: u32) -> u32 { ((atom * 3 + kind).wrapping_mul(2654435761) >> 25) }   // 0..127
+@inline
+fn Bloom.add(mut f: Bloom, kind: u32, atom: u32) {
+    let k = bit_of(kind, atom)
+    if k < 64 { f.a = f.a | (1u64 << k) } else { f.b = f.b | (1u64 << (k - 64)) }
+}
+/// Adds an element's tag, id and classes.
+fn Bloom.add_elem(mut f: Bloom, d: dom.Doc, n: u32) {
+    f.add(0, d.nodes[n].name)
+    let e: view dom.Elem = d.elems[d.nodes[n].data]
+    if e.id != 0 { f.add(1, e.id) }
+    for i in 0..e.classes.len() { f.add(2, e.classes[i]) }
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+enum Feature { Class, Id, Attr, State }
+
+// Where the elements are that a feature matters to, seen from the element that has it.
+const D_DESC: u8 = 1           // below it
+const D_SIB: u8 = 2            // siblings after it, and with D_DESC also below those
+const D_ALL: u8 = 4            // anywhere under its parent
+const D_UP: u8 = 8             // elements that `:has()` it: above it or before those
+
+@derive(Copy, Eq)
+struct Dep { entry: u32, scope: u8 }
+
+struct Index {
+    entries: Vec<Entry> = [Entry { rule: 0, sel: 0, spec: 0, pseudo: .None }]
+    by_class: Vec<u32> = []        // by atom: first entry
+    by_id: Vec<u32> = []
+    by_tag: Vec<u32> = []
+    by_attr: Vec<u32> = []
+    any: u32 = 0
+    attr_rules: bool = false
+    of_rule: Vec<(u32, u32)> = []  // by rule: its entries, first and count
+    deps: Map<u64, u32> = Map.new()    // feature -> position in dep_lists
+    dep_lists: Vec<Vec<Dep>> = [[]]
+    /// Selectors that look at positions among siblings: `:first-child`, `+`, `:empty` ...
+    places: Vec<Dep> = []
+    has_up: Vec<Dep> = []          // entries with `:has()`
+    states: u64 = 0                // bit per `State` some selector asks for
+    dead: u64 = 0
+}
+
+fn feature_key(f: Feature, atom: u32) -> u64 { (match f { .Class => 0u64, .Id => 1, .Attr => 2, .State => 3 } << 32) | atom.to_u64() }
+
+priv fn head(v: Vec<u32>, atom: u32) -> u32 { if atom < v.len() { v[atom] } else { 0 } }
+priv fn set_head(mut v: Vec<u32>, atom: u32, x: u32) -> u32 {
+    while v.len() <= atom { v.push(0) }
+    let old = v[atom]
+    v[atom] = x
+    old
+}
+
+@derive(Copy)
+enum Key { Any, Class(u32), Id(u32), Tag(u32, u32), Attr(u32) }
+
+/// The most telling simple test of the compound that starts at `i`.
+fn key_at(s: Selectors, from: u32) -> Key {
+    let best: Key = .Any
+    let rank: u32 = 0
+    let i = from
+    while i < s.parts.len() {
+        match s.parts[i] {
+            .Comb(_) => break
+            .Id(a) => return .Id(a)
+            .Class(a) => { if rank < 4 { best = .Class(a); rank = 4 } }
+            .Attr(k) => { if rank < 3 && !s.attrs[k].any_ns && s.attrs[k].name == s.attrs[k].exact { best = .Attr(s.attrs[k].name); rank = 3 } }
+            .Tag(a, b) => { if rank < 2 { best = .Tag(a, b); rank = 2 } }
+            .Is(k) | .Where(k) | .Amp(k) => {
+                if s.subs[k].sels.len() == 1 {
+                    let inner = key_at(s.subs[k], s.subs[k].sels[0].from)
+                    let r: u32 = match inner { .Any => 0, .Tag(_, _) => 2, .Attr(_) => 3, .Class(_) => 4, .Id(_) => 5 }
+                    if r > rank { best = inner; rank = r }
+                }
+            }
+            _ => ()
+        }
+        i += 1
+        if s.sels.len() > 0 && i >= end_of(s, from) { break }
+    }
+    best
+}
+/// The end of the selector that part `i` belongs to.
+priv fn end_of(s: Selectors, i: u32) -> u32 {
+    for x in s.sels { if i >= x.from && i < x.to { return x.to } }
+    s.parts.len().to_u32()
+}
+
+/// Puts a rule's selectors in.
+fn Index.add(mut ix: Index, rule: u32, s: Selectors, scope: u32, mut doc: dom.Doc) {
+    while ix.of_rule.len() <= rule { ix.of_rule.push((0, 0)) }
+    let first = ix.entries.len().to_u32()
+    ix.of_rule[rule] = (first, s.sels.len().to_u32())
+    for k in 0..s.sels.len() {
+        let x = s.sels[k]
+        let id = ix.entries.len().to_u32()
+        let e = Entry { rule: rule, sel: k.to_u32(), spec: x.spec, pseudo: x.pseudo, scope: scope, host: if scope != 0 { doc.up(scope) } else { 0 } }
+        let key = key_at(s, x.from)
+        e.simple = x.to - x.from == 1 && (match (s.parts[x.from], key) { (.Any, .Any) => true, (.Class(_), .Class(_)) => true, (.Id(_), .Id(_)) => true, (.Tag(a, b), .Tag(_, _)) => a == b, _ => false })
+        // Every ancestor compound adds what it needs to the filter; siblings end the search.
+        let bits = Bloom {}
+        let anc = false
+        for i in x.from..x.to {
+            match s.parts[i] {
+                .Comb(c) => { if c is .Next | .Later { break } else { anc = true } }
+                .Class(a) => { if anc { bits.add(2, a) } }
+                .Id(a) => { if anc { bits.add(1, a) } }
+                .Tag(a, b) => { if anc && a == b { bits.add(0, a) } }
+                _ => ()
+            }
+        }
+        e.need = [bits.a, bits.b]
+        match key {
+            .Id(a) => { e.next = set_head(mut ix.by_id, a, id) }
+            .Class(a) => { e.next = set_head(mut ix.by_class, a, id) }
+            .Tag(a, _) => { e.next = set_head(mut ix.by_tag, a, id) }
+            .Attr(a) => { e.next = set_head(mut ix.by_attr, a, id); ix.attr_rules = true }
+            .Any => { e.next = ix.any; ix.any = id }
+        }
+        for i in x.from..x.to { if s.parts[i] is .Slotted(_) { e.slotted = true } }
+        ix.entries.push(move e)
+        ix.learn(s, k, id, 0, mut doc)
+    }
+}
+
+priv fn Index.dep(mut ix: Index, f: Feature, atom: u32, d: Dep) {
+    let k = feature_key(f, atom)
+    let i = ix.deps.get_cloned(k) ?? 0
+    if i == 0 {
+        i = ix.dep_lists.len().to_u32()
+        ix.dep_lists.push([])
+        ix.deps.insert(k, i)
+    }
+    if !ix.dep_lists[i].contains(d) { ix.dep_lists[i].push(d) }
+}
+/// Who cares about a feature.
+fn Index.deps_of(ix: Index, f: Feature, atom: u32) -> view Vec<Dep> { ix.dep_lists[ix.deps.get_cloned(feature_key(f, atom)) ?? 0] }
+
+/// Notes what selector `k` of `s` looks at. `scope` says where its subject is, seen from the element it is asked
+/// about; 0 = the subject is that element.
+priv fn Index.learn(mut ix: Index, s: Selectors, k: u64, entry: u32, scope: u8, mut doc: dom.Doc) {
+    let at_ = scope
+    let combs: u32 = 0
+    for i in s.sels[k].from..s.sels[k].to {
+        match s.parts[i] {
+            .Comb(c) => {
+                combs += 1
+                match c {
+                    .Desc | .Child => { at_ = at_ | D_DESC }
+                    .Next | .Later => {
+                        ix.place(Dep { entry: entry, scope: at_ })
+                        at_ = at_ | D_SIB
+                    }
+                }
+            }
+            .Class(a) => { if at_ != 0 { ix.dep(.Class, a, Dep { entry: entry, scope: at_ }) } }
+            .Id(a) => { if at_ != 0 { ix.dep(.Id, a, Dep { entry: entry, scope: at_ }) } }
+            .Attr(a) => {
+                doc.watch_attr(s.attrs[a].name)
+                if s.attrs[a].exact != s.attrs[a].name { doc.watch_attr(s.attrs[a].exact) }
+                if at_ != 0 {
+                    ix.dep(.Attr, s.attrs[a].name, Dep { entry: entry, scope: at_ })
+                    if s.attrs[a].exact != s.attrs[a].name { ix.dep(.Attr, s.attrs[a].exact, Dep { entry: entry, scope: at_ }) }
+                }
+            }
+            .State(x) => {
+                ix.states = ix.states | (1u64 << x.index())
+                match x {
+                    .Empty | .FirstChild | .LastChild | .OnlyChild | .FirstOfType | .LastOfType | .OnlyOfType => ix.place(Dep { entry: entry, scope: at_ })
+                    _ => { if at_ != 0 { ix.dep(.State, x.index().to_u32(), Dep { entry: entry, scope: at_ }) } }
+                }
+            }
+            .Is(q) | .Where(q) | .Not(q) | .Amp(q) | .Slotted(q) | .HostFn(q) => { for j in 0..s.subs[q].sels.len() { ix.learn(s.subs[q], j, entry, at_, mut doc) } }
+            .HostContext(q) => { for j in 0..s.subs[q].sels.len() { ix.learn(s.subs[q], j, entry, D_DESC, mut doc) } }
+            .Has(q) => {
+                ix.has_up.push(Dep { entry: entry, scope: at_ })
+                for j in 0..s.subs[q].sels.len() { ix.learn(s.subs[q], j, entry, at_ | D_UP, mut doc) }
+            }
+            .Nth(q) => {
+                ix.place(Dep { entry: entry, scope: at_ })
+                if s.nths[q].of is .Some(o) { for j in 0..s.subs[o].sels.len() { ix.learn(s.subs[o], j, entry, at_ | D_ALL, mut doc) } }
+            }
+            .PartName(_) => { doc.watch_attr(dom.names.PART) }
+            _ => ()
+        }
+    }
+}
+priv fn Index.place(mut ix: Index, d: Dep) { if !ix.places.contains(d) { ix.places.push(d) } }
+
+/// Takes a rule out. Its entries stay in their chains but never match.
+fn Index.drop(mut ix: Index, rule: u32) {
+    if rule >= ix.of_rule.len() { return }
+    let (first, n) = ix.of_rule[rule]
+    for i in first..first + n { ix.entries[i].rule = 0 }
+    ix.of_rule[rule] = (0, 0)
+    ix.dead += n.to_u64()
+}
+
+/// Can the element be the subject of this entry, going by the bucket alone?
+fn could_match(d: dom.Doc, s: Selectors, from: u32, n: u32) -> bool {
+    match key_at(s, from) {
+        .Any => true
+        .Class(c) => d.has_class(n, c)
+        .Id(a) => d.elems[d.nodes[n].data].id == a
+        .Tag(a, b) => d.nodes[n].name == a || d.nodes[n].name == b
+        .Attr(a) => d.has_attr(n, a)
+    }
+}

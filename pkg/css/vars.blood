@@ -1,0 +1,323 @@
+/// Custom properties: the values each element sees, and substitution of `var()` and `env()`.
+namespace css
+
+/// The custom properties of one element. Most elements share their parent's: `inh` names an immutable set in
+/// `Vars.sets`. Registered properties that don't inherit are apart in `own`.
+@derive(Copy, Eq, Hash, Show)
+pub struct VarRef { pub inh: u32 = 0, pub own: u32 = 0 }
+
+/// What a set adds to its parent. A value of 0 hides the parent's (`--x: initial`).
+priv struct VarSet {
+    parent: u32 = 0
+    depth: u32 = 0
+    names: Vec<u32> = []       // sorted atoms
+    vals: Vec<u32> = []
+}
+
+/// An `@property` rule.
+pub struct Registered { pub inherits: bool, pub initial: u32, pub syntax: str }
+
+pub struct Vars {
+    priv sets: Vec<VarSet> = [VarSet {}]
+    priv texts: Vec<str> = [""]                    // value 0 = invalid
+    priv text_ids: Map<str, u32> = Map.new()
+    pub registered: Map<u32, Registered> = Map.new()
+    /// Declarations with variables filled in and parsed, by declaration and the values used.
+    priv done: Map<Vec<u32>, u32> = Map.new()
+    priv lists: Vec<Vec<Decl>> = []
+    priv scratch: Vec<u32> = []
+}
+
+const MISSING: u32 = 0xffffffff
+
+fn Vars.value_id(mut v: Vars, s: str) -> u32 {
+    if v.text_ids.get_view_str(s) is .Some(i) { return i }
+    let id = v.texts.len().to_u32()
+    v.texts.push(s.clone())
+    v.text_ids.insert(s.clone(), id)
+    id
+}
+
+priv fn VarSet.find(s: VarSet, name: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = s.names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.names[mid] == name { return .Some(s.vals[mid]) }
+        if s.names[mid] < name { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// The value id of a custom property: 0 when set to nothing valid, MISSING when never set.
+fn Vars.find(v: Vars, at_: VarRef, name: u32) -> u32 {
+    if at_.own != 0 { if v.sets[at_.own].find(name) is .Some(x) { return x } }
+    let s = at_.inh
+    while s != 0 {
+        if v.sets[s].find(name) is .Some(x) {
+            if x != 0 { return x }
+            break
+        }
+        s = v.sets[s].parent
+    }
+    if v.registered.len() > 0 { if v.registered.get_view(name) is .Some(r) { if r.initial != 0 { return r.initial } } }
+    if s == 0 { MISSING } else { 0 }
+}
+
+/// The text of a custom property for an element, as `getComputedStyle` gives it.
+pub fn Vars.get(v: Vars, at_: VarRef, name: u32) -> view str {
+    let id = v.find(at_, name)
+    if id == MISSING { v.texts[0] } else { v.texts[id] }
+}
+
+/// All custom properties an element sees, for devtools-like listings.
+pub fn Vars.names(v: Vars, at_: VarRef) -> Vec<u32> {
+    let out: Vec<u32> = v.sets[at_.own].names.clone()
+    let s = at_.inh
+    while s != 0 {
+        for n in v.sets[s].names { if !out.contains(n) { out.push(n) } }
+        s = v.sets[s].parent
+    }
+    out
+}
+
+/// A custom property declared on the element that is being styled.
+struct Fresh { name: u32, val: Val, value: u32 = 0, state: u8 = 0 }  // state: 0 waiting, 1 being resolved, 2 done
+
+/// Makes the variables of an element from its parent's and its own declarations, the winning ones only.
+fn Vars.extend(mut v: Vars, parent: u32, move fresh: Vec<Fresh>, atoms: dom.Atoms) -> VarRef {
+    for i in 0..fresh.len() { let _ = v.resolve(parent, mut fresh, i, atoms) }
+    fresh.sort_by { a, b => a.name.cmp(b.name) }
+    let set = VarSet { parent: parent, depth: v.sets[parent].depth + 1 }
+    let own = VarSet {}
+    for f in fresh {
+        if v.registered.get_view(f.name) is .Some(r) && !r.inherits {
+            own.names.push(f.name)
+            own.vals.push(f.value)
+            continue
+        }
+        // Declaring what is inherited anyway makes no new set: `* { --x: 0 }` settles after the first element.
+        let had = v.inherited(parent, f.name)
+        if had == f.value || (had == MISSING && f.value == 0) { continue }
+        set.names.push(f.name)
+        set.vals.push(f.value)
+    }
+    let out = VarRef { inh: parent }
+    if set.names.len() > 0 {
+        if set.depth > 6 { set = v.flatten(move set) }
+        out.inh = v.add_set(move set)
+    }
+    if own.names.len() > 0 { out.own = v.add_set(move own) }
+    out
+}
+
+priv fn Vars.inherited(v: Vars, set: u32, name: u32) -> u32 {
+    let s = set
+    while s != 0 {
+        if v.sets[s].find(name) is .Some(x) { return x }
+        s = v.sets[s].parent
+    }
+    MISSING
+}
+
+/// Reuses an equal set made lately.
+priv fn Vars.add_set(mut v: Vars, move s: VarSet) -> u32 {
+    let i = v.sets.len()
+    let tries: u64 = 0
+    while i > 1 && tries < 64 {
+        i -= 1
+        tries += 1
+        if v.sets[i].parent == s.parent && v.sets[i].names == s.names && v.sets[i].vals == s.vals { return i.to_u32() }
+    }
+    v.sets.push(move s)
+    (v.sets.len() - 1).to_u32()
+}
+
+/// Copies the parents' entries in, so that lookups stay short.
+priv fn Vars.flatten(v: Vars, move s: VarSet) -> VarSet {
+    let all: Vec<(u32, u32)> = []
+    for i in 0..s.names.len() { all.push((s.names[i], s.vals[i])) }
+    let at_ = s.parent
+    while at_ != 0 {
+        let p: view VarSet = v.sets[at_]
+        for i in 0..p.names.len() {
+            let n = p.names[i]
+            let seen = false
+            for x in all { if x.0 == n { seen = true; break } }
+            if !seen { all.push((n, p.vals[i])) }
+        }
+        at_ = p.parent
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = VarSet { parent: 0, depth: 1 }
+    for x in all {
+        out.names.push(x.0)
+        out.vals.push(x.1)
+    }
+    out
+}
+
+/// Settles `fresh[i]`. Names that go round in circles become invalid.
+priv fn Vars.resolve(mut v: Vars, parent: u32, mut fresh: Vec<Fresh>, i: u64, atoms: dom.Atoms) -> u32 {
+    if fresh[i].state == 2 { return fresh[i].value }
+    if fresh[i].state == 1 {
+        fresh[i].value = 0
+        fresh[i].state = 3
+        return 0
+    }
+    if fresh[i].state == 3 { return 0 }
+    fresh[i].state = 1
+    let name = fresh[i].name
+    let value: u32 = 0
+    match fresh[i].val {
+        .Text(t) => { value = v.value_id(t) }
+        .Inherit | .Unset | .Revert | .RevertLayer => {
+            let r = v.registered.get_view(name)
+            let keeps = if r is .Some(x) { x.inherits } else { true }
+            value = if keeps { v.inherited(parent, name) } else { 0 }
+            if value == MISSING { value = 0 }
+        }
+        .Var(x) => {
+            let refs = x.view().refs.clone()
+            let text = x.view().text.clone()
+            // Everything it names has to be settled first.
+            let vals: Vec<(u32, u32)> = []
+            for n in refs {
+                let hit = false
+                for j in 0..fresh.len() {
+                    if fresh[j].name == n {
+                        hit = true
+                        let got = v.resolve(parent, mut fresh, j, atoms)
+                        vals.push((n, got))
+                        break
+                    }
+                }
+                if !hit { vals.push((n, v.find(VarRef { inh: parent }, n))) }
+            }
+            let out = ""
+            if fresh[i].state != 3 && v.fill(text, vals, atoms, mut out) { value = v.value_id(out) }
+        }
+        _ => ()
+    }
+    if fresh[i].state == 3 { value = 0 }
+    fresh[i].value = value
+    fresh[i].state = 2
+    value
+}
+
+/// Appends `text` with every `var()` and `env()` replaced. False if one has neither value nor fallback.
+priv fn Vars.fill(v: Vars, text: str, vals: Vec<(u32, u32)>, atoms: dom.Atoms, mut out: str) -> bool {
+    let c = Cur.new(text)
+    v.fill_range(c, 0, c.toks.len() - 1, vals, atoms, mut out)
+}
+
+priv fn Vars.fill_range(v: Vars, c: Cur, from: u64, to: u64, vals: Vec<(u32, u32)>, atoms: dom.Atoms, mut out: str) -> bool {
+    let i = from
+    while i < to {
+        let t = c.toks[i]
+        let is_var = t.kind is .Function && c.named(t, "var")
+        if !is_var && !(t.kind is .Function && c.named(t, "env")) {
+            // Copy the whole stretch up to the next function that matters.
+            let j = i + 1
+            while j < to && !(c.toks[j].kind is .Function && (c.named(c.toks[j], "var") || c.named(c.toks[j], "env"))) { j += 1 }
+            out.push(c.src[t.at.to_u64()..c.toks[j - 1].end.to_u64()])
+            i = j
+            continue
+        }
+        // Find the closing bracket and the comma before the fallback.
+        let depth: u64 = 0
+        let end = i + 1
+        let comma: u64 = 0
+        while end < to {
+            match c.toks[end].kind {
+                .Function | .LParen | .LBrack | .LBrace => { depth += 1 }
+                .RParen | .RBrack | .RBrace => {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                .Comma => { if depth == 0 && comma == 0 { comma = end } }
+                _ => ()
+            }
+            end += 1
+        }
+        let k = i + 1
+        while c.toks[k].kind is .Space { k += 1 }
+        let name = c.val(c.toks[k])
+        let id: u32 = MISSING
+        if is_var {
+            let a = atoms.lookup(name) ?? 0
+            for x in vals { if x.0 == a { id = x.1 } }
+        }
+        if is_var && id != MISSING && id != 0 {
+            // Comments keep neighbours from growing together; a space does the same and is harmless.
+            if joins(out) { out.push(" ") }
+            out.push(v.texts[id])
+            if end + 1 < to && !(c.toks[end + 1].kind is .Space | .RParen | .Comma | .Semi) { out.push(" ") }
+        } else if !is_var && name.starts_with("safe-area-") { out.push("0px") }
+        else if comma != 0 {
+            let a = comma + 1
+            while a < end && c.toks[a].kind is .Space { a += 1 }
+            if !v.fill_range(c, a, end, vals, atoms, mut out) { return false }
+        } else { return false }
+        i = end + 1
+    }
+    true
+}
+/// Would a name or number glue onto what is there?
+priv fn joins(s: str) -> bool {
+    let b: [u8] = s
+    b.len() > 0 && (is_name(b[b.len() - 1]) || b[b.len() - 1] == '%')
+}
+
+/// The declarations that a value with variables stands for on an element, as a position for `Vars.list`.
+/// `key` tells declarations apart; 0 means don't keep the answer. An empty list: invalid, so the property is unset.
+fn Vars.substitute(mut v: Vars, key: u32, d: Decl, at_: VarRef, t: Props, atoms: dom.Atoms) -> u64 {
+    let .Var(x) = d.v else { return 0 }
+    let vals: Vec<(u32, u32)> = []
+    v.scratch.clear()
+    v.scratch.push(key)
+    for n in x.view().refs {
+        let id = v.find(at_, n)
+        vals.push((n, id))
+        v.scratch.push(id)
+    }
+    if key != 0 { if v.done.index_of_slice_opt(v.scratch) is .Some(i) { return v.done.values_view()[i].to_u64() } }
+    let text = ""
+    let out: Vec<Decl> = []
+    if v.fill(x.view().text, vals, atoms, mut text) {
+        // Custom properties were substituted before, so nothing new gets interned here.
+        let none = dom.Atoms.new()
+        if !parse_decl(t, d.p, "", text, d.important, mut none, mut out) { out.clear() }
+        for y in mut out { if y.v is .Math(n) { if n.view() is .Dim(a, u) { y.v = .Dim(a.to_f32(), u) } } }
+    }
+    if v.lists.len() > 20000 {
+        v.lists = []
+        v.done = Map.new()
+    }
+    v.lists.push(move out)
+    let id = v.lists.len() - 1
+    if key != 0 { v.done.insert(v.scratch.clone(), id.to_u32()) }
+    id
+}
+/// Drops kept substitutions, as when declarations changed in place.
+fn Vars.forget(mut v: Vars) {
+    v.done = Map.new()
+    v.lists = []
+}
+fn Vars.list(v: Vars, i: u64) -> view Vec<Decl> { v.lists[i] }
+
+/// Takes in the `@property` rules that apply, in order.
+fn Vars.register(mut v: Vars, name: u32, descs: Vec<(str, str)>) {
+    let inherits = true
+    let initial: u32 = 0
+    let syntax = "*"
+    for d in descs {
+        match d.0 {
+            "inherits" => { inherits = d.1 != "false" }
+            "initial-value" => { initial = v.value_id(d.1) }
+            "syntax" => { syntax = d.1.replace("\"", "").replace("'", "") }
+            _ => ()
+        }
+    }
+    v.registered.insert(name, Registered { inherits: inherits, initial: initial, syntax: syntax })
+}

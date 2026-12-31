@@ -1,0 +1,904 @@
+/// Reading the value of one longhand property.
+namespace css
+
+/// Parses a longhand's value, CSS-wide keywords aside. The caller checks that nothing follows.
+pub fn parse_longhand(p: P, mut c: Cur) -> Option<Val> {
+    let q = p.physical(false)
+    match q.syn() {
+        .Kw => keyword(q, mut c)
+        .KwList => {
+            let out: Vec<Val> = []
+            loop {
+                out.push(keyword(q, mut c)?)
+                if !c.eat_kind(.Comma) { break }
+            }
+            .Some(.List(move out))
+        }
+        .Align => alignment(q, mut c)
+        .Color => if keyword(q, mut c) is .Some(k) { .Some(k) } else { parse_color(mut c) }
+        .Paint => paint(mut c)
+        .Len => length(q, mut c, false, false)
+        .LenPos => length(q, mut c, false, true)
+        .LenPct => length(q, mut c, true, false)
+        .LenPctPos => size(q, mut c)
+        .Num => number(mut c, false, false)
+        .NumPos => number(mut c, false, true)
+        .NumPct => number(mut c, true, false)
+        .NumOrLen => if number(mut c, false, true) is .Some(v) { .Some(v) } else { length(q, mut c, false, true) }
+        .NumOrLenPct => if number(mut c, false, false) is .Some(v) { .Some(v) } else { length(q, mut c, true, false) }
+        .Int => if keyword(q, mut c) is .Some(k) { .Some(k) } else { integer(mut c) }
+        .Idents => idents(mut c)
+        .Text => text_value(q, mut c)
+        .Special => special(q, mut c)
+        .Logical | .Shorthand => .None
+    }
+}
+
+/// Spellings that mean one of the listed keywords.
+priv fn alias(p: P, move w: str) -> str {
+    match w {
+        "-webkit-sticky" => "sticky", "overlay" => "auto", "-webkit-fill-available" | "-moz-available" => "stretch"
+        "-webkit-fit-content" | "-moz-fit-content" => "fit-content", "-webkit-min-content" | "-moz-min-content" => "min-content"
+        "-webkit-max-content" | "-moz-max-content" | "intrinsic" => "max-content", "-webkit-isolate" => "isolate", "-webkit-plaintext" => "plaintext"
+        "tb" | "tb-rl" => "vertical-rl", "lr" | "lr-tb" | "rl" => "horizontal-tb", "-webkit-text" => "text", "-webkit-grab" => "grab", "-webkit-grabbing" => "grabbing"
+        "-webkit-zoom-in" => "zoom-in", "-webkit-zoom-out" => "zoom-out", "lower-latin" => "lower-alpha", "upper-latin" => "upper-alpha"
+        "-webkit-flex" => "flex", "-webkit-inline-flex" => "inline-flex", "-webkit-none" => "none", "-webkit-auto" => "auto"
+        "border" => if p is .BackgroundClip | .BackgroundOrigin { "border-box" } else { w }
+        "padding" => if p is .BackgroundClip | .BackgroundOrigin { "padding-box" } else { w }
+        "content" => if p is .BackgroundClip | .BackgroundOrigin { "content-box" } else { w }
+        _ => w
+    }
+}
+
+priv fn keyword(p: P, mut c: Cur) -> Option<Val> {
+    let start = c.i
+    let t = c.peek_ws()
+    if t.kind is .Ident {
+        let k = p.keyword(c.b[t.from.to_u64()..t.to.to_u64()])
+        if k.is_none() || t.esc { k = p.keyword(alias(p, lower(c.val(t)))) }
+        if k is .Some(n) {
+            c.bump()
+            return .Some(.Kw(n))
+        }
+    }
+    c.i = start
+    .None
+}
+
+priv fn number(mut c: Cur, pct: bool, nonneg: bool) -> Option<Val> {
+    let start = c.i
+    let t = c.peek_ws()
+    let r: Option<Val> = .None
+    if t.kind is .Number {
+        c.bump()
+        r = if nonneg && t.num < 0.0 { .None } else { .Some(.Num(t.num.to_f32())) }
+    } else if pct && t.kind is .Percent {
+        c.bump()
+        r = .Some(.Num((t.num / 100.0).to_f32()))
+    } else if at_math(mut c) {
+        if parse_math(mut c) is .Some((n, ty)) {
+            if n is .Num(x) { r = .Some(.Num((if nonneg && x < 0.0 { 0.0 } else { x }).to_f32())) }
+            else if pct && n is .Dim(x, .Pct) { r = .Some(.Num((x / 100.0).to_f32())) }
+            else if ty is .Num { r = .Some(.Math(Box.new(n))) }
+        }
+    }
+    if r.is_none() { c.i = start }
+    r
+}
+
+priv fn integer(mut c: Cur) -> Option<Val> {
+    let t = c.peek_ws()
+    if t.kind is .Number {
+        if !t.flag { return .None }
+        c.bump()
+        return .Some(.Num(t.num.to_f32()))
+    }
+    if number(mut c, false, false) is .Some(.Num(x)) { return .Some(.Num(std.f32.floor(x + 0.5))) }
+    .None
+}
+
+/// A length, optionally a percentage or one of the property's keywords.
+priv fn length(p: P, mut c: Cur, pct: bool, nonneg: bool) -> Option<Val> {
+    if keyword(p, mut c) is .Some(k) { return .Some(k) }
+    raw_length(mut c, pct, nonneg)
+}
+
+fn raw_length(mut c: Cur, pct: bool, nonneg: bool) -> Option<Val> {
+    let start = c.i
+    let t = c.peek_ws()
+    let r: Option<Val> = .None
+    match t.kind {
+        .Dim => {
+            if unit_named(c.b[t.from.to_u64()..t.to.to_u64()]) is .Some(u) && u.ty() is .Len && !(nonneg && t.num < 0.0) { r = .Some(.Dim(t.num.to_f32(), u)) }
+            c.bump()
+        }
+        .Percent => {
+            if pct && !(nonneg && t.num < 0.0) { r = .Some(.Dim(t.num.to_f32(), .Pct)) }
+            c.bump()
+        }
+        .Number => {
+            if t.num == 0.0 || c.quirk { r = .Some(.Dim(t.num.to_f32(), .Px)) }
+            c.bump()
+        }
+        .Function => {
+            if at_math(mut c) && parse_math(mut c) is .Some((n, ty)) {
+                if ty is .Len || (pct && ty is .Pct | .LenPct) { r = .Some(.Math(Box.new(n))) }
+            }
+        }
+        _ => ()
+    }
+    if r.is_none() { c.i = start }
+    r
+}
+
+/// width, height and other sizes: `fit-content(20em)` counts as `fit-content`.
+priv fn size(p: P, mut c: Cur) -> Option<Val> {
+    if c.at_fn("fit-content") && p.keyword("fit-content") is .Some(k) {
+        c.bump()
+        let _ = raw_length(mut c, true, true)?
+        if !c.close() { return .None }
+        return .Some(.Kw(k))
+    }
+    length(p, mut c, true, true)
+}
+
+fn angle(mut c: Cur) -> Option<Val> {
+    let start = c.i
+    let t = c.peek_ws()
+    if t.kind is .Dim && unit_named(c.raw(t)) is .Some(u) && u.ty() is .Angle {
+        c.bump()
+        return .Some(.Dim(t.num.to_f32(), u))
+    }
+    if t.kind is .Number && t.num == 0.0 {
+        c.bump()
+        return .Some(.Dim(0.0, .Deg))
+    }
+    if at_math(mut c) && parse_math(mut c) is .Some((.Dim(x, u), .Angle)) { return .Some(.Dim(x.to_f32(), u)) }
+    c.i = start
+    .None
+}
+
+priv fn idents(mut c: Cur) -> Option<Val> {
+    let out = ""
+    loop {
+        let t = c.peek_ws()
+        if !(t.kind is .Ident) && !(t.kind is .Comma && out.len() > 0) { break }
+        if t.kind is .Comma { out.push(",") }
+        else {
+            if out.len() > 0 { out.push(" ") }
+            out.push(lower(c.val(t)))
+        }
+        c.bump()
+    }
+    if out.len() == 0 { .None } else { .Some(.Text(move out)) }
+}
+
+priv fn alignment(p: P, mut c: Cur) -> Option<Val> {
+    if c.eat("first") { return if c.eat("baseline") { .Some(.Kw(7)) } else { .None } }
+    if c.eat("last") { return if c.eat("baseline") { .Some(.Kw(8)) } else { .None } }
+    if c.eat("legacy") {
+        let _ = keyword(p, mut c)
+        return .Some(.Kw(1))
+    }
+    let _ = c.eat("safe") || c.eat("unsafe")
+    let v = keyword(p, mut c)?
+    if v is .Kw(8) { return .None }
+    if v is .Kw(0) && !(p is .AlignSelf | .JustifySelf) { return .None }
+    .Some(v)
+}
+
+priv fn paint(mut c: Cur) -> Option<Val> {
+    if c.eat("none") { return .Some(.Text("none")) }
+    if c.eat("context-fill") || c.eat("context-stroke") { return .Some(.Text("none")) }
+    let t = c.peek_ws()
+    if t.kind is .Url || c.at_fn("url") {
+        let u = url(mut c)?
+        let _ = c.eat("none") || parse_color(mut c).is_some()
+        return .Some(move u)
+    }
+    parse_color(mut c)
+}
+
+/// `url(..)`, quoted or not.
+fn url(mut c: Cur) -> Option<Val> {
+    let t = c.peek_ws()
+    if t.kind is .Url {
+        c.bump()
+        return .Some(.Url(c.val(t)))
+    }
+    if t.kind is .Function && c.named(t, "url") {
+        c.bump()
+        let s = c.peek_ws()
+        if !(s.kind is .Str) { return .None }
+        c.bump()
+        if !c.close() { return .None }
+        return .Some(.Url(c.val(s)))
+    }
+    .None
+}
+
+/// Properties whose identifiers are names an author made up.
+priv fn keeps_case(p: P) -> bool {
+    p is .ContainerName | .AnimationName | .ViewTransitionName | .ViewTransitionClass | .AnchorName | .AnchorScope | .PositionAnchor | .PositionTryFallbacks | .CounterReset | .CounterIncrement | .CounterSet | .ScrollTimelineName | .ViewTimelineName | .TransitionProperty | .D | .Page | .FontPalette | .AnimationTimeline
+}
+
+/// Text that is only tidied: one space between parts, canonical numbers, quoted URLs.
+priv fn text_value(p: P, mut c: Cur) -> Option<Val> {
+    let from = c.i
+    loop {
+        let t = c.peek()
+        match t.kind {
+            .Eof => break
+            .BadStr | .BadUrl | .RParen | .RBrace | .RBrack | .Semi | .At | .LBrace => return .None
+            .Delim if t.ch == '!' => return .None
+            _ => c.skip_one()
+        }
+    }
+    if p is .TransitionDuration | .TransitionDelay | .AnimationDuration | .AnimationDelay { if !times_only(c, from, p is .TransitionDuration | .AnimationDuration) { return .None } }
+    if p is .Filter | .BackdropFilter | .ClipPath | .Mask | .Perspective | .WillChange && c.toks[from].kind is .Number { return .None }
+    let out = tidy(c, from, c.i, keeps_case(p))
+    if out.len() == 0 { return .None }
+    if p is .CounterReset | .CounterIncrement | .CounterSet { return counters(out, if p is .CounterIncrement { 1 } else { 0 }) }
+    .Some(.Text(move out))
+}
+
+priv fn times_only(c: Cur, from: u64, nonneg: bool) -> bool {
+    let i = from
+    while i < c.i {
+        let t = c.toks[i]
+        match t.kind {
+            .Dim => {
+                if !(unit_named(c.raw(t)) is .Some(.S | .Ms)) || (nonneg && t.num < 0.0) { return false }
+            }
+            .Space | .Comma => ()
+            .Function => return true
+            .Ident => return c.named(t, "auto")
+            _ => return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// "a 2 b" with the default number filled in after each name.
+priv fn counters(s: str, def: i64) -> Option<Val> {
+    if s == "none" { return .Some(.Text("none")) }
+    let out = ""
+    let named = false
+    for w in s.split(" ") {
+        if (try std.num.parse_i64(w)).ok() is .Some(n) {
+            if !named { return .None }
+            out.push(" $n")
+            named = false
+        } else {
+            if named { out.push(" $def") }
+            if out.len() > 0 { out.push(" ") }
+            out.push(w)
+            named = true
+        }
+    }
+    if named { out.push(" $def") }
+    .Some(.Text(move out))
+}
+
+/// Rewrites tokens `from..to` in canonical form.
+fn tidy(c: Cur, from: u64, to: u64, keep_case: bool) -> str {
+    let out = ""
+    let space = false
+    for i in from..to {
+        let t = c.toks[i]
+        if t.kind is .Space {
+            space = true
+            continue
+        }
+        if t.kind is .Comma | .RParen | .RBrack { space = false }
+        if space && out.len() > 0 { out.push(" ") }
+        space = false
+        match t.kind {
+            .Ident => {
+                let v = c.val(t)
+                if keep_case || v.starts_with("--") { push_ident(mut out, v) } else { out.push(lower(v)) }
+            }
+            .Function => {
+                out.push(lower(c.val(t)))
+                out.push("(")
+            }
+            .Number => push_num_plain(mut out, t.num)
+            .Percent => {
+                push_num_plain(mut out, t.num)
+                out.push("%")
+            }
+            .Dim => {
+                push_num_plain(mut out, t.num)
+                out.push(lower(c.val(t)))
+            }
+            .Str => push_string(mut out, c.val(t))
+            .Url => {
+                out.push("url(")
+                push_string(mut out, c.val(t))
+                out.push(")")
+            }
+            .Hash => {
+                out.push("#")
+                push_ident(mut out, c.val(t))
+            }
+            .Comma => {
+                out.push(",")
+                space = true
+            }
+            .Delim if t.ch == '/' => {
+                if !out.ends_with(" ") { out.push(" ") }
+                out.push("/")
+                space = true
+            }
+            _ => { out.push(c.src[t.at.to_u64()..t.end.to_u64()]) }
+        }
+        if t.kind is .Function | .LParen | .LBrack {
+            // No space after an opening bracket.
+            let j = i + 1
+            if j < to && c.toks[j].kind is .Space { space = false }
+        }
+    }
+    drop_open_spaces(out)
+}
+
+/// Removes the space that `( x` leaves after the bracket, outside strings.
+priv fn drop_open_spaces(s: str) -> str {
+    if !s.contains("( ") { return s.clone() }
+    let out = ""
+    let b: [u8] = s
+    let quoted = false
+    let run: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '"' && (i == 0 || b[i - 1] != '\\') { quoted = !quoted }
+        if !quoted && b[i] == ' ' && i > 0 && b[i - 1] == '(' {
+            out.push(s[run..i])
+            run = i + 1
+        }
+    }
+    out.push(s[run..])
+    out
+}
+
+/// Two to four sides of a position: `left 10px top`, `center`, `50% 20%`. Gives x and y.
+fn position(mut c: Cur) -> Option<(Val, Val)> {
+    let parts: Vec<Val> = []
+    while parts.len() < 4 {
+        let t = c.peek_ws()
+        if t.kind is .Ident {
+            let w = lower(c.val(t))
+            match w {
+                "left" | "right" | "top" | "bottom" | "center" => {
+                    parts.push(.Text(move w))
+                    c.bump()
+                }
+                _ => break
+            }
+        } else if raw_length(mut c, true, false) is .Some(v) { parts.push(move v) }
+        else { break }
+    }
+    let n = parts.len()
+    if n == 0 { return .None }
+    let kinds: Vec<u8> = [side(v) for v in parts]     // 0 length, 1 left/right, 2 top/bottom, 3 center
+    if n == 1 {
+        if kinds[0] == 2 { return .Some((.Text("center"), parts[0].clone())) }
+        return .Some((parts[0].clone(), .Text("center")))
+    }
+    if n == 2 {
+        if kinds[0] == 2 || kinds[1] == 1 {
+            if kinds[0] == 0 || kinds[1] == 0 || kinds[0] == kinds[1] { return .None }
+            return .Some((parts[1].clone(), parts[0].clone()))
+        }
+        return .Some((parts[0].clone(), parts[1].clone()))
+    }
+    // Three or four: keywords, each with an optional offset.
+    let x: Option<Val> = .None
+    let y: Option<Val> = .None
+    let i: u64 = 0
+    let centers: u64 = 0
+    while i < n {
+        if kinds[i] == 0 { return .None }
+        let v = parts[i].clone()
+        let k = kinds[i]
+        i += 1
+        if i < n && kinds[i] == 0 && k != 3 {
+            v = .Seq([move v, parts[i].clone()])
+            i += 1
+        }
+        if k == 1 { if x.is_some() { return .None } else { x = .Some(move v) } }
+        else if k == 2 { if y.is_some() { return .None } else { y = .Some(move v) } }
+        else { centers += 1 }
+    }
+    if centers > 0 {
+        if x.is_none() { x = .Some(.Text("center")) } else if y.is_none() { y = .Some(.Text("center")) } else { return .None }
+    }
+    .Some((x?, y?))
+}
+priv fn side(v: Val) -> u8 {
+    match v {
+        .Text(w) => match w { "left" | "right" => 1, "top" | "bottom" => 2, _ => 3 }
+        _ => 0
+    }
+}
+
+/// One axis of a position, as in `background-position-x`.
+priv fn axis(mut c: Cur, x: bool) -> Option<Val> {
+    let t = c.peek_ws()
+    if t.kind is .Ident {
+        let w = lower(c.val(t))
+        let ok = w == "center" || (x && (w == "left" || w == "right")) || (!x && (w == "top" || w == "bottom"))
+        if !ok { return .None }
+        c.bump()
+        if w != "center" && raw_length(mut c, true, false) is .Some(v) { return .Some(.Seq([.Text(move w), move v])) }
+        return .Some(.Text(move w))
+    }
+    raw_length(mut c, true, false)
+}
+
+/// One layer of `background-size`: a keyword, one size or two.
+fn bg_size(mut c: Cur) -> Option<Val> {
+    if c.eat("cover") { return .Some(.Text("cover")) }
+    if c.eat("contain") { return .Some(.Text("contain")) }
+    let a = auto_or_len(mut c)?
+    if auto_or_len(mut c) is .Some(b) { return .Some(.Seq([move a, move b])) }
+    .Some(move a)
+}
+priv fn auto_or_len(mut c: Cur) -> Option<Val> {
+    if c.eat("auto") { return .Some(.Text("auto")) }
+    raw_length(mut c, true, true)
+}
+
+/// One layer of `background-repeat`.
+fn bg_repeat(mut c: Cur) -> Option<Val> {
+    let v = keyword(.BackgroundRepeat, mut c)?
+    let .Kw(a) = v else { return .None }
+    if a == 1 || a == 2 { return .Some(.Kw(a)) }
+    let save = c.i
+    if keyword(.BackgroundRepeat, mut c) is .Some(.Kw(b)) {
+        if b == 1 || b == 2 {
+            c.i = save
+            return .Some(.Kw(a))
+        }
+        if a == b { return .Some(.Kw(a)) }
+        if a == 0 && b == 3 { return .Some(.Kw(1)) }
+        if a == 3 && b == 0 { return .Some(.Kw(2)) }
+        return .Some(.Seq([.Kw(a), .Kw(b)]))
+    }
+    .Some(.Kw(a))
+}
+
+/// A comma-separated list of layers of one property.
+priv fn list_of(p: P, mut c: Cur) -> Option<Val> {
+    let out: Vec<Val> = []
+    loop {
+        out.push(match p {
+            .TextShadow => shadow(mut c, true)?
+            .BoxShadow => shadow(mut c, false)?
+            .BackgroundImage => if c.eat("none") { Val.Text("none") } else { image(mut c)? }
+            .BackgroundPositionX => axis(mut c, true)?
+            .BackgroundPositionY => axis(mut c, false)?
+            .BackgroundSize => bg_size(mut c)?
+            _ => bg_repeat(mut c)?
+        })
+        if !c.eat_kind(.Comma) { break }
+    }
+    .Some(.List(move out))
+}
+
+/// One shadow. `text` allows neither spread nor `inset`.
+priv fn shadow(mut c: Cur, text: bool) -> Option<Val> {
+    let inset = false
+    let color: Option<Val> = .None
+    let lens: Vec<Val> = []
+    loop {
+        if !text && !inset && c.eat("inset") {
+            inset = true
+            continue
+        }
+        if lens.len() == 0 {
+            while lens.len() < (if text { 3 } else { 4 }) {
+                let .Some(v) = raw_length(mut c, false, lens.len() == 2) else { break }
+                lens.push(move v)
+            }
+            if lens.len() > 0 { continue }
+        }
+        if color.is_none() {
+            if parse_color(mut c) is .Some(v) {
+                color = .Some(move v)
+                continue
+            }
+        }
+        break
+    }
+    if lens.len() < 2 { return .None }
+    let zero: Val = .Dim(0.0, .Px)
+    .Some(.Shadow(Box.new(ShadowVal {
+        x: lens[0].clone(), y: lens[1].clone()
+        blur: if lens.len() > 2 { lens[2].clone() } else { zero.clone() }
+        spread: if lens.len() > 3 { lens[3].clone() } else { zero }
+        color: color, inset: inset
+    })))
+}
+
+/// Family names; unquoted ones are joined with single spaces.
+fn families(mut c: Cur) -> Option<Val> {
+    let out: Vec<Val> = []
+    loop {
+        let t = c.peek_ws()
+        if t.kind is .Str {
+            c.bump()
+            out.push(.Str(c.val(t)))
+        } else {
+            let name = ""
+            let words: u64 = 0
+            loop {
+                let u = c.peek_ws()
+                if !(u.kind is .Ident) { break }
+                if name.len() > 0 { name.push(" ") }
+                name.push(c.val(u))
+                words += 1
+                c.bump()
+            }
+            if words == 0 { return .None }
+            let l = lower(name)
+            if words == 1 && is_generic(l) { name = move l }
+            else if words == 1 { match l { "inherit" | "initial" | "unset" | "revert" | "default" => return .None, _ => () } }
+            out.push(.Text(move name))
+        }
+        if !c.eat_kind(.Comma) { break }
+    }
+    .Some(.List(move out))
+}
+/// Generic family names, `system-ui` and the `ui-` ones included.
+pub fn is_generic(s: str) -> bool {
+    match s {
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math" | "emoji" | "fangsong" | "-webkit-body" | "blinkmacsystemfont" => s != "blinkmacsystemfont"
+        _ => false
+    }
+}
+
+priv fn special(p: P, mut c: Cur) -> Option<Val> {
+    match p {
+        .FontFamily => families(mut c)
+        .FontWeight => {
+            if keyword(p, mut c) is .Some(k) { return .Some(k) }
+            let v = number(mut c, false, true)?
+            if v is .Num(x) && (x < 1.0 || x > 1000.0) { return .None }
+            .Some(move v)
+        }
+        .FontStyle => {
+            let k = keyword(p, mut c)?
+            if k is .Kw(2) && angle(mut c) is .Some(a) { return .Some(.Seq([.Kw(2), move a])) }
+            .Some(k)
+        }
+        .FontStretch => {
+            if keyword(p, mut c) is .Some(k) { return .Some(k) }
+            let t = c.peek_ws()
+            if t.kind is .Percent && t.num >= 0.0 {
+                c.bump()
+                return .Some(.Dim(t.num.to_f32(), .Pct))
+            }
+            .None
+        }
+        .LineHeight => {
+            if number(mut c, false, true) is .Some(v) { return .Some(v) }
+            length(p, mut c, true, true)
+        }
+        .TextIndent => {
+            let v = raw_length(mut c, true, false)?
+            let _ = c.eat("hanging")
+            let _ = c.eat("each-line")
+            .Some(move v)
+        }
+        .TextShadow | .BoxShadow => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            list_of(p, mut c)
+        }
+        .ListStyleType => {
+            if keyword(p, mut c) is .Some(k) { return .Some(k) }
+            let t = c.peek_ws()
+            if t.kind is .Str {
+                c.bump()
+                return .Some(.Str(c.val(t)))
+            }
+            if t.kind is .Ident {
+                c.bump()
+                return .Some(.Text(c.val(t)))
+            }
+            .None
+        }
+        .ListStyleImage => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            image(mut c)
+        }
+        .BorderSpacing => {
+            let a = raw_length(mut c, false, true)?
+            if raw_length(mut c, false, true) is .Some(b) { return .Some(.Seq([move a, move b])) }
+            .Some(move a)
+        }
+        .Cursor => {
+            let t = c.peek_ws()
+            if t.kind is .Ident { return keyword(p, mut c) }
+            let from = c.i
+            while url(mut c).is_some() || image(mut c).is_some() {
+                let _ = number(mut c, false, false)
+                let _ = number(mut c, false, false)
+                if !c.eat_kind(.Comma) { return .None }
+            }
+            let _ = keyword(p, mut c)?
+            .Some(.Text(tidy(c, from, c.i, false)))
+        }
+        .Display => display(mut c)
+        .AspectRatio => {
+            let auto = c.eat("auto")
+            let r: Option<(f32, f32)> = .None
+            if number(mut c, false, true) is .Some(.Num(a)) {
+                r = .Some((a, 1.0))
+                if c.eat_delim('/') {
+                    let .Num(b) = number(mut c, false, true)? else { return .None }
+                    r = .Some((a, b))
+                }
+            }
+            if !auto { auto = r.is_some() && c.eat("auto") }
+            let .Some((a, b)) = r else { return if auto { .Some(.Kw(0)) } else { .None } }
+            .Some(if auto { .Seq([.Kw(0), .Num(a), .Num(b)]) } else { .Seq([.Num(a), .Num(b)]) })
+        }
+        .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomLeftRadius | .BorderBottomRightRadius => {
+            let a = raw_length(mut c, true, true)?
+            let b = raw_length(mut c, true, true) ?? a.clone()
+            .Some(.Seq([move a, move b]))
+        }
+        .BackgroundImage | .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat => list_of(p, mut c)
+        .ObjectPosition => {
+            let (x, y) = position(mut c)?
+            .Some(.Seq([move x, move y]))
+        }
+        .TransformOrigin => {
+            let (x, y) = position(mut c)?
+            if raw_length(mut c, false, false) is .Some(z) { return .Some(.Seq([move x, move y, move z])) }
+            .Some(.Seq([move x, move y]))
+        }
+        .GridTemplateColumns | .GridTemplateRows => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            track_list(mut c, true)
+        }
+        .GridAutoColumns | .GridAutoRows => track_list(mut c, false)
+        .GridTemplateAreas => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            areas(mut c)
+        }
+        .GridAutoFlow => {
+            let dir: u8 = 0
+            let dense = c.eat("dense")
+            let named = true
+            if c.eat("row") { dir = 0 } else if c.eat("column") { dir = 1 } else { named = false }
+            if !dense { dense = c.eat("dense") }
+            if !named && !dense { return .None }
+            .Some(.Kw(dir + (if dense { 2 } else { 0 })))
+        }
+        .GridRowStart | .GridRowEnd | .GridColumnStart | .GridColumnEnd => grid_line(mut c)
+        .TextDecorationLine => {
+            if c.eat("none") { return .Some(.Num(0.0)) }
+            let bits: u32 = 0
+            loop {
+                let add: u32 = if c.eat("underline") { 1 } else if c.eat("overline") { 2 } else if c.eat("line-through") { 4 } else if c.eat("blink") { 8 } else { break }
+                if bits & add != 0 { return .None }
+                bits = bits | add
+            }
+            if bits == 0 { .None } else { .Some(.Num(bits.to_f32())) }
+        }
+        .TextOverflow => {
+            let t = c.peek_ws()
+            if t.kind is .Str {
+                c.bump()
+                return .Some(.Str(c.val(t)))
+            }
+            keyword(p, mut c)
+        }
+        .Transform => transform(mut c)
+        .Translate => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            let out: Vec<Val> = [raw_length(mut c, true, false)?]
+            if raw_length(mut c, true, false) is .Some(y) { out.push(move y) }
+            if out.len() == 2 && raw_length(mut c, false, false) is .Some(z) { out.push(move z) }
+            .Some(.Seq(move out))
+        }
+        .Rotate => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            if angle(mut c) is .Some(a) { return .Some(a) }
+            let ax: Vec<f32> = []
+            if c.eat("x") { ax = [1.0, 0.0, 0.0] } else if c.eat("y") { ax = [0.0, 1.0, 0.0] } else if c.eat("z") { ax = [0.0, 0.0, 1.0] }
+            else { while ax.len() < 3 { let .Num(x) = number(mut c, false, false)? else { return .None }; ax.push(x) } }
+            let a = angle(mut c)?
+            .Some(.Seq([.Num(ax[0]), .Num(ax[1]), .Num(ax[2]), move a]))
+        }
+        .Scale => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            let out: Vec<Val> = [number(mut c, true, false)?]
+            while out.len() < 3 { let .Some(v) = number(mut c, true, false) else { break }; out.push(move v) }
+            .Some(.Seq(move out))
+        }
+        .Content => content(p, mut c)
+        .Appearance => {
+            if keyword(p, mut c) is .Some(k) { return .Some(k) }
+            let t = c.peek_ws()
+            if !(t.kind is .Ident) { return .None }
+            let w = lower(c.val(t))
+            match w {
+                "button" | "textfield" | "searchfield" | "textarea" | "checkbox" | "radio" | "menulist" | "menulist-button" | "listbox" | "meter" | "progress-bar" | "slider-horizontal" | "slider-vertical" | "square-button" | "push-button" | "base-select" | "searchfield-cancel-button" | "sliderthumb-horizontal" | "sliderthumb-vertical" | "slider-vertical-thumb" | "-internal-media-control" => {
+                    c.bump()
+                    .Some(.Text(move w))
+                }
+                _ => .None
+            }
+        }
+        .AnimationName => {
+            let out: Vec<Val> = []
+            loop {
+                let t = c.peek_ws()
+                if !(t.kind is .Ident | .Str) { return .None }
+                out.push(if t.kind is .Str { .Str(c.val(t)) } else { .Text(c.val(t)) })
+                c.bump()
+                if !c.eat_kind(.Comma) { break }
+            }
+            .Some(.List(move out))
+        }
+        .ContainerName => {
+            if c.eat("none") { return .Some(.Text("none")) }
+            let out = ""
+            loop {
+                let t = c.peek_ws()
+                if !(t.kind is .Ident) { break }
+                match lower(c.val(t)) { "and" | "or" | "not" | "none" => return .None, _ => () }
+                if out.len() > 0 { out.push(" ") }
+                push_ident(mut out, c.val(t))
+                c.bump()
+            }
+            if out.len() == 0 { .None } else { .Some(.Text(move out)) }
+        }
+        _ => .None
+    }
+}
+
+priv fn display_kw(w: str) -> Option<Val> { if P.Display.keyword(w) is .Some(k) { .Some(.Kw(k)) } else { .None } }
+
+priv fn display(mut c: Cur) -> Option<Val> {
+    let words: Vec<str> = []
+    loop {
+        let t = c.peek_ws()
+        if !(t.kind is .Ident) { break }
+        words.push(alias(.Display, lower(c.val(t))))
+        c.bump()
+    }
+    if words.len() == 1 {
+        if words[0] == "flow" { return display_kw("block") }
+        return display_kw(words[0])
+    }
+    if words.len() < 2 || words.len() > 3 { return .None }
+    let inline = words.contains("inline")
+    let outer = inline || words.contains("block") || words.contains("run-in")
+    if !outer && !words.contains("list-item") { return .None }
+    if words.contains("list-item") { return if inline { .None } else { display_kw("list-item") } }
+    let inner = if words[0] == "inline" || words[0] == "block" { words[1].clone() } else { words[0].clone() }
+    match inner {
+        "flow" => display_kw(if inline { "inline" } else { "block" })
+        "flow-root" => display_kw(if inline { "inline-block" } else { "flow-root" })
+        "flex" => display_kw(if inline { "inline-flex" } else { "flex" })
+        "grid" => display_kw(if inline { "inline-grid" } else { "grid" })
+        "table" => display_kw(if inline { "inline-table" } else { "table" })
+        _ => .None
+    }
+}
+
+priv fn content(p: P, mut c: Cur) -> Option<Val> {
+    if c.eat("normal") { return .Some(.Text("normal")) }
+    if c.eat("none") { return .Some(.Text("none")) }
+    let out: Vec<Val> = []
+    loop {
+        let t = c.peek_ws()
+        match t.kind {
+            .Str => {
+                out.push(.Str(c.val(t)))
+                c.bump()
+            }
+            .Ident => {
+                let w = lower(c.val(t))
+                match w {
+                    "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote" => out.push(.Text(move w))
+                    _ => return .None
+                }
+                c.bump()
+            }
+            .Delim if t.ch == '/' && out.len() > 0 => {
+                // Alternative text for assistive technology.
+                c.bump()
+                out.push(.Text("/"))
+                let u = c.peek_ws()
+                if !(u.kind is .Str) && !c.at_fn("attr") { return .None }
+            }
+            .Function | .Url => {
+                let name = if t.kind is .Function { lower(c.val(t)) } else { "url" }
+                match name {
+                    "counter" | "counters" => {
+                        c.bump()
+                        let args: Vec<Val> = []
+                        let n = c.peek_ws()
+                        if !(n.kind is .Ident) { return .None }
+                        args.push(.Text(c.val(n)))
+                        c.bump()
+                        if name == "counters" {
+                            if !c.eat_kind(.Comma) { return .None }
+                            let s = c.peek_ws()
+                            if !(s.kind is .Str) { return .None }
+                            args.push(.Str(c.val(s)))
+                            c.bump()
+                        }
+                        if c.eat_kind(.Comma) {
+                            let s = c.peek_ws()
+                            if !(s.kind is .Ident) { return .None }
+                            args.push(.Text(alias(p, lower(c.val(s)))))
+                            c.bump()
+                        }
+                        if !c.close() { return .None }
+                        out.push(.Func(move name, move args))
+                    }
+                    "attr" => {
+                        c.bump()
+                        let n = c.peek_ws()
+                        if !(n.kind is .Ident) { return .None }
+                        c.bump()
+                        while !(c.peek().kind is .RParen | .Eof) { c.skip_one() }
+                        if !c.close() { return .None }
+                        out.push(.Func("attr", [.Text(c.val(n))]))
+                    }
+                    _ => { out.push(image(mut c)?) }
+                }
+            }
+            _ => break
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(.Seq(move out)) }
+}
+
+/// Transform functions: how many arguments, and what they are: l length, p length or percentage, n number
+/// (or percentage), a angle.
+priv fn tf_args(name: str) -> str {
+    match name {
+        "translate" => "pp", "translatex" | "translatey" => "p", "translatez" => "l", "translate3d" => "ppl"
+        "scale" => "nn", "scalex" | "scaley" | "scalez" => "n", "scale3d" => "nnn"
+        "rotate" | "rotatex" | "rotatey" | "rotatez" => "a", "rotate3d" => "nnna"
+        "skew" => "aa", "skewx" | "skewy" => "a", "matrix" => "nnnnnn", "matrix3d" => "nnnnnnnnnnnnnnnn", "perspective" => "l"
+        _ => ""
+    }
+}
+
+priv fn transform(mut c: Cur) -> Option<Val> {
+    if c.eat("none") { return .Some(.Text("none")) }
+    let out: Vec<Val> = []
+    loop {
+        let t = c.peek_ws()
+        if !(t.kind is .Function) { break }
+        let name = lower(c.val(t))
+        let want = tf_args(name)
+        if want.len() == 0 { return .None }
+        c.bump()
+        let args: Vec<Val> = []
+        let kinds: [u8] = want
+        loop {
+            if args.len() >= kinds.len() { return .None }
+            let v: Option<Val> = match kinds[args.len()] {
+                'l' => if name == "perspective" && c.eat("none") { .Some(.Text("none")) } else { raw_length(mut c, false, false) }
+                'p' => raw_length(mut c, true, false)
+                'n' => number(mut c, true, false)
+                _ => angle(mut c)
+            }
+            args.push(v?)
+            if !c.eat_kind(.Comma) { break }
+        }
+        let optional = name == "translate" || name == "scale" || name == "skew"
+        if args.len() != want.len() && !(optional && args.len() == 1) { return .None }
+        if !c.close() { return .None }
+        out.push(.Func(move name, move args))
+    }
+    if out.len() == 0 { .None } else { .Some(.Seq(move out)) }
+}

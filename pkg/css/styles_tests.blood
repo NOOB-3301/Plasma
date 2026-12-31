@@ -1,0 +1,220 @@
+namespace css
+
+/// A document with one author sheet, styled.
+struct T { d: dom.Doc, s: Styles }
+priv fn page(markup: str, sheet: str) -> T {
+    let d = test_tree(markup)
+    let s = Styles.new()
+    let id = s.add_sheet(mut d, sheet.clone(), 0, "", "")
+    s.use_sheets(mut d, [id])
+    s.update(mut d, Env {})
+    T { d: d, s: s }
+}
+fn T.node(mut t: T, id: str) -> u32 { t.d.peek_id(t.d.atoms.intern(id)) }
+/// `getComputedStyle(#id)[name]`
+fn T.cs(mut t: T, id: str, name: str) -> str { let n = t.node(id); t.s.computed_value(mut t.d, n, .None, name, .None) }
+fn T.up(mut t: T) { let e = t.s.env; t.s.update(mut t.d, e) }
+/// Ids of what changed, with the bits.
+fn T.changed(t: T) -> str {
+    let out = ""
+    for c in t.s.changes { if out.len() > 0 { out.push(" ") }; out.push("${t.d.attr_or_empty(c.node, dom.names.ID).to_owned()}:${c.what}") }
+    out
+}
+
+test "cascade order" {
+    let t = page("<html><body><p id=\"a\" class=\"x y\" style=\"left: 1px; top: 1px !important\">t</p><p id=\"b\" class=\"x\"></p></body></html>", """
+        .x { color: red; left: 5px !important; top: 9px !important; right: 1px }
+        p.x { color: blue }
+        .x { color: green; right: 2px }
+        #a { bottom: 3px } p { bottom: 4px }
+        @layer one, two; @layer two { p { width: 1px; height: 1px !important } } @layer one { #b { width: 2px; height: 2px !important } } #none, p { height: 3px !important }
+        @layer { p { margin-left: 7px } } p { margin-right: 8px }
+        """)
+    assert t.cs("a", "color") == "rgb(0, 0, 255)" && t.cs("a", "left") == "5px" && t.cs("a", "top") == "1px" && t.cs("a", "right") == "2px"
+    assert t.cs("a", "bottom") == "3px" && t.cs("b", "bottom") == "4px" && t.cs("b", "width") == "1px" && t.cs("b", "height") == "2px" && t.cs("a", "height") == "1px"
+    assert t.cs("a", "margin-left") == "7px" && t.cs("a", "margin-right") == "8px"
+}
+
+test "inheritance and wide keywords" {
+    let t = page("<html><body><div id=\"a\"><p id=\"b\"><i id=\"c\">x</i></p></div><h1 id=\"h\">t</h1></body></html>", """
+        #a { color: red; font-size: 20px; border: 2px solid currentcolor; line-height: 1.5; padding: 3px }
+        #b { font-size: 2em; margin: 1em; border: inherit; line-height: inherit; padding: unset; text-align: center }
+        #c { all: unset; font-size: 50%; width: 2rem; height: 2ex; color: inherit; margin-left: 10vw }
+        h1 { font-size: revert; margin: revert; color: initial }
+        """)
+    assert t.cs("b", "font-size") == "40px" && t.cs("b", "margin-top") == "40px" && t.cs("b", "border-top-width") == "2px" && t.cs("b", "border") == "2px solid rgb(255, 0, 0)" && t.cs("b", "line-height") == "60px"
+    assert t.cs("b", "padding") == "0px" && t.cs("c", "font-size") == "20px" && t.cs("c", "font-style") == "italic" == false && t.cs("c", "color") == "rgb(255, 0, 0)" && t.cs("c", "width") == "32px" && t.cs("c", "height") == "20px" && t.cs("c", "margin-left") == "128px"
+    assert t.cs("c", "text-align") == "center" && t.cs("h", "font-size") == "32px" && t.cs("h", "margin-top") == "21.44px" && t.cs("h", "color") == "rgb(0, 0, 0)" && t.cs("h", "font-weight") == "700"
+}
+
+test "custom properties" {
+    let t = page("<html id=\"r\"><body><div id=\"a\" style=\"--in: 4px\"><p id=\"b\"></p><p id=\"c\"></p></div></body></html>", """
+        :root { --s: 0.25rem; --c: #ff0000; --cyc: var(--cyd); --cyd: var(--cyc); --e: ; --chain: calc(var(--s) * 2); --f: "Inter", sans-serif }
+        #a { padding: calc(var(--s) * 4) var(--in); margin: var(--none, 3px) }
+        #b { --s: 1px; padding: calc(var(--s) * 4); color: var(--c); width: var(--chain); height: var(--cyc, 5px); font-family: var(--f); border: 1px solid var(--c, blue) }
+        #c { color: var(--none); width: var(--cyc); left: var(--e) 3px; background: var(--none, rgb(1, 2, 3)); --s: initial; top: var(--s, 6px); margin: 2px; margin-left: var(--c) }
+        """)
+    assert t.cs("a", "padding") == "16px 4px" && t.cs("a", "margin") == "3px" && t.cs("b", "padding-left") == "4px" && t.cs("b", "color") == "rgb(255, 0, 0)" && t.cs("b", "width") == "8px"
+    assert t.cs("b", "height") == "5px" && t.cs("b", "font-family") == "Inter, sans-serif" && t.cs("b", "border-left") == "1px solid rgb(255, 0, 0)" && t.cs("b", "--s") == "1px" && t.cs("b", "--chain") == "calc(0.25rem * 2)"
+    assert t.cs("c", "color") == "rgb(0, 0, 0)" && t.cs("c", "width") == "auto" && t.cs("c", "left") == "3px" && t.cs("c", "background-color") == "rgb(1, 2, 3)" && t.cs("c", "top") == "6px" && t.cs("c", "margin-left") == "0px" && t.cs("c", "margin-top") == "2px"
+}
+
+test "user agent defaults" {
+    let t = page("<html><body id=\"b\"><button id=\"bt\">x</button><input id=\"in\"/><input id=\"ck\" type=\"checkbox\"/><a id=\"l\" href=\"#\">l</a><dialog id=\"d\"></dialog><code id=\"co\"></code><div id=\"hid\" hidden=\"\"></div><table id=\"t\" cellpadding=\"5\" width=\"50%\"><tbody><tr><th id=\"th\" align=\"right\"></th></tr></tbody></table><textarea id=\"ta\"></textarea><ul id=\"u\"><li id=\"li\"></li></ul><img id=\"im\" width=\"20\" height=\"10\"/></body></html>", "")
+    assert t.cs("b", "margin") == "8px" && t.cs("b", "display") == "block" && t.cs("b", "font-family") == "\"Times New Roman\"" && t.cs("b", "font-size") == "16px"
+    assert t.cs("bt", "font-size") == "13.3333px" && t.cs("bt", "padding") == "1px 6px" && t.cs("bt", "display") == "inline-block" && t.cs("bt", "font-family") == "Arial" && t.cs("bt", "border") == "2px outset rgb(0, 0, 0)" && t.cs("bt", "background-color") == "rgb(239, 239, 239)"
+    assert t.cs("in", "border") == "2px inset rgb(118, 118, 118)" && t.cs("ck", "margin") == "3px 3px 3px 4px" && t.cs("ck", "border-top-width") == "0px" && t.cs("l", "color") == "rgb(0, 0, 238)" && t.cs("l", "cursor") == "pointer" && t.cs("l", "text-decoration") == "underline"
+    assert t.cs("b", "border") == "0px none rgb(0, 0, 0)" && t.cs("b", "outline") == "rgb(0, 0, 0) none 0px" && t.cs("b", "background") == "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box" && t.cs("b", "flex-flow") == "row nowrap"
+    assert t.cs("d", "display") == "none" && t.cs("co", "font-size") == "13px" && t.cs("co", "font-family") == "monospace" && t.cs("hid", "display") == "none" && t.cs("t", "width") == "50%" && t.cs("th", "padding-left") == "5px" && t.cs("th", "font-weight") == "700"
+    assert t.cs("ta", "white-space") == "pre-wrap" && t.cs("ta", "font-size") == "13.3333px" && t.cs("u", "padding-left") == "40px" && t.cs("li", "display") == "list-item" && t.cs("im", "width") == "20px" && t.cs("im", "aspect-ratio") == "auto 20 / 10"
+}
+
+test "values as Chromium writes them" {
+    let t = page("<html><body><div id=\"a\"></div><div id=\"f\"><span id=\"i\"></span></div></body></html>", """
+        #a { transform: translate(10px, 50%) scale(2) rotate(90deg); transition: opacity 150ms ease-in-out, color .2s; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05), inset 0 0 1em red; background: linear-gradient(to right, red, blue 50%) no-repeat center / cover; border-radius: 0.5rem; color: oklch(0.6 0.1 200); border: 1px solid;
+             width: calc(100% - 2rem); max-width: min(100%, 40rem); grid-template-columns: repeat(2, minmax(0, 1fr)); display: grid; filter: blur(0.5rem) drop-shadow(0 0 2px red); outline-style: solid; aspect-ratio: 16/9; flex: 1; z-index: 3; opacity: .5; inset: 0; gap: 1rem; overflow-x: hidden; font: italic 700 1rem/1.5 "Segoe UI", Arial }
+        #f { display: flex } #i { position: absolute; float: left }
+        """)
+    assert t.cs("a", "transform") == "matrix(0, 2, -2, 0, 10, 0)" && t.cs("a", "transition") == "opacity 0.15s ease-in-out, color 0.2s" && t.cs("a", "transition-duration") == "0.15s, 0.2s"
+    assert t.cs("a", "box-shadow") == "rgba(0, 0, 0, 0.05) 0px 1px 2px 0px, rgb(255, 0, 0) 0px 0px 16px 0px inset" && t.cs("a", "background-image") == "linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255) 50%)" && t.cs("a", "background-position") == "50% 50%" && t.cs("a", "background-size") == "cover"
+    assert t.cs("a", "border-radius") == "8px" && t.cs("a", "color") == "oklch(0.6 0.1 200)" && t.cs("a", "border-top-color") == "oklch(0.6 0.1 200)" && t.cs("a", "width") == "calc(100% - 32px)" && t.cs("a", "max-width") == "min(100%, 640px)" && t.cs("a", "grid-template-columns") == "repeat(2, minmax(0px, 1fr))"
+    assert t.cs("a", "filter") == "blur(8px) drop-shadow(rgb(255, 0, 0) 0px 0px 2px)" || t.cs("a", "filter") == "blur(8px) drop-shadow(0 0 2px rgb(255, 0, 0))"
+    assert t.cs("a", "flex") == "1 1 0%" && t.cs("a", "z-index") == "3" && t.cs("a", "opacity") == "0.5" && t.cs("a", "inset") == "0px" && t.cs("a", "gap") == "16px" && t.cs("a", "overflow") == "hidden auto" && t.cs("a", "font-family") == "\"Segoe UI\", Arial" && t.cs("a", "line-height") == "24px" && t.cs("a", "outline-width") == "3px"
+    assert t.cs("i", "display") == "block" && t.cs("i", "float") == "none" && t.cs("i", "min-width") == "auto" && t.cs("a", "min-width") == "0px" && t.cs("a", "margin-top") == "0px" && t.cs("a", "nope") == "" && t.cs("a", "font-style") == "italic"
+    let u = Used { width: 300.0, height: 100.0, padding: Edges.all(10.0f32) }
+    let n = t.node("a")
+    assert t.s.computed_value(mut t.d, n, .None, "width", .Some(u)) == "278px" && t.s.computed_value(mut t.d, n, .None, "transform-origin", .Some(u)) == "150px 50px"
+}
+
+test "pseudo-elements" {
+    let t = page("<html><body><p id=\"a\" data-l=\"hey\"></p><p id=\"b\"></p><input id=\"i\" placeholder=\"x\"/></body></html>", """
+        *, ::before, ::after { box-sizing: border-box; --z: 1 }
+        #a::before { content: "x" attr(data-l); color: red; display: block } #a::after { content: none } #b::after { content: ""; width: 3px } ::placeholder { color: rgb(9, 9, 9) }
+        """)
+    let a = t.node("a")
+    let b = t.node("b")
+    assert t.s.has_before(a) && !t.s.has_after(a) && t.s.has_after(b) && !t.s.has_before(b)
+    let c = t.s.get_before(a)
+    assert t.s.pool.content(c.content).len() == 2 && c.display is .Block && c.box_sizing is .BorderBox
+    assert t.s.computed_value(mut t.d, a, .Before, "content", .None) == "\"x\" attr(data-l)" && t.s.computed_value(mut t.d, b, .Before, "content", .None) == "none" && t.s.computed_value(mut t.d, b, .After, "width", .None) == "3px"
+    let i = t.node("i")
+    assert t.s.computed_value(mut t.d, i, .Placeholder, "color", .None) == "rgb(9, 9, 9)"
+}
+
+test "updates recompute what a change can touch" {
+    let t = page("<html id=\"r\"><body id=\"b\"><div id=\"a\"><p id=\"p\"><i id=\"i\"></i></p><p id=\"q\"></p></div><div id=\"z\"><b id=\"y\"></b></div></body></html>", """
+        .on { color: red } .open p { width: 1px } .sel + p { height: 1px } p:first-child { top: 1px } div:has(.deep) { left: 1px } p:hover { color: blue } p:hover i { right: 1px } .w { width: 5px } .bg { background: red }
+        """)
+    let (a, p, q, i) = (t.node("a"), t.node("p"), t.node("q"), t.node("i"))
+    t.up()
+    assert t.changed() == ""
+    t.d.set_attr(p, dom.names.CLASS, "bg")
+    t.up()
+    assert t.changed() == "p:1"
+    t.d.set_attr(p, dom.names.CLASS, "on")
+    t.up()
+    assert t.changed() == "p:1 i:1"
+    t.d.set_attr(a, dom.names.CLASS, "open")
+    t.up()
+    assert t.changed() == "p:2 q:2" && t.cs("q", "width") == "1px" && t.d.has_flag(q, dom.DIRTY_LAYOUT)
+    t.d.set_attr(p, dom.names.CLASS, "sel")
+    t.up()
+    assert t.cs("q", "height") == "1px" && t.cs("p", "color") == "rgb(0, 0, 0)"
+    t.d.hover = i
+    t.up()
+    assert t.cs("p", "color") == "rgb(0, 0, 255)" && t.cs("i", "right") == "1px" && t.cs("i", "color") == "rgb(0, 0, 255)"
+    t.d.hover = 0
+    t.up()
+    assert t.cs("p", "color") == "rgb(0, 0, 0)" && t.cs("i", "right") == "auto"
+    t.d.set_attr(i, dom.names.CLASS, "deep")
+    t.up()
+    assert t.cs("a", "left") == "1px"
+    t.d.remove(i)
+    t.d.remove(p)
+    t.up()
+    assert t.cs("a", "left") == "auto" && t.cs("q", "top") == "1px" && t.cs("q", "height") == "auto"
+    t.d.set_attr(q, dom.names.STYLE, "display: none")
+    t.up()
+    assert !t.s.get(q).display.eq_none() == false && t.changed() == "q:7" || t.changed() == "q:6"
+    t.d.set_attr(q, dom.names.STYLE, "width: 9px")
+    t.up()
+    assert t.cs("q", "width") == "9px"
+}
+fn Display.eq_none(d: Display) -> bool { d is .None }
+
+test "rules that come and go" {
+    let t = page("<html><body><p id=\"a\" class=\"k\"></p><p id=\"b\"></p></body></html>", ".k { width: 1px }")
+    let sheet: u32 = 2
+    let r = t.s.rules.insert_rule(sheet, 0, ".k { height: 2px }", 1, mut t.d.atoms)?
+    t.up()
+    assert t.changed() == "a:2" && t.cs("a", "height") == "2px"
+    assert t.s.rules.set_property(r, "height", "3px", false, mut t.d.atoms)
+    t.up()
+    assert t.cs("a", "height") == "3px" && t.changed() == "a:2"
+    t.s.rules.delete_rule(sheet, 0, 0)?
+    t.up()
+    assert t.cs("a", "width") == "auto" && t.cs("a", "height") == "3px"
+    let two = t.s.add_sheet(mut t.d, "p { top: 1px }", 0, "", "(min-width: 100px)")
+    t.s.use_sheets(mut t.d, [sheet, two])
+    t.up()
+    assert t.cs("b", "top") == "1px"
+    t.s.update(mut t.d, Env { width: 50.0 })
+    assert t.cs("b", "top") == "auto"
+    t.s.update(mut t.d, Env {})
+    assert t.cs("b", "top") == "1px"
+    t.s.rules.set_disabled(two, true)
+    t.up()
+    assert t.cs("b", "top") == "auto"
+    t.s.use_sheets(mut t.d, [two])
+    t.s.rules.set_disabled(two, false)
+    t.up()
+    assert t.cs("b", "top") == "1px" && t.cs("a", "height") == "auto"
+}
+
+test "display none and what is under it" {
+    let t = page("<html><body><div id=\"a\" style=\"display:none\"><p id=\"b\" style=\"color:red\"><i id=\"c\"></i></p></div></body></html>", "")
+    let b = t.node("b")
+    assert !t.s.has(b) && t.cs("b", "display") == "block" && t.cs("c", "color") == "rgb(255, 0, 0)"
+    let a = t.node("a")
+    t.d.set_attr(a, dom.names.STYLE, "")
+    t.up()
+    assert t.s.has(b) && t.changed().starts_with("a:") && t.s.changes.len() == 3
+}
+
+test "transitions and animations are announced" {
+    let t = page("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", """
+        #a { transition: opacity 0.3s 100ms, height 1s; opacity: 1 } #a.x { opacity: 0; height: 3px }
+        @keyframes in { from { opacity: 0 } to { opacity: 0.5; left: 3px } } .y { animation: in 200ms ease-out forwards; opacity: 0 }
+        """)
+    let a = t.node("a")
+    t.d.set_attr(a, dom.names.CLASS, "x")
+    let b = t.node("b")
+    t.d.set_attr(b, dom.names.CLASS, "y")
+    t.up()
+    assert t.s.started.len() == 2
+    assert t.s.started[0].name == "opacity" && t.s.started[0].duration_ms == 300.0 && t.s.started[0].delay_ms == 100.0 && !t.s.started[0].animation
+    assert t.s.started[1].name == "in" && t.s.started[1].animation && t.s.started[1].duration_ms == 200.0 && t.cs("b", "opacity") == "0.5" && t.cs("b", "left") == "3px"
+}
+
+test "container queries, scope and shadow trees" {
+    let t = page("<html><body><div id=\"c\" class=\"box\"><p id=\"a\" class=\"in\"></p></div><p id=\"o\" class=\"in\"></p></body></html>", """
+        .box { container: side / inline-size } @container side (min-width: 200px) { .in { color: red } } .in { width: 10cqw }
+        @scope (.box) to (.stop) { .in { left: 1px } :scope { top: 2px } }
+        """)
+    assert t.cs("a", "color") == "rgb(0, 0, 0)" && t.cs("a", "left") == "1px" && t.cs("o", "left") == "auto" && t.cs("c", "top") == "2px"
+    let c = t.node("c")
+    t.s.set_container(mut t.d, c, 300.0, 10.0)
+    t.up()
+    assert t.cs("a", "color") == "rgb(255, 0, 0)" && t.cs("a", "width") == "30px" && t.cs("o", "color") == "rgb(0, 0, 0)"
+    let o = t.node("o")
+    let sh = t.d.attach_shadow(o, 0)
+    let span = t.d.new_element(dom.names.SPAN, .Html)
+    t.d.set_attr(span, dom.names.ID, "s")
+    t.d.set_attr(span, dom.names.CLASS, "in")
+    t.d.append(sh, span)
+    let id = t.s.rules.add_sheet(":host { display: flex; color: blue } span { height: 4px } .in { top: 3px }", Sheet { scope: sh }, "", mut t.d.atoms)
+    t.s.use_sheets(mut t.d, [2, id])
+    t.up()
+    assert t.cs("o", "display") == "flex" && t.cs("o", "color") == "rgb(0, 0, 255)"
+    assert t.s.computed_value(mut t.d, span, .None, "height", .None) == "4px" && t.s.computed_value(mut t.d, span, .None, "display", .None) == "block" && t.s.computed_value(mut t.d, span, .None, "width", .None) == "auto" && t.cs("o", "top") == "auto"
+}

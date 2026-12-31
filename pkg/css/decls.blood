@@ -1,0 +1,373 @@
+/// Declaration blocks: parsing, and what `CSSStyleDeclaration` does with them.
+namespace css
+
+/// The declarations of a rule or of a `style` attribute, in order. Later ones win, important ones first.
+@derive(Eq)
+pub struct Decls { pub list: Vec<Decl> = [] }
+
+/// Reads the value of one property and appends what it sets. False if the value is invalid.
+/// Any value with `var()` or `env()` is valid until the cascade substitutes it.
+pub fn parse_decl(t: Props, p: P, name: str, text: view str, imp: bool, mut atoms: dom.Atoms, mut out: Vec<Decl>) -> bool {
+    let c = Cur.new(text)
+    let refs: Vec<u32> = []
+    let state = has_var(c, mut atoms, mut refs)
+    if state == 2 { return false }
+    if p is .Custom {
+        for k in c.toks { if k.kind is .BadStr | .BadUrl { return false } }
+        let atom = atoms.intern(if name.contains("\\") { unescape(name) } else { name.clone() })
+        let raw: str = c.span(0, c.toks.len() - 1).to_owned()
+        let v = if state == 1 { Val.Var(Box.new(VarVal { text: raw, refs: refs })) } else if wide(mut c) is .Some(w) { w } else { Val.Text(raw) }
+        out.push(Decl { p: p, important: imp, name: atom, v: v })
+        return true
+    }
+    if state == 1 {
+        out.push(Decl { p: p, important: imp, v: .Var(Box.new(VarVal { text: c.span(0, c.toks.len() - 1).to_owned(), refs: refs })) })
+        return true
+    }
+    if c.peek_ws().kind is .Eof { return false }
+    if wide(mut c) is .Some(w) {
+        if p.is_shorthand() && !(p is .All) { for l in t.longhands_of(p) { out.push(Decl { p: l, important: imp, v: w.clone() }) } }
+        else { out.push(Decl { p: p, important: imp, v: w }) }
+        return true
+    }
+    if p is .All { return false }
+    let mark = out.len()
+    if p.is_shorthand() {
+        if expand(t, p, mut c, imp, mut out) && c.done() { return true }
+        out.truncate(mark)
+        return false
+    }
+    let .Some(v) = parse_longhand(p, mut c) else { return false }
+    if !c.done() { return false }
+    out.push(Decl { p: p, important: imp, v: v })
+    true
+}
+
+/// A lone CSS-wide keyword.
+priv fn wide(mut c: Cur) -> Option<Val> {
+    let t = c.peek_ws()
+    if !(t.kind is .Ident) { return .None }
+    let start = c.i
+    let r: Option<Val> = if c.named(t, "inherit") { .Some(.Inherit) } else if c.named(t, "initial") { .Some(.Initial) } else if c.named(t, "unset") { .Some(.Unset) } else if c.named(t, "revert") { .Some(.Revert) } else if c.named(t, "revert-layer") { .Some(.RevertLayer) } else { .None }
+    if r.is_some() {
+        c.bump()
+        if c.done() { return r }
+        c.i = start
+    }
+    .None
+}
+
+/// 0 = no substitution, 1 = some, 2 = a malformed one. Collects the names of custom properties.
+priv fn has_var(c: Cur, mut atoms: dom.Atoms, mut refs: Vec<u32>) -> u8 {
+    let r: u8 = 0
+    for i in 0..c.toks.len() {
+        let t = c.toks[i]
+        if !(t.kind is .Function) { continue }
+        let is_var = c.named(t, "var")
+        if !is_var && !c.named(t, "env") { continue }
+        let j = i + 1
+        while c.toks[j].kind is .Space { j += 1 }
+        let n = c.toks[j]
+        if !(n.kind is .Ident) { return 2 }
+        j += 1
+        while c.toks[j].kind is .Space { j += 1 }
+        if is_var {
+            let name = c.val(n)
+            if !name.starts_with("--") || !(c.toks[j].kind is .Comma | .RParen | .Eof) { return 2 }
+            let a = atoms.intern(name)
+            if !refs.contains(a) { refs.push(a) }
+        }
+        r = 1
+    }
+    r
+}
+
+/// Where the declaration or rule that starts at `i` ends: the first `;`, `{` or `}` outside brackets,
+/// strings and comments, or the end.
+fn scan_item(b: [u8], from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < b.len() {
+        match b[i] {
+            ';' if depth == 0 => return i
+            '{' | '}' if depth == 0 => return i
+            '(' | '[' | '{' => { depth += 1 }
+            ')' | ']' | '}' => { if depth > 0 { depth -= 1 } }
+            '"' | '\'' => { i = skip_string(b, i); continue }
+            '\\' => { i += 1 }
+            '/' if at(b, i + 1) == '*' => { i = skip_comment(b, i); continue }
+            _ => ()
+        }
+        i += 1
+    }
+    b.len()
+}
+fn skip_string(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < b.len() {
+        if b[i] == b[from] { return i + 1 }
+        if b[i] == '\n' { return i }
+        if b[i] == '\\' { i += 1 }
+        i += 1
+    }
+    b.len()
+}
+/// The position after the `}` that closes the block whose content starts at `from`. `nested` is set when
+/// there is another block inside.
+fn scan_block(b: [u8], from: u64, mut nested: bool) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < b.len() {
+        match b[i] {
+            '}' => {
+                if depth == 0 { return i + 1 }
+                depth -= 1
+            }
+            '{' => {
+                depth += 1
+                nested = true
+            }
+            '@' => { nested = true }
+            '"' | '\'' => { i = skip_string(b, i); continue }
+            '\\' => { i += 1 }
+            '/' if at(b, i + 1) == '*' => { i = skip_comment(b, i); continue }
+            'u' if at(b, i + 1) == 'r' && at(b, i + 2) == 'l' && at(b, i + 3) == '(' => {
+                // An unquoted URL may hold quotes and slashes.
+                let t = next_token(b, i)
+                i = t.end.to_u64()
+                continue
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    b.len() + 1
+}
+
+priv fn skip_gap(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if is_ws(b[i]) || b[i] == ';' { i += 1 }
+        else if b[i] == '/' && at(b, i + 1) == '*' { i = skip_comment(b, i) }
+        else { break }
+    }
+    i
+}
+
+/// Parses `name: value !important`, the source between `from` and `to`.
+fn parse_item(t: Props, s: view str, from: u64, to: u64, mut atoms: dom.Atoms, mut out: Vec<Decl>) {
+    let b: [u8] = s
+    let i = from
+    while i < to && b[i] != ':' && !is_ws(b[i]) && b[i] != '/' { i += if b[i] == '\\' { 2 } else { 1 } }
+    let e = i
+    while i < to && b[i] != ':' {
+        if is_ws(b[i]) { i += 1 }
+        else if b[i] == '/' && at(b, i + 1) == '*' { i = skip_comment(b, i) }
+        else { return }
+    }
+    if i >= to || e == from { return }
+    let name: view str = s[from..e]
+    let p = t.find(name)
+    if p is .None { return }
+    let v0 = i + 1
+    let v1 = to
+    // `!important` can only be at the end.
+    let imp = false
+    let k = v1
+    while k > v0 && is_ws(b[k - 1]) { k -= 1 }
+    if k >= v0 + 10 && eq_ci(b[k - 9..k], "important") {
+        let j = k - 9
+        while j > v0 && is_ws(b[j - 1]) { j -= 1 }
+        if j > v0 && b[j - 1] == '!' {
+            imp = true
+            v1 = j - 1
+        }
+    }
+    if v0 > v1 { return }
+    let _ = parse_decl(t, p, name, s[v0..v1], imp, mut atoms, mut out)
+}
+
+/// Parses the content of a declaration block that holds no nested rules.
+pub fn parse_block(t: Props, s: view str, mut atoms: dom.Atoms) -> Decls {
+    let b: [u8] = s
+    let out: Vec<Decl> = []
+    let i: u64 = 0
+    loop {
+        i = skip_gap(b, i)
+        if i >= b.len() { break }
+        let e = i
+        // Braces only matter in custom properties here: everything else with one is invalid anyway.
+        let depth: u64 = 0
+        loop {
+            let k = scan_item(b, e)
+            if k >= b.len() { e = b.len(); break }
+            if b[k] == '{' { depth += 1 } else if b[k] == '}' && depth > 0 { depth -= 1 } else if b[k] == ';' && depth == 0 { e = k; break }
+            e = k + 1
+        }
+        parse_item(t, s, i, e, mut atoms, mut out)
+        i = e + 1
+    }
+    Decls { list: out }
+}
+
+/// Parses a `style` attribute. Repeated properties are merged, as CSSOM shows them.
+pub fn Decls.parse(t: Props, s: view str, mut atoms: dom.Atoms) -> Decls {
+    let all = parse_block(t, s, mut atoms)
+    let out = Decls {}
+    for d in move all.list { out.place(move d) }
+    out
+}
+
+/// Adds a declaration. An equal property written earlier goes, unless it is important and this one isn't.
+priv fn Decls.place(mut d: Decls, move x: Decl) {
+    for i in 0..d.list.len() {
+        if d.list[i].p == x.p && d.list[i].name == x.name {
+            if d.list[i].important && !x.important { return }
+            let _ = d.list.try_remove(i)
+            break
+        }
+    }
+    d.list.push(move x)
+}
+
+priv fn Decls.at(d: Decls, p: P, name: u32) -> Option<u64> {
+    let i = d.list.len()
+    while i > 0 {
+        i -= 1
+        if d.list[i].p == p && d.list[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Resolves a property name to its id and, for custom ones, its atom.
+priv fn key(t: Props, name: str, atoms: dom.Atoms) -> (P, u32) {
+    let p = t.find(name)
+    if p is .Custom { (p, atoms.lookup(name) ?? 0xffffffff) } else { (p, 0) }
+}
+
+/// `getPropertyValue`: "" when not set or not expressible.
+pub fn Decls.get(d: Decls, t: Props, name: str, atoms: dom.Atoms) -> str {
+    let (p, a) = key(t, name, atoms)
+    d.get_prop(t, p, a)
+}
+priv fn Decls.get_prop(d: Decls, t: Props, p: P, name: u32) -> str {
+    if d.at(p, name) is .Some(i) { return val_text(p, d.list[i].v) }
+    if !p.is_shorthand() || p is .All { return "" }
+    d.shorthand_text(t, p) ?? ""
+}
+
+/// The text of a shorthand, if the block sets all its longhands alike in importance.
+priv fn Decls.shorthand_text(d: Decls, t: Props, p: P) -> Option<str> {
+    let ls: view Vec<P> = t.longhands_of(p)
+    let vs: Vec<str> = []
+    let imp: u64 = 0
+    let wide_: u64 = 0
+    for l in ls {
+        let i = d.at(l, 0)?
+        if d.list[i].important { imp += 1 }
+        match d.list[i].v {
+            .Inherit | .Initial | .Unset | .Revert | .RevertLayer => { wide_ += 1 }
+            .Var(_) => return .None
+            _ => ()
+        }
+        vs.push(val_text(l, d.list[i].v))
+    }
+    let n = ls.len()
+    if n == 0 || (imp != 0 && imp != n) { return .None }
+    if wide_ > 0 {
+        for v in vs { if v != vs[0] { return .None } }
+        return .Some(vs[0].clone())
+    }
+    let s = assemble(t, p, vs)
+    if s.len() == 0 { .None } else { .Some(move s) }
+}
+
+/// `getPropertyPriority`: is the property important?
+pub fn Decls.important(d: Decls, t: Props, name: str, atoms: dom.Atoms) -> bool {
+    let (p, a) = key(t, name, atoms)
+    if d.at(p, a) is .Some(i) { return d.list[i].important }
+    let ls: view Vec<P> = t.longhands_of(p)
+    if ls.len() == 0 { return false }
+    for l in ls { if d.at(l, 0) is .Some(i) && d.list[i].important {} else { return false } }
+    true
+}
+
+/// `setProperty`. An empty value removes the property. False when nothing changed, as for invalid values.
+pub fn Decls.set(mut d: Decls, t: Props, name: str, value: str, imp: bool, mut atoms: dom.Atoms) -> bool {
+    let p = t.find(name)
+    if p is .None { return false }
+    if value.trim().len() == 0 && !(p is .Custom && value.len() > 0) { return d.remove(t, name, atoms).len() > 0 }
+    let fresh: Vec<Decl> = []
+    if !parse_decl(t, p, name, value, imp, mut atoms, mut fresh) { return false }
+    let changed = false
+    for x in move fresh {
+        // A longhand written on its own takes over from a shorthand that still waits for variables.
+        if d.at(x.p, x.name) is .Some(i) {
+            if d.list[i] != x {
+                d.list[i] = move x
+                changed = true
+            }
+        } else {
+            d.list.push(move x)
+            changed = true
+        }
+    }
+    if p.is_shorthand() && d.at(p, 0) is .Some(i) && d.list[i].v is .Var(_) {
+        // The new shorthand text replaces longhands set earlier.
+        let ls: view Vec<P> = t.longhands_of(p)
+        d.list.retain { x => !ls.contains(x.p) }
+    }
+    changed
+}
+
+/// `removeProperty`: gives the value it had.
+pub fn Decls.remove(mut d: Decls, t: Props, name: str, atoms: dom.Atoms) -> str {
+    let (p, a) = key(t, name, atoms)
+    let old = d.get_prop(t, p, a)
+    if p is .None { return "" }
+    let ls: view Vec<P> = t.longhands_of(p)
+    d.list.retain { x => !((x.p == p && x.name == a) || (ls.contains(x.p) && !(x.p is .Custom))) }
+    old
+}
+
+/// The names CSSOM lists: longhands, those of waiting shorthands included.
+pub fn Decls.names(d: Decls, t: Props, atoms: dom.Atoms) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in d.list {
+        if x.p is .Custom { out.push(atoms.text(x.name).to_owned()) }
+        else if x.p.is_shorthand() && !(x.p is .All) { for l in t.longhands_of(x.p) { out.push(l.css_name()) } }
+        else { out.push(x.p.css_name()) }
+    }
+    out
+}
+
+/// `cssText`: shorthands where the block has everything they set.
+pub fn Decls.css_text(d: Decls, t: Props, atoms: dom.Atoms) -> str {
+    let out = ""
+    let done: Vec<P> = []
+    for i in 0..d.list.len() {
+        let x: view Decl = d.list[i]
+        if !(x.p is .Custom) && done.contains(x.p) { continue }
+        let name = if x.p is .Custom { atoms.text(x.name).to_owned() } else { x.p.css_name() }
+        let value: Option<str> = .None
+        if !(x.p is .Custom) {
+            for s in t.shorthands_with(x.p) {
+                let ls: view Vec<P> = t.longhands_of(s)
+                if ls.len() > d.list.len() { continue }
+                if d.shorthand_text(t, s) is .Some(v) {
+                    value = .Some(v)
+                    name = s.css_name()
+                    for l in ls { done.push(l) }
+                    break
+                }
+            }
+        }
+        if out.len() > 0 { out.push(" ") }
+        if x.p is .Custom { push_ident(mut out, name) } else { out.push(name) }
+        out.push(": ")
+        out.push(value ?? val_text(x.p, x.v))
+        if x.important { out.push(" !important") }
+        out.push(";")
+    }
+    out
+}

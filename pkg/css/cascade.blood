@@ -1,0 +1,314 @@
+/// From the rules that match an element to its `Computed`.
+namespace css
+
+/// Everything `cascade` reads besides the rules.
+@derive(Copy)
+struct Around2 {
+    x: Ctx
+    parent: Computed
+    inh_vars: u32 = 0          // the parent's inherited variables
+    root: bool = false
+    blockify: bool = false     // root, or item of a flex or grid container
+    match_id: u32 = 0          // 0 = not worth remembering
+}
+
+/// One run over a block: where the declarations are, and which half of them counts.
+@derive(Copy)
+struct Pass { block: u32, important: bool }   // block 0 = the style attribute
+/// Where the winning declaration of an early property is.
+@derive(Copy)
+priv struct Slot { from: u8 = 0, a: u32 = 0, b: u32 = 0 }  // from: 0 nowhere, 1 block a entry b, 2 style attribute entry b, 3 substituted list a entry b, 4 unset
+
+/// Normal declarations in rising precedence, then important ones in theirs. `list` holds hi << 32 | block.
+fn passes(blocks: Vec<Block>, list: [u64], inline: Decls, out_flags: u8) -> Vec<Pass> {
+    let out: Vec<Pass> = Vec.with_capacity(list.len() + 1)
+    for e in list { let b = (e & 0xffffffff).to_u32(); if blocks[b].flags & B_NORMAL != 0 { out.push(Pass { block: b, important: false }) } }
+    if inline.list.len() > 0 { out.push(Pass { block: 0, important: false }) }
+    if out_flags & B_IMPORTANT != 0 {
+        // Layers turn around: the first one's important declarations are the strongest, the user agent's stronger still.
+        let end = list.len()
+        while end > 0 {
+            let hi = list[end - 1] >> 32
+            let start = end
+            while start > 0 && list[start - 1] >> 32 == hi { start -= 1 }
+            if hi > 1 { for i in start..end { let b = (list[i] & 0xffffffff).to_u32(); if blocks[b].flags & B_IMPORTANT != 0 { out.push(Pass { block: b, important: true }) } } }
+            end = start
+        }
+        if inline.list.len() > 0 { out.push(Pass { block: 0, important: true }) }
+        for e in list { let b = (e & 0xffffffff).to_u32(); if e >> 32 < 2 && blocks[b].flags & B_IMPORTANT != 0 { out.push(Pass { block: b, important: true }) } }
+    }
+    out
+}
+
+priv fn early_slot(p: P) -> Option<u64> {
+    match p { .ColorScheme => .Some(0), .Direction => .Some(1), .WritingMode => .Some(2), .Color => .Some(3), .FontFamily => .Some(4), .FontSize => .Some(5), _ => .None }
+}
+const EARLY_PROPS: [P; 6] = [.ColorScheme, .Direction, .WritingMode, .Color, .FontFamily, .FontSize]
+
+/// The final frames of `@keyframes`, by name: block of `to`, block of `from`.
+struct Frames { by_name: Map<str, (u32, u32)> = Map.new() }
+
+/// Computes one style. `list` is sorted by precedence; `inline` is the `style` attribute.
+fn cascade(blocks: Vec<Block>, t: Props, frames: Frames, mut pool: Pool, mut vars: Vars, atoms: dom.Atoms, list: [u64], inline: Decls, a: Around2) -> (Computed, VarRef) {
+    let flags = flags_of(inline)
+    for e in list { flags = flags | blocks[e & 0xffffffff].flags }
+    let runs = passes(blocks, list, inline, flags)
+    let vref = VarRef { inh: a.inh_vars }
+    if flags & B_CUSTOM != 0 {
+        let fresh: Vec<Fresh> = []
+        for r in runs {
+            let ds: view Vec<Decl> = if r.block == 0 { inline.list } else { blocks[r.block].decls.list }
+            for d in ds {
+                if !(d.p is .Custom) || d.important != r.important { continue }
+                let hit = false
+                for f in mut fresh { if f.name == d.name { f.val = d.v.clone(); hit = true; break } }
+                if !hit { fresh.push(Fresh { name: d.name, val: d.v.clone() }) }
+            }
+        }
+        if fresh.len() > 0 { vref = vars.extend(a.inh_vars, move fresh, atoms) }
+    }
+    let x = a.x
+    let init = INITIAL
+    let c = INITIAL
+    c.inh = a.parent.inh
+    // First what the rest depends on.
+    let slots: [Slot; 6] = [Slot {}; 6]
+    if flags & B_EARLY != 0 {
+        for r in runs {
+            if r.block != 0 && blocks[r.block].flags & B_EARLY == 0 { continue }
+            let ds: view Vec<Decl> = if r.block == 0 { inline.list } else { blocks[r.block].decls.list }
+            for i in 0..ds.len() {
+                let d: view Decl = ds[i]
+                if d.important != r.important { continue }
+                let own = early_slot(d.p)
+                if d.v is .Var(_) && (own.is_some() || d.p is .Font) {
+                    let k = vars.substitute(decl_key(r.block, i), d, vref, t, atoms)
+                    let sub: view Vec<Decl> = vars.list(k)
+                    if sub.len() == 0 {
+                        if own is .Some(s) { slots[s] = Slot { from: 4 } } else { slots[4] = Slot { from: 4 }; slots[5] = Slot { from: 4 } }
+                    }
+                    for j in 0..sub.len() { if early_slot(sub[j].p) is .Some(s) { slots[s] = Slot { from: 3, a: k.to_u32(), b: j.to_u32() } } }
+                } else if own is .Some(s) { slots[s] = Slot { from: if r.block == 0 { 2 } else { 1 }, a: r.block, b: i.to_u32() } }
+                else if d.p is .All { for s in [0u64, 2u64, 3u64, 4u64, 5u64] { slots[s] = Slot { from: if r.block == 0 { 2 } else { 1 }, a: r.block, b: i.to_u32() } } }
+            }
+        }
+    }
+    let spare: Decl = Decl { p: .None, v: .Unset }
+    let w = Work {}
+    let lower: Option<Box<Computed>> = .None
+    for s in 0u64..6 {
+        let slot = slots[s]
+        let v: view Val = match slot.from { 1 => blocks[slot.a].decls.list[slot.b].v, 2 => inline.list[slot.b].v, 3 => vars.list(slot.a.to_u64())[slot.b].v, _ => spare.v }
+        let p = EARLY_PROPS[s]
+        let sized = false
+        if slot.from != 0 && !(v is .Inherit | .Unset) {
+            match v {
+                .Initial | .Default => { copy_prop(mut c, mut w, pool, p, init); if p is .Color && x.dark { c.inh.color = 0xffffffff } }
+                .Revert | .RevertLayer => {
+                    let low = below(list, slot.a, v is .RevertLayer)
+                    let (l, _) = cascade(blocks, t, frames, mut pool, mut vars, atoms, low, Decls {}, a)
+                    copy_prop(mut c, mut w, pool, p, l)
+                }
+                _ => {
+                    if p is .FontFamily { apply_family(mut c, mut pool, v) }
+                    else if p is .FontSize { apply_size(mut c, pool, .Some(v), x, a.parent) }
+                    else { apply(mut c, mut w, mut pool, p, v, x, a.parent) }
+                }
+            }
+            sized = p is .FontSize
+        }
+        if s == 0 { x.dark = c.inh.color_scheme_dark }
+        if s == 3 && a.root && slot.from == 0 && x.dark { c.inh.color = 0xffffffff }
+        if s == 5 && !sized && slot.from == 0 { apply_size(mut c, pool, .None, x, a.parent) }
+    }
+    x.current = c.inh.color
+    x.len.em = c.inh.font_size.to_f64()
+    if a.root { x.len.rem = x.len.em }
+    let lh = c.inh.line_height
+    x.len.lh = if lh.kind is .Pct { x.len.em * lh.pct.to_f64() / 100.0 } else if lh.kind is .Px { lh.px.to_f64() } else { 0.0 }
+    init.border_color = Edges.all(x.current)
+    init.outline_color = x.current
+    c.border_color = init.border_color
+    c.outline_color = x.current
+    let rtl = c.inh.direction is .Rtl
+    // Then everything else, weakest first.
+    for r in runs {
+        let ds: view Vec<Decl> = if r.block == 0 { inline.list } else { blocks[r.block].decls.list }
+        for i in 0..ds.len() {
+            let d: view Decl = ds[i]
+            if d.important != r.important || d.p is .Custom { continue }
+            match d.v {
+                .Var(_) => {
+                    let k = vars.substitute(decl_key(r.block, i), d, vref, t, atoms)
+                    let sub: view Vec<Decl> = vars.list(k)
+                    if sub.len() == 0 {
+                        if d.p.is_shorthand() { for l in t.longhands_of(d.p) { unset(mut c, mut w, pool, l.physical(rtl), init, a.parent) } }
+                        else { unset(mut c, mut w, pool, d.p.physical(rtl), init, a.parent) }
+                    }
+                    for q in sub { set_one(mut c, mut w, mut pool, q.p.physical(rtl), q.v, x, init, a.parent) }
+                }
+                .Revert | .RevertLayer => {
+                    if lower.is_none() {
+                        let low = below(list, r.block, d.v is .RevertLayer)
+                        let (l, _) = cascade(blocks, t, frames, mut pool, mut vars, atoms, low, Decls {}, a)
+                        lower = .Some(Box.new(l))
+                    }
+                    if lower is .Some(l) {
+                        if d.p is .All { for q in 2..LONGHANDS.to_u64() { let p = P.of(q); if early_slot(p).is_none() { copy_prop(mut c, mut w, pool, p, l.view()) } } }
+                        else { copy_prop(mut c, mut w, pool, d.p.physical(rtl), l.view()) }
+                    }
+                    if d.v is .RevertLayer { lower = .None }
+                }
+                _ => {
+                    if d.p is .All {
+                        w = Work {}
+                        for q in 2..LONGHANDS.to_u64() { let p = P.of(q); if early_slot(p).is_none() { set_one(mut c, mut w, mut pool, p, d.v, x, init, a.parent) } }
+                    } else { set_one(mut c, mut w, mut pool, d.p.physical(rtl), d.v, x, init, a.parent) }
+                }
+            }
+        }
+    }
+    if w.has_motion && w.motion.names != "none" { end_frames(mut c, mut w, blocks, frames, mut pool, mut vars, atoms, t, vref, x, init, a.parent) }
+    finish(mut c, mut w, mut pool, a.blockify)
+    (c, vref)
+}
+
+/// A number for a declaration, for the cache of substituted values; the style attribute's are not kept.
+fn decl_key(block: u32, i: u64) -> u32 { if block == 0 || block >= 0x3fffff || i >= 1023 { 0 } else { (block << 10) | i.to_u32() } }
+
+/// The entries weaker than the origin (or layer) that `block` stands in.
+fn below(list: [u64], block: u32, layer: bool) -> Vec<u64> {
+    let hi: u64 = 0xffffffff
+    for e in list { if e & 0xffffffff == block.to_u64() && block != 0 { hi = e >> 32 } }
+    let cut = if layer { hi } else if hi < 2 { 0 } else { 1 }
+    let out: Vec<u64> = []
+    for e in list { if e >> 32 < cut { out.push(e) } }
+    out
+}
+
+priv fn unset(mut c: Computed, mut w: Work, pool: Pool, p: P, init: Computed, parent: Computed) {
+    if early_slot(p).is_some() { return }
+    copy_prop(mut c, mut w, pool, p, if p.inherited() { parent } else { init })
+}
+
+@inline
+priv fn set_one(mut c: Computed, mut w: Work, mut pool: Pool, p: P, v: Val, x: Ctx, init: Computed, parent: Computed) {
+    if p.early() { return }
+    match v {
+        .Inherit => { copy_prop(mut c, mut w, pool, p, parent) }
+        .Initial | .Default => { copy_prop(mut c, mut w, pool, p, init) }
+        .Unset => { unset(mut c, mut w, pool, p, init, parent) }
+        _ => apply(mut c, mut w, mut pool, p, v, x, parent)
+    }
+}
+
+/// The blocks that finished animations leave applied: those with `forwards` or `both`, at their last frame.
+fn end_blocks(m: Motion, frames: Frames) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let names = split_commas(m.names)
+    let fills = split_commas(m.fills)
+    let iters = split_commas(m.iterations)
+    let dirs = split_commas(m.directions)
+    for i in 0..names.len() {
+        let fill: view str = fills[i % fills.len()]
+        if fill != "forwards" && fill != "both" { continue }
+        let n: view str = iters[i % iters.len()]
+        if n == "infinite" { continue }
+        let count = (try std.num.parse_f64(n)).ok() ?? 1.0
+        let dir: view str = dirs[i % dirs.len()]
+        let even = std.f64.ceil(count) % 2.0 == 0.0
+        let at_start = dir == "reverse" || (dir == "alternate" && even) || (dir == "alternate-reverse" && !even)
+        let .Some(f) = frames.by_name.get_view(unquote(names[i])) else { continue }
+        let block = if at_start { f.1 } else { f.0 }
+        if block != 0 { out.push(block) }
+    }
+    out
+}
+
+/// Animations count as finished at once; see `end_blocks`.
+priv fn end_frames(mut c: Computed, mut w: Work, blocks: Vec<Block>, frames: Frames, mut pool: Pool, mut vars: Vars, atoms: dom.Atoms, t: Props, vref: VarRef, x: Ctx, init: Computed, parent: Computed) {
+    for block in end_blocks(w.motion, frames) {
+        let ds: view Vec<Decl> = blocks[block].decls.list
+        for j in 0..ds.len() {
+            let d: view Decl = ds[j]
+            if d.p is .Custom | .All { continue }
+            if d.v is .Var(_) {
+                let k = vars.substitute(decl_key(block, j), d, vref, t, atoms)
+                for q in vars.list(k) { set_one(mut c, mut w, mut pool, q.p.physical(false), q.v, x, init, parent) }
+            } else { set_one(mut c, mut w, mut pool, d.p.physical(false), d.v, x, init, parent) }
+        }
+    }
+}
+
+/// What the cascade starts from: widths as they are when a style is given.
+const INITIAL: Computed = Computed { inh: Inherited {}, border_width: Edges { top: 3.0, right: 3.0, bottom: 3.0, left: 3.0 }, outline_width: 3.0 }
+
+/// What differs between two styles, as `PAINT`, `LAYOUT` and `BOXES`.
+fn style_diff(a: Computed, b: Computed) -> u8 {
+    if a == b { return 0 }
+    let r: u8 = 0
+    let t = a
+    // Give `t` everything of `b` that only painting sees; what still differs moves boxes.
+    t.inh.color = b.inh.color
+    t.inh.visibility = b.inh.visibility
+    t.inh.cursor = b.inh.cursor
+    t.inh.pointer_events_none = b.inh.pointer_events_none
+    t.inh.user_select_none = b.inh.user_select_none
+    t.inh.fill = b.inh.fill
+    t.inh.fill_ref = b.inh.fill_ref
+    t.inh.stroke = b.inh.stroke
+    t.inh.stroke_ref = b.inh.stroke_ref
+    t.inh.fill_opacity = b.inh.fill_opacity
+    t.inh.stroke_opacity = b.inh.stroke_opacity
+    t.inh.fill_evenodd = b.inh.fill_evenodd
+    t.inh.stroke_width = b.inh.stroke_width
+    t.inh.stroke_cap = b.inh.stroke_cap
+    t.inh.stroke_join = b.inh.stroke_join
+    t.inh.stroke_miter = b.inh.stroke_miter
+    t.inh.stroke_dash = b.inh.stroke_dash
+    t.inh.stroke_dash_offset = b.inh.stroke_dash_offset
+    t.inh.text_shadow = b.inh.text_shadow
+    t.inh.accent_color = b.inh.accent_color
+    t.inh.caret_color = b.inh.caret_color
+    t.inh.text_fill = b.inh.text_fill
+    t.inh.underline_offset = b.inh.underline_offset
+    t.inh.color_scheme_dark = b.inh.color_scheme_dark
+    t.z_index = b.z_index
+    t.opacity = b.opacity
+    t.border_color = b.border_color
+    t.radius = b.radius
+    t.outline_width = b.outline_width
+    t.outline_style = b.outline_style
+    t.outline_color = b.outline_color
+    t.outline_offset = b.outline_offset
+    t.background_color = b.background_color
+    t.backgrounds = b.backgrounds
+    t.box_shadow = b.box_shadow
+    t.text_decoration_line = b.text_decoration_line
+    t.text_decoration_color = b.text_decoration_color
+    t.text_decoration_style = b.text_decoration_style
+    t.text_decoration_thickness = b.text_decoration_thickness
+    t.object_fit = b.object_fit
+    t.object_x = b.object_x
+    t.object_y = b.object_y
+    // Boxes keep their place under a transform, though hit testing and scrolling have to look again.
+    t.transform = b.transform
+    t.transform_x = b.transform_x
+    t.transform_y = b.transform_y
+    t.isolates = b.isolates
+    t.filter = b.filter
+    t.backdrop_filter = b.backdrop_filter
+    t.clip_path = b.clip_path
+    t.mask = b.mask
+    t.blend = b.blend
+    t.border_image = b.border_image
+    t.stop_color = b.stop_color
+    t.stop_opacity = b.stop_opacity
+    t.scroll_smooth = b.scroll_smooth
+    t.motion = b.motion
+    t.animation = b.animation
+    if t != a { r = r | PAINT }
+    if t != b { r = r | LAYOUT }
+    if a.display != b.display || a.position != b.position || a.float != b.float || a.content != b.content || a.contains_fixed != b.contains_fixed || (a.transform == 0) != (b.transform == 0) { r = r | BOXES | LAYOUT }
+    r
+}

@@ -156,7 +156,7 @@ pub enum Val {
 @derive(Eq)
 pub struct VarVal {
     pub text: str
-    pub refs: Vec<str>          // custom properties it names, `--` included
+    pub refs: Vec<u32>          // atoms of the custom properties it names
     pub from: P = .None         // the shorthand it was written for, when `Decl.p` is one of its longhands
 }
 

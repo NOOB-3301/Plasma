@@ -379,6 +379,7 @@ pub struct Cur {
     pub b: [u8]
     pub toks: Vec<Tok> = []        // always ends in Eof
     pub i: u64 = 0
+    pub quirk: bool = false        // plain numbers are lengths in px, as in presentation attributes
     pub vars: Vec<(str, f64)> = [] // names math may use: the channels of a relative color
 }
 

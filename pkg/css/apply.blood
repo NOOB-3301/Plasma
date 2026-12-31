@@ -1,0 +1,935 @@
+/// Turning declared values into fields of `Computed`.
+namespace css
+
+/// What values are resolved against while one element is being styled.
+@derive(Copy)
+struct Ctx {
+    len: LenCtx = LenCtx {}
+    current: u32 = 255
+    dark: bool = false
+    dpr: f32 = 1.0
+}
+
+/// Parts of the style that several properties build together. `finish` turns them into pooled lists.
+struct Work {
+    grid: GridStyle = GridStyle {}
+    has_grid: bool = false
+    images: Vec<Image> = []
+    xs: Vec<Len> = []
+    ys: Vec<Len> = []
+    sizes: Vec<(BgSize, Len, Len)> = []
+    repeats: Vec<BgRepeat> = []
+    fixed: Vec<bool> = []
+    origins: Vec<BgBox> = []
+    clips: Vec<BgBox> = []
+    translate: Vec<TransformOp> = []
+    rotate: Vec<TransformOp> = []
+    scale: Vec<TransformOp> = []
+    transform: Vec<TransformOp> = []
+    motion: Motion = Motion {}
+    has_motion: bool = false
+    clamp_box: bool = false            // -webkit-box-orient: vertical
+    perspective: bool = false
+    /// Why the element makes a stacking context: 1 = it does, 2 = it also holds fixed boxes, 4 = size containment.
+    will: u8 = 0
+    contain: u8 = 0
+    preserve_3d: bool = false
+    isolate: bool = false
+}
+
+const F_PX: Len = Len {}
+const F_AUTO: Len = Len { kind: .Auto }
+
+/// A length for layout. Keywords are the caller's business.
+priv fn len_of(v: Val, mut pool: Pool, x: Ctx) -> Len {
+    match v {
+        .Dim(n, u) => if u is .Pct { Len { kind: .Pct, pct: n } } else if u is .Px { Len { px: n } } else { Len { px: x.len.px(n.to_f64(), u).to_f32() } }
+        .Num(n) => Len { px: n }
+        .Math(b) => {
+            let n: view Node = b.view()
+            if n.linear(x.len) is .Some((px, pct)) {
+                let p = clean(px)
+                if n.has_pct() { Len { kind: if p == 0.0 { .Pct } else { .Calc }, px: p, pct: clean(pct) } } else { Len { px: p } }
+            } else {
+                let ops: Vec<MathOp> = []
+                n.emit(x.len, mut ops)
+                pool.add_math(move ops)
+            }
+        }
+        _ => Len {}
+    }
+}
+/// Finite and in the range Chromium keeps lengths in.
+priv fn clean(x: f64) -> f32 { if x.is_nan() { 0.0 } else if x > 33554428.0 { 33554428.0 } else if x < -33554428.0 { -33554428.0 } else { x.to_f32() } }
+priv fn at_least_zero(l: Len) -> Len { if l.kind is .Px && l.px < 0.0 { Len {} } else { l } }
+
+/// A length that never has a percentage.
+priv fn px_of(v: Val, x: Ctx) -> f32 {
+    match v {
+        .Dim(n, u) => if u is .Px { n } else { x.len.px(n.to_f64(), u).to_f32() }
+        .Num(n) => n
+        .Math(b) => if b.view().linear(x.len) is .Some((px, _)) { clean(px) } else { 0.0 }
+        _ => 0.0
+    }
+}
+priv fn num_of(v: Val, x: Ctx) -> f32 {
+    match v {
+        .Num(n) => n
+        .Math(b) => if b.view().linear(x.len) is .Some((n, _)) { n.to_f32() } else { 0.0 }
+        _ => 0.0
+    }
+}
+priv fn color_of(v: Val, x: Ctx) -> u32 { color_rgba(v, x.current, x.dark) ?? x.current }
+fn deg_of(v: Val) -> f32 {
+    match v { .Dim(n, u) => (n.to_f64() * (u.fixed() ?? 1.0)).to_f32(), .Num(n) => n, _ => 0.0 }
+}
+priv fn kw_of(v: Val) -> u64 { if v is .Kw(k) { k.to_u64() } else { 0 } }
+
+/// Sizes with keywords. `none_` and friends come in the order of the property's list.
+priv fn size_of(v: Val, mut pool: Pool, x: Ctx, first: LenKind) -> Len {
+    if v is .Kw(k) {
+        return Len { kind: match k { 0 => first, 1 => .MinContent, 2 => .MaxContent, 3 => .FitContent, _ => .Stretch } }
+    }
+    at_least_zero(len_of(v, mut pool, x))
+}
+priv fn auto_len(v: Val, mut pool: Pool, x: Ctx) -> Len { if v is .Kw(_) { F_AUTO } else { len_of(v, mut pool, x) } }
+
+priv fn line_width(v: Val, x: Ctx) -> f32 {
+    let w = if v is .Kw(k) { match k { 0 => 1.0f32, 1 => 3.0, _ => 5.0 } } else { px_of(v, x) }
+    // Widths land on whole device pixels, but never vanish.
+    if w <= 0.0 { return 0.0 }
+    let d = w * x.dpr
+    (if d < 1.0 { 1.0f32 } else { std.f32.floor(d) }) / x.dpr
+}
+
+/// One side of a position as a length from the near edge.
+priv fn pos_of(v: Val, mut pool: Pool, x: Ctx) -> Len {
+    match v {
+        .Text(w) => Len { kind: .Pct, pct: match w { "left" | "top" => 0.0f32, "center" => 50.0, _ => 100.0 } }
+        .Seq(vs) => {
+            let l = len_of(vs[1], mut pool, x)
+            if vs[0] is .Text(w) && (w == "right" || w == "bottom") && !(l.kind is .Math) { Len { kind: .Calc, px: -l.px, pct: 100.0 - l.pct } } else { l }
+        }
+        _ => len_of(v, mut pool, x)
+    }
+}
+
+fn image_of(v: Val, mut pool: Pool, x: Ctx) -> Image {
+    match v {
+        .Url(u) => .Url(u.clone())
+        .Grad(b) => {
+            let g: view GradVal = b.view()
+            let stops: Vec<Stop> = []
+            for s in g.stops {
+                let at_: Option<Len> = if s.at is .Some(a) { .Some(if a is .Dim(n, u) && u.ty() is .Angle { Len { kind: .Pct, pct: deg_of(a) / 3.6 } } else { len_of(a, mut pool, x) }) } else { .None }
+                stops.push(if s.color is .Some(c) { Stop { color: color_of(c, x), at: at_ } } else { Stop { color: 0, at: at_, hint: true } })
+            }
+            if stops.len() == 1 { let only = stops[0]; stops.push(Stop { color: only.color, at: .None }) }
+            let blend: Blend = if g.space == "" || g.space.starts_with("srgb-l") { if g.space == "" { .Srgb } else { .SrgbLinear } } else if g.space.starts_with("srgb") { .Srgb } else { .Oklab }
+            let (px, py) = if g.pos is .Some((a, c)) { (pos_of(a, mut pool, x), pos_of(c, mut pool, x)) } else { (Len { kind: .Pct, pct: 50.0 }, Len { kind: .Pct, pct: 50.0 }) }
+            match g.kind {
+                0 => {
+                    let angle: f32 = if g.angle is .Some(a) { if g.webkit { 90.0 - deg_of(a) } else { deg_of(a) } } else { match g.corner { 1 => 0.0f32, 2 => 90.0, 8 => 270.0, 3 => 45.0, 6 => 135.0, 12 => 225.0, 9 => 315.0, _ => 180.0 } }
+                    let corner: u8 = match g.corner { 3 | 6 | 9 | 12 => g.corner, _ => 0 }
+                    .Linear { angle: angle, corner: corner, repeating: g.repeating, blend: blend, stops: stops }
+                }
+                1 => {
+                    let rx = if g.rx is .Some(r) { len_of(r, mut pool, x) } else { Len {} }
+                    let ry = if g.ry is .Some(r) { len_of(r, mut pool, x) } else { rx }
+                    .Radial { circle: g.circle, size: g.size, rx: rx, ry: ry, x: px, y: py, repeating: g.repeating, blend: blend, stops: stops }
+                }
+                _ => .Conic { from_deg: if g.angle is .Some(a) { deg_of(a) } else { 0.0 }, x: px, y: py, repeating: g.repeating, blend: blend, stops: stops }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn shadows_of(v: Val, mut pool: Pool, x: Ctx) -> u32 {
+    let .List(vs) = v else { return 0 }
+    let out: Vec<Shadow> = []
+    for s in vs {
+        if s is .Shadow(b) {
+            let d: view ShadowVal = b.view()
+            let blur = px_of(d.blur, x)
+            out.push(Shadow { x: px_of(d.x, x), y: px_of(d.y, x), blur: if blur < 0.0 { 0.0 } else { blur }, spread: px_of(d.spread, x), color: if d.color is .Some(c) { color_of(c, x) } else { x.current }, inset: d.inset })
+        }
+    }
+    pool.add_shadows(move out)
+}
+
+/// One transform function. 3D ones keep what shows in the plane.
+priv fn push_tf(mut out: Vec<TransformOp>, name: str, a: Vec<Val>, mut pool: Pool, x: Ctx) {
+    match name {
+        "translate" | "translate3d" => { out.push(.Translate(len_of(a[0], mut pool, x), if a.len() > 1 { len_of(a[1], mut pool, x) } else { F_PX })) }
+        "translatex" => { out.push(.Translate(len_of(a[0], mut pool, x), F_PX)) }
+        "translatey" => { out.push(.Translate(F_PX, len_of(a[0], mut pool, x))) }
+        "scale" | "scale3d" => { out.push(.Scale(num_of(a[0], x), num_of(a[if a.len() > 1 { 1 } else { 0 }], x))) }
+        "scalex" => { out.push(.Scale(num_of(a[0], x), 1.0)) }
+        "scaley" => { out.push(.Scale(1.0, num_of(a[0], x))) }
+        "rotate" | "rotatez" => { out.push(.Rotate(deg_of(a[0]))) }
+        "rotatex" => { out.push(.Scale(1.0, cos_deg(deg_of(a[0])))) }
+        "rotatey" => { out.push(.Scale(cos_deg(deg_of(a[0])), 1.0)) }
+        "rotate3d" => { if num_of(a[2], x) != 0.0 { out.push(.Rotate(deg_of(a[3]))) } else if num_of(a[0], x) != 0.0 { out.push(.Scale(1.0, cos_deg(deg_of(a[3])))) } else { out.push(.Scale(cos_deg(deg_of(a[3])), 1.0)) } }
+        "skew" => { out.push(.Skew(deg_of(a[0]), if a.len() > 1 { deg_of(a[1]) } else { 0.0 })) }
+        "skewx" => { out.push(.Skew(deg_of(a[0]), 0.0)) }
+        "skewy" => { out.push(.Skew(0.0, deg_of(a[0]))) }
+        "matrix" => { out.push(.Matrix(num_of(a[0], x), num_of(a[1], x), num_of(a[2], x), num_of(a[3], x), num_of(a[4], x), num_of(a[5], x))) }
+        "matrix3d" => { out.push(.Matrix(num_of(a[0], x), num_of(a[1], x), num_of(a[4], x), num_of(a[5], x), num_of(a[12], x), num_of(a[13], x))) }
+        // Still a transform: it makes a stacking context.
+        _ => { out.push(.Translate(F_PX, F_PX)) }
+    }
+}
+priv fn cos_deg(d: f32) -> f32 { std.f32.cos(d * std.f32.PI / 180.0) }
+
+priv fn breadth_of(v: Val, mut pool: Pool, x: Ctx) -> Len {
+    match v {
+        .Text(w) => Len { kind: match w { "min-content" => .MinContent, "max-content" => .MaxContent, _ => .Auto } }
+        .Dim(n, u) if u is .Fr => Len { kind: .Fr, px: n }
+        _ => len_of(v, mut pool, x)
+    }
+}
+priv fn track_of(t: TrackVal, mut pool: Pool, x: Ctx) -> Track {
+    if t.fit { return Track { min: Len { kind: .FitContent }, max: len_of(t.max, mut pool, x), names: t.names.clone() } }
+    Track { min: breadth_of(t.min, mut pool, x), max: breadth_of(t.max, mut pool, x), names: t.names.clone() }
+}
+priv fn tracks_of(v: Val, mut pool: Pool, x: Ctx) -> TrackList {
+    let .Tracks(b) = v else { return TrackList {} }
+    let t: view TracksVal = b.view()
+    let out = TrackList { subgrid: t.subgrid }
+    let carry: Vec<str> = []
+    let k: u64 = 0
+    for i in 0..t.tracks.len() + 1 {
+        while k < t.repeats.len() && t.repeats[k].at == i {
+            let r: view RepeatVal = t.repeats[k]
+            if r.count == 0 {
+                let rep: Vec<Track> = []
+                for q in r.tracks { rep.push(track_of(q, mut pool, x)) }
+                out.auto_fill = .Some(Repeat { at: out.tracks.len(), fit: r.fit, tracks: rep })
+            } else {
+                for n in 0..r.count {
+                    for j in 0..r.tracks.len() {
+                        let tr = track_of(r.tracks[j], mut pool, x)
+                        if carry.len() > 0 {
+                            carry.append_cloned(tr.names)
+                            tr.names = std.mem.take(mut carry)
+                        }
+                        out.tracks.push(move tr)
+                    }
+                    carry.append_cloned(r.end_names)
+                }
+            }
+            k += 1
+        }
+        if i < t.tracks.len() {
+            let tr = track_of(t.tracks[i], mut pool, x)
+            if carry.len() > 0 {
+                carry.append_cloned(tr.names)
+                tr.names = std.mem.take(mut carry)
+            }
+            out.tracks.push(move tr)
+        }
+    }
+    carry.append_cloned(t.end_names)
+    out.end_names = move carry
+    out
+}
+
+const WS: [WhiteSpace; 8] = [.Normal, .NoWrap, .PreWrap, .Pre, .PreLine, .PreLine, .BreakSpaces, .Pre]  // collapse * 2 + nowrap
+priv fn ws_parts(w: WhiteSpace) -> (u64, u64) {
+    match w { .Normal => (0, 0), .NoWrap => (0, 1), .Pre => (1, 1), .PreWrap => (1, 0), .PreLine => (2, 0), .BreakSpaces => (3, 0) }
+}
+
+priv fn text_id(v: Val, p: P, mut pool: Pool, x: Ctx) -> u32 {
+    if v is .Text(t) && (t == "none" || t == "normal" || t == "auto") { return 0 }
+    let s = ""
+    push_val(mut s, p, v, Out { computed: true, len: x.len, current: x.current, dark: x.dark })
+    pool.intern(s)
+}
+
+priv fn opt_box(v: Val) -> BgBox { match kw_of(v) { 0 => .BorderBox, 1 => .PaddingBox, 2 => .ContentBox, _ => .Text } }
+
+/// Applies one physical longhand. CSS-wide keywords were dealt with, `var()` was substituted.
+fn apply(mut c: Computed, mut w: Work, mut pool: Pool, p: P, v: Val, x: Ctx, parent: Computed) {
+    match p {
+        .Display => {
+            let k = kw_of(v)
+            c.webkit_box = k == 21 || k == 22
+            c.display = if k == 21 { .Flex } else if k == 22 { .InlineFlex } else if k > 22 { .Inline } else { Display.of(k) }
+        }
+        .Position => { c.position = Position.of(kw_of(v)) }
+        .Float => { c.float = match kw_of(v) { 0 => .None, 1 => .Left, 2 => .Right, 3 => if c.inh.direction is .Rtl { .Right } else { .Left }, _ => if c.inh.direction is .Rtl { .Left } else { .Right } } }
+        .Clear => { c.clear = match kw_of(v) { 0 => .None, 1 => .Left, 2 => .Right, 3 => .Both, 4 => if c.inh.direction is .Rtl { .Right } else { .Left }, _ => if c.inh.direction is .Rtl { .Left } else { .Right } } }
+        .BoxSizing => { c.box_sizing = BoxSizing.of(kw_of(v)) }
+        .OverflowX => { c.overflow_x = Overflow.of(kw_of(v)) }
+        .OverflowY => { c.overflow_y = Overflow.of(kw_of(v)) }
+        .Visibility => { c.inh.visibility = Visibility.of(kw_of(v)) }
+        .ZIndex => { c.z_index = if v is .Num(n) { .Some(n.to_i32()) } else { .None } }
+        .Opacity => { let o = num_of(v, x); c.opacity = if o < 0.0 { 0.0 } else if o > 1.0 { 1.0 } else { o } }
+        .Width => { c.width = size_of(v, mut pool, x, .Auto) }
+        .Height => { c.height = size_of(v, mut pool, x, .Auto) }
+        .MinWidth => { c.min_width = size_of(v, mut pool, x, .Auto) }
+        .MinHeight => { c.min_height = size_of(v, mut pool, x, .Auto) }
+        .MaxWidth => { c.max_width = size_of(v, mut pool, x, .None) }
+        .MaxHeight => { c.max_height = size_of(v, mut pool, x, .None) }
+        .AspectRatio => {
+            c.aspect_auto = v is .Kw(_)
+            c.aspect_ratio = .None
+            if v is .Seq(vs) {
+                let i = vs.len() - 2
+                c.aspect_auto = i == 1
+                let a = num_of(vs[i], x)
+                let b = num_of(vs[i + 1], x)
+                if a > 0.0 && b > 0.0 { c.aspect_ratio = .Some(a / b) } else { c.aspect_auto = true }
+            }
+        }
+        .Top => { c.inset.top = auto_len(v, mut pool, x) }
+        .Right => { c.inset.right = auto_len(v, mut pool, x) }
+        .Bottom => { c.inset.bottom = auto_len(v, mut pool, x) }
+        .Left => { c.inset.left = auto_len(v, mut pool, x) }
+        .MarginTop => { c.margin.top = auto_len(v, mut pool, x) }
+        .MarginRight => { c.margin.right = auto_len(v, mut pool, x) }
+        .MarginBottom => { c.margin.bottom = auto_len(v, mut pool, x) }
+        .MarginLeft => { c.margin.left = auto_len(v, mut pool, x) }
+        .PaddingTop => { c.padding.top = at_least_zero(len_of(v, mut pool, x)) }
+        .PaddingRight => { c.padding.right = at_least_zero(len_of(v, mut pool, x)) }
+        .PaddingBottom => { c.padding.bottom = at_least_zero(len_of(v, mut pool, x)) }
+        .PaddingLeft => { c.padding.left = at_least_zero(len_of(v, mut pool, x)) }
+        .BorderTopWidth => { c.border_width.top = line_width(v, x) }
+        .BorderRightWidth => { c.border_width.right = line_width(v, x) }
+        .BorderBottomWidth => { c.border_width.bottom = line_width(v, x) }
+        .BorderLeftWidth => { c.border_width.left = line_width(v, x) }
+        .BorderTopStyle => { c.border_style.top = BorderStyle.of(kw_of(v)) }
+        .BorderRightStyle => { c.border_style.right = BorderStyle.of(kw_of(v)) }
+        .BorderBottomStyle => { c.border_style.bottom = BorderStyle.of(kw_of(v)) }
+        .BorderLeftStyle => { c.border_style.left = BorderStyle.of(kw_of(v)) }
+        .BorderTopColor => { c.border_color.top = color_of(v, x) }
+        .BorderRightColor => { c.border_color.right = color_of(v, x) }
+        .BorderBottomColor => { c.border_color.bottom = color_of(v, x) }
+        .BorderLeftColor => { c.border_color.left = color_of(v, x) }
+        .BorderTopLeftRadius => { set_radius(mut c, 0, v, mut pool, x) }
+        .BorderTopRightRadius => { set_radius(mut c, 2, v, mut pool, x) }
+        .BorderBottomRightRadius => { set_radius(mut c, 4, v, mut pool, x) }
+        .BorderBottomLeftRadius => { set_radius(mut c, 6, v, mut pool, x) }
+        .BorderImageSource => { c.border_image = text_id(v, p, mut pool, x) }
+        .OutlineWidth => { c.outline_width = line_width(v, x) }
+        .OutlineStyle => { c.outline_style = BorderStyle.of(kw_of(v)) }
+        .OutlineColor => { c.outline_color = if v is .Kw(_) { x.current } else { color_of(v, x) } }
+        .OutlineOffset => { c.outline_offset = px_of(v, x) }
+        .BackgroundColor => { c.background_color = color_of(v, x) }
+        .BackgroundImage => { w.images.clear(); if v is .List(vs) { for i in vs { w.images.push(image_of(i, mut pool, x)) } } }
+        .BackgroundPositionX => { w.xs.clear(); if v is .List(vs) { for i in vs { w.xs.push(pos_of(i, mut pool, x)) } } }
+        .BackgroundPositionY => { w.ys.clear(); if v is .List(vs) { for i in vs { w.ys.push(pos_of(i, mut pool, x)) } } }
+        .BackgroundSize => {
+            w.sizes.clear()
+            if v is .List(vs) {
+                for i in vs {
+                    w.sizes.push(match i {
+                        .Text(t) => (match t { "cover" => .Cover, "contain" => .Contain, _ => .Auto }, F_AUTO, F_AUTO)
+                        .Seq(ab) => (BgSize.Size, size_part(ab[0], mut pool, x), size_part(ab[1], mut pool, x))
+                        _ => (BgSize.Size, size_part(i, mut pool, x), F_AUTO)
+                    })
+                }
+            }
+        }
+        .BackgroundRepeat => { w.repeats.clear(); if v is .List(vs) { for i in vs { w.repeats.push(if i is .Seq(ab) { BgRepeat.of(kw_of(ab[0])) } else { BgRepeat.of(kw_of(i)) }) } } }
+        .BackgroundAttachment => { w.fixed.clear(); if v is .List(vs) { for i in vs { w.fixed.push(kw_of(i) == 1) } } }
+        .BackgroundOrigin => { w.origins.clear(); if v is .List(vs) { for i in vs { w.origins.push(opt_box(i)) } } }
+        .BackgroundClip => { w.clips.clear(); if v is .List(vs) { for i in vs { w.clips.push(opt_box(i)) } } }
+        .BoxShadow => { c.box_shadow = shadows_of(v, mut pool, x) }
+        .FlexDirection => { c.flex_direction = FlexDirection.of(kw_of(v)) }
+        .FlexWrap => { c.flex_wrap = FlexWrap.of(kw_of(v)) }
+        .FlexGrow => { c.flex_grow = num_of(v, x) }
+        .FlexShrink => { c.flex_shrink = num_of(v, x) }
+        .FlexBasis => { c.flex_basis = if v is .Kw(k) { Len { kind: match k { 0 => .Auto, 2 => .MinContent, 4 => .FitContent, 5 => .Stretch, _ => .MaxContent } } } else { at_least_zero(len_of(v, mut pool, x)) } }
+        .Order => { c.order = num_of(v, x).to_i32() }
+        .AlignItems => { c.align_items = Align.of(kw_of(v)) }
+        .AlignSelf => { c.align_self = Align.of(kw_of(v)) }
+        .AlignContent => { c.align_content = Align.of(kw_of(v)) }
+        .JustifyItems => { c.justify_items = Align.of(kw_of(v)) }
+        .JustifySelf => { c.justify_self = Align.of(kw_of(v)) }
+        .JustifyContent => { c.justify_content = Align.of(kw_of(v)) }
+        .RowGap => { c.row_gap = if v is .Kw(_) { Len { kind: .Normal } } else { at_least_zero(len_of(v, mut pool, x)) } }
+        .ColumnGap => { c.column_gap = if v is .Kw(_) { Len { kind: .Normal } } else { at_least_zero(len_of(v, mut pool, x)) } }
+        .GridTemplateColumns => { w.has_grid = true; w.grid.columns = tracks_of(v, mut pool, x) }
+        .GridTemplateRows => { w.has_grid = true; w.grid.rows = tracks_of(v, mut pool, x) }
+        .GridAutoColumns => { w.has_grid = true; let t = tracks_of(v, mut pool, x); w.grid.auto_columns = t.tracks.clone() }
+        .GridAutoRows => { w.has_grid = true; let t = tracks_of(v, mut pool, x); w.grid.auto_rows = t.tracks.clone() }
+        .GridTemplateAreas => { w.has_grid = true; w.grid.areas = if v is .Areas(rows) { rows.clone() } else { [] } }
+        .GridAutoFlow => { w.has_grid = true; w.grid.flow = GridFlow.of(kw_of(v)) }
+        .GridRowStart => { w.has_grid = true; w.grid.row_start = line_of(v) }
+        .GridRowEnd => { w.has_grid = true; w.grid.row_end = line_of(v) }
+        .GridColumnStart => { w.has_grid = true; w.grid.column_start = line_of(v) }
+        .GridColumnEnd => { w.has_grid = true; w.grid.column_end = line_of(v) }
+        .VerticalAlign => {
+            if v is .Kw(k) { c.vertical_align = if k == 8 { .Middle } else { VAlign.of(k.to_u64()) }; c.vertical_align_len = F_PX }
+            else {
+                c.vertical_align = .Length
+                c.vertical_align_len = len_of(v, mut pool, x)
+            }
+        }
+        .TextDecorationLine => { c.text_decoration_line = (num_of(v, x).to_u32() & 7).to_u8() }
+        .TextDecorationColor => { c.text_decoration_color = if v is .Current { .None } else { .Some(color_of(v, x)) } }
+        .TextDecorationStyle => { c.text_decoration_style = match kw_of(v) { 0 => .Solid, 1 => .Double, 2 => .Dotted, 3 => .Dashed, _ => .Wavy } }
+        .TextDecorationThickness => { c.text_decoration_thickness = if v is .Kw(_) { F_AUTO } else if v is .Dim(n, .Pct) { Len { px: n * c.inh.font_size / 100.0 } } else { len_of(v, mut pool, x) } }
+        .TextOverflow => { c.text_overflow = if v is .Kw(0) { .Clip } else { .Ellipsis } }
+        .WebkitLineClamp => { c.line_clamp = if v is .Num(n) && n > 0.0 { n.to_u32() } else { 0 } }
+        .WebkitBoxOrient => { w.clamp_box = v is .Kw(1 | 3) }
+        .ObjectFit => { c.object_fit = ObjectFit.of(kw_of(v)) }
+        .ObjectPosition => { if v is .Seq(vs) { c.object_x = pos_of(vs[0], mut pool, x); c.object_y = pos_of(vs[1], mut pool, x) } }
+        .TableLayout => { c.table_fixed = v is .Kw(1) }
+        .Transform => { w.transform.clear(); if v is .Seq(vs) { for f in vs { if f is .Func(name, args) { push_tf(mut w.transform, name, args, mut pool, x) } } } }
+        .Translate => { w.translate.clear(); if v is .Seq(vs) { push_tf(mut w.translate, "translate", vs, mut pool, x) } }
+        .Scale => { w.scale.clear(); if v is .Seq(vs) { push_tf(mut w.scale, "scale", vs, mut pool, x) } }
+        .Rotate => {
+            w.rotate.clear()
+            if v is .Seq(vs) { push_tf(mut w.rotate, "rotate3d", vs, mut pool, x) } else if !(v is .Text(_)) { w.rotate.push(.Rotate(deg_of(v))) }
+        }
+        .TransformOrigin => { if v is .Seq(vs) { c.transform_x = pos_of(vs[0], mut pool, x); c.transform_y = pos_of(vs[1], mut pool, x) } }
+        .TransformStyle => { w.preserve_3d = v is .Kw(1) }
+        .Perspective => { w.perspective = !(v is .Text(t) && t == "none") }
+        .Isolation => { w.isolate = v is .Kw(1) }
+        .WillChange => {
+            w.will = 0
+            if v is .Text(t) {
+                for word in t.replace(",", " ").split(" ") {
+                    match word {
+                        "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter" | "perspective" | "contain" => { w.will = w.will | 3 }
+                        "opacity" | "z-index" | "position" | "isolation" | "mix-blend-mode" | "clip-path" | "mask" | "mask-image" => { w.will = w.will | 1 }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        .Filter => { c.filter = text_id(v, p, mut pool, x) }
+        .BackdropFilter => { c.backdrop_filter = text_id(v, p, mut pool, x) }
+        .ClipPath => { c.clip_path = text_id(v, p, mut pool, x) }
+        .MaskImage => { c.mask = text_id(v, p, mut pool, x) }
+        .MixBlendMode => { c.blend = !(v is .Kw(0)) }
+        .Contain => {
+            w.contain = 0
+            if v is .Text(t) {
+                for word in t.split(" ") {
+                    match word {
+                        "strict" => { w.contain = 7 }
+                        "content" | "layout" | "paint" => { w.contain = w.contain | 3 }
+                        "size" => { w.contain = w.contain | 4 }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        .ContentVisibility => { c.content_visibility = kw_of(v).to_u8() }
+        .ContainerType => { c.container = ContainerType.of(kw_of(v)) }
+        .ContainerName => { c.container_name = text_id(v, p, mut pool, x) }
+        .ColumnCount => { c.column_count = if v is .Num(n) && n > 0.0 { n.to_u32() } else { 0 } }
+        .ColumnWidth => { c.column_width = if v is .Kw(_) { F_AUTO } else { len_of(v, mut pool, x) } }
+        .Content => { c.content = content_of(v, mut pool, x) }
+        .CounterReset => { c.counter_reset = text_id(v, p, mut pool, x) }
+        .CounterIncrement => { c.counter_increment = text_id(v, p, mut pool, x) }
+        .CounterSet => { c.counter_set = text_id(v, p, mut pool, x) }
+        .ScrollBehavior => { c.scroll_smooth = v is .Kw(1) }
+        .Appearance => { c.appearance_none = v is .Kw(0) }
+        .ScrollbarWidth => { c.scrollbar_none = v is .Kw(2) }
+        .ScrollbarGutter => { c.scrollbar_gutter = v is .Text(t) && t.starts_with("stable") }
+        .FieldSizing => { c.field_sizing = v is .Kw(1) }
+        .StopColor => { c.stop_color = color_of(v, x) }
+        .StopOpacity => { c.stop_opacity = num_of(v, x) }
+        .TransitionProperty | .TransitionDuration | .TransitionDelay | .TransitionTimingFunction | .AnimationName | .AnimationDuration | .AnimationDelay | .AnimationIterationCount | .AnimationDirection | .AnimationFillMode => {
+            w.has_motion = true
+            let s = ""
+            push_val(mut s, p, v, Out { computed: true })
+            match p {
+                .TransitionProperty => { w.motion.props = move s }
+                .TransitionDuration => { w.motion.durations = move s }
+                .TransitionDelay => { w.motion.delays = move s }
+                .TransitionTimingFunction => { w.motion.easings = move s }
+                .AnimationName => { w.motion.names = move s }
+                .AnimationDuration => { w.motion.anim_durations = move s }
+                .AnimationDelay => { w.motion.anim_delays = move s }
+                .AnimationIterationCount => { w.motion.iterations = move s }
+                .AnimationDirection => { w.motion.directions = move s }
+                _ => { w.motion.fills = move s }
+            }
+        }
+        _ => apply_inherited(mut c, mut pool, p, v, x, parent)
+    }
+}
+
+priv fn apply_inherited(mut c: Computed, mut pool: Pool, p: P, v: Val, x: Ctx, parent: Computed) {
+    match p {
+        .Color => { c.inh.color = color_rgba(v, parent.inh.color, x.dark) ?? parent.inh.color }
+        .Direction => { c.inh.direction = Direction.of(kw_of(v)) }
+        .WritingMode => { c.inh.vertical = !(v is .Kw(0)) }
+        .ColorScheme => {
+            if v is .Text(t) {
+                let light = has_word(t, "light")
+                let dark = has_word(t, "dark")
+                c.inh.color_scheme_dark = dark && (!light || x.dark)
+            }
+        }
+        .FontWeight => {
+            let up = parent.inh.font_weight
+            c.inh.font_weight = match v {
+                .Kw(k) => match k { 0 => 400, 1 => 700, 2 => if up < 350 { 400 } else if up < 550 { 700 } else { 900 }, _ => if up < 550 { 100 } else if up < 750 { 400 } else { 700 } }
+                _ => num_of(v, x).to_u32()
+            }
+        }
+        .FontStyle => { c.inh.font_style = if v is .Seq(_) { .Oblique } else { FontStyle.of(kw_of(v)) } }
+        .FontFeatureSettings => { c.inh.font_features = text_id(v, p, mut pool, x) }
+        .FontVariantNumeric | .FontVariantCaps | .FontVariantLigatures | .FontVariantEastAsian => {
+            // Longhands add up in one text; each replaces only its own words.
+            let s = ""
+            push_val(mut s, p, v, Out {})
+            let out = ""
+            let had: str = pool.text(c.inh.font_variant).to_owned()
+            for word in had.split(" ") {
+                let cu = Cur.new(word)
+                if variant_word(mut cu, false) is .Some((slot, _)) {
+                    let mine: u64 = match p { .FontVariantLigatures => 0, .FontVariantCaps => 1, .FontVariantNumeric => 2, _ => 3 }
+                    if slot != mine { if out.len() > 0 { out.push(" ") }; out.push(word) }
+                }
+            }
+            if s != "normal" { if out.len() > 0 { out.push(" ") }; out.push(s) }
+            c.inh.font_variant = pool.intern(out)
+        }
+        .LineHeight => {
+            c.inh.line_height = match v {
+                .Kw(_) => Len { kind: .Normal }
+                .Num(n) => Len { kind: .Pct, pct: n * 100.0 }
+                .Dim(n, .Pct) => Len { px: n * c.inh.font_size / 100.0 }
+                _ => { let l = len_of(v, mut pool, x); Len { px: l.px + l.pct * c.inh.font_size / 100.0 } }
+            }
+            if v is .Math(n) && n.view() is .Num(k) { c.inh.line_height = Len { kind: .Pct, pct: k.to_f32() * 100.0 } }
+        }
+        .LetterSpacing => { c.inh.letter_spacing = if v is .Kw(_) { 0.0 } else if v is .Dim(n, .Pct) { n * c.inh.font_size / 100.0 } else { px_of(v, x) } }
+        .WordSpacing => { c.inh.word_spacing = if v is .Kw(_) { 0.0 } else { px_of(v, x) } }
+        .TextAlign => {
+            let k = kw_of(v)
+            c.inh.text_align = if k < 6 { TextAlign.of(k) } else { match k { 6 => .Left, 7 => .Right, 8 => .Center, _ => match parent.inh.text_align { .Start => if parent.inh.direction is .Rtl { .Right } else { .Left }, .End => if parent.inh.direction is .Rtl { .Left } else { .Right }, _ => parent.inh.text_align } } }
+        }
+        .TextIndent => { c.inh.text_indent = len_of(v, mut pool, x) }
+        .TextTransform => { let k = kw_of(v); c.inh.text_transform = if k < 4 { TextTransform.of(k) } else { .None } }
+        .WhiteSpaceCollapse => { let (_, b) = ws_parts(c.inh.white_space); c.inh.white_space = WS[kw_of(v) * 2 + b] }
+        .TextWrapMode => { let (a, _) = ws_parts(c.inh.white_space); c.inh.white_space = WS[a * 2 + kw_of(v)] }
+        .TextWrapStyle => { let k = kw_of(v); c.inh.text_balance = k == 1 || k == 3 }
+        .WordBreak => { let k = kw_of(v); c.inh.word_break = if k < 4 { WordBreak.of(k) } else { .Normal } }
+        .OverflowWrap => { c.inh.overflow_wrap = OverflowWrap.of(kw_of(v)) }
+        .TabSize => { c.inh.tab_size = if v is .Num(n) { n } else { px_of(v, x) / (c.inh.font_size * x.len.ch.to_f32()) } }
+        .TextUnderlineOffset => { c.inh.underline_offset = if v is .Kw(_) { F_AUTO } else if v is .Dim(n, .Pct) { Len { px: n * c.inh.font_size / 100.0 } } else { len_of(v, mut pool, x) } }
+        .TextAnchor => { c.inh.text_anchor = kw_of(v).to_u8() }
+        .TextShadow => { c.inh.text_shadow = shadows_of(v, mut pool, x) }
+        .ListStyleType => {
+            c.inh.list_string = 0
+            c.inh.list_style = match v { .Kw(k) => ListStyle.of(k.to_u64()), _ => .Decimal }
+            if v is .Str(s) {
+                // An empty string shows nothing.
+                if s.len() == 0 { c.inh.list_style = .None } else { c.inh.list_string = pool.intern(s) }
+            }
+        }
+        .ListStylePosition => { c.inh.list_inside = v is .Kw(1) }
+        .ListStyleImage => { c.inh.list_image = if v is .Url(u) { pool.intern(u) } else { 0 } }
+        .BorderCollapse => { c.inh.border_collapse = v is .Kw(1) }
+        .BorderSpacing => {
+            if v is .Seq(vs) { c.inh.border_spacing_x = px_of(vs[0], x); c.inh.border_spacing_y = px_of(vs[1], x) }
+            else { c.inh.border_spacing_x = px_of(v, x); c.inh.border_spacing_y = c.inh.border_spacing_x }
+        }
+        .CaptionSide => { c.inh.caption_bottom = v is .Kw(1) }
+        .Cursor => { c.inh.cursor = match v { .Kw(k) => if k == 0 { 0 } else { let s = P.Cursor.keyword_at(k); pool.intern(s) }, .Text(t) => pool.intern(t), _ => 0 } }
+        .PointerEvents => { c.inh.pointer_events_none = v is .Kw(1) }
+        .UserSelect => { c.inh.user_select_none = v is .Kw(1) }
+        .Fill => {
+            c.inh.fill_ref = if v is .Url(u) { pool.intern(u) } else { 0 }
+            c.inh.fill = if v is .Text(_) | .Url(_) { .None } else { .Some(color_of(v, x)) }
+        }
+        .Stroke => {
+            c.inh.stroke_ref = if v is .Url(u) { pool.intern(u) } else { 0 }
+            c.inh.stroke = if v is .Text(_) | .Url(_) { .None } else { .Some(color_of(v, x)) }
+        }
+        .FillOpacity => { c.inh.fill_opacity = num_of(v, x) }
+        .StrokeOpacity => { c.inh.stroke_opacity = num_of(v, x) }
+        .FillRule => { c.inh.fill_evenodd = v is .Kw(1) }
+        .StrokeWidth => { c.inh.stroke_width = px_of(v, x) }
+        .StrokeLinecap => { c.inh.stroke_cap = kw_of(v).to_u8() }
+        .StrokeLinejoin => { c.inh.stroke_join = kw_of(v).to_u8() }
+        .StrokeMiterlimit => { c.inh.stroke_miter = num_of(v, x) }
+        .StrokeDasharray => { c.inh.stroke_dash = text_id(v, p, mut pool, x) }
+        .StrokeDashoffset => { c.inh.stroke_dash_offset = px_of(v, x) }
+        .AccentColor => { c.inh.accent_color = if v is .Kw(_) { .None } else { .Some(color_of(v, x)) } }
+        .CaretColor => { c.inh.caret_color = if v is .Kw(_) { .None } else { .Some(color_of(v, x)) } }
+        .WebkitTextFillColor => { c.inh.text_fill = if v is .Current { .None } else { .Some(color_of(v, x)) } }
+        _ => ()
+    }
+}
+
+priv fn size_part(v: Val, mut pool: Pool, x: Ctx) -> Len { if v is .Text(_) { F_AUTO } else { len_of(v, mut pool, x) } }
+priv fn line_of(v: Val) -> GridLine { if v is .Line(l) { l.view().clone_line() } else { GridLine {} } }
+priv fn GridLine.clone_line(l: GridLine) -> GridLine { GridLine { kind: l.kind, n: l.n, name: l.name.clone() } }
+priv fn set_radius(mut c: Computed, i: u64, v: Val, mut pool: Pool, x: Ctx) {
+    if v is .Seq(vs) {
+        c.radius[i] = at_least_zero(len_of(vs[0], mut pool, x))
+        c.radius[i + 1] = at_least_zero(len_of(vs[1], mut pool, x))
+    }
+}
+
+priv fn counter_style(vs: Vec<Val>, i: u64) -> ListStyle {
+    if i < vs.len() && vs[i] is .Text(t) { if P.ListStyleType.keyword(t) is .Some(k) { return ListStyle.of(k.to_u64()) } }
+    .Decimal
+}
+priv fn content_of(v: Val, mut pool: Pool, x: Ctx) -> u32 {
+    let .Seq(vs) = v else { return 0 }
+    let out: Vec<ContentItem> = []
+    for i in vs {
+        match i {
+            .Str(s) => { out.push(.Text(s.clone())) }
+            .Url(u) => { out.push(.Image(u.clone())) }
+            .Text(w) => { match w { "open-quote" => { out.push(.OpenQuote) }, "close-quote" => { out.push(.CloseQuote) }, "/" => break, _ => () } }
+            .Func(name, args) => {
+                let first = if args[0] is .Text(t) { t.clone() } else { "" }
+                match name {
+                    "attr" => { out.push(.Attr(first)) }
+                    "counter" => { out.push(.Counter(first, counter_style(args, 1))) }
+                    _ => { out.push(.Counters(first, if args[1] is .Str(s) { s.clone() } else { "" }, counter_style(args, 2))) }
+                }
+            }
+            // A gradient still makes a box, with nothing in it.
+            _ => { out.push(.Text("")) }
+        }
+    }
+    pool.add_content(move out)
+}
+
+const SIZES_16: [f32; 8] = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+const SIZES_13: [f32; 8] = [9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0, 39.0]
+
+/// Is the family list just `monospace`? Its default size is smaller.
+fn is_mono(pool: Pool, font: u32) -> bool {
+    let f = pool.font_list(font)
+    f.len() == 1 && f[0] == "monospace"
+}
+
+/// `font-family`, before the size.
+fn apply_family(mut c: Computed, mut pool: Pool, v: Val) {
+    let .List(vs) = v else { return }
+    let out: Vec<str> = []
+    for f in vs { out.push(match f { .Text(s) | .Str(s) => s.clone(), _ => "" }) }
+    c.inh.font = pool.add_font(move out)
+}
+
+/// `font-size`; with no declaration, what a change to or from `monospace` does to an inherited one.
+fn apply_size(mut c: Computed, pool: Pool, v: Option<view Val>, x: Ctx, parent: Computed) {
+    let up = parent.inh.font_size
+    let mono = is_mono(pool, c.inh.font)
+    let .Some(d) = v else {
+        if parent.inh.size_absolute || is_mono(pool, parent.inh.font) == mono { return }
+        if c.inh.size_keyword != 0 {
+            let k = c.inh.size_keyword.to_u64() - 1
+            c.inh.font_size = if mono { SIZES_13[k] } else { SIZES_16[k] }
+        } else { c.inh.font_size = if mono { up * 13.0 / 16.0 } else { up * 16.0 / 13.0 } }
+        return
+    }
+    c.inh.size_keyword = 0
+    match d {
+        .Kw(k) => {
+            c.inh.size_absolute = false
+            if k < 8 {
+                c.inh.size_keyword = k + 1
+                c.inh.font_size = if mono { SIZES_13[k.to_u64()] } else { SIZES_16[k.to_u64()] }
+            } else { c.inh.font_size = if k == 8 { up / 1.2 } else { up * 1.2 } }
+        }
+        .Dim(n, .Pct) => { c.inh.font_size = up * n / 100.0 }
+        .Dim(n, u) => {
+            if u is .Em | .Ex | .Ch {} else { c.inh.size_absolute = true }
+            c.inh.font_size = x.len.px(n.to_f64(), u).to_f32()
+        }
+        .Math(b) => {
+            let n: view Node = b.view()
+            let px = if n.linear(x.len) is .Some((a, pct)) { a + pct * up.to_f64() / 100.0 } else {
+                let ops: Vec<MathOp> = []
+                n.emit(x.len, mut ops)
+                eval_math(ops, up).to_f64()
+            }
+            c.inh.size_absolute = true
+            c.inh.font_size = clean(px)
+        }
+        _ => ()
+    }
+    if c.inh.font_size < 0.0 { c.inh.font_size = 0.0 }
+}
+
+/// Copies one property from another style: `inherit`, `initial` and the reverts.
+fn copy_prop(mut c: Computed, mut w: Work, pool: Pool, p: P, f: Computed) {
+    match p {
+        .Display => { c.display = f.display; c.webkit_box = f.webkit_box }
+        .Position => { c.position = f.position }
+        .Float => { c.float = f.float }
+        .Clear => { c.clear = f.clear }
+        .BoxSizing => { c.box_sizing = f.box_sizing }
+        .OverflowX => { c.overflow_x = f.overflow_x }
+        .OverflowY => { c.overflow_y = f.overflow_y }
+        .Visibility => { c.inh.visibility = f.inh.visibility }
+        .ZIndex => { c.z_index = f.z_index }
+        .Opacity => { c.opacity = f.opacity }
+        .Width => { c.width = f.width }
+        .Height => { c.height = f.height }
+        .MinWidth => { c.min_width = f.min_width }
+        .MinHeight => { c.min_height = f.min_height }
+        .MaxWidth => { c.max_width = f.max_width }
+        .MaxHeight => { c.max_height = f.max_height }
+        .AspectRatio => { c.aspect_ratio = f.aspect_ratio; c.aspect_auto = f.aspect_auto }
+        .Top => { c.inset.top = f.inset.top }
+        .Right => { c.inset.right = f.inset.right }
+        .Bottom => { c.inset.bottom = f.inset.bottom }
+        .Left => { c.inset.left = f.inset.left }
+        .MarginTop => { c.margin.top = f.margin.top }
+        .MarginRight => { c.margin.right = f.margin.right }
+        .MarginBottom => { c.margin.bottom = f.margin.bottom }
+        .MarginLeft => { c.margin.left = f.margin.left }
+        .PaddingTop => { c.padding.top = f.padding.top }
+        .PaddingRight => { c.padding.right = f.padding.right }
+        .PaddingBottom => { c.padding.bottom = f.padding.bottom }
+        .PaddingLeft => { c.padding.left = f.padding.left }
+        .BorderTopWidth => { c.border_width.top = f.border_width.top }
+        .BorderRightWidth => { c.border_width.right = f.border_width.right }
+        .BorderBottomWidth => { c.border_width.bottom = f.border_width.bottom }
+        .BorderLeftWidth => { c.border_width.left = f.border_width.left }
+        .BorderTopStyle => { c.border_style.top = f.border_style.top }
+        .BorderRightStyle => { c.border_style.right = f.border_style.right }
+        .BorderBottomStyle => { c.border_style.bottom = f.border_style.bottom }
+        .BorderLeftStyle => { c.border_style.left = f.border_style.left }
+        .BorderTopColor => { c.border_color.top = f.border_color.top }
+        .BorderRightColor => { c.border_color.right = f.border_color.right }
+        .BorderBottomColor => { c.border_color.bottom = f.border_color.bottom }
+        .BorderLeftColor => { c.border_color.left = f.border_color.left }
+        .BorderTopLeftRadius => { c.radius[0] = f.radius[0]; c.radius[1] = f.radius[1] }
+        .BorderTopRightRadius => { c.radius[2] = f.radius[2]; c.radius[3] = f.radius[3] }
+        .BorderBottomRightRadius => { c.radius[4] = f.radius[4]; c.radius[5] = f.radius[5] }
+        .BorderBottomLeftRadius => { c.radius[6] = f.radius[6]; c.radius[7] = f.radius[7] }
+        .BorderImageSource => { c.border_image = f.border_image }
+        .OutlineWidth => { c.outline_width = f.outline_width }
+        .OutlineStyle => { c.outline_style = f.outline_style }
+        .OutlineColor => { c.outline_color = f.outline_color }
+        .OutlineOffset => { c.outline_offset = f.outline_offset }
+        .BackgroundColor => { c.background_color = f.background_color }
+        .BackgroundImage => { w.images.clear(); for b in pool.backgrounds(f.backgrounds) { w.images.push(b.image.clone()) } }
+        .BackgroundPositionX => { w.xs.clear(); for b in pool.backgrounds(f.backgrounds) { w.xs.push(b.x) } }
+        .BackgroundPositionY => { w.ys.clear(); for b in pool.backgrounds(f.backgrounds) { w.ys.push(b.y) } }
+        .BackgroundSize => { w.sizes.clear(); for b in pool.backgrounds(f.backgrounds) { w.sizes.push((b.size, b.w, b.h)) } }
+        .BackgroundRepeat => { w.repeats.clear(); for b in pool.backgrounds(f.backgrounds) { w.repeats.push(b.repeat) } }
+        .BackgroundAttachment => { w.fixed.clear(); for b in pool.backgrounds(f.backgrounds) { w.fixed.push(b.fixed) } }
+        .BackgroundOrigin => { w.origins.clear(); for b in pool.backgrounds(f.backgrounds) { w.origins.push(b.origin) } }
+        .BackgroundClip => { w.clips.clear(); for b in pool.backgrounds(f.backgrounds) { w.clips.push(b.clip) } }
+        .BoxShadow => { c.box_shadow = f.box_shadow }
+        .FlexDirection => { c.flex_direction = f.flex_direction }
+        .FlexWrap => { c.flex_wrap = f.flex_wrap }
+        .FlexGrow => { c.flex_grow = f.flex_grow }
+        .FlexShrink => { c.flex_shrink = f.flex_shrink }
+        .FlexBasis => { c.flex_basis = f.flex_basis }
+        .Order => { c.order = f.order }
+        .AlignItems => { c.align_items = f.align_items }
+        .AlignSelf => { c.align_self = f.align_self }
+        .AlignContent => { c.align_content = f.align_content }
+        .JustifyItems => { c.justify_items = f.justify_items }
+        .JustifySelf => { c.justify_self = f.justify_self }
+        .JustifyContent => { c.justify_content = f.justify_content }
+        .RowGap => { c.row_gap = f.row_gap }
+        .ColumnGap => { c.column_gap = f.column_gap }
+        .GridTemplateColumns => { w.has_grid = true; w.grid.columns = pool.grids[f.grid].columns.clone() }
+        .GridTemplateRows => { w.has_grid = true; w.grid.rows = pool.grids[f.grid].rows.clone() }
+        .GridAutoColumns => { w.has_grid = true; w.grid.auto_columns = pool.grids[f.grid].auto_columns.clone() }
+        .GridAutoRows => { w.has_grid = true; w.grid.auto_rows = pool.grids[f.grid].auto_rows.clone() }
+        .GridTemplateAreas => { w.has_grid = true; w.grid.areas = pool.grids[f.grid].areas.clone() }
+        .GridAutoFlow => { w.has_grid = true; w.grid.flow = pool.grids[f.grid].flow }
+        .GridRowStart => { w.has_grid = true; w.grid.row_start = pool.grids[f.grid].row_start.clone_line() }
+        .GridRowEnd => { w.has_grid = true; w.grid.row_end = pool.grids[f.grid].row_end.clone_line() }
+        .GridColumnStart => { w.has_grid = true; w.grid.column_start = pool.grids[f.grid].column_start.clone_line() }
+        .GridColumnEnd => { w.has_grid = true; w.grid.column_end = pool.grids[f.grid].column_end.clone_line() }
+        .VerticalAlign => { c.vertical_align = f.vertical_align; c.vertical_align_len = f.vertical_align_len }
+        .TextDecorationLine => { c.text_decoration_line = f.text_decoration_line }
+        .TextDecorationColor => { c.text_decoration_color = f.text_decoration_color }
+        .TextDecorationStyle => { c.text_decoration_style = f.text_decoration_style }
+        .TextDecorationThickness => { c.text_decoration_thickness = f.text_decoration_thickness }
+        .TextOverflow => { c.text_overflow = f.text_overflow }
+        .WebkitLineClamp => { c.line_clamp = f.line_clamp }
+        .WebkitBoxOrient => { w.clamp_box = false }
+        .ObjectFit => { c.object_fit = f.object_fit }
+        .ObjectPosition => { c.object_x = f.object_x; c.object_y = f.object_y }
+        .TableLayout => { c.table_fixed = f.table_fixed }
+        .Transform => { w.transform = pool.transforms[f.transform].clone() }
+        .Translate => { w.translate.clear() }
+        .Rotate => { w.rotate.clear() }
+        .Scale => { w.scale.clear() }
+        .TransformOrigin => { c.transform_x = f.transform_x; c.transform_y = f.transform_y }
+        .Perspective => { w.perspective = false }
+        .WillChange => { w.will = 0 }
+        .Contain => { w.contain = 0 }
+        .TransformStyle => { w.preserve_3d = false }
+        .Isolation => { w.isolate = false }
+        .Filter => { c.filter = f.filter }
+        .BackdropFilter => { c.backdrop_filter = f.backdrop_filter }
+        .ClipPath => { c.clip_path = f.clip_path }
+        .MaskImage => { c.mask = f.mask }
+        .MixBlendMode => { c.blend = f.blend }
+        .ContentVisibility => { c.content_visibility = f.content_visibility }
+        .ContainerType => { c.container = f.container }
+        .ContainerName => { c.container_name = f.container_name }
+        .ColumnCount => { c.column_count = f.column_count }
+        .ColumnWidth => { c.column_width = f.column_width }
+        .Content => { c.content = f.content }
+        .CounterReset => { c.counter_reset = f.counter_reset }
+        .CounterIncrement => { c.counter_increment = f.counter_increment }
+        .CounterSet => { c.counter_set = f.counter_set }
+        .ScrollBehavior => { c.scroll_smooth = f.scroll_smooth }
+        .Appearance => { c.appearance_none = f.appearance_none }
+        .ScrollbarWidth => { c.scrollbar_none = f.scrollbar_none }
+        .ScrollbarGutter => { c.scrollbar_gutter = f.scrollbar_gutter }
+        .FieldSizing => { c.field_sizing = f.field_sizing }
+        .StopColor => { c.stop_color = f.stop_color }
+        .StopOpacity => { c.stop_opacity = f.stop_opacity }
+        .TransitionProperty => { w.motion.props = pool.motions[f.motion].props.clone() }
+        .TransitionDuration => { w.motion.durations = pool.motions[f.motion].durations.clone() }
+        .TransitionDelay => { w.motion.delays = pool.motions[f.motion].delays.clone() }
+        .TransitionTimingFunction => { w.motion.easings = pool.motions[f.motion].easings.clone() }
+        .AnimationName => { w.motion.names = pool.motions[f.motion].names.clone() }
+        .AnimationDuration => { w.motion.anim_durations = pool.motions[f.motion].anim_durations.clone() }
+        .AnimationDelay => { w.motion.anim_delays = pool.motions[f.motion].anim_delays.clone() }
+        .AnimationIterationCount => { w.motion.iterations = pool.motions[f.motion].iterations.clone() }
+        .AnimationDirection => { w.motion.directions = pool.motions[f.motion].directions.clone() }
+        .AnimationFillMode => { w.motion.fills = pool.motions[f.motion].fills.clone() }
+        // Inherited ones.
+        .Color => { c.inh.color = f.inh.color }
+        .Direction => { c.inh.direction = f.inh.direction }
+        .WritingMode => { c.inh.vertical = f.inh.vertical }
+        .ColorScheme => { c.inh.color_scheme_dark = f.inh.color_scheme_dark }
+        .FontFamily => { c.inh.font = f.inh.font }
+        .FontSize => { c.inh.font_size = f.inh.font_size; c.inh.size_keyword = f.inh.size_keyword; c.inh.size_absolute = f.inh.size_absolute }
+        .FontWeight => { c.inh.font_weight = f.inh.font_weight }
+        .FontStyle => { c.inh.font_style = f.inh.font_style }
+        .FontFeatureSettings => { c.inh.font_features = f.inh.font_features }
+        .FontVariantNumeric => { c.inh.font_variant = f.inh.font_variant }
+        .LineHeight => { c.inh.line_height = f.inh.line_height }
+        .LetterSpacing => { c.inh.letter_spacing = f.inh.letter_spacing }
+        .WordSpacing => { c.inh.word_spacing = f.inh.word_spacing }
+        .TextAlign => { c.inh.text_align = f.inh.text_align }
+        .TextIndent => { c.inh.text_indent = f.inh.text_indent }
+        .TextTransform => { c.inh.text_transform = f.inh.text_transform }
+        .WhiteSpaceCollapse => { let (a, _) = ws_parts(f.inh.white_space); let (_, b) = ws_parts(c.inh.white_space); c.inh.white_space = WS[a * 2 + b] }
+        .TextWrapMode => { let (a, _) = ws_parts(c.inh.white_space); let (_, b) = ws_parts(f.inh.white_space); c.inh.white_space = WS[a * 2 + b] }
+        .TextWrapStyle => { c.inh.text_balance = f.inh.text_balance }
+        .WordBreak => { c.inh.word_break = f.inh.word_break }
+        .OverflowWrap => { c.inh.overflow_wrap = f.inh.overflow_wrap }
+        .TabSize => { c.inh.tab_size = f.inh.tab_size }
+        .TextUnderlineOffset => { c.inh.underline_offset = f.inh.underline_offset }
+        .TextAnchor => { c.inh.text_anchor = f.inh.text_anchor }
+        .TextShadow => { c.inh.text_shadow = f.inh.text_shadow }
+        .ListStyleType => { c.inh.list_style = f.inh.list_style; c.inh.list_string = f.inh.list_string }
+        .ListStylePosition => { c.inh.list_inside = f.inh.list_inside }
+        .ListStyleImage => { c.inh.list_image = f.inh.list_image }
+        .BorderCollapse => { c.inh.border_collapse = f.inh.border_collapse }
+        .BorderSpacing => { c.inh.border_spacing_x = f.inh.border_spacing_x; c.inh.border_spacing_y = f.inh.border_spacing_y }
+        .CaptionSide => { c.inh.caption_bottom = f.inh.caption_bottom }
+        .Cursor => { c.inh.cursor = f.inh.cursor }
+        .PointerEvents => { c.inh.pointer_events_none = f.inh.pointer_events_none }
+        .UserSelect => { c.inh.user_select_none = f.inh.user_select_none }
+        .Fill => { c.inh.fill = f.inh.fill; c.inh.fill_ref = f.inh.fill_ref }
+        .Stroke => { c.inh.stroke = f.inh.stroke; c.inh.stroke_ref = f.inh.stroke_ref }
+        .FillOpacity => { c.inh.fill_opacity = f.inh.fill_opacity }
+        .StrokeOpacity => { c.inh.stroke_opacity = f.inh.stroke_opacity }
+        .FillRule => { c.inh.fill_evenodd = f.inh.fill_evenodd }
+        .StrokeWidth => { c.inh.stroke_width = f.inh.stroke_width }
+        .StrokeLinecap => { c.inh.stroke_cap = f.inh.stroke_cap }
+        .StrokeLinejoin => { c.inh.stroke_join = f.inh.stroke_join }
+        .StrokeMiterlimit => { c.inh.stroke_miter = f.inh.stroke_miter }
+        .StrokeDasharray => { c.inh.stroke_dash = f.inh.stroke_dash }
+        .StrokeDashoffset => { c.inh.stroke_dash_offset = f.inh.stroke_dash_offset }
+        .AccentColor => { c.inh.accent_color = f.inh.accent_color }
+        .CaretColor => { c.inh.caret_color = f.inh.caret_color }
+        .WebkitTextFillColor => { c.inh.text_fill = f.inh.text_fill }
+        _ => ()
+    }
+}
+
+/// Pools what was built up and applies the rules that tie properties together.
+fn finish(mut c: Computed, mut w: Work, mut pool: Pool, blockify: bool) {
+    let n = w.images.len()
+    let shown = w.clips.len() > 0 && w.clips.contains(.Text)
+    if n > 0 {
+        let any = shown
+        for i in w.images { if !(i is .None) { any = true } }
+        if any {
+            let out: Vec<Background> = []
+            for i in 0..n {
+                let (size, sw, sh) = if w.sizes.len() > 0 { w.sizes[i % w.sizes.len()] } else { (BgSize.Auto, F_AUTO, F_AUTO) }
+                out.push(Background {
+                    image: w.images[i].clone(), size: size, w: sw, h: sh
+                    x: if w.xs.len() > 0 { w.xs[i % w.xs.len()] } else { Len { kind: .Pct } }
+                    y: if w.ys.len() > 0 { w.ys[i % w.ys.len()] } else { Len { kind: .Pct } }
+                    repeat: if w.repeats.len() > 0 { w.repeats[i % w.repeats.len()] } else { .Repeat }
+                    origin: if w.origins.len() > 0 { w.origins[i % w.origins.len()] } else { .PaddingBox }
+                    clip: if w.clips.len() > 0 { w.clips[i % w.clips.len()] } else { .BorderBox }
+                    fixed: w.fixed.len() > 0 && w.fixed[i % w.fixed.len()]
+                })
+            }
+            c.backgrounds = pool.add_backgrounds(move out)
+        }
+    } else if w.clips.len() > 0 && !(w.clips[0] is .BorderBox) {
+        // Only the color is painted, but the clip still says where.
+        c.backgrounds = pool.add_backgrounds([Background { clip: w.clips[0] }])
+    }
+    if w.has_grid { c.grid = pool.add_grid(std.mem.replace(mut w.grid, GridStyle {})) }
+    if w.translate.len() + w.rotate.len() + w.scale.len() + w.transform.len() > 0 {
+        let ops = std.mem.take(mut w.translate)
+        ops.append_move(std.mem.take(mut w.rotate))
+        ops.append_move(std.mem.take(mut w.scale))
+        ops.append_move(std.mem.take(mut w.transform))
+        c.transform = pool.add_transform(move ops)
+    }
+    if w.has_motion {
+        c.motion = pool.add_motion(std.mem.replace(mut w.motion, Motion {}))
+        let m = pool.motion(c.motion)
+        c.animation = (m.names != "none" && m.names.len() > 0) || has_time(m.durations)
+    }
+    if c.border_style.top is .None | .Hidden { c.border_width.top = 0.0 }
+    if c.border_style.right is .None | .Hidden { c.border_width.right = 0.0 }
+    if c.border_style.bottom is .None | .Hidden { c.border_width.bottom = 0.0 }
+    if c.border_style.left is .None | .Hidden { c.border_width.left = 0.0 }
+    if c.outline_style is .None { c.outline_width = 0.0 }
+    if c.filter != 0 || c.backdrop_filter != 0 || w.perspective { c.isolates = true; c.contains_fixed = true }
+    let why = w.will | w.contain
+    if why & 1 != 0 || w.isolate || w.preserve_3d { c.isolates = true }
+    if why & 2 != 0 || w.preserve_3d { c.contains_fixed = true }
+    c.contain_size = w.contain & 4 != 0
+    if c.clip_path != 0 || c.mask != 0 || c.blend { c.isolates = true }
+    if !(c.container is .Normal) { c.isolates = true }
+    if c.content_visibility != 0 { c.isolates = true; c.contains_fixed = true }
+    // `visible` can't stand beside a scrolling axis.
+    let sx = c.overflow_x is .Hidden | .Scroll | .Auto
+    let sy = c.overflow_y is .Hidden | .Scroll | .Auto
+    if sx != sy {
+        if !sx { c.overflow_x = if c.overflow_x is .Clip { .Hidden } else { .Auto } }
+        else { c.overflow_y = if c.overflow_y is .Clip { .Hidden } else { .Auto } }
+    }
+    if c.webkit_box && c.line_clamp > 0 && w.clamp_box { c.display = if c.display is .Flex { .FlowRoot } else { .InlineBlock } }
+    let out_of_flow = c.position is .Absolute | .Fixed
+    if out_of_flow { c.float = .None }
+    if blockify || out_of_flow || !(c.float is .None) { c.display = block_of(c.display) }
+}
+
+priv fn has_time(s: str) -> bool {
+    // "0s, 0s" has none.
+    let b: [u8] = s
+    for ch in b { if ch >= '1' && ch <= '9' { return true } }
+    false
+}
+
+/// The block-level counterpart.
+pub fn block_of(d: Display) -> Display {
+    match d {
+        .Inline | .InlineBlock => .Block
+        .InlineFlex => .Flex
+        .InlineGrid => .Grid
+        .InlineTable => .Table
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumnGroup | .TableColumn | .TableCaption => .Block
+        _ => d
+    }
+}

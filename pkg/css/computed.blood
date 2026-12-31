@@ -163,7 +163,7 @@ pub enum TransformOp {
 }
 
 @derive(Eq)
-pub enum ContentItem { Text(str), Attr(str), Image(str), Counter(str, ListStyle), OpenQuote, CloseQuote }
+pub enum ContentItem { Text(str), Attr(str), Image(str), Counter(str, ListStyle), Counters(str, str, ListStyle), OpenQuote, CloseQuote }
 
 /// Properties children take from their parent.
 @derive(Copy, Eq)
@@ -189,6 +189,7 @@ pub struct Inherited {
     pub visibility: Visibility = .Visible
     pub list_style: ListStyle = .Disc
     pub list_inside: bool = false
+    pub list_string: u32 = 0               // Pool.text of a marker given as a string; it wins over `list_style`
     pub list_image: u32 = 0                // Pool.text: the URL
     pub border_collapse: bool = false
     pub border_spacing_x: f32 = 0.0
@@ -200,6 +201,8 @@ pub struct Inherited {
     pub fill: Option<u32> = .Some(255)   // SVG; None = `none`
     pub stroke: Option<u32> = .None
     pub stroke_width: f32 = 1.0
+    pub fill_ref: u32 = 0                  // Pool.text: the URL when `fill` is one, as for gradients
+    pub stroke_ref: u32 = 0
     pub fill_opacity: f32 = 1.0
     pub fill_evenodd: bool = false
     pub stroke_opacity: f32 = 1.0
@@ -291,6 +294,7 @@ pub struct Computed {
     pub contains_fixed: bool = false       // containing block of absolute and fixed boxes inside, for a reason other than position and transform
     pub contain_size: bool = false         // contain: size or strict: contents don't size the box
     pub container: ContainerType = .Normal
+    pub container_name: u32 = 0            // Pool.text: names separated by spaces
     pub filter: u32 = 0                    // Pool.text; painting has to handle these four or say they are unsupported
     pub backdrop_filter: u32 = 0
     pub clip_path: u32 = 0
@@ -312,7 +316,8 @@ pub struct Computed {
     pub stop_opacity: f32 = 1.0
     pub webkit_box: bool = false           // display was written -webkit-box
     pub scroll_smooth: bool = false
-    pub animation: bool = false            // names a CSS animation or has a transition: see `Styles.motion`
+    pub motion: u32 = 0                    // Pool.motion
+    pub animation: bool = false            // names a CSS animation or has a transition: see `Pool.motion`
 }
 
 @derive(Eq)

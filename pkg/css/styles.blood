@@ -1,4 +1,4 @@
-/// Where the cascade leaves its results and layout, painting and `getComputedStyle` read them.
+/// The styles of one document: stylesheets, the styles computed from them, and keeping those up to date.
 /// Readers use the accessors only, so how styles are stored and shared stays the cascade's business.
 namespace css
 
@@ -25,24 +25,88 @@ pub const BOXES: u8 = 4        // display, position, float or generated content:
 @derive(Copy, Eq, Show)
 pub struct Change { pub node: u32, pub what: u8 }
 
+/// A transition or animation that an update started. Its end state is already in effect; the page fires
+/// `transitionend` or `animationend` once `delay + duration * iterations` has passed.
+pub struct Started {
+    pub node: u32
+    pub pseudo: Pseudo = .None
+    pub animation: bool            // else a transition
+    pub name: str                  // animation name or property
+    pub duration_ms: f64
+    pub delay_ms: f64
+    pub iterations: f64 = 1.0      // may be infinite
+}
+
+/// What children need to know about a style besides its `Computed`.
+@derive(Copy)
+struct Meta {
+    inh: u32 = 0               // equal numbers = equal inherited parts
+    vars: VarRef = VarRef {}
+    items: bool = false        // children are flex or grid items
+    own: u32 = 0               // node that has this entry to itself, because of its style attribute
+}
+
+struct Inline { src: str, decls: Decls }
+
+@derive(Copy)
+priv struct Hit { hi: u32, spec: u32, order: u64, block: u32 }
+
+/// Matched rules of an element, sorted: hi << 32 | block. `hi` is the origin and layer.
+struct Matched { list: Vec<u64>, flags: u8 }
+
 pub struct Styles {
     pub pool: Pool = Pool.new()        // lists and texts that styles name by index
+    pub rules: Rules = Rules.new()     // stylesheets, for CSSOM
+    pub vars: Vars = Vars {}
     pub env: Env = Env {}
     /// What the last `update` changed, in tree order. An element styled for the first time reports `BOXES`.
     pub changes: Vec<Change> = []
+    /// Transitions and animations the last `update` started.
+    pub started: Vec<Started> = []
+    /// Widths of `0` and `x` as parts of the font size, by `Inherited.font`: whoever loads fonts fills this in
+    /// for `ch` and `ex` units, which count as half an em until then.
+    pub font_units: Map<u32, (f32, f32)> = Map.new()
     pub list: Vec<Computed> = []       // entry 0 is unused
     pub of: Vec<u32> = []              // by node id: index into `list`, 0 = no style (not an element, or inside display:none)
     pub before: Map<u32, u32> = Map.new() // by node id, only for pseudo-elements that make a box (`content` not empty)
     pub after: Map<u32, u32> = Map.new()
+    /// Content box sizes of the query containers, from the last layout; see `set_container`.
+    priv box_sizes: Map<u32, Box2> = Map.new()
+    meta: Vec<Meta> = []
+    priv free: Vec<u32> = []
+    priv ix: Index = Index {}
+    frames: Frames = Frames {}
+    priv frames_version: u64 = 0
+    priv inhs: Vec<Inherited> = [Inherited {}]
+    priv inh_ids: Map<u64, u32> = Map.new()
+    matched: Vec<Matched> = [Matched { list: [], flags: 0 }]
+    priv matched_ids: Map<Vec<u64>, u32> = Map.new()
+    priv of_match: Vec<u32> = []       // by node id
+    priv before_match: Map<u32, u32> = Map.new()
+    priv after_match: Map<u32, u32> = Map.new()
+    priv shared: Map<(u64, u64), u32> = Map.new()
+    inline: Map<u32, Inline> = Map.new()
+    hints: Map<str, u32> = Map.new()
+    priv hits: Vec<Hit> = []
+    priv hits_before: Vec<Hit> = []
+    priv hits_after: Vec<Hit> = []
+    priv key: Vec<u64> = []
+    rem: f64 = 16.0
+    priv rlh: f64 = 0.0
+    priv started_once: bool = false
+    priv redo: bool = false            // match everything again
+    priv recompute: bool = false       // compute everything again from the same rules
+    priv sweep_at: u64 = 4096
+    priv hover: u32 = 0
+    priv active: u32 = 0
+    priv focus: u32 = 0
+    priv focus_visible: bool = false
+    priv target: u32 = 0
+    priv ua: u32 = 0
 }
 
+/// Styles with only the user agent's rules.
 pub fn Styles.new() -> Styles { Styles {} }
-
-/// Brings styles up to date with the tree: only what the dirty flags ask for is recomputed.
-pub fn Styles.update(mut s: Styles, mut doc: dom.Doc, env: Env) {
-    s.env = env
-    s.changes.clear()
-}
 
 /// Whether the element has a computed style.
 @inline
@@ -73,16 +137,907 @@ pub fn Styles.get_after(s: Styles, node: u32) -> view Computed {
 
 /// Set an element's style by hand (tests, and engines that don't share styles).
 pub fn Styles.set(mut s: Styles, node: u32, move c: Computed) {
-    if s.list.is_empty() { s.list.push(Computed.initial()) }
+    if s.list.is_empty() { s.list.push(Computed.initial()); s.meta.push(Meta {}) }
     while s.of.len() <= node { s.of.push(0) }
     let i = s.of[node.to_u64()]
     if i != 0 {
-        s.list[i.to_u64()] = move c
+        s.list[i.to_u64()] = c
     } else {
         s.of[node.to_u64()] = s.list.len().to_u32()
-        s.list.push(move c)
+        s.list.push(c)
+        s.meta.push(Meta {})
     }
 }
 
 /// Every property at its initial value.
 pub fn Computed.initial() -> Computed { Computed { inh: Inherited {} } }
+
+/// Parses a `<style>` or `<link>` stylesheet of the document. It counts once `use_sheets` lists it.
+pub fn Styles.add_sheet(mut s: Styles, mut doc: dom.Doc, move text: str, owner: u32, move url: str, media: str) -> u32 {
+    s.start(mut doc)
+    let scope = if owner != 0 && doc.has_flag(owner, dom.IN_SHADOW) { doc.root_of(owner) } else { 0 }
+    s.rules.add_sheet(move text, Sheet { owner: owner, url: url, scope: scope }, media, mut doc.atoms)
+}
+
+/// Lists the sheets that apply, in cascade order. The user agent's come first by themselves.
+pub fn Styles.use_sheets(mut s: Styles, mut doc: dom.Doc, ids: [u32]) {
+    s.start(mut doc)
+    let all: Vec<u32> = [s.ua]
+    for i in ids { all.push(i) }
+    s.rules.use_sheets(all)
+}
+
+priv fn Styles.start(mut s: Styles, mut doc: dom.Doc) {
+    if s.ua != 0 { return }
+    s.ua = s.rules.add_sheet(UA_SHEET.clone(), Sheet { origin: .UserAgent }, "", mut doc.atoms)
+    s.rules.use_sheets([s.ua])
+    for a in WATCHED { doc.watch_attr(a) }
+}
+
+/// Attributes that states and presentational hints read.
+const WATCHED: [u32; 58] = [
+    dom.names.TYPE, dom.names.DISABLED, dom.names.CHECKED, dom.names.SELECTED, dom.names.REQUIRED, dom.names.READONLY, dom.names.PLACEHOLDER, dom.names.MULTIPLE, dom.names.OPEN, dom.names.HREF, dom.names.HIDDEN
+    dom.names.VALUE, dom.names.MIN, dom.names.MAX, dom.names.STEP, dom.names.PATTERN, dom.names.MINLENGTH, dom.names.MAXLENGTH, dom.names.CONTENTEDITABLE, dom.names.DIR, dom.names.LANG, dom.names.NAME, dom.names.FORM, dom.names.INERT, dom.names.POPOVER
+    dom.names.WIDTH, dom.names.HEIGHT, dom.names.ALIGN, dom.names.VALIGN, dom.names.BGCOLOR, dom.names.BACKGROUND, dom.names.BORDER, dom.names.CELLPADDING, dom.names.CELLSPACING, dom.names.COLOR, dom.names.FACE, dom.names.SIZE, dom.names.HSPACE, dom.names.VSPACE, dom.names.NOWRAP, dom.names.ROWS, dom.names.COLS, dom.names.WRAP
+    dom.names.FILL, dom.names.STROKE, dom.names.STROKE_WIDTH, dom.names.STROKE_LINECAP, dom.names.STROKE_LINEJOIN, dom.names.FILL_RULE, dom.names.OPACITY, dom.names.FILL_OPACITY, dom.names.STROKE_OPACITY, dom.names.TRANSFORM, dom.names.START, dom.names.STOP_COLOR, dom.names.SLOT, dom.names.TEXT, dom.names.SRC
+]
+
+/// Bits of the states that `FormState` and attributes decide.
+const FORM_STATES: u64 = 0x181fffe00       // Checked .. Indeterminate, Link, AnyLink
+const LATE_STATES: u64 = 0x3c00000000      // Defined, Modal, Open, PopoverOpen
+
+/// Brings styles up to date with the tree and the stylesheets: only what the dirty flags, notes and rule changes
+/// ask for is recomputed. Marks layout dirty where a change needs it, and clears the style flags.
+pub fn Styles.update(mut s: Styles, mut doc: dom.Doc, env: Env) {
+    s.start(mut doc)
+    s.changes.clear()
+    s.started.clear()
+    if s.list.is_empty() { s.list.push(Computed.initial()); s.meta.push(Meta {}) }
+    while s.of.len() < doc.nodes.len() {
+        s.of.push(0)
+        s.of_match.push(0)
+    }
+    if env != s.env {
+        s.env = env
+        s.recompute = true
+        s.shared.clear()
+    }
+    if s.rules.settle(env) {
+        s.redo = true
+        for e in mut s.ix.entries { if e.rule != 0 { e.on = s.rules.is_on(e.rule) } }
+    }
+    s.take_rules(mut doc)
+    if s.rules.version != s.frames_version { s.read_frames(mut doc) }
+    s.take_notes(mut doc)
+    s.take_states(mut doc)
+    let html = doc.html()
+    if html != 0 {
+        if s.matched.len() > 20000 {
+            s.matched.truncate(1)
+            s.matched_ids = Map.new()
+            s.shared.clear()
+            s.redo = true
+        }
+        let top = Computed.initial()
+        s.list[0] = top
+        s.walk(mut doc, html, 0, Flow { rematch: s.redo || !s.started_once, recompute: s.recompute })
+        s.started_once = true
+        s.redo = false
+        s.recompute = false
+    }
+    let r = doc.root
+    doc.nodes[r].flags = doc.nodes[r].flags & ~STYLE_FLAGS
+    if s.list.len() > s.sweep_at { s.sweep(doc) }
+}
+
+const STYLE_FLAGS: u32 = 102               // DIRTY_STYLE | DIRTY_STYLE_BELOW | DIRTY_SUBTREE | DIRTY_CHILDREN
+
+/// Takes in rules that came and went, and marks the elements they touch.
+priv fn Styles.take_rules(mut s: Styles, mut doc: dom.Doc) {
+    if s.rules.lost.len() > 0 {
+        let lost = std.mem.take(mut s.rules.lost)
+        if !s.redo && s.started_once {
+            // Elements whose matched rules hold one of the blocks.
+            let gone: Vec<u32> = [s.rules.list[r].block for r in lost]
+            let hit: Vec<bool> = [false for m in s.matched]
+            for i in 0..s.matched.len() { for e in s.matched[i].list { if gone.contains((e & 0xffffffff).to_u32()) { hit[i] = true } } }
+            for n in 1..s.of_match.len() {
+                let node = n.to_u32()
+                let bm = s.before_match.get_cloned(node) ?? 0
+                let am = s.after_match.get_cloned(node) ?? 0
+                if hit[s.of_match[n]] || hit[bm] || hit[am] { doc.mark_style(node, false) }
+            }
+            // Values that were substituted into these blocks are kept by block number.
+            if gone.len() > 0 { s.vars.forget() ; s.shared.clear() }
+        }
+        for r in lost { s.ix.drop(r) }
+    }
+    if s.rules.fresh.len() > 0 {
+        let fresh = std.mem.take(mut s.rules.fresh)
+        let from = s.ix.entries.len()
+        for r in fresh {
+            if s.rules.list[r].gone { continue }
+            if r < s.ix.of_rule.len() && s.ix.of_rule[r].1 != 0 { continue }
+            let sheet = s.rules.list[r].sheet
+            let k = s.ix.entries.len()
+            if s.rules.list[r].sel is .Some(b) { s.ix.add(r, b.view(), s.rules.sheets[sheet].scope, mut doc) }
+            let on = s.rules.is_on(r)
+            if !on { for i in k..s.ix.entries.len() { s.ix.entries[i].on = false } }
+        }
+        if !s.redo && s.started_once {
+            let n = s.ix.entries.len() - from
+            if n > 64 { s.redo = true }
+            else if n > 0 {
+                let at_ = doc.html()
+                while at_ != 0 {
+                    for i in from..s.ix.entries.len() {
+                        let e: view Entry = s.ix.entries[i]
+                        if !e.on { continue }
+                        let hit = if s.rules.list[e.rule].sel is .Some(b) { let q: view Selectors = b.view(); could_match(doc, q, q.sels[e.sel].from, at_) && (e.simple || e.scope != 0 || match_from(doc, q, q.sels[e.sel].from, q.sels[e.sel].to, at_, Where {})) } else { false }
+                        if hit { doc.mark_style(at_, false); break }
+                    }
+                    at_ = next_flat(doc, at_)
+                }
+            }
+        }
+    }
+    if s.ix.dead > 2000 && s.ix.dead * 2 > s.ix.entries.len() {
+        // Mostly leftovers: start the index over.
+        s.ix = Index {}
+        for r in 1..s.rules.list.len() {
+            let k = r.to_u32()
+            if s.rules.list[r].gone || !s.rules.sheets[s.rules.list[r].sheet].used { continue }
+            let from = s.ix.entries.len()
+            if s.rules.list[r].sel is .Some(b) && s.rules.list[r].kind is .Style | .Nested { s.ix.add(k, b.view(), s.rules.sheets[s.rules.list[r].sheet].scope, mut doc) }
+            if !s.rules.is_on(k) { for i in from..s.ix.entries.len() { s.ix.entries[i].on = false } }
+        }
+    }
+}
+
+/// The next element in tree order, shadow trees included.
+priv fn next_flat(d: dom.Doc, n: u32) -> u32 {
+    let sh = d.shadow_of(n)
+    if sh != 0 { let c = d.first_elem(sh); if c != 0 { return c } }
+    let c = d.first_elem(n)
+    if c != 0 { return c }
+    let at_ = n
+    while at_ != 0 {
+        let x = d.next_elem(at_)
+        if x != 0 { return x }
+        let p = d.nodes[at_].parent
+        if p == 0 { return 0 }
+        if d.nodes[p].kind == dom.Kind.ShadowRoot {
+            let h = d.up(p)
+            let f = d.first_elem(h)
+            if f != 0 { return f }
+            at_ = h
+        } else if d.nodes[p].kind == dom.Kind.Element { at_ = p } else { return 0 }
+    }
+    0
+}
+
+/// Finds the last and first frames of all `@keyframes`, and `@property` rules.
+priv fn Styles.read_frames(mut s: Styles, mut doc: dom.Doc) {
+    s.frames_version = s.rules.version
+    s.frames.by_name = Map.new()
+    let known = s.vars.registered.len()
+    for r in 1..s.rules.list.len() {
+        let kind = s.rules.list[r].kind
+        if !(kind is .Keyframes | .Property) || !s.rules.is_on(r.to_u32()) { continue }
+        if kind is .Property {
+            let name = doc.atoms.intern(s.rules.list[r].text)
+            if !s.vars.registered.contains(name) { s.vars.register(name, s.rules.list[r].descs) }
+            continue
+        }
+        let to: u32 = 0
+        let from: u32 = 0
+        for k in s.rules.list[r].kids {
+            for o in s.rules.list[k].offsets {
+                if o == 1.0 { to = s.rules.list[k].block }
+                if o == 0.0 { from = s.rules.list[k].block }
+            }
+        }
+        s.rules.ready(to, mut doc.atoms)
+        s.rules.ready(from, mut doc.atoms)
+        s.frames.by_name.insert(s.rules.list[r].text.clone(), (to, from))
+    }
+    if s.vars.registered.len() != known {
+        s.recompute = true
+        s.shared.clear()
+    }
+}
+
+/// Registers a custom property, as `CSS.registerProperty` does.
+pub fn Styles.register_property(mut s: Styles, mut doc: dom.Doc, name: str, syntax: str, inherits: bool, initial: str) {
+    let a = doc.atoms.intern(name)
+    s.vars.register(a, [("syntax", syntax.clone()), ("inherits", if inherits { "true" } else { "false" }), ("initial-value", initial.clone())])
+    s.recompute = true
+    s.shared.clear()
+}
+
+// ---- Invalidation
+
+/// Who a change of features on `n` matters to, besides `n` itself.
+priv fn Styles.touch(mut s: Styles, mut doc: dom.Doc, n: u32, deps: Vec<Dep>) {
+    if deps.len() == 0 { return }
+    let below: Vec<u32> = []       // entries whose subjects are below n
+    let beside: Vec<u32> = []      // among later siblings
+    let beside_below: Vec<u32> = []
+    for d in deps {
+        if d.scope & D_UP != 0 { s.touch_up(mut doc, n, d) }
+        if d.scope & D_ALL != 0 {
+            let p = doc.nodes[n].parent
+            if p != 0 && doc.is_element(p) { doc.mark_style(p, true) }
+            continue
+        }
+        if d.scope & D_DESC != 0 { below.push(d.entry) }
+        if d.scope & D_SIB != 0 {
+            beside.push(d.entry)
+            if d.scope & D_DESC != 0 { beside_below.push(d.entry) }
+        }
+    }
+    if below.len() > 0 { s.mark_region(mut doc, n, below) }
+    if beside.len() > 0 {
+        let k = doc.next_elem(n)
+        while k != 0 {
+            if s.any_subject(doc, k, beside) { doc.mark_style(k, false) }
+            if beside_below.len() > 0 { s.mark_region(mut doc, k, beside_below) }
+            k = doc.next_elem(k)
+        }
+    }
+}
+
+priv fn Styles.any_subject(s: Styles, doc: dom.Doc, n: u32, entries: Vec<u32>) -> bool {
+    for e in entries {
+        let r = s.ix.entries[e].rule
+        if r == 0 { continue }
+        if s.rules.list[r].sel is .Some(b) { let q: view Selectors = b.view(); if could_match(doc, q, q.sels[s.ix.entries[e].sel].from, n) { return true } }
+    }
+    false
+}
+
+/// Marks what below `top` may be a subject of the entries.
+priv fn Styles.mark_region(mut s: Styles, mut doc: dom.Doc, top: u32, entries: Vec<u32>) {
+    if entries.len() > 24 || doc.shadow_of(top) != 0 {
+        doc.mark_style(top, true)
+        return
+    }
+    let at_ = doc.next_elem_in(top, top)
+    while at_ != 0 {
+        if s.any_subject(doc, at_, entries) { doc.mark_style(at_, false) }
+        at_ = doc.next_elem_in(at_, top)
+    }
+}
+
+/// Something inside a `:has()` changed at `n`: every element above it, or beside or before those, may answer differently.
+priv fn Styles.touch_up(mut s: Styles, mut doc: dom.Doc, n: u32, d: Dep) {
+    let whole = d.scope & (D_DESC | D_SIB) != 0
+    let p = n
+    while p != 0 {
+        let k = p
+        while k != 0 {
+            if whole || s.any_subject(doc, k, [d.entry]) { doc.mark_style(k, whole) }
+            if whole && d.scope & D_SIB != 0 { let up = doc.parent_elem(k); if up != 0 { doc.mark_style(up, true) } }
+            k = doc.prev_elem(k)
+        }
+        p = doc.parent_elem(p)
+    }
+}
+
+priv fn Styles.take_notes(mut s: Styles, mut doc: dom.Doc) {
+    if doc.style_notes.len() == 0 { return }
+    let notes = std.mem.take(mut doc.style_notes)
+    if s.redo || !s.started_once { return }
+    let i: u64 = 0
+    while i < notes.len() {
+        // Notes on one element usually come together.
+        let n = notes[i].node
+        let deps: Vec<Dep> = []
+        while i < notes.len() && notes[i].node == n {
+            let a = notes[i].atom
+            match notes[i].kind {
+                .Class => { deps.append_cloned(s.ix.deps_of(.Class, a)) }
+                .Id => { deps.append_cloned(s.ix.deps_of(.Id, a)) }
+                .Attr => {
+                    deps.append_cloned(s.ix.deps_of(.Attr, a))
+                    s.state_deps(FORM_STATES | LATE_STATES, mut deps)
+                    if a == dom.names.DISABLED || a == dom.names.DIR || a == dom.names.LANG || a == dom.names.CONTENTEDITABLE { doc.mark_style(n, true) }
+                    // Table attributes style the cells.
+                    if (a == dom.names.CELLPADDING || a == dom.names.BORDER) && doc.nodes[n].name == dom.names.TABLE { doc.mark_style(n, true) }
+                    s.form_above(mut doc, n)
+                }
+                .State => {
+                    s.state_deps(FORM_STATES | LATE_STATES, mut deps)
+                    s.form_above(mut doc, n)
+                }
+            }
+            i += 1
+        }
+        s.touch(mut doc, n, deps)
+    }
+}
+
+priv fn Styles.state_deps(s: Styles, mask: u64, mut deps: Vec<Dep>) {
+    let m = s.ix.states & mask
+    while m != 0 {
+        let k = m.trailing_zeros()
+        m = m & (m - 1)
+        deps.append_cloned(s.ix.deps_of(.State, k.to_u32()))
+    }
+}
+
+/// `form:invalid` and `fieldset:invalid` go with their controls.
+priv fn Styles.form_above(mut s: Styles, mut doc: dom.Doc, n: u32) {
+    let bits = (1u64 << State.Valid.index()) | (1u64 << State.Invalid.index())
+    if s.ix.states & bits == 0 { return }
+    let p = doc.parent_elem(n)
+    while p != 0 {
+        if is_tag(doc, p, dom.names.FORM) || is_tag(doc, p, dom.names.FIELDSET) {
+            doc.mark_style(p, false)
+            let deps: Vec<Dep> = []
+            s.state_deps(bits, mut deps)
+            s.touch(mut doc, p, deps)
+        }
+        p = doc.parent_elem(p)
+    }
+}
+
+/// Follows the pointer, the focus and the URL's target.
+priv fn Styles.take_states(mut s: Styles, mut doc: dom.Doc) {
+    let (h, a, f, t) = (doc.hover, doc.active, doc.focus, doc.target)
+    if h != s.hover { s.chain(mut doc, s.hover, h, State.Hover, true); s.hover = h }
+    if a != s.active { s.chain(mut doc, s.active, a, State.Active, true); s.active = a }
+    if f != s.focus {
+        s.chain(mut doc, s.focus, f, State.FocusWithin, true)
+        s.chain(mut doc, s.focus, f, State.Focus, false)
+        s.chain(mut doc, s.focus, f, State.FocusVisible, false)
+        s.focus = f
+    } else if doc.focus_visible != s.focus_visible && f != 0 { s.chain(mut doc, 0, f, State.FocusVisible, false) }
+    s.focus_visible = doc.focus_visible
+    if t != s.target { s.chain(mut doc, s.target, t, State.Target, false); s.chain(mut doc, s.target, t, State.TargetWithin, true); s.target = t }
+}
+
+/// A state moved from `old` to `new`, for `within` ones with everything around them.
+priv fn Styles.chain(mut s: Styles, mut doc: dom.Doc, old: u32, new: u32, x: State, within: bool) {
+    if s.ix.states & (1u64 << x.index()) == 0 { return }
+    let deps = s.ix.deps_of(.State, x.index().to_u32()).to_owned()
+    for (from, other) in [(old, new), (new, old)] {
+        let p = from
+        while p != 0 {
+            if p >= doc.nodes.len() || !doc.has_flag(p, dom.CONNECTED) { break }
+            if within && other != 0 && other < doc.nodes.len() && doc.contains_shadow(p, other) { break }
+            if doc.is_element(p) {
+                doc.mark_style(p, false)
+                s.touch(mut doc, p, deps)
+            }
+            if !within { break }
+            p = doc.up(p)
+        }
+    }
+}
+
+/// Element children of `n` came or went: marks those whose place among their siblings some selector asks about.
+priv fn Styles.touch_places(mut s: Styles, mut doc: dom.Doc, n: u32) {
+    for d in s.ix.has_up.clone() { s.touch_up(mut doc, n, Dep { entry: d.entry, scope: d.scope | D_UP }) }
+    if s.ix.places.len() == 0 { return }
+    let own: Vec<u32> = []
+    let under: Vec<u32> = []
+    for d in s.ix.places {
+        if d.scope & D_UP != 0 { continue }
+        own.push(d.entry)
+        if d.scope & D_DESC != 0 { under.push(d.entry) }
+    }
+    let k = doc.first_elem(n)
+    while k != 0 {
+        if !doc.has_flag(k, dom.DIRTY_SUBTREE) {
+            if s.any_subject(doc, k, own) { doc.mark_style(k, false) }
+            if under.len() > 0 { s.mark_region(mut doc, k, under) }
+        }
+        k = doc.next_elem(k)
+    }
+}
+
+// ---- Matching
+
+/// Collects the rules that match `n`, for itself and for `::before` and `::after`; `want` instead asks for one
+/// other pseudo-element.
+fn Styles.collect(mut s: Styles, mut doc: dom.Doc, n: u32, bloom: Bloom, want: Pseudo) {
+    s.hits.clear()
+    s.hits_before.clear()
+    s.hits_after.clear()
+    let scope = if doc.nodes[n].flags & dom.IN_SHADOW != 0 { doc.root_of(n) } else { 0 }
+    let e = doc.nodes[n].data
+    let tag = doc.nodes[n].name
+    s.scan(doc, n, scope, bloom, want, s.ix.any)
+    s.scan(doc, n, scope, bloom, want, head(s.ix.by_tag, tag))
+    if doc.elems[e].id != 0 { s.scan(doc, n, scope, bloom, want, head(s.ix.by_id, doc.elems[e].id)) }
+    for i in 0..doc.elems[e].classes.len() { s.scan(doc, n, scope, bloom, want, head(s.ix.by_class, doc.elems[e].classes[i])) }
+    if s.ix.attr_rules { for i in 0..doc.elems[e].attrs.len() { s.scan(doc, n, scope, bloom, want, head(s.ix.by_attr, doc.elems[e].attrs[i].name)) } }
+    if want is .None && (doc.elems[e].attrs.len() > 0 || tag == dom.names.TD || tag == dom.names.TH) {
+        let b = s.hint_block(mut doc, n)
+        if b != 0 { s.hits.push(Hit { hi: 1, spec: 0, order: 0, block: b }) }
+    }
+}
+
+priv fn Styles.scan(mut s: Styles, doc: dom.Doc, n: u32, scope: u32, bloom: Bloom, want: Pseudo, first: u32) {
+    let i = first
+    while i != 0 {
+        let e: view Entry = s.ix.entries[i]
+        i = e.next
+        if e.rule == 0 || !e.on { continue }
+        match e.pseudo {
+            .None | .Before | .After => { if !(want is .None) && e.pseudo != want { continue } }
+            _ => { if e.pseudo != want { continue } }
+        }
+        let outer = false
+        if e.scope != scope || e.slotted {
+            if e.scope == 0 {
+                // The user agent's rules hold everywhere.
+                if !(s.rules.sheets[s.rules.list[e.rule].sheet].origin is .UserAgent) { continue }
+            } else if e.host == n || (e.slotted && e.host == doc.nodes[n].parent) { outer = true }
+            else { continue }
+        }
+        let r: view Rule = s.rules.list[e.rule]
+        if !e.simple || outer {
+            if !outer && (e.need[0] & ~bloom.a != 0 || e.need[1] & ~bloom.b != 0) { continue }
+            if r.sel is .Some(b) {
+                let q: view Selectors = b.view()
+                let x = q.sels[e.sel]
+                if r.scope != 0 { if !in_scope(doc, s.rules, r.scope, q, x, n) { continue } }
+                else if !match_from(doc, q, x.from, x.to, n, Where { host: e.host }) { continue }
+            }
+        } else if r.scope != 0 { if r.sel is .Some(b) && !in_scope(doc, s.rules, r.scope, b.view(), b.view().sels[e.sel], n) { continue } }
+        if s.rules.conds[r.cond].near != 0 && !s.containers_hold(doc, r.cond, n) { continue }
+        let sh: view Sheet = s.rules.sheets[r.sheet]
+        let hi: u32 = if sh.origin is .UserAgent { 0 } else if outer { 1 } else { s.rules.layers[r.layer].rank }
+        let h = Hit { hi: hi, spec: e.spec, order: (sh.rank.to_u64() << 32) | r.order.to_u64(), block: r.block }
+        if !(want is .None) { s.hits.push(h) } else { match e.pseudo { .Before => s.hits_before.push(h), .After => s.hits_after.push(h), _ => s.hits.push(h) } }
+    }
+}
+
+/// `@scope`: some root around `n` that starts the scope, with no limit between, for which the selector holds.
+priv fn in_scope(doc: dom.Doc, rules: Rules, id: u32, q: Selectors, x: Sel, n: u32) -> bool {
+    let sc: view ScopeNode = rules.scopes[id]
+    let p = n
+    while p != 0 {
+        let starts = if sc.start is .Some(b) { matches(doc, b.view(), p, Where {}) } else { doc.parent_elem(p) == 0 }
+        if starts && (sc.parent == 0 || in_scope(doc, rules, sc.parent, q, x, n)) {
+            let cut = false
+            if sc.end is .Some(b) {
+                let k = n
+                while k != 0 && k != p {
+                    if matches(doc, b.view(), k, Where { scope: p }) { cut = true }
+                    k = doc.parent_elem(k)
+                }
+            }
+            if !cut && match_from(doc, q, x.from, x.to, n, Where { scope: p }) { return true }
+        }
+        p = doc.parent_elem(p)
+    }
+    false
+}
+
+/// Sorts the hits and turns them into a number that equal lists share.
+fn Styles.settle_hits(mut s: Styles, mut doc: dom.Doc, which: u8) -> u32 {
+    s.key.clear()
+    let flags: u8 = 0
+    {
+        let hits = if which == 0 { std.mem.take(mut s.hits) } else if which == 1 { std.mem.take(mut s.hits_before) } else { std.mem.take(mut s.hits_after) }
+        // Insertion sort: lists are short and come nearly sorted.
+        for i in 1..hits.len() {
+            let x = hits[i]
+            let j = i
+            while j > 0 && later(hits[j - 1], x) {
+                hits[j] = hits[j - 1]
+                j -= 1
+            }
+            hits[j] = x
+        }
+        for h in hits {
+            if !s.rules.blocks[h.block].parsed { s.rules.ready(h.block, mut doc.atoms) }
+            flags = flags | s.rules.blocks[h.block].flags
+            s.key.push((h.hi.to_u64() << 32) | h.block.to_u64())
+        }
+        if which == 0 { s.hits = move hits } else if which == 1 { s.hits_before = move hits } else { s.hits_after = move hits }
+    }
+    if s.key.len() == 0 { return 0 }
+    if s.matched_ids.index_of_slice_opt(s.key) is .Some(i) { return s.matched_ids.values_view()[i] }
+    let id = s.matched.len().to_u32()
+    s.matched.push(Matched { list: s.key.clone(), flags: flags })
+    s.matched_ids.insert(s.key.clone(), id)
+    id
+}
+@inline
+priv fn later(a: Hit, b: Hit) -> bool {
+    if a.hi != b.hi { return a.hi > b.hi }
+    if a.spec != b.spec { return a.spec > b.spec }
+    a.order > b.order
+}
+
+/// Tells the size of an element whose `container` isn't `Normal`, after layout. Its content is matched again by the
+/// next `update` if a query may answer differently.
+pub fn Styles.set_container(mut s: Styles, mut doc: dom.Doc, node: u32, width: f32, height: f32) {
+    let b = Box2 { w: width.to_f64(), h: if s.get(node).container is .Size { height.to_f64() } else { -1.0 } }
+    if s.box_sizes.get_cloned(node) is .Some(old) && old == b { return }
+    s.box_sizes.insert(node, b)
+    doc.mark_style(node, true)
+}
+
+/// The nearest container above `n` with the given name, "" for any.
+priv fn Styles.container_of(s: Styles, doc: dom.Doc, n: u32, name: str) -> Option<Box2> {
+    let p = doc.flat_parent(n)
+    while p != 0 {
+        if s.of[p] != 0 {
+            let c: view Computed = s.list[s.of[p]]
+            if !(c.container is .Normal) && (name == "" || has_word(s.pool.text(c.container_name), name)) { return .Some(s.box_sizes.get_cloned(p) ?? Box2 { w: -1.0, h: -1.0 }) }
+        }
+        p = doc.flat_parent(p)
+    }
+    .None
+}
+
+/// Do the container conditions around a rule hold for `n`?
+priv fn Styles.containers_hold(s: Styles, doc: dom.Doc, cond: u32, n: u32) -> bool {
+    let c = s.rules.conds[cond].near
+    while c != 0 {
+        let q: view CondNode = s.rules.conds[c]
+        let .Some(b) = s.container_of(doc, n, q.name) else { return false }
+        if !q.q.holds_in(s.env, b) { return false }
+        c = s.rules.conds[q.parent].near
+    }
+    true
+}
+
+// ---- Computing
+
+/// What the walk hands down.
+@derive(Copy)
+priv struct Flow { rematch: bool = false, recompute: bool = false, bloom: Bloom = Bloom {}, root: bool = true }
+
+priv fn Styles.walk(mut s: Styles, mut doc: dom.Doc, n: u32, parent: u32, f: Flow) {
+    let flags = doc.nodes[n].flags
+    if flags & dom.DIRTY_CHILDREN != 0 && !f.rematch && flags & dom.DIRTY_SUBTREE == 0 {
+        s.touch_places(mut doc, n)
+        // `:empty` and `:has()` are about the parent itself.
+        flags = doc.nodes[n].flags | dom.DIRTY_STYLE
+    }
+    let old = s.of[n]
+    let rematch = f.rematch || old == 0 || flags & (dom.DIRTY_STYLE | dom.DIRTY_SUBTREE) != 0
+    let changed = false          // children inherit something else now
+    if rematch || f.recompute {
+        if rematch {
+            s.collect(mut doc, n, f.bloom, .None)
+            s.of_match[n] = s.settle_hits(mut doc, 0)
+            s.match_pseudo(mut doc, n)
+        }
+        let m = s.of_match[n]
+        let before = s.list[old]
+        let was = s.meta[old]
+        let id = s.style_for(mut doc, n, parent, m, old, f.root, true)
+        s.of[n] = id
+        let what: u8 = if old == 0 { BOXES | LAYOUT | PAINT } else if id == old && s.meta[id].own == 0 { 0 } else { style_diff(before, s.list[id]) }
+        if f.root { s.new_rem(id) }
+        what = what | s.pseudos(mut doc, n, id)
+        let now = s.meta[id]
+        changed = old == 0 || before.display is .None || now.inh != was.inh || now.vars.inh != was.vars.inh || now.items != was.items || (what != 0 && s.kids_look(doc, n)) || (f.root && s.recompute)
+        if what != 0 {
+            s.changes.push(Change { node: n, what: what })
+            if what & (LAYOUT | BOXES) != 0 {
+                doc.mark_layout(n)
+                if what & BOXES != 0 { let p = doc.up(n); if p != 0 { doc.mark_layout(p) } }
+            }
+            if s.list[id].motion != 0 || before.motion != 0 { s.note_motion(n, .None, old != 0, before, s.list[id]) }
+        }
+    }
+    let id = s.of[n]
+    doc.nodes[n].flags = doc.nodes[n].flags & ~STYLE_FLAGS
+    if s.list[id].display is .None {
+        if old != 0 || f.rematch || flags & (dom.DIRTY_STYLE_BELOW | dom.DIRTY_SUBTREE) != 0 { s.strip(mut doc, n) }
+        return
+    }
+    let down = Flow { rematch: f.rematch || flags & dom.DIRTY_SUBTREE != 0, recompute: changed || (f.recompute && s.recompute), bloom: f.bloom, root: false }
+    if !down.rematch && !down.recompute && flags & (dom.DIRTY_STYLE_BELOW | dom.DIRTY_CHILDREN) == 0 { return }
+    down.bloom.add_elem(doc, n)
+    let c = doc.flat_first(n)
+    let sh = doc.shadow_of(n)
+    if sh != 0 { doc.nodes[sh].flags = doc.nodes[sh].flags & ~STYLE_FLAGS }
+    while c != 0 {
+        if doc.nodes[c].kind == dom.Kind.Element {
+            if down.rematch || down.recompute || s.of[c] == 0 || doc.nodes[c].flags & STYLE_FLAGS != 0 { s.walk(mut doc, c, id, down) }
+        }
+        c = doc.flat_next(c)
+    }
+}
+
+/// Does a child take a property from its parent by `inherit`?
+priv fn Styles.kids_look(s: Styles, doc: dom.Doc, n: u32) -> bool {
+    let c = doc.flat_first(n)
+    while c != 0 {
+        if doc.nodes[c].kind == dom.Kind.Element {
+            if s.matched[s.of_match[c]].flags & B_PARENT != 0 { return true }
+            if s.inline.get_view(c) is .Some(i) { if flags_of(i.decls) & B_PARENT != 0 { return true } }
+        }
+        c = doc.flat_next(c)
+    }
+    false
+}
+
+/// Takes the styles away below an element that shows nothing.
+priv fn Styles.strip(mut s: Styles, mut doc: dom.Doc, n: u32) {
+    let at_ = doc.next_elem_in(n, n)
+    while at_ != 0 {
+        s.of[at_] = 0
+        if s.before.len() > 0 { let _ = s.before.remove(at_) }
+        if s.after.len() > 0 { let _ = s.after.remove(at_) }
+        doc.nodes[at_].flags = doc.nodes[at_].flags & ~STYLE_FLAGS
+        at_ = doc.next_elem_in(at_, n)
+    }
+    if s.before.len() > 0 { let _ = s.before.remove(n) }
+    if s.after.len() > 0 { let _ = s.after.remove(n) }
+}
+
+/// The root's font size changed: everything in `rem` has to follow.
+priv fn Styles.new_rem(mut s: Styles, id: u32) {
+    let c: view Computed = s.list[id]
+    let rem = c.inh.font_size.to_f64()
+    let l = c.inh.line_height
+    let rlh = if l.kind is .Pct { rem * l.pct.to_f64() / 100.0 } else if l.kind is .Px { l.px.to_f64() } else { 0.0 }
+    if rem != s.rem || rlh != s.rlh {
+        if rem != s.rem {
+            s.recompute = true
+            s.shared.clear()
+        }
+        s.rem = rem
+        s.rlh = rlh
+    }
+}
+
+/// Matches `::before` and `::after`, remembering only those that may make a box.
+priv fn Styles.match_pseudo(mut s: Styles, mut doc: dom.Doc, n: u32) {
+    let b = if s.hits_before.len() > 0 { s.settle_hits(mut doc, 1) } else { 0u32 }
+    if b != 0 && s.matched[b].flags & B_CONTENT != 0 { s.before_match.insert(n, b) } else if s.before_match.len() > 0 { let _ = s.before_match.remove(n) }
+    let a = if s.hits_after.len() > 0 { s.settle_hits(mut doc, 2) } else { 0u32 }
+    if a != 0 && s.matched[a].flags & B_CONTENT != 0 { s.after_match.insert(n, a) } else if s.after_match.len() > 0 { let _ = s.after_match.remove(n) }
+}
+
+/// Styles `::before` and `::after`. Gives `Change` bits when a box came, went or changed.
+priv fn Styles.pseudos(mut s: Styles, mut doc: dom.Doc, n: u32, id: u32) -> u8 {
+    let what: u8 = 0
+    if s.before_match.len() > 0 || s.before.len() > 0 {
+        let m = s.before_match.get_cloned(n) ?? 0
+        let old = s.before.get_cloned(n) ?? 0
+        if m != 0 || old != 0 {
+            let new = if m == 0 || s.list[id].display is .None { 0 } else { s.style_for(mut doc, n, id, m, 0, false, false) }
+            if new != 0 && (s.list[new].content == 0 || s.list[new].display is .None) { new = 0 }
+            if new != old {
+                what = what | (if new == 0 || old == 0 { BOXES | LAYOUT } else { style_diff(s.list[old], s.list[new]) })
+                if new == 0 { let _ = s.before.remove(n) } else { s.before.insert(n, new) }
+            }
+        }
+    }
+    if s.after_match.len() > 0 || s.after.len() > 0 {
+        let m = s.after_match.get_cloned(n) ?? 0
+        let old = s.after.get_cloned(n) ?? 0
+        if m != 0 || old != 0 {
+            let new = if m == 0 || s.list[id].display is .None { 0 } else { s.style_for(mut doc, n, id, m, 0, false, false) }
+            if new != 0 && (s.list[new].content == 0 || s.list[new].display is .None) { new = 0 }
+            if new != old {
+                what = what | (if new == 0 || old == 0 { BOXES | LAYOUT } else { style_diff(s.list[old], s.list[new]) })
+                if new == 0 { let _ = s.after.remove(n) } else { s.after.insert(n, new) }
+            }
+        }
+    }
+    what
+}
+
+/// Reads the `style` attribute if it changed. True if there is one.
+fn Styles.read_inline(mut s: Styles, mut doc: dom.Doc, n: u32) -> bool {
+    let .Some(text) = doc.attr(n, dom.names.STYLE) else {
+        if s.inline.len() > 0 { let _ = s.inline.remove(n) }
+        return false
+    }
+    if s.inline.get_view(n) is .Some(i) { if i.src == text { return i.decls.list.len() > 0 } }
+    let src: str = text.to_owned()
+    let decls = Decls.parse(s.rules.props, src, mut doc.atoms)
+    let some = decls.list.len() > 0
+    s.inline.insert(n, Inline { src: src, decls: decls })
+    some
+}
+
+/// The style of an element even where nothing is shown, as `getComputedStyle` needs it: a position in `list`, or 0
+/// for an element outside the document. Good until the next `update`. Call `update` first.
+pub fn Styles.ensure(mut s: Styles, mut doc: dom.Doc, n: u32) -> u32 {
+    if s.has(n) { return s.of[n] }
+    if !doc.is_element(n) || !doc.has_flag(n, dom.CONNECTED) || n >= s.of.len() { return 0 }
+    let up = doc.flat_parent(n)
+    let root = n == doc.html()
+    if up == 0 && !root { return 0 }
+    let parent = if root { 0u32 } else { s.ensure(mut doc, up) }
+    if parent == 0 && !root { return 0 }
+    s.collect(mut doc, n, all_bloom(), .None)
+    let m = s.settle_hits(mut doc, 0)
+    s.style_for(mut doc, n, parent, m, 0, root, true)
+}
+priv fn all_bloom() -> Bloom { Bloom { a: std.u64.MAX, b: std.u64.MAX } }
+
+/// The style of any pseudo-element, a position in `list`; 0 if `n` has no style itself.
+pub fn Styles.pseudo(mut s: Styles, mut doc: dom.Doc, n: u32, which: Pseudo) -> u32 {
+    let id = s.ensure(mut doc, n)
+    if id == 0 { return 0 }
+    s.collect(mut doc, n, all_bloom(), which)
+    let m = s.settle_hits(mut doc, 0)
+    s.style_for(mut doc, n, id, m, 0, false, false)
+}
+
+/// The index of the style that the matched rules `m` give to `n` (or a pseudo-element of it) under `parent`.
+priv fn Styles.style_for(mut s: Styles, mut doc: dom.Doc, n: u32, parent: u32, m: u32, old: u32, root: bool, elem: bool) -> u32 {
+    let inline = elem && s.read_inline(mut doc, n)
+    let pm = s.meta[parent]
+    let look = s.matched[m].flags & B_PARENT != 0
+    // Equal keys give equal styles.
+    let key = ((pm.inh.to_u64() << 32) | pm.vars.inh.to_u64(), (m.to_u64() << 32) | (if pm.items { 1u64 } else { 0 }) | (if root { 2u64 } else { 0 }))
+    let keep = !inline && !look
+    if keep { if s.shared.get_view(key) is .Some(i) { return i } }
+    let font = s.list[parent].inh.font
+    let x = Ctx { dark: s.env.dark, dpr: s.env.dpr }
+    x.len = s.len_ctx(doc, n, s.list[parent].inh.font_size, font, root)
+    let a = Around2 { x: x, parent: s.list[parent], inh_vars: pm.vars.inh, root: root, blockify: root || pm.items }
+    let none = Decls {}
+    let ds: view Decls = if inline { if s.inline.get_view(n) is .Some(i) { i.decls } else { none } } else { none }
+    let (c, v) = cascade(s.rules.blocks, s.rules.props, s.frames, mut s.pool, mut s.vars, doc.atoms, s.matched[m].list, ds, a)
+    // `ch` and `ex` go by the element's own font, which only now is known.
+    let inh = if c.inh == s.list[parent].inh && parent != 0 { pm.inh } else { s.inh_id(c.inh) }
+    let items = c.display is .Flex | .InlineFlex | .Grid | .InlineGrid || (c.display is .Contents && pm.items)
+    let meta = Meta { inh: inh, vars: v, items: items }
+    if !keep && elem {
+        meta.own = n
+        if old != 0 && s.meta[old].own == n {
+            s.list[old] = c
+            s.meta[old] = meta
+            return old
+        }
+    }
+    let id = s.new_entry(c, meta)
+    if keep { s.shared.insert(key, id) }
+    id
+}
+
+priv fn Styles.new_entry(mut s: Styles, c: Computed, m: Meta) -> u32 {
+    if pop1(mut s.free) is .Some(i) {
+        s.list[i] = c
+        s.meta[i] = m
+        return i
+    }
+    s.list.push(c)
+    s.meta.push(m)
+    (s.list.len() - 1).to_u32()
+}
+
+fn Styles.len_ctx(s: Styles, doc: dom.Doc, n: u32, em: f32, font: u32, root: bool) -> LenCtx {
+    let u = s.font_units.get_cloned(font) ?? (0.5f32, 0.5f32)
+    let x = LenCtx { em: em.to_f64(), rem: if root { 16.0 } else { s.rem }, rlh: if root { 0.0 } else { s.rlh }, ch: u.0.to_f64(), ex: u.1.to_f64(), vw: s.env.width.to_f64() / 100.0, vh: s.env.height.to_f64() / 100.0 }
+    x.cqw = x.vw
+    x.cqh = x.vh
+    if s.box_sizes.len() > 0 {
+        let b = s.container_of(doc, n, "")
+        if b is .Some(q) {
+            if q.w >= 0.0 { x.cqw = q.w / 100.0 }
+            if q.h >= 0.0 { x.cqh = q.h / 100.0 }
+        }
+    }
+    x
+}
+
+/// A number for an inherited part; equal parts get equal numbers.
+priv fn Styles.inh_id(mut s: Styles, i: Inherited) -> u32 {
+    let h = i.color.to_u64().wrapping_mul(0x9e3779b97f4a7c15)
+    h = (h ^ i.font_size.to_bits().to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
+    h = (h ^ ((i.font_weight.to_u64() << 32) | i.line_height.px.to_bits().to_u64())).wrapping_mul(0x9e3779b97f4a7c15)
+    h = (h ^ ((i.font.to_u64() << 32) | i.line_height.pct.to_bits().to_u64())).wrapping_mul(0x9e3779b97f4a7c15)
+    h = (h ^ ((i.cursor.to_u64() << 32) | i.letter_spacing.to_bits().to_u64()) ^ i.text_align.index() ^ (i.white_space.index() << 8) ^ (i.visibility.index() << 16)).wrapping_mul(0x9e3779b97f4a7c15)
+    loop {
+        if s.inh_ids.get_cloned(h) is .Some(id) {
+            if s.inhs[id] == i { return id }
+            h += 1
+            continue
+        }
+        s.inhs.push(i)
+        let id = (s.inhs.len() - 1).to_u32()
+        s.inh_ids.insert(h, id)
+        return id
+    }
+}
+
+/// Frees styles that no element uses.
+priv fn Styles.sweep(mut s: Styles, doc: dom.Doc) {
+    s.shared.clear()
+    let used: Vec<bool> = [false for c in s.list]
+    used[0] = true
+    for n in 0..s.of.len() {
+        if s.of[n] == 0 { continue }
+        if doc.nodes[n].kind != dom.Kind.Element || doc.nodes[n].flags & dom.CONNECTED == 0 { s.of[n] = 0; continue }
+        used[s.of[n]] = true
+    }
+    for v in s.before.values_view() { used[v] = true }
+    for v in s.after.values_view() { used[v] = true }
+    s.free.clear()
+    let live: u64 = 0
+    for i in 0..used.len() { if used[i] { live += 1 } else { s.free.push(i.to_u32()) } }
+    s.sweep_at = std.num.max(4096u64, live * 2)
+    if s.sweep_at < s.list.len() { s.sweep_at = s.list.len() + 4096 }
+}
+
+/// Notes the transitions and animations that a change of style starts.
+priv fn Styles.note_motion(mut s: Styles, n: u32, pseudo: Pseudo, had: bool, old: Computed, new: Computed) {
+    let m: view Motion = s.pool.motions[new.motion]
+    let was: view Motion = s.pool.motions[old.motion]
+    if m.names != "none" && (!had || m.names != was.names) {
+        let names = split_commas(m.names)
+        let ds = split_commas(m.anim_durations)
+        let dl = split_commas(m.anim_delays)
+        let it = split_commas(m.iterations)
+        let before = split_commas(was.names)
+        for i in 0..names.len() {
+            let name = unquote(names[i])
+            if name == "none" || (had && before.contains(names[i])) || !s.frames.by_name.contains(name) { continue }
+            let k: view str = it[i % it.len()]
+            s.started.push(Started { node: n, pseudo: pseudo, animation: true, name: name, duration_ms: ms_of(ds[i % ds.len()]), delay_ms: ms_of(dl[i % dl.len()]), iterations: if k == "infinite" { std.f64.INFINITY } else { (try std.num.parse_f64(k)).ok() ?? 1.0 } })
+        }
+    }
+    if !had || !has_time(m.durations) { return }
+    let props = split_commas(m.props)
+    let ds = split_commas(m.durations)
+    let dl = split_commas(m.delays)
+    let done: Vec<P> = []
+    let i = props.len()
+    // Of two entries for a property the later one counts.
+    while i > 0 {
+        i -= 1
+        let d = ms_of(ds[i % ds.len()])
+        let w = ms_of(dl[i % dl.len()])
+        if d + w <= 0.0 { continue }
+        let p = s.rules.props.find(props[i])
+        let set: Vec<P> = if props[i] == "all" { TRANSITIONABLE.to_vec() } else if p.is_shorthand() { s.rules.props.longhands_of(p).to_owned() } else { [p] }
+        for q in set {
+            let r = q.physical(new.inh.direction is .Rtl)
+            if done.contains(r) || !is_transitionable(r) { continue }
+            done.push(r)
+            if differs(r, old, new) { s.started.push(Started { node: n, pseudo: pseudo, animation: false, name: r.css_name(), duration_ms: d, delay_ms: w }) }
+        }
+    }
+}
+fn ms_of(s: str) -> f64 {
+    let t = next_token(s, 0)
+    if t.kind is .Dim { t.num * (if s.ends_with("ms") { 1.0 } else { 1000.0 }) } else { 0.0 }
+}
+
+const TRANSITIONABLE: [P; 60] = [
+    .Color, .BackgroundColor, .Opacity, .Transform, .Translate, .Rotate, .Scale, .Width, .Height, .MinWidth, .MinHeight, .MaxWidth, .MaxHeight, .Top, .Right, .Bottom, .Left
+    .MarginTop, .MarginRight, .MarginBottom, .MarginLeft, .PaddingTop, .PaddingRight, .PaddingBottom, .PaddingLeft, .BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth
+    .BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor, .BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius, .BoxShadow, .TextShadow
+    .OutlineColor, .OutlineWidth, .OutlineOffset, .Filter, .BackdropFilter, .ClipPath, .Fill, .Stroke, .StrokeWidth, .StrokeDashoffset, .FontSize, .FontWeight, .LineHeight, .LetterSpacing, .RowGap, .ColumnGap, .FlexGrow, .FlexShrink, .FlexBasis, .Visibility, .ZIndex
+]
+
+priv fn is_transitionable(p: P) -> bool {
+    for q in TRANSITIONABLE { if q == p { return true } }
+    false
+}
+
+/// Is a property different in the two styles, and one that can move between them?
+priv fn differs(p: P, a: Computed, b: Computed) -> bool {
+    match p {
+        .Transform | .Translate | .Rotate | .Scale => a.transform != b.transform
+        .Width => a.width != b.width && moves(a.width, b.width)
+        .Height => a.height != b.height && moves(a.height, b.height)
+        .MaxHeight => a.max_height != b.max_height && moves(a.max_height, b.max_height)
+        .MaxWidth => a.max_width != b.max_width && moves(a.max_width, b.max_width)
+        _ => {
+            let t = a
+            let w = Work {}
+            let pool = Pool {}
+            copy_prop(mut t, mut w, pool, p, b)
+            t != a
+        }
+    }
+}
+priv fn moves(a: Len, b: Len) -> bool { (a.kind is .Px | .Pct | .Calc | .Math) && (b.kind is .Px | .Pct | .Calc | .Math) }

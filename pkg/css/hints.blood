@@ -1,0 +1,163 @@
+/// Presentational attributes: `width`, `align`, `bgcolor` and so on, and SVG's presentation attributes, as
+/// declarations weaker than any author rule.
+namespace css
+
+/// The block of declarations an element's attributes stand for, or 0. Equal texts share a block.
+fn Styles.hint_block(mut s: Styles, mut doc: dom.Doc, n: u32) -> u32 {
+    let t = hint_text(doc, n)
+    if doc.nodes[n].name == dom.names.TD || doc.nodes[n].name == dom.names.TH {
+        let more = cell_hint(doc, n)
+        more.push(t)
+        t = move more
+    }
+    if t.len() == 0 { return 0 }
+    if s.hints.get_view_str(t) is .Some(b) { return b }
+    let d = parse_block(s.rules.props, t, mut doc.atoms)
+    s.rules.blocks.push(Block {})
+    let id = (s.rules.blocks.len() - 1).to_u32()
+    s.rules.set_block(id, move d)
+    s.hints.insert(move t, id)
+    id
+}
+
+priv fn hint(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(":")
+    out.push(value)
+    out.push(";")
+}
+
+/// A length attribute: a number means px, trailing junk is ignored.
+priv fn dimension(v: str) -> str {
+    let b: [u8] = v
+    let i: u64 = 0
+    while i < b.len() && is_ws(b[i]) { i += 1 }
+    if !starts_number(b, i) || b[i] == '-' { return "" }
+    let (x, _, e) = read_number(b, i)
+    let out = ""
+    push_num_plain(mut out, x)
+    out.push(if at(b, e) == '%' { "%" } else { "px" })
+    out
+}
+
+/// A color attribute: a name, `#abc` or hexadecimal digits without `#`.
+priv fn legacy_color(v: str) -> str {
+    let w = v.trim()
+    let c = Cur.new(w)
+    if parse_color(mut c).is_some() && c.done() { return w }
+    let h = "#$w"
+    let k = Cur.new(h)
+    if parse_color(mut k).is_some() && k.done() { return h }
+    ""
+}
+
+priv fn dims(d: dom.Doc, n: u32, mut out: str) {
+    if d.attr(n, dom.names.WIDTH) is .Some(v) { let x = dimension(v); if x != "" { hint(mut out, "width", x) } }
+    if d.attr(n, dom.names.HEIGHT) is .Some(v) { let x = dimension(v); if x != "" { hint(mut out, "height", x) } }
+}
+
+priv fn hint_text(d: dom.Doc, n: u32) -> str {
+    let out = ""
+    let e: view dom.Elem = d.elems[d.nodes[n].data]
+    let tag = d.nodes[n].name
+    if d.nodes[n].ns == dom.Ns.Svg {
+        for a in e.attrs {
+            if a.name == dom.names.CLASS || a.name == dom.names.ID || a.name == dom.names.D || a.name == dom.names.VIEWBOX || a.name == dom.names.STYLE { continue }
+            let name = d.atoms.text(a.name)
+            if (a.name == dom.names.WIDTH || a.name == dom.names.HEIGHT) && (tag == dom.names.SVG || tag == dom.names.FOREIGNOBJECT) {
+                let x = dimension(a.value)
+                if x != "" && (a.value.ends_with("%") || is_digit(a.value.byte(a.value.len() - 1)) || a.value.ends_with("px")) { hint(mut out, name, x) } else { hint(mut out, name, a.value) }
+                continue
+            }
+            match name {
+                "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit" | "stroke-opacity" | "fill-opacity" | "fill-rule" | "clip-rule" | "opacity" | "color" | "display" | "visibility" | "overflow" | "font-family" | "font-weight" | "font-style" | "text-anchor" | "dominant-baseline" | "alignment-baseline" | "stop-color" | "stop-opacity" | "pointer-events" | "cursor" | "clip-path" | "mask" | "filter" | "vector-effect" | "paint-order" | "shape-rendering" | "text-rendering" | "image-rendering" | "flood-color" | "flood-opacity" | "lighting-color" | "marker-start" | "marker-mid" | "marker-end" | "text-decoration" | "writing-mode" | "direction" | "color-interpolation" | "color-interpolation-filters" => { if !a.value.contains(";") { hint(mut out, name, a.value) } }
+                "font-size" | "letter-spacing" | "word-spacing" => {
+                    // Plain numbers are px here.
+                    let b: [u8] = a.value
+                    if b.len() > 0 && is_digit(b[b.len() - 1]) { hint(mut out, name, "${a.value}px") } else if !a.value.contains(";") { hint(mut out, name, a.value) }
+                }
+                _ => ()
+            }
+        }
+        return out
+    }
+    if d.nodes[n].ns != dom.Ns.Html { return out }
+    if tag == dom.names.IMG || tag == dom.names.VIDEO || tag == dom.names.CANVAS || tag == dom.names.IFRAME || tag == dom.names.EMBED || tag == dom.names.OBJECT || tag == dom.names.MARQUEE || (tag == dom.names.INPUT && d.attr_is(n, dom.names.TYPE, "image")) {
+        if tag != dom.names.CANVAS { dims(d, n, mut out) }
+        let w = d.attr(n, dom.names.WIDTH)
+        let h = d.attr(n, dom.names.HEIGHT)
+        if tag != dom.names.IFRAME && tag != dom.names.EMBED && tag != dom.names.OBJECT && w is .Some(a) && h is .Some(b) {
+            let x = dimension(a)
+            let y = dimension(b)
+            if x.ends_with("px") && y.ends_with("px") && x != "0px" && y != "0px" { hint(mut out, "aspect-ratio", "auto ${x.replace("px", "")} / ${y.replace("px", "")}") }
+        }
+        if d.attr(n, dom.names.HSPACE) is .Some(v) { hint(mut out, "margin-inline", dimension(v)) }
+        if d.attr(n, dom.names.VSPACE) is .Some(v) { hint(mut out, "margin-block", dimension(v)) }
+        if d.attr(n, dom.names.BORDER) is .Some(v) { if tag != dom.names.VIDEO { hint(mut out, "border", "${dimension(v)} solid") } }
+        if d.attr(n, dom.names.FRAMEBORDER) is .Some(v) { if tag == dom.names.IFRAME && (v == "0" || v == "no") { hint(mut out, "border-width", "0") } }
+        if d.attr(n, dom.names.ALIGN) is .Some(v) {
+            match lower(v) {
+                "left" => hint(mut out, "float", "left"), "right" => hint(mut out, "float", "right"), "top" | "texttop" => hint(mut out, "vertical-align", "top")
+                "middle" | "center" | "absmiddle" => hint(mut out, "vertical-align", "middle"), "bottom" => hint(mut out, "vertical-align", "baseline"), _ => ()
+            }
+        }
+        return out
+    }
+    let cell = tag == dom.names.TD || tag == dom.names.TH
+    if cell || tag == dom.names.TABLE || tag == dom.names.TR || tag == dom.names.TBODY || tag == dom.names.THEAD || tag == dom.names.TFOOT || tag == dom.names.COL || tag == dom.names.COLGROUP {
+        dims(d, n, mut out)
+        if d.attr(n, dom.names.BGCOLOR) is .Some(v) { hint(mut out, "background-color", legacy_color(v)) }
+        if d.attr(n, dom.names.BACKGROUND) is .Some(v) { if v.len() > 0 { let u = "url("; push_string(mut u, v); u.push(")"); hint(mut out, "background-image", u) } }
+        if d.attr(n, dom.names.VALIGN) is .Some(v) { hint(mut out, "vertical-align", v) }
+        if cell && d.has_attr(n, dom.names.NOWRAP) { hint(mut out, "white-space", "nowrap") }
+        if tag == dom.names.TABLE {
+            if d.attr(n, dom.names.CELLSPACING) is .Some(v) { hint(mut out, "border-spacing", dimension(v)) }
+            if d.attr(n, dom.names.BORDER) is .Some(v) {
+                let w = dimension(v)
+                hint(mut out, "border", "${if w == "" { "1px" } else { w }} outset")
+            }
+            if d.attr(n, dom.names.ALIGN) is .Some(v) { match lower(v) { "center" => hint(mut out, "margin-inline", "auto"), "left" => hint(mut out, "float", "left"), "right" => hint(mut out, "float", "right"), _ => () } }
+            return out
+        }
+        if d.attr(n, dom.names.ALIGN) is .Some(v) { hint(mut out, "text-align", match lower(v) { "center" | "middle" => "-webkit-center", "left" => "-webkit-left", "right" => "-webkit-right", "justify" => "justify", _ => "" }) }
+        return out
+    }
+    if d.attr(n, dom.names.ALIGN) is .Some(v) {
+        let w = lower(v)
+        if tag == dom.names.HR { match w { "left" => hint(mut out, "margin", "0.5em auto 0.5em 0"), "right" => hint(mut out, "margin", "0.5em 0 0.5em auto"), _ => () } }
+        else if tag == dom.names.P || tag == dom.names.DIV || (tag >= dom.names.H1 && tag <= dom.names.H6) {
+            hint(mut out, "text-align", match w { "center" | "middle" => "-webkit-center", "left" => "-webkit-left", "right" => "-webkit-right", "justify" => "justify", _ => "" })
+        } else if tag == dom.names.CAPTION && w == "bottom" { hint(mut out, "caption-side", "bottom") }
+    }
+    if tag == dom.names.HR {
+        if d.attr(n, dom.names.WIDTH) is .Some(v) { hint(mut out, "width", dimension(v)) }
+        if d.attr(n, dom.names.COLOR) is .Some(v) { hint(mut out, "border-color", legacy_color(v)); hint(mut out, "border-style", "solid") }
+        if d.has_attr(n, dom.names.NOSHADE) { hint(mut out, "border-style", "solid") }
+    } else if tag == dom.names.FONT {
+        if d.attr(n, dom.names.COLOR) is .Some(v) { hint(mut out, "color", legacy_color(v)) }
+        if d.attr(n, dom.names.FACE) is .Some(v) { hint(mut out, "font-family", v) }
+        if d.attr(n, dom.names.SIZE) is .Some(v) {
+            let t = v.trim()
+            let k = (try std.num.parse_i64(t.replace("+", ""))).ok() ?? 3
+            if t.starts_with("+") || t.starts_with("-") { k += 3 }
+            hint(mut out, "font-size", if k <= 1 { "x-small" } else if k == 2 { "small" } else if k == 3 { "medium" } else if k == 4 { "large" } else if k == 5 { "x-large" } else if k == 6 { "xx-large" } else { "xxx-large" })
+        }
+    } else if tag == dom.names.BODY {
+        if d.attr(n, dom.names.BGCOLOR) is .Some(v) { hint(mut out, "background-color", legacy_color(v)) }
+        if d.attr(n, dom.names.TEXT) is .Some(v) { hint(mut out, "color", legacy_color(v)) }
+    } else if tag == dom.names.OL || tag == dom.names.UL || tag == dom.names.LI {
+        if d.attr(n, dom.names.TYPE) is .Some(v) { hint(mut out, "list-style-type", match v { "1" => "decimal", "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman", _ => lower(v) }) }
+    } else if tag == dom.names.TEXTAREA && d.attr_is(n, dom.names.WRAP, "off") { hint(mut out, "white-space", "pre") }
+    out
+}
+
+/// What `cellpadding` and `border` of a table do to its cells: matched like hints, for `td` and `th` only.
+fn cell_hint(d: dom.Doc, n: u32) -> str {
+    let out = ""
+    let t = d.parent_elem(n)
+    while t != 0 && d.nodes[t].name != dom.names.TABLE { t = d.parent_elem(t) }
+    if t == 0 { return out }
+    if d.attr(t, dom.names.CELLPADDING) is .Some(v) { let x = dimension(v); if x != "" { hint(mut out, "padding", x) } }
+    if d.attr(t, dom.names.BORDER) is .Some(v) { if dimension(v) != "0px" { hint(mut out, "border", "1px inset") } }
+    out
+}

@@ -1,0 +1,853 @@
+/// Stylesheets: parsing them into rules, and the CSSOM operations on them.
+///
+/// All rules of a document live in one `Rules` arena and are named by index; index 0 of each table is unused.
+/// A declaration block keeps its place in the source and is parsed when a rule first applies or is read.
+namespace css
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum RuleKind { Style, Nested, Media, Supports, Container, Scope, Layer, LayerList, Import, FontFace, Keyframes, Keyframe, Property, Page, CounterStyle, StartingStyle, Other }
+
+@derive(Copy, Eq, Show, std.Enum)
+@repr(u8)
+pub enum Origin { UserAgent, Author }
+
+pub struct Rule {
+    pub kind: RuleKind
+    pub sheet: u32
+    pub parent: u32 = 0                // the rule around it, 0 = top level of the sheet
+    pub kids: Vec<u32> = []
+    /// `@media` condition, layer name, `@keyframes` or `@container` name and so on, as written.
+    pub text: str = ""
+    pub sel: Option<Box<Selectors>> = .None    // Style: with the parents' selectors worked in. Nested: the parent's
+    pub block: u32 = 0
+    pub cond: u32 = 0                  // index into conds: all conditions around the rule
+    pub layer: u32 = 0
+    pub scope: u32 = 0                 // index into scopes
+    pub order: u32 = 0                 // position in its sheet, nested rules and imports included
+    pub imported: u32 = 0              // Import: the sheet once loaded
+    pub descs: Vec<(str, str)> = []    // descriptors of FontFace, Property and CounterStyle
+    pub offsets: Vec<f32> = []         // Keyframe: 0 to 1
+    pub gone: bool = false
+}
+
+pub struct Block {
+    priv chunk: u32 = 0                // source of an unparsed block: chunks[chunk][from..to]
+    priv from: u32 = 0
+    priv to: u32 = 0
+    pub parsed: bool = true
+    pub decls: Decls = Decls {}
+    pub flags: u8 = 0
+}
+pub const B_CUSTOM: u8 = 1         // sets custom properties
+pub const B_EARLY: u8 = 2          // sets font-size, color and others the rest depends on
+pub const B_CONTENT: u8 = 4        // sets `content`
+pub const B_IMPORTANT: u8 = 8
+pub const B_PARENT: u8 = 16        // `inherit`s a property that isn't inherited by itself, or uses revert
+pub const B_NORMAL: u8 = 32        // has declarations that aren't important
+
+pub struct Sheet {
+    pub origin: Origin = .Author
+    pub owner: u32 = 0                 // node of the <style> or <link>
+    pub scope: u32 = 0                 // the ShadowRoot it belongs to, 0 = the document
+    pub url: str = ""
+    pub rules: Vec<u32> = []
+    pub cond: u32 = 0                  // from the `media` attribute or `@import`
+    pub layer: u32 = 0
+    pub disabled: bool = false
+    pub used: bool = false             // listed by `use_sheets`, or imported by one that is
+    pub rank: u32 = 0                  // place in the cascade
+    pub importer: u32 = 0              // the @import rule that loaded it
+}
+
+/// A condition around rules, with the ones around it. Index 0 is always true.
+pub struct CondNode {
+    pub parent: u32 = 0
+    pub q: Cond = .Always
+    pub container: bool = false        // asked per element
+    pub name: str = ""                 // container name
+    pub on: bool = true                // it and its parents hold, container conditions aside
+    pub near: u32 = 0                  // the innermost container condition from here outwards, 0 = none
+}
+
+pub struct LayerNode {
+    pub parent: u32 = 0
+    pub name: str = ""                 // empty for an anonymous one
+    pub kids: Vec<u32> = []
+    pub rank: u32 = 0                  // later layers have a higher one; 0 is replaced for the root
+}
+
+pub struct ScopeNode { pub parent: u32, pub start: Option<Box<Selectors>>, pub end: Option<Box<Selectors>> }
+
+/// A stylesheet that an `@import` wants. Load it, then call `import_loaded`.
+pub struct ImportRequest { pub rule: u32, pub url: str, pub base: str }
+
+@derive(Copy, Eq, Show)
+pub enum RuleError { Syntax, IndexSize, HierarchyRequest }
+
+pub struct Rules {
+    pub props: Props
+    pub sheets: Vec<Sheet> = [Sheet {}]
+    pub list: Vec<Rule> = [Rule { kind: .Other, sheet: 0 }]
+    pub blocks: Vec<Block> = [Block {}]
+    pub conds: Vec<CondNode> = [CondNode {}]
+    pub layers: Vec<LayerNode> = [LayerNode { rank: 2 }]
+    pub scopes: Vec<ScopeNode> = [ScopeNode { parent: 0, start: .None, end: .None }]
+    pub imports: Vec<ImportRequest> = []       // the caller takes these
+    /// Bumped when rules come, go or change, so that `document.fonts` and others know to look again.
+    pub version: u64 = 0
+    priv chunks: Vec<str> = [""]
+    fresh: Vec<u32> = []                       // style rules the index hasn't seen
+    lost: Vec<u32> = []                        // style rules that went away or were switched off
+    env: Env = Env {}                          // what the conditions were evaluated with
+    stale: bool = false                        // conditions or switched sheets changed: match everything again
+    layered: bool = true                       // layer ranks are right
+}
+
+pub fn Rules.new() -> Rules { Rules { props: Props.new() } }
+
+/// What surrounds the rules being parsed.
+@derive(Copy)
+struct Around { sheet: u32, parent: u32 = 0, cond: u32 = 0, layer: u32 = 0, scope: u32 = 0, style: u32 = 0, chunk: u32 = 0, off: u32 = 0 }
+
+/// Parses a stylesheet. It counts only once `use_sheets` lists it.
+pub fn Rules.add_sheet(mut r: Rules, move text: str, move info: Sheet, media: str, mut atoms: dom.Atoms) -> u32 {
+    let id = r.sheets.len().to_u32()
+    if media.trim().len() > 0 { info.cond = r.add_cond(info.cond, parse_media(media)) }
+    let a = Around { sheet: id, cond: info.cond, layer: info.layer, chunk: r.chunks.len().to_u32() }
+    r.sheets.push(move info)
+    let kids: Vec<u32> = []
+    r.parse_rules(text, 0, text.len(), a, mut atoms, mut kids)
+    r.sheets[id].rules = move kids
+    r.chunks.push(move text)
+    r.number(id)
+    r.version += 1
+    id
+}
+
+/// Replaces the content of a sheet, as `replaceSync` and a changed `<style>` do.
+pub fn Rules.replace_sheet(mut r: Rules, id: u32, move text: str, mut atoms: dom.Atoms) {
+    for k in std.mem.take(mut r.sheets[id].rules) { r.drop_rule(k) }
+    let a = Around { sheet: id, cond: r.sheets[id].cond, layer: r.sheets[id].layer, chunk: r.chunks.len().to_u32() }
+    let kids: Vec<u32> = []
+    r.parse_rules(text, 0, text.len(), a, mut atoms, mut kids)
+    r.sheets[id].rules = move kids
+    r.chunks.push(move text)
+    r.number(id)
+    r.version += 1
+}
+
+/// Forgets a sheet and its rules.
+pub fn Rules.remove_sheet(mut r: Rules, id: u32) {
+    for k in std.mem.take(mut r.sheets[id].rules) { r.drop_rule(k) }
+    r.sheets[id].used = false
+    r.version += 1
+}
+
+/// `media.mediaText = ..`, or a changed `media` attribute.
+pub fn Rules.set_sheet_media(mut r: Rules, id: u32, media: str) {
+    // The sheet's own condition node sits under what the import gave it.
+    if r.sheets[id].cond == 0 {
+        if media.trim().len() == 0 { return }
+        let c = r.add_cond(0, parse_media(media))
+        r.sheets[id].cond = c
+        for i in 1..r.list.len() { if r.list[i].sheet == id && r.list[i].cond == 0 { r.list[i].cond = c } }
+        for i in 1..c { if r.conds[i].parent == 0 && r.cond_in_sheet(i, id) { r.conds[i].parent = c } }
+    } else { let c = r.sheets[id].cond; r.conds[c].q = parse_media(media) }
+    r.stale = true
+    for i in 1..r.conds.len() { r.recheck(i) }
+    r.version += 1
+}
+priv fn Rules.cond_in_sheet(r: Rules, c: u32, id: u32) -> bool {
+    for x in r.list { if x.cond == c { return x.sheet == id } }
+    false
+}
+
+/// Which sheets apply, in cascade order: user agent sheets first, then the document's in tree order, adopted ones last.
+/// Sheets that come or go only touch the elements their rules match.
+pub fn Rules.use_sheets(mut r: Rules, ids: [u32]) {
+    let was: Vec<u32> = [if x.used { x.rank } else { 0u32 } for x in r.sheets]
+    let rank: u32 = 1
+    let last: u32 = 0
+    for s in mut r.sheets { s.used = false }
+    for id in ids {
+        r.sheets[id].used = true
+        r.sheets[id].rank = rank
+        rank += 1
+        if was[id] != 0 {
+            if was[id] < last { r.stale = true }
+            last = was[id]
+        }
+    }
+    // An imported sheet goes with the sheet that imports it, and always has a higher id.
+    for i in 1..r.sheets.len() {
+        let by = r.sheets[i].importer
+        if by == 0 || r.list[by].gone { continue }
+        let s = r.list[by].sheet
+        r.sheets[i].used = r.sheets[s].used
+        r.sheets[i].rank = r.sheets[s].rank
+    }
+    let came: Vec<bool> = [false for x in r.sheets]
+    let left: Vec<bool> = [false for x in r.sheets]
+    let any = false
+    for i in 1..r.sheets.len() {
+        came[i] = r.sheets[i].used && was[i] == 0
+        left[i] = !r.sheets[i].used && was[i] != 0
+        any = any || came[i] || left[i]
+    }
+    if any {
+        for i in 1..r.list.len() {
+            let k = r.list[i].sheet
+            if r.list[i].gone || !(r.list[i].kind is .Style | .Nested) { continue }
+            if came[k] { r.fresh.push(i.to_u32()) }
+            if left[k] { r.lost.push(i.to_u32()) }
+        }
+    }
+    r.version += 1
+}
+
+pub fn Rules.set_disabled(mut r: Rules, id: u32, off: bool) {
+    if r.sheets[id].disabled == off { return }
+    r.sheets[id].disabled = off
+    r.stale = true
+    r.version += 1
+}
+
+/// Hands over the text of an imported stylesheet.
+pub fn Rules.import_loaded(mut r: Rules, rule: u32, move text: str, move url: str, mut atoms: dom.Atoms) -> u32 {
+    let s = r.list[rule].sheet
+    let info = Sheet { origin: r.sheets[s].origin, owner: r.sheets[s].owner, scope: r.sheets[s].scope, url: url, cond: r.list[rule].cond, layer: r.list[rule].layer, importer: rule, used: r.sheets[s].used, rank: r.sheets[s].rank }
+    let id = r.add_sheet(move text, move info, "", mut atoms)
+    r.list[rule].imported = id
+    let top = s
+    while r.sheets[top].importer != 0 { top = r.list[r.sheets[top].importer].sheet }
+    r.number(top)
+    id
+}
+
+priv fn Rules.add_cond(mut r: Rules, parent: u32, move q: Cond) -> u32 {
+    let on = r.conds[parent].on && q.holds(r.env)
+    r.conds.push(CondNode { parent: parent, q: q, on: on, near: r.conds[parent].near })
+    (r.conds.len() - 1).to_u32()
+}
+
+/// The layer called `name` (dots separate nested ones) inside `parent`, made if new.
+priv fn Rules.layer_named(mut r: Rules, parent: u32, name: str) -> u32 {
+    let at_ = parent
+    for part in name.split(".") {
+        let w = part.trim()
+        let hit: u32 = 0
+        for k in r.layers[at_].kids { if w.len() > 0 && r.layers[k].name == w { hit = k } }
+        if hit == 0 {
+            r.layers.push(LayerNode { parent: at_, name: w.clone() })
+            hit = (r.layers.len() - 1).to_u32()
+            r.layers[at_].kids.push(hit)
+            r.layered = false
+        }
+        at_ = hit
+    }
+    at_
+}
+
+priv fn Rules.add_rule(mut r: Rules, move x: Rule) -> u32 {
+    r.list.push(move x)
+    (r.list.len() - 1).to_u32()
+}
+
+priv fn Rules.raw_block(mut r: Rules, a: Around, from: u64, to: u64) -> u32 {
+    r.blocks.push(Block { chunk: a.chunk, from: a.off + from.to_u32(), to: a.off + to.to_u32(), parsed: false })
+    (r.blocks.len() - 1).to_u32()
+}
+
+/// Parses `s[from..to]` as a list of rules. Inside a style rule, declarations may stand between them.
+priv fn Rules.parse_rules(mut r: Rules, s: view str, from: u64, to: u64, a: Around, mut atoms: dom.Atoms, mut kids: Vec<u32>) {
+    let b: [u8] = s
+    let i = from
+    let imports = a.parent == 0 && a.style == 0
+    let decl_from: u64 = to
+    let decl_to: u64 = to
+    loop {
+        // Gaps between rules, with the leftovers of SGML comments at the top.
+        while i < to {
+            if is_ws(b[i]) { i += 1 }
+            else if b[i] == '/' && at(b, i + 1) == '*' { i = skip_comment(b, i) }
+            else if a.parent == 0 && b[i] == '<' && at(b, i + 1) == '!' && at(b, i + 2) == '-' && at(b, i + 3) == '-' { i += 4 }
+            else if a.parent == 0 && b[i] == '-' && at(b, i + 1) == '-' && at(b, i + 2) == '>' { i += 3 }
+            else if (b[i] == ';' || b[i] == '}') && a.style != 0 { i += 1 }
+            else { break }
+        }
+        if i >= to { break }
+        if b[i] == '@' {
+            r.flush_decls(a, decl_from, decl_to, mut kids)
+            decl_from = to
+            i = r.at_rule(s, i, to, a, imports, mut atoms, mut kids)
+            continue
+        }
+        let e = scan_item(b, i)
+        if e > to { e = to }
+        if a.style != 0 && (e >= to || b[e] != '{' || (b[i] == '-' && at(b, i + 1) == '-')) {
+            // A declaration; a custom property may hold braces.
+            let k = e
+            while k < to && b[k] == '{' {
+                let n = false
+                k = scan_item(b, std.num.min(scan_block(b, k + 1, mut n), to))
+            }
+            if k > to { k = to }
+            if decl_from == to { decl_from = i }
+            decl_to = k
+            i = k + 1
+            continue
+        }
+        if e >= to || b[e] == '}' {
+            // A stray bracket or a rule without a block.
+            if e < to && a.parent == 0 && b[e] == '}' {
+                // It is part of the next rule's (now invalid) selector.
+                let n = scan_item(b, e + 1)
+                while n < to && b[n] != '{' { n = scan_item(b, n + 1) }
+                if n >= to { break }
+                let nest = false
+                i = scan_block(b, n + 1, mut nest)
+                continue
+            }
+            i = e + 1
+            continue
+        }
+        if b[e] == ';' {
+            // `;` doesn't end a rule at the top level: the selector goes on, and is invalid.
+            let n = e
+            while n < to && b[n] != '{' { n = scan_item(b, n + 1) }
+            if n >= to { break }
+            let nest = false
+            i = scan_block(b, n + 1, mut nest)
+            continue
+        }
+        let nested = false
+        let end = scan_block(b, e + 1, mut nested)
+        let close = std.num.min(end - 1, to)
+        r.flush_decls(a, decl_from, decl_to, mut kids)
+        decl_from = to
+        r.style_rule(s, i, e, close, nested, a, mut atoms, mut kids)
+        i = end
+    }
+    r.flush_decls(a, decl_from, decl_to, mut kids)
+}
+
+/// Declarations met inside a style rule: the rule's own block if they come first, else a nested rule.
+priv fn Rules.flush_decls(mut r: Rules, a: Around, from: u64, to: u64, mut kids: Vec<u32>) {
+    if a.style == 0 || from >= to { return }
+    let bl = r.raw_block(a, from, to)
+    if a.parent == a.style && kids.len() == 0 && r.list[a.style].block == 0 {
+        r.list[a.style].block = bl
+        return
+    }
+    let sel = r.list[a.style].sel.clone()
+    let id = r.add_rule(Rule { kind: .Nested, sheet: a.sheet, parent: a.parent, sel: sel, block: bl, cond: a.cond, layer: a.layer, scope: a.scope })
+    kids.push(id)
+    if r.sheets[a.sheet].used { r.fresh.push(id) }
+}
+
+priv fn Rules.style_rule(mut r: Rules, s: view str, from: u64, open: u64, close: u64, nested: bool, a: Around, mut atoms: dom.Atoms, mut kids: Vec<u32>) {
+    let own: view str = s[from..open]
+    let text: str = own.to_owned()
+    let sel = if a.style != 0 && r.list[a.style].sel is .Some(p) { parse_rule_selectors(text, mut atoms, .Some(p.view())) } else { parse_rule_selectors(text, mut atoms, .None) }
+    let .Some(x) = sel else { return }
+    let bl = if nested { 0u32 } else { r.raw_block(a, open + 1, close) }
+    let id = r.add_rule(Rule { kind: .Style, sheet: a.sheet, parent: a.parent, sel: .Some(Box.new(x)), block: bl, cond: a.cond, layer: a.layer, scope: a.scope })
+    kids.push(id)
+    if nested {
+        let inner: Vec<u32> = []
+        r.parse_rules(s, open + 1, close, Around { parent: id, style: id, ..a }, mut atoms, mut inner)
+        r.list[id].kids = move inner
+        if r.list[id].block == 0 { r.blocks.push(Block {}); r.list[id].block = (r.blocks.len() - 1).to_u32() }
+    }
+    if r.sheets[a.sheet].used { r.fresh.push(id) }
+}
+
+/// Parses the at-rule at `i`; gives the position after it.
+priv fn Rules.at_rule(mut r: Rules, s: view str, i: u64, to: u64, a: Around, imports: bool, mut atoms: dom.Atoms, mut kids: Vec<u32>) -> u64 {
+    let b: [u8] = s
+    let t = next_token(b, i)
+    let name = lower(s[t.from.to_u64()..t.to.to_u64()])
+    let e = scan_item(b, t.end.to_u64())
+    while e < to && b[e] == '}' && a.parent == 0 { e = scan_item(b, e + 1) }
+    if e > to { e = to }
+    let raw: view str = s[t.end.to_u64()..e]
+    let prelude: str = raw.trim()
+    if e >= to || b[e] != '{' {
+        let id = r.statement(name, prelude, a, imports, mut atoms, kids)
+        if id != 0 { kids.push(id) }
+        return e + 1
+    }
+    let nested = false
+    let end = scan_block(b, e + 1, mut nested)
+    let close = std.num.min(end - 1, to)
+    let inner = a
+    let kind: RuleKind = match name {
+        "media" => { inner.cond = r.add_cond(a.cond, parse_media(prelude)); .Media }
+        "supports" => { let ok = supports(r.props, prelude, mut atoms); inner.cond = r.add_cond(a.cond, if ok { .Always } else { .Never }); .Supports }
+        "container" => {
+            let c = Cur.new(prelude)
+            let who = ""
+            if !c.is_next("not") && c.peek_ws().kind is .Ident { let w = c.next(); who = c.val(w) }
+            let q = if c.done() { Option<Cond>.Some(.Always) } else { condition(mut c, true) }
+            inner.cond = r.add_cond(a.cond, q ?? .Never)
+            r.conds[inner.cond].container = true
+            r.conds[inner.cond].on = r.conds[a.cond].on
+            r.conds[inner.cond].name = move who
+            r.conds[inner.cond].near = inner.cond
+            .Container
+        }
+        "starting-style" => { inner.cond = r.add_cond(a.cond, .Never); .StartingStyle }
+        "layer" => {
+            if prelude.contains(",") { return end }
+            inner.layer = r.layer_named(a.layer, prelude)
+            .Layer
+        }
+        "scope" => { if !r.scope(prelude, mut inner, mut atoms) { return end }; .Scope }
+        "font-face" | "property" | "counter-style" => {
+            let descs = descriptors(s[e + 1..close])
+            if name == "property" && !(prelude.starts_with("--")) { return end }
+            let id = r.add_rule(Rule { kind: if name == "font-face" { .FontFace } else if name == "property" { .Property } else { .CounterStyle }, sheet: a.sheet, parent: a.parent, text: prelude, descs: descs, cond: a.cond, layer: a.layer })
+            kids.push(id)
+            return end
+        }
+        "keyframes" | "-webkit-keyframes" => {
+            let c = Cur.new(prelude)
+            let k = c.peek_ws()
+            if !(k.kind is .Ident | .Str) { return end }
+            let id = r.add_rule(Rule { kind: .Keyframes, sheet: a.sheet, parent: a.parent, text: c.val(k), cond: a.cond, layer: a.layer })
+            kids.push(id)
+            r.keyframes(s, e + 1, close, Around { parent: id, ..a })
+            return end
+        }
+        "page" | "font-feature-values" | "font-palette-values" | "view-transition" | "position-try" | "function" => {
+            let id = r.add_rule(Rule { kind: if name == "page" { .Page } else { .Other }, sheet: a.sheet, parent: a.parent, text: s[i..std.num.min(end, to)].clone(), cond: a.cond, layer: a.layer })
+            kids.push(id)
+            return end
+        }
+        _ => return end
+    }
+    let id = r.add_rule(Rule { kind: kind, sheet: a.sheet, parent: a.parent, text: prelude, cond: inner.cond, layer: inner.layer, scope: inner.scope })
+    kids.push(id)
+    inner.parent = id
+    let mine: Vec<u32> = []
+    r.parse_rules(s, e + 1, close, inner, mut atoms, mut mine)
+    r.list[id].kids = move mine
+    end
+}
+
+priv fn Rules.statement(mut r: Rules, name: str, prelude: str, a: Around, imports: bool, mut atoms: dom.Atoms, before: Vec<u32>) -> u32 {
+    if name == "layer" && prelude.len() > 0 {
+        for part in prelude.split(",") { let _ = r.layer_named(a.layer, part) }
+        return r.add_rule(Rule { kind: .LayerList, sheet: a.sheet, parent: a.parent, text: prelude.clone(), cond: a.cond, layer: a.layer })
+    }
+    if name == "import" && imports {
+        for k in before { if !(r.list[k].kind is .Import | .LayerList) { return 0 } }
+        let c = Cur.new(prelude)
+        let t = c.peek_ws()
+        let u = if t.kind is .Str { c.bump(); c.val(t) } else if url(mut c) is .Some(.Url(x)) { x } else { return 0 }
+        let layer = a.layer
+        let cond = a.cond
+        if c.eat("layer") { layer = r.layer_named(a.layer, "") }
+        else if c.at_fn("layer") {
+            let from = c.i
+            c.skip_one()
+            layer = r.layer_named(a.layer, c.span(from + 1, c.i - 1).to_owned())
+        }
+        if c.at_fn("supports") {
+            let from = c.i
+            c.skip_one()
+            let inner = c.span(from + 1, c.i - 1).to_owned()
+            let ok = supports(r.props, inner, mut atoms) || supports(r.props, "($inner)", mut atoms)
+            cond = r.add_cond(cond, if ok { .Always } else { .Never })
+        }
+        let rest = c.span(c.i, c.toks.len() - 1).to_owned()
+        if rest.len() > 0 { cond = r.add_cond(cond, parse_media(rest)) }
+        let id = r.add_rule(Rule { kind: .Import, sheet: a.sheet, parent: a.parent, text: prelude.clone(), cond: cond, layer: layer })
+        r.imports.push(ImportRequest { rule: id, url: u, base: r.sheets[a.sheet].url.clone() })
+        return id
+    }
+    0
+}
+
+/// `@scope (.a) to (.b)`.
+priv fn Rules.scope(mut r: Rules, prelude: str, mut inner: Around, mut atoms: dom.Atoms) -> bool {
+    let c = Cur.new(prelude)
+    let node = ScopeNode { parent: inner.scope, start: .None, end: .None }
+    if c.peek_ws().kind is .LParen {
+        let from = c.i
+        c.skip_one()
+        let text = c.span(from + 1, c.i - 1).to_owned()
+        let .Some(s) = parse_selectors(text, mut atoms) else { return false }
+        node.start = .Some(Box.new(s))
+    }
+    if c.eat("to") {
+        let _ = c.peek_ws()
+        let from = c.i
+        c.skip_one()
+        let text = c.span(from + 1, c.i - 1).to_owned()
+        let .Some(s) = parse_selectors(text, mut atoms) else { return false }
+        node.end = .Some(Box.new(s))
+    }
+    if !c.done() { return false }
+    r.scopes.push(move node)
+    inner.scope = (r.scopes.len() - 1).to_u32()
+    inner.style = 0
+    true
+}
+
+priv fn Rules.keyframes(mut r: Rules, s: view str, from: u64, to: u64, a: Around) {
+    let b: [u8] = s
+    let i = from
+    let kids: Vec<u32> = []
+    loop {
+        i = skip_gap(b, i)
+        if i >= to { break }
+        let e = scan_item(b, i)
+        if e >= to || b[e] != '{' { i = e + 1; continue }
+        let nested = false
+        let end = scan_block(b, e + 1, mut nested)
+        let offs: Vec<f32> = []
+        let ok = true
+        let text: str = s[i..e].trim()
+        for part in text.split(",") {
+            let w = lower(part.trim())
+            if w == "from" { offs.push(0.0) } else if w == "to" { offs.push(1.0) }
+            else if w.ends_with("%") && (try std.num.parse_f64(w[..w.len() - 1])).ok() is .Some(x) && x >= 0.0 && x <= 100.0 { offs.push((x / 100.0).to_f32()) }
+            else { ok = false }
+        }
+        if ok {
+            let bl = r.raw_block(a, e + 1, std.num.min(end - 1, to))
+            kids.push(r.add_rule(Rule { kind: .Keyframe, sheet: a.sheet, parent: a.parent, text: text, offsets: offs, block: bl, cond: a.cond, layer: a.layer }))
+        }
+        i = end
+    }
+    r.list[a.parent].kids = move kids
+}
+
+/// Name and value pairs of a block of descriptors; names in lower case.
+priv fn descriptors(s: view str) -> Vec<(str, str)> {
+    let b: [u8] = s
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    loop {
+        i = skip_gap(b, i)
+        if i >= b.len() { break }
+        let e = scan_item(b, i)
+        let item: view str = s[i..e]
+        if (try item.find(":")).ok() is .Some(k) { out.push((lower(item[..k].trim()), item[k + 1..].trim())) }
+        i = e + 1
+    }
+    out
+}
+
+/// Gives the rules of a sheet their positions, imported sheets included.
+priv fn Rules.number(mut r: Rules, id: u32) {
+    let n: u32 = 1
+    let todo: Vec<u32> = []
+    for k in r.sheets[id].rules { todo.push(k) }
+    todo.reverse()
+    while pop1(mut todo) is .Some(k) {
+        r.list[k].order = n
+        n += 1
+        let from = todo.len()
+        if r.list[k].imported != 0 { for j in r.sheets[r.list[k].imported].rules { todo.push(j) } }
+        else { for j in r.list[k].kids { todo.push(j) } }
+        // The stack pops from the end, so turn the new part around.
+        let lo = from
+        let hi = todo.len()
+        while lo + 1 < hi {
+            hi -= 1
+            let x = todo[lo]
+            todo[lo] = todo[hi]
+            todo[hi] = x
+            lo += 1
+        }
+    }
+}
+
+priv fn Rules.drop_rule(mut r: Rules, id: u32) {
+    r.list[id].gone = true
+    if r.list[id].kind is .Style | .Nested { r.lost.push(id) }
+    for k in r.list[id].kids.clone() { r.drop_rule(k) }
+    if r.list[id].imported != 0 {
+        let s = r.list[id].imported
+        for k in std.mem.take(mut r.sheets[s].rules) { r.drop_rule(k) }
+    }
+}
+
+/// Parses a block if that hasn't happened yet.
+pub fn Rules.ready(mut r: Rules, block: u32, mut atoms: dom.Atoms) {
+    if r.blocks[block].parsed { return }
+    let c = r.blocks[block].chunk
+    let d = parse_block(r.props, r.chunks[c][r.blocks[block].from.to_u64()..r.blocks[block].to.to_u64()], mut atoms)
+    r.set_block(block, move d)
+}
+fn Rules.set_block(mut r: Rules, block: u32, move d: Decls) {
+    r.blocks[block].flags = flags_of(d)
+    r.blocks[block].decls = move d
+    r.blocks[block].parsed = true
+}
+
+/// The `B_` flags of a block.
+pub fn flags_of(d: Decls) -> u8 {
+    let f: u8 = 0
+    for x in d.list {
+        f = f | (if x.important { B_IMPORTANT } else { B_NORMAL })
+        if x.p is .Custom { f = f | B_CUSTOM }
+        else {
+            if x.p.early() || x.p is .Font | .All { f = f | B_EARLY }
+            if x.p is .Content | .All { f = f | B_CONTENT }
+            if x.v is .Inherit && !x.p.inherited() { f = f | B_PARENT }
+            if x.v is .Var(_) && x.p.is_shorthand() && x.p is .Font { f = f | B_EARLY }
+        }
+        if x.v is .Revert | .RevertLayer { f = f | B_PARENT }
+    }
+    f
+}
+
+// ---- CSSOM
+
+/// The rules directly inside a rule, or with 0 the sheet's own.
+pub fn Rules.children(r: Rules, sheet: u32, rule: u32) -> view Vec<u32> {
+    if rule == 0 { r.sheets[sheet].rules } else { r.list[rule].kids }
+}
+
+/// `insertRule`. `parent` is a grouping, style or keyframes rule, or 0 for the sheet. Returns the new rule's id.
+pub fn Rules.insert_rule(mut r: Rules, sheet: u32, parent: u32, text: str, index: u64, mut atoms: dom.Atoms) -> u32 fails { RuleError } {
+    let count = r.children(sheet, parent).len()
+    if index > count { fail .IndexSize }
+    let a = Around { sheet: sheet, parent: parent, cond: r.sheets[sheet].cond, layer: r.sheets[sheet].layer, chunk: r.chunks.len().to_u32() }
+    if parent != 0 {
+        a.cond = r.list[parent].cond
+        a.layer = r.list[parent].layer
+        a.scope = r.list[parent].scope
+        let p = parent
+        while p != 0 {
+            if r.list[p].kind is .Style { a.style = p; break }
+            p = r.list[p].parent
+        }
+    }
+    let kids: Vec<u32> = []
+    let old_block = if parent != 0 { r.list[parent].block } else { 0u32 }
+    let marks = (r.list.len(), r.fresh.len(), r.imports.len())
+    if parent != 0 && r.list[parent].kind is .Keyframes {
+        let was = std.mem.take(mut r.list[parent].kids)
+        r.keyframes(text, 0, text.len(), a)
+        kids = std.mem.replace(mut r.list[parent].kids, move was)
+    } else { r.parse_rules(text, 0, text.len(), a, mut atoms, mut kids) }
+    if kids.len() != 1 {
+        for k in kids { r.drop_rule(k) }
+        r.fresh.truncate(marks.1)
+        fail .Syntax
+    }
+    let id = kids[0]
+    // Imports only before other rules, and other rules only after imports.
+    let bad = false
+    if parent == 0 {
+        let is_import = r.list[id].kind is .Import
+        let list: view Vec<u32> = r.sheets[sheet].rules
+        if is_import { for j in 0..index { if !(r.list[list[j]].kind is .Import | .LayerList) { bad = true } } }
+        else if !(r.list[id].kind is .LayerList) { for j in index..count { if r.list[list[j]].kind is .Import { bad = true } } }
+    }
+    if bad {
+        r.drop_rule(id)
+        r.fresh.truncate(marks.1)
+        r.imports.truncate(marks.2)
+        fail .HierarchyRequest
+    }
+    r.chunks.push(text.clone())
+    if parent == 0 { put_at(mut r.sheets[sheet].rules, index, id) } else { put_at(mut r.list[parent].kids, index, id) }
+    if index == count && parent == 0 && r.list[id].kids.len() == 0 && r.sheets[sheet].importer == 0 {
+        // Appending: one more than the last position in the sheet, which may be deep inside its last rule.
+        let last = if index == 0 { 0u32 } else { r.last_order(r.sheets[sheet].rules[index - 1]) }
+        r.list[id].order = last + 1
+    } else {
+        let top = sheet
+        while r.sheets[top].importer != 0 { top = r.list[r.sheets[top].importer].sheet }
+        r.number(top)
+    }
+    r.version += 1
+    id
+}
+priv fn put_at(mut v: Vec<u32>, i: u64, x: u32) {
+    v.push(x)
+    let k = v.len() - 1
+    while k > i {
+        v[k] = v[k - 1]
+        k -= 1
+    }
+    v[i] = x
+}
+priv fn Rules.last_order(r: Rules, id: u32) -> u32 {
+    let at_ = id
+    loop {
+        if r.list[at_].imported != 0 {
+            let s = r.list[at_].imported
+            if r.sheets[s].rules.len() == 0 { return r.list[at_].order }
+            at_ = r.sheets[s].rules[r.sheets[s].rules.len() - 1]
+        } else {
+            let n = r.list[at_].kids.len()
+            if n == 0 { return r.list[at_].order }
+            at_ = r.list[at_].kids[n - 1]
+        }
+    }
+}
+
+/// `deleteRule`.
+pub fn Rules.delete_rule(mut r: Rules, sheet: u32, parent: u32, index: u64) fails { RuleError } {
+    if index >= r.children(sheet, parent).len() { fail .IndexSize }
+    let id = r.children(sheet, parent)[index]
+    if parent == 0 { let _ = r.sheets[sheet].rules.try_remove(index) } else { let _ = r.list[parent].kids.try_remove(index) }
+    r.drop_rule(id)
+    r.version += 1
+}
+
+/// `selectorText`.
+pub fn Rules.selector_text(r: Rules, rule: u32, atoms: dom.Atoms) -> str {
+    let out = ""
+    if r.list[rule].sel is .Some(s) { push_selectors(mut out, s.view(), atoms) }
+    out
+}
+
+/// Sets `selectorText`; an invalid one changes nothing.
+pub fn Rules.set_selector_text(mut r: Rules, rule: u32, text: str, mut atoms: dom.Atoms) -> bool {
+    if !(r.list[rule].kind is .Style) { return false }
+    let p = r.list[rule].parent
+    while p != 0 && !(r.list[p].kind is .Style) { p = r.list[p].parent }
+    let sel = if p != 0 && r.list[p].sel is .Some(up) { parse_rule_selectors(text, mut atoms, .Some(up.view())) } else { parse_rule_selectors(text, mut atoms, .None) }
+    let .Some(x) = sel else { return false }
+    // The index knows a rule by its id, so the old entries go with a stand-in.
+    r.lost.push(rule)
+    r.list[rule].sel = .Some(Box.new(x))
+    r.fresh.push(rule)
+    r.version += 1
+    true
+}
+
+/// `rule.style.setProperty`; an empty value removes. False when nothing changed.
+pub fn Rules.set_property(mut r: Rules, rule: u32, name: str, value: str, imp: bool, mut atoms: dom.Atoms) -> bool {
+    let b = r.list[rule].block
+    r.ready(b, mut atoms)
+    if !r.blocks[b].decls.set(r.props, name, value, imp, mut atoms) { return false }
+    r.blocks[b].flags = flags_of(r.blocks[b].decls)
+    r.touched(rule)
+    true
+}
+/// `rule.style.cssText = ..`
+pub fn Rules.set_css_text(mut r: Rules, rule: u32, text: str, mut atoms: dom.Atoms) {
+    let d = Decls.parse(r.props, text, mut atoms)
+    r.set_block(r.list[rule].block, move d)
+    r.touched(rule)
+}
+/// The rule's declarations changed: elements it matches need new style.
+priv fn Rules.touched(mut r: Rules, rule: u32) {
+    if r.list[rule].kind is .Style | .Nested {
+        r.lost.push(rule)
+        r.fresh.push(rule)
+    }
+    r.version += 1
+}
+
+/// The declarations of a rule, parsed if need be.
+pub fn Rules.style_of(mut r: Rules, rule: u32, mut atoms: dom.Atoms) -> view Decls {
+    let b = r.list[rule].block
+    r.ready(b, mut atoms)
+    r.blocks[b].decls
+}
+
+/// `cssText` of a rule.
+pub fn Rules.css_text(mut r: Rules, rule: u32, mut atoms: dom.Atoms) -> str {
+    let out = ""
+    r.push_rule(rule, "", mut atoms, mut out)
+    out
+}
+
+priv fn Rules.push_rule(mut r: Rules, id: u32, pad: str, mut atoms: dom.Atoms, mut out: str) {
+    let b = r.list[id].block
+    if b != 0 { r.ready(b, mut atoms) }
+    match r.list[id].kind {
+        .Style | .Keyframe | .Nested => {
+            let body = r.blocks[b].decls.css_text(r.props, atoms)
+            if r.list[id].kind is .Nested { out.push(body); return }
+            if r.list[id].kind is .Keyframe { out.push(r.list[id].text) } else { out.push(r.selector_text(id, atoms)) }
+            if r.list[id].kids.len() == 0 {
+                out.push(" { ")
+                out.push(body)
+                out.push(if body.len() > 0 { " }" } else { "}" })
+                return
+            }
+            out.push(" {")
+            if body.len() > 0 { out.push("\n$pad  $body") }
+            r.push_kids(id, pad, mut atoms, mut out)
+            return
+        }
+        .FontFace | .Property | .CounterStyle => {
+            out.push(if r.list[id].kind is .FontFace { "@font-face {" } else if r.list[id].kind is .Property { "@property ${r.list[id].text} {" } else { "@counter-style ${r.list[id].text} {" })
+            for d in r.list[id].descs { out.push(" ${d.0}: ${d.1};") }
+            out.push(" }")
+            return
+        }
+        .Import => { out.push("@import ${r.list[id].text};"); return }
+        .LayerList => { out.push("@layer ${r.list[id].text};"); return }
+        .Page | .Other => { out.push(r.list[id].text); return }
+        .Media => { out.push("@media ") }
+        .Supports => { out.push("@supports ") }
+        .Container => { out.push("@container ") }
+        .Scope => { out.push("@scope ") }
+        .Layer => { out.push("@layer ") }
+        .StartingStyle => { out.push("@starting-style ") }
+        .Keyframes => { out.push("@keyframes ") }
+    }
+    let t: view str = r.list[id].text
+    if r.list[id].kind is .Keyframes { push_ident(mut out, t) } else { out.push(t) }
+    if t.len() > 0 { out.push(" ") }
+    out.push("{")
+    r.push_kids(id, pad, mut atoms, mut out)
+}
+priv fn Rules.push_kids(mut r: Rules, id: u32, pad: str, mut atoms: dom.Atoms, mut out: str) {
+    let more = "$pad  "
+    for k in r.list[id].kids.clone() {
+        out.push("\n$more")
+        r.push_rule(k, more, mut atoms, mut out)
+    }
+    out.push("\n$pad}")
+}
+
+// ---- Settling
+
+/// Brings layer ranks and conditions up to date. True if all elements have to be matched again.
+fn Rules.settle(mut r: Rules, e: Env) -> bool {
+    let moved = r.stale
+    r.stale = false
+    if e != r.env {
+        r.env = e
+        for i in 1..r.conds.len() { if r.recheck(i) { moved = true } }
+    }
+    if !r.layered {
+        // Layers in order of appearance, nested ones before what stands directly in their parent.
+        let rank: u32 = 2
+        r.rank_layer(0, mut rank)
+        r.layered = true
+    }
+    moved
+}
+/// Evaluates one condition; parents come before their children. True if the answer changed.
+priv fn Rules.recheck(mut r: Rules, i: u64) -> bool {
+    let up = r.conds[i].parent
+    let on = r.conds[up].on && (r.conds[i].container || r.conds[i].q.holds(r.env))
+    if r.conds[i].on == on { return false }
+    r.conds[i].on = on
+    true
+}
+priv fn Rules.rank_layer(mut r: Rules, id: u32, mut rank: u32) {
+    for k in 0..r.layers[id].kids.len() { r.rank_layer(r.layers[id].kids[k], mut rank) }
+    r.layers[id].rank = rank
+    rank += 1
+}
+
+/// Does the rule count at all now, container conditions aside?
+fn Rules.is_on(r: Rules, rule: u32) -> bool {
+    let x: view Rule = r.list[rule]
+    !x.gone && r.conds[x.cond].on && r.sheets[x.sheet].used && !r.sheets[x.sheet].disabled
+}
