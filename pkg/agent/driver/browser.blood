@@ -22,6 +22,9 @@ pub struct Settings {
     script_ms: u64 = 20_000
     downloads: str = ""
     insecure: bool = false
+    /// See `raster.Settings`: folders with fonts, and where to keep the list of them. Empty means the system's.
+    font_dirs: Vec<str> = []
+    cache_dir: str = ""
 }
 
 /// What a request in flight is for.
@@ -171,7 +174,11 @@ fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io } 
     p.env.reduced_motion = b.settings.reduced_motion
     p.user_agent = if b.net.contexts[context].user_agent.len() > 0 { b.net.contexts[context].user_agent.clone() } else { net.user_agent() }
     p.clock.origin_ms = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
-    if b.fonts.take() is .Some(f) { p.fonts = f; p.fonts.clear_web() } else { p.fonts.open() }
+    if b.fonts.take() is .Some(f) { p.fonts = f; p.fonts.clear_web() } else {
+        p.fonts.settings.font_dirs = b.settings.font_dirs.clone()
+        p.fonts.settings.cache_dir = b.settings.cache_dir.clone()
+        p.fonts.open()
+    }
     let rt = js.Rt.new(move p)
     rt.set_clock(std.sys.Clock.wall().ns.to_f64() / 1e6)
     if b.zone is .None { b.zone = .Some(local_zone()) }

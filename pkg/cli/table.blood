@@ -34,12 +34,69 @@ pub fn outer_commands() -> Vec<Command> {
         .{ name: "run", args: "<file|->", what: "run commands from a file, one a line, in one process", more: "Stops at the first that fails, unless --keep-going. Lines starting with # are skipped." }
         .{ name: "mcp", args: "", what: "serve the same commands as MCP tools on standard input and output" }
         .{ name: "debug", args: "dump <url>", what: "a page's elements, styles and roles as JSON" }
-        .{ name: "help", args: "[command]", what: "more about a command" }
+        .{ name: "selftest", args: "", what: "try the program on a page of its own", more: "Opens a page, runs its script, clicks, checks, paints and starts a background session: one line each, exit code 1 if one fails." }
+        .{ name: "help", args: "[command|topic]", what: "more about a command, or about: targets, answers, unsupported, sessions", more: "--markdown prints the table of commands for the skill file." }
         .{ name: "version", args: "", what: "print the version" }
     ]
 }
 
 pub const VERSION: str = "0.1.0"
+
+/// What the skill file leaves out.
+fn topic_text(topic: str) -> Option<str> {
+    match topic {
+        "targets" => .Some("""
+            A target names one element. In the order tried:
+              e4                 a reference printed earlier; it lasts until the element goes
+              r3 or r3.Actions   a row of a table by its number, or what stands in that column of it
+              button "Save"      role and name; the name may be a part of it when only one fits
+              "Email"            the field with that label, else the element with that text
+              css=.total         a selector, for what has no name
+              button "Save" #2   the second of several
+              dialog "Edit" > button "Save"   inside another element
+            In a shell, quote the whole target or let the shell drop the quotes: do click button "Save" works as it stands.
+
+            """)
+        "answers" => .Some("""
+            After `do`, only what changed is shown:
+              ~ line      this changed; "a" -> "b" gives both texts, (checked) or (disabled) a state
+              + line      new; - line: gone
+              focus ...   where the keyboard is now
+              url a -> b  the address changed
+              net ...     requests the action made that failed or wrote something: method, path, status
+              error ...   uncaught errors and console.error
+            "nothing changed" means just that: the click arrived and the page did nothing.
+            (17 more rows: look table) names the command that shows the rest. look <target> --from <n> goes on from there.
+
+            """)
+        "unsupported" => .Some("""
+            Not in this version: canvas, WebGL, video and audio playback, embedded frames, PDF, WebAssembly, service workers.
+            A page that needs one prints `unsupported: <name>` and the command ends with code 3. That is neither a pass nor a
+            fault of the page: say so, and use another browser for that case. --allow-unsupported goes on without it, for when
+            the missing thing plainly doesn't matter to the question.
+
+            """)
+        "sessions" => .Some("""
+            The first command starts a background process that keeps tabs, cookies and storage; `plasma close` ends it, and so
+            do 30 idle minutes. --session <name> or PLASMA_SESSION keeps several apart: use one for each task that runs at the
+            same time. `plasma run <file>` needs none: all its commands share one process that ends with the file.
+
+            """)
+        _ => .None
+    }
+}
+
+/// The table of commands in the skill file.
+pub fn markdown() -> str {
+    let out = "| Command | What it does |\n|---|---|\n"
+    let all = commands()
+    for c in outer_commands() { if !(c.name is "debug" | "version" | "selftest") { all.push(Command { name: c.name.clone(), args: c.args.clone(), what: c.what.clone() }) } }
+    for c in all {
+        let args = std.text.join(c.args.split("|"), "\\|")
+        out.push("| `${c.name}${if args.is_empty() { "" } else { " " }}$args` | ${std.text.join(c.what.split("|"), "\\|")} |\n")
+    }
+    out
+}
 
 pub fn help(topic: str) -> str {
     let all = commands()
@@ -47,7 +104,8 @@ pub fn help(topic: str) -> str {
     let out = ""
     if topic.len() > 0 {
         for c in all { if c.name == topic { return "plasma ${c.name} ${c.args}\n${c.what}\n${c.more}${if c.more.len() > 0 { "\n" } else { "" }}" } }
-        return "there is no command $topic; plasma help lists them\n"
+        if topic_text(topic) is .Some(t) { return t }
+        return "there is no command or topic $topic; plasma help lists them\n"
     }
     out.push("plasma $VERSION: a small headless browser for agents and tests\n")
     for c in all {

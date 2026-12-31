@@ -19,7 +19,20 @@ fn socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 fn socket_path(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let safe = std.bytes.Bytes.new()
     for i in 0..name.len() { let c = name.byte(i); if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.' { safe.push_byte(c) } else { safe.push_byte('_') } }
-    std.path.join(socket_dir(), "${safe.to_str() ?? "default"}.sock")
+    let p = std.path.join(socket_dir(), "${safe.to_str() ?? "default"}.sock")
+    // A Mac takes at most 103 bytes here, Linux 107, and a Mac's own TMPDIR is half of that already.
+    if p.len() <= 103 { return p }
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for c in std.bytes.of_str(p) { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    std.path.join(short_dir(), "$h.sock")
+}
+
+/// The folder for sockets whose usual path would be too long.
+fn short_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let who = std.sys.Env.var("USER") ?? "me"
+    let d = "/tmp/plasma-${std.text.join(who.split("/"), "")}"
+    try { std.sys.Fs.create_dir_mode(d, 0o700)? } catch { _ => {} }
+    d
 }
 
 /// Only a folder of our own, closed to others, may hold the socket.
@@ -69,7 +82,8 @@ fn ask(name: str, words: Vec<str>) -> Answer needs { std.sys.Host } {
         }
         else if up && round > 0 { return Answer { text: "the session ended without an answer; its page is lost\n", code: 1 } }
         if words[0] == "close" && !up { return Answer { text: "no session is running\n" } }
-        if !is_private(socket_dir()) { return Answer { text: "the folder ${socket_dir()} is open to others; remove it or set TMPDIR\n", code: 1 } }
+        let home = std.path.parent(path) ?? ""
+        if !is_private(home) { return Answer { text: "the folder $home is open to others; remove it or set TMPDIR\n", code: 1 } }
         // A file without a listener is left over from a process that died.
         if !up || got.len() > 0 { try { std.sys.Fs.remove(path)? } catch { _ => {} } }
         if start_background(name) is .Err(e) { return Answer { text: "can't start the background session: $e\n", code: 1 } }

@@ -172,3 +172,21 @@ test "fonts on this computer: the kept list gives the same answers" {
         assert widths[0] == widths[1] && widths[0] > 50.0
     }
 }
+
+test "raster.Fonts.open: folders and cache of the caller's choice" {
+    provide { std.sys.Host } {
+        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-fonts-${std.sys.Clock.wall().ns}")
+        std.sys.Fs.make_dir_all("$base/empty")?
+        let none = Fonts.new(Settings { font_dirs: ["$base/empty"], cache_dir: base.clone() })
+        none.open()
+        assert none.entries.len() == 0
+        let usual = Fonts.new(Settings { cache_dir: base.clone() })
+        usual.open()
+        assert std.sys.Fs.exists("$base/fonts")? == (usual.entries.len() > 0)
+        // The list kept for the usual folders doesn't answer for others.
+        let again = Fonts.new(Settings { font_dirs: ["$base/empty"], cache_dir: base.clone() })
+        again.open()
+        assert again.entries.len() == 0
+        try { std.sys.Fs.remove("$base/fonts")? } catch { _ => {} }
+    }
+}

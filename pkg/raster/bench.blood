@@ -33,7 +33,7 @@ pub fn time_scan() -> str needs { std.sys.Fs, std.sys.Env } {
     let t0 = std.perf.now_ns()
     let dirs: Vec<(str, i64)> = []
     let files: Vec<str> = []
-    for r in roots(std.os.target() is .MacOs) { scan_dir(r, 0, mut dirs, mut files) }
+    for r in roots(Settings.host()) { scan_dir(r, 0, mut dirs, mut files) }
     let t1 = std.perf.now_ns()
     let entries: Vec<Entry> = []
     for p in files { index_file(p, 0, mut entries) catch { _ => {} } }

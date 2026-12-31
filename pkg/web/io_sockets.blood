@@ -45,7 +45,8 @@ priv fn socket_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let kind: u64 = rt.str("blob")
     let s: u64 = io_new_from(mut rt, p, TAG_WEBSOCKET, [js.int(0), uv, rt.empty_str, kind, js.uint(id.to_u64())])
     wait_for(mut rt, id, WAIT_SOCKET, s, true)
-    rt.page.out.push(.WsOpen { id, url, protocols })
+    let req: net.Request = rt.page.request(move url, .WebSocket)
+    rt.page.out.push(.WsOpen { id, req, protocols })
     s
 }
 priv fn socket_event(mut rt: js.Rt, id: u32, s: u64, move ev: net.Event) {

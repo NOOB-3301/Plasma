@@ -44,6 +44,10 @@ pub struct Settings {
     pub serif: str = "times new roman"
     pub mono: str = "courier new"
     pub standard: str = "times new roman"  // when no family in the list exists
+    /// Folders to look for fonts in; empty means the usual ones of this system.
+    pub font_dirs: Vec<str> = []
+    /// Folder for the list of fonts found; empty means the user's cache folder.
+    pub cache_dir: str = ""
 }
 
 pub fn Settings.host() -> Settings {

@@ -1,0 +1,42 @@
+/// `plasma selftest`: does this program work on this computer? It needs no network and no files but a temporary one.
+namespace plasma
+
+const SELFTEST_PAGE: str = "<!doctype html><title>Self-test</title><style>button{padding:8px}</style><h1>Hello</h1><button onclick=\"count.textContent='Clicked '+(++n)\">Click</button><p id=count>Not yet</p><script>let n=0;document.querySelector('h1').append(' from '+['a','script'].join(' '))</script>"
+
+fn selftest() -> u8 needs { std.sys.Host } {
+    let url = "data:text/html,${net.percent_encode(SELFTEST_PAGE, .Component)}"
+    let png = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-selftest-${std.sys.Clock.wall().ns}.png")
+    let bad: u64 = 0
+    let s = Session.open() catch { std.sys.IoError { .. } => { say("failed  start: no network loop\n"); return 1 } }
+    let steps: Vec<(str, Vec<str>, str)> = [
+        ("open a page", ["open", url.clone()], "Self-test")
+        ("run its script", ["check", "text", "Hello from a script"], "pass")
+        ("click", ["do", "click", "button", "\"Click\""], "Clicked 1")
+        ("check", ["check", "text", "Clicked 1"], "pass")
+        ("run JavaScript", ["eval", "[1,2,3].map(x => x * n).join()"], "1,2,3")
+        ("take a picture", ["shot", "-o", png.clone()], "1280x720")
+    ]
+    for (what, words, want) in steps {
+        let t = std.perf.now_ns()
+        let a = s.exec(words)
+        bad += step(what, a.code == 0 && a.text.contains(want), a.text, t)
+    }
+    let fonts = s.b.tabs[0].rt.page.fonts.entries.len()
+    bad += step("find fonts ($fonts)", fonts > 0, "no font files found: text can't be measured or painted", std.perf.now_ns())
+    try { std.sys.Fs.remove(png)? } catch { _ => {} }
+    Session.close(move s)
+    // The same over the socket, in a process of its own.
+    let t = std.perf.now_ns()
+    let name = "selftest-${std.sys.Clock.wall().ns}"
+    let a = ask(name, ["open", url])
+    let _ = ask(name, ["close"])
+    bad += step("background session", a.code == 0 && a.text.contains("Hello from a script"), a.text, t)
+    say(if bad == 0 { "all steps passed\n" } else { "$bad failed\n" })
+    if bad == 0 { 0 } else { 1 }
+}
+
+fn step(what: str, ok: bool, text: str, from: u64) -> u64 needs { std.sys.Stdio } {
+    let us = (std.perf.now_ns() - from) / 1000
+    say(if ok { "ok      $what, ${us / 1000}.${us / 100 % 10} ms\n" } else { "failed  $what: ${text.trim()}\n" })
+    if ok { 0 } else { 1 }
+}

@@ -21,7 +21,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if rest.len() == 0 { say(help("")); return 2 }
     if name.is_empty() { name = std.sys.Env.var("PLASMA_SESSION") ?? "default" }
     let a = match rest[0] {
-        "help" | "--help" | "-h" => Answer { text: help(if rest.len() > 1 { rest[1].clone() } else { "" }) }
+        "help" | "--help" | "-h" => Answer { text: if rest.contains("--markdown") { markdown() } else { help(if rest.len() > 1 { rest[1].clone() } else { "" }) } }
+        "selftest" => { return selftest() }
         "version" | "--version" => Answer { text: "plasma $VERSION\n" }
         "run" => run_file(rest, json)
         "debug" => debug(rest)

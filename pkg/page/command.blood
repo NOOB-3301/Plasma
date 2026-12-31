@@ -9,7 +9,7 @@ pub enum Command {
     /// Nobody wants request or socket `id` any more. No answer is expected.
     Abort { id: u32 }
     /// Answers: `web.on_ws_open`, any number of `on_ws_message`, then `on_ws_close`.
-    WsOpen { id: u32, url: str, protocols: Vec<str> }
+    WsOpen { id: u32, req: net.Request, protocols: Vec<str> }
     WsSend { id: u32, text: bool, bytes: Vec<u8> }
     /// Start the closing handshake. `code` 0 sends none.
     WsClose { id: u32, code: u16, reason: str }

@@ -2,25 +2,38 @@
 /// user's cache directory and rebuilt when a font directory changes.
 namespace raster
 
-const CACHE_HEAD: str = "plasma fonts 1"
+const CACHE_HEAD: str = "plasma fonts 2"
 
-fn roots(mac: bool) -> Vec<str> needs { std.sys.Env } {
+fn roots(s: Settings) -> Vec<str> needs { std.sys.Env } {
+    if s.font_dirs.len() > 0 { return s.font_dirs.clone() }
     let home = std.sys.Env.var("HOME") ?? ""
-    if mac { return ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
+    if s.mac { return ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
     ["/usr/share/fonts", "/usr/local/share/fonts", "$home/.fonts", "$home/.local/share/fonts"]
+}
+
+/// Where the list of fonts is kept, or `""` when there is no place for it.
+fn cache_file(s: Settings) -> str needs { std.sys.Env } {
+    if s.cache_dir.len() > 0 { return "${s.cache_dir}/fonts" }
+    // `std` answers ~/.cache on a Mac too, where caches belong in ~/Library.
+    if s.mac && std.sys.Env.var("XDG_CACHE_HOME") is .None {
+        let home = std.sys.Env.var("HOME") ?? ""
+        return if home.is_empty() { "" } else { "$home/Library/Caches/plasma/fonts" }
+    }
+    if std.sys.cache_dir() is .Some(dir) { "$dir/plasma/fonts" } else { "" }
 }
 
 /// Learns which fonts there are. Reading the kept list takes well under a millisecond; the first
 /// run looks into every font file, a few milliseconds per hundred files.
 pub fn Fonts.open(mut f: Fonts) needs { std.sys.Fs, std.sys.Env } {
-    let path = if std.sys.cache_dir() is .Some(dir) { "$dir/plasma/fonts" } else { "" }
-    if !path.is_empty() && read_cache(path) is .Some((files, entries)) {
+    let path = cache_file(f.settings)
+    let tops = roots(f.settings)
+    if !path.is_empty() && read_cache(path, tops) is .Some((files, entries)) {
         f.add_entries(files.clone(), entries.clone())
         return
     }
     let dirs: Vec<(str, i64)> = []
     let files: Vec<str> = []
-    for r in roots(f.settings.mac) { scan_dir(r, 0, mut dirs, mut files) }
+    for r in tops { scan_dir(r, 0, mut dirs, mut files) }
     files.sort()
     let entries: Vec<Entry> = []
     let good: Vec<str> = []
@@ -32,7 +45,7 @@ pub fn Fonts.open(mut f: Fonts) needs { std.sys.Fs, std.sys.Env } {
     if !path.is_empty() {
         try {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
-            std.sys.Fs.write_atomic(path, write_cache(roots(f.settings.mac), dirs, good, entries))?
+            std.sys.Fs.write_atomic(path, write_cache(tops, dirs, good, entries))?
         } catch { std.sys.IoError { .. } => {} }   // without the file, the next start scans again
     }
     f.add_entries(move good, move entries)
@@ -115,9 +128,12 @@ fn index_file(path: str, file: u32, mut out: Vec<Entry>) needs { std.sys.Fs } fa
     }
 }
 
+// The folders are part of it: a list made for other folders is no use.
+priv fn cache_head(tops: Vec<str>) -> str { "$CACHE_HEAD\t${std.text.join(tops, "\t")}" }
+
 priv fn write_cache(tops: Vec<str>, dirs: Vec<(str, i64)>, files: Vec<str>, entries: Vec<Entry>) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    b.push_str("$CACHE_HEAD\n")
+    b.push_str("${cache_head(tops)}\n")
     // Roots that don't exist are listed with 0, so a new ~/.fonts is noticed.
     for t in tops {
         let there = false
@@ -132,14 +148,14 @@ priv fn write_cache(tops: Vec<str>, dirs: Vec<(str, i64)>, files: Vec<str>, entr
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn read_cache(path: str) -> Option<(Vec<str>, Vec<Entry>)> needs { std.sys.Fs } {
+priv fn read_cache(path: str, tops: Vec<str>) -> Option<(Vec<str>, Vec<Entry>)> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .None }
     let files: Vec<str> = []
     let entries: Vec<Entry> = []
     let first = true
     for line in text.lines() {
         if first {
-            if line != CACHE_HEAD { return .None }
+            if line != cache_head(tops) { return .None }
             first = false
             continue
         }

@@ -53,6 +53,6 @@ pub fn Browser.reset(mut b: Browser) needs { Io } {
     b.local.clear()
     b.news.clear()
     for c in mut b.net.contexts { c.jar.clear(); c.rules.clear(); c.cache.clear(); c.offline = false }
-    b.settings = Settings { downloads: b.settings.downloads.clone(), insecure: b.settings.insecure }
+    b.settings = Settings { downloads: b.settings.downloads.clone(), insecure: b.settings.insecure, font_dirs: b.settings.font_dirs.clone(), cache_dir: b.settings.cache_dir.clone() }
     b.apply_settings()
 }

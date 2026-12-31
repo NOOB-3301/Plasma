@@ -19,10 +19,10 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
         match move c {
             .Fetch { id, req } => { let k = b.submit(i, move req, .Page { id: id }); b.ids.insert((tab, id), k) }
             .Abort { id } => { if b.ids.remove((tab, id)) is .Some(k) { b.net.cancel(k); let _ = b.take_req(k) } }
-            .WsOpen { id, url, protocols } => {
-                let r = b.tabs[i].rt.page.request(url.clone(), .WebSocket)
-                r.context = b.tabs[i].context
-                let k = b.net.ws_open(move r, protocols)
+            .WsOpen { id, req, protocols } => {
+                req.context = b.tabs[i].context
+                let url = req.url.clone()
+                let k = b.net.ws_open(move req, protocols)
                 b.reqs.push(Req { id: k, what: .Page { id: id }, tab: tab, doc: b.tabs[i].doc, url: url, socket: true })
                 b.ids.insert((tab, id), k)
             }
