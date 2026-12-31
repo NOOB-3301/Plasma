@@ -1,0 +1,405 @@
+/// Observers of mutations, sizes and visibility, and what arrives in the document.
+namespace web
+
+/// Deals with what an edit left behind: mutation records first, then elements that act when they come or change.
+@inline(never)
+fn settle_edits(mut rt: js.Rt) {
+    let mark: u64 = rt.root_mark()
+    if rt.page.doc.records.len() > 0 { let l: Vec<dom.Record> = std.mem.take(mut rt.page.doc.records); for r in l { note_record(mut rt, r) } }
+    if rt.page.doc.events.len() > 0 { let l: Vec<dom.Event> = std.mem.take(mut rt.page.doc.events); for e in l { arrived(mut rt, e) } }
+    rt.unroot_to(mark)
+}
+
+fn observer_this(mut rt: js.Rt, a: js.Args, class: u32) -> u32 {
+    if rt.host_tag(a.this) == TAG_OBSERVER && class_of_instance(rt, a.this) == class { return rt.host_payload(a.this) }
+    rt.throw_type("Illegal invocation")
+    BAD
+}
+fn class_of_instance(rt: js.Rt, v: u64) -> u32 { let p: u64 = rt.proto_of(js.ref_of(v)); while p != 0 { let c: u32 = class_of_proto(rt, p); if c != 0 { return c }; p = rt.proto_of(p) }; 0 }
+fn observer_callback(mut rt: js.Rt, a: js.Args, what: str) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if rt.is_callable(f) { f } else { rt.throw_type("Failed to construct '$what': parameter 1 is not of type 'Function'.") }
+}
+
+// ---- MutationObserver. The object is held only while it watches; its records wait in a held array.
+
+fn mutobserver_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_MUTATION_OBSERVER)
+    if p == 0 { return EXC }
+    let f: u64 = observer_callback(mut rt, a, "MutationObserver")
+    if f == EXC { return EXC }
+    let i: u32 = rt.page.web.mutation.len().to_u32()
+    rt.page.web.mutation.push(page.MutationObserver {})
+    let o: u64 = rt.new_host_from(p, TAG_OBSERVER, i)
+    rt.set_host_value(o, f)
+    o
+}
+fn mutobserver_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "observe", f: mut_observe, len: 1, kind: M }, .{ name: "disconnect", f: mut_disconnect, kind: M }, .{ name: "takeRecords", f: mut_take, kind: M }])
+    rt.tag(p, "MutationObserver")
+}
+fn mut_observe(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_MUTATION_OBSERVER)
+    if i == BAD { return EXC }
+    let n: u32 = node_of(rt, rt.arg(a, 0))
+    if n == 0 { return rt.throw_type("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.") }
+    let o: u64 = rt.arg(a, 1)
+    let f: [bool; 6] = [false, false, false, false, false, false]
+    let given: [bool; 6] = [false, false, false, false, false, false]
+    let names: [str; 6] = ["childList", "attributes", "characterData", "subtree", "attributeOldValue", "characterDataOldValue"]
+    for k in 0u64..6 { let v: u64 = rt.option(o, names[k]); if v == EXC { return EXC }; given[k] = v != UNDEF; f[k] = rt.truthy(v) }
+    let filter: Option<Vec<u32>> = .None
+    let fv: u64 = rt.option(o, "attributeFilter")
+    if fv == EXC { return EXC }
+    if fv != UNDEF {
+        let .Some(l) = rt.list_from(fv) else { return EXC }
+        let atoms: Vec<u32> = []
+        for x in l { let .Some(s) = rt.to_text(x) else { return EXC }; atoms.push(rt.page.doc.atoms.intern(s)) }
+        filter = .Some(atoms)
+    }
+    if !given[1] && (f[4] || filter is .Some(_)) { f[1] = true }
+    if !given[2] && f[5] { f[2] = true }
+    if !f[0] && !f[1] && !f[2] { return rt.throw_type("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.") }
+    if rt.page.web.mutation[i].object == page.NO_HANDLE { let h: u32 = rt.persist(a.this); rt.page.web.mutation[i].object = h }
+    rt.page.web.mutation[i].watches.retain { w => w.node != n }
+    let gen: u16 = rt.page.doc.nodes[n].gen
+    rt.page.web.mutation[i].watches.push(page.MutationWatch { node: n, gen, children: f[0], attributes: f[1], text: f[2], subtree: f[3], old_attr: f[4], old_text: f[5], filter })
+    rt.page.doc.record = true
+    UNDEF
+}
+fn mut_disconnect(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_MUTATION_OBSERVER)
+    if i == BAD { return EXC }
+    rt.page.web.mutation[i].watches.clear()
+    let h: u32 = std.mem.replace(mut rt.page.web.mutation[i].object, page.NO_HANDLE)
+    if h != page.NO_HANDLE { rt.release(h) }
+    let r: u32 = std.mem.replace(mut rt.page.web.mutation[i].records, page.NO_HANDLE)
+    if r != page.NO_HANDLE { rt.release(r) }
+    let on: bool = false
+    for m in rt.page.web.mutation { if m.watches.len() > 0 { on = true } }
+    rt.page.doc.record = on
+    UNDEF
+}
+fn mut_take(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_MUTATION_OBSERVER)
+    if i == BAD { return EXC }
+    let r: u32 = std.mem.replace(mut rt.page.web.mutation[i].records, page.NO_HANDLE)
+    if r == page.NO_HANDLE { return rt.new_array([]) }
+    let v: u64 = rt.held_value(r)
+    rt.release(r)
+    v
+}
+/// Gives a record to every observer that asked for it.
+fn note_record(mut rt: js.Rt, r: dom.Record) {
+    for i in 0..rt.page.web.mutation.len() {
+        if rt.page.web.mutation[i].watches.len() == 0 { continue }
+        let hit: bool = false
+        let old: bool = false
+        for w in rt.page.web.mutation[i].watches {
+            if w.node != r.target && !(w.subtree && rt.page.doc.contains(w.node, r.target)) || !rt.page.doc.is_live(w.node, w.gen) { continue }
+            match r.kind {
+                .ChildList => { if w.children { hit = true } }
+                .Attributes => { if w.attributes && (if w.filter is .Some(f) { f.contains(r.attr) } else { true }) { hit = true; if w.old_attr { old = true } } }
+                .CharacterData => { if w.text { hit = true; if w.old_text { old = true } } }
+            }
+        }
+        if !hit { continue }
+        let v: u64 = make_record(mut rt, r, old)
+        rt.root(v)
+        if rt.page.web.mutation[i].records == page.NO_HANDLE { let l: u64 = rt.new_array([]); let h: u32 = rt.persist(l); rt.page.web.mutation[i].records = h }
+        let l: u64 = rt.held_value(rt.page.web.mutation[i].records)
+        rt.array_push(l, v)
+        if !rt.page.web.mutation_due { rt.page.web.mutation_due = true; let f: u64 = rt.closure("%mutations", 0, deliver_mutations, UNDEF, UNDEF); rt.queue_call(f, UNDEF) }
+    }
+}
+fn make_record(mut rt: js.Rt, r: dom.Record, old: bool) -> u64 {
+    let p: u64 = rt.proto(W_MUTATION_RECORD)
+    let o: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 9)
+    rt.root(o)
+    let ty: u64 = rt.str(match r.kind { .ChildList => "childList", .Attributes => "attributes", .CharacterData => "characterData" })
+    rt.put_named(o, "type", ty)
+    let t: u64 = wrap(mut rt, r.target)
+    rt.put_named(o, "target", t)
+    let x: u64 = fixed_list(mut rt, r.added)
+    rt.put_named(o, "addedNodes", x)
+    let y: u64 = fixed_list(mut rt, r.removed)
+    rt.put_named(o, "removedNodes", y)
+    let s: u64 = wrap(mut rt, r.prev)
+    rt.put_named(o, "previousSibling", s)
+    let q: u64 = wrap(mut rt, r.next)
+    rt.put_named(o, "nextSibling", q)
+    let k: u64 = if r.kind is .Attributes { let t2: str = rt.page.doc.atoms.text(r.attr).to_owned(); rt.str(t2) } else { NULL }
+    rt.put_named(o, "attributeName", k)
+    rt.put_named(o, "attributeNamespace", NULL)
+    let v: u64 = if old { str_or_null(mut rt, r.old.clone()) } else { NULL }
+    rt.put_named(o, "oldValue", v)
+    o
+}
+fn deliver_mutations(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    rt.page.web.mutation_due = false
+    for i in 0..rt.page.web.mutation.len() {
+        let r: u32 = std.mem.replace(mut rt.page.web.mutation[i].records, page.NO_HANDLE)
+        if r == page.NO_HANDLE { continue }
+        let l: u64 = rt.held_value(r)
+        rt.root(l)
+        rt.release(r)
+        let o: u64 = rt.held_value(rt.page.web.mutation[i].object)
+        rt.root(o)
+        let f: u64 = rt.host_value(o)
+        rt.callback_call(f, o, [l, o])
+    }
+    UNDEF
+}
+
+// ---- ResizeObserver and IntersectionObserver, looked at after each frame that changed the layout
+
+fn resizeobserver_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_RESIZE_OBSERVER)
+    if p == 0 { return EXC }
+    let f: u64 = observer_callback(mut rt, a, "ResizeObserver")
+    if f == EXC { return EXC }
+    let o: u64 = rt.new_host_from(p, TAG_OBSERVER, rt.page.web.resize.len().to_u32())
+    rt.set_host_value(o, f)
+    rt.page.web.resize.push(page.ResizeObserver { object: page.NO_HANDLE, callback: page.NO_HANDLE })
+    o
+}
+fn resizeobserver_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "observe", f: size_observe, len: 1, kind: M }, .{ name: "unobserve", f: size_unobserve, len: 1, kind: M }, .{ name: "disconnect", f: size_disconnect, kind: M }]); rt.tag(p, "ResizeObserver") }
+fn target_arg(mut rt: js.Rt, a: js.Args, what: str) -> u32 { let n: u32 = node_of(rt, rt.arg(a, 0)); if n == 0 || !rt.page.doc.is_element(n) { rt.throw_type("Failed to execute 'observe' on '$what': parameter 1 is not of type 'Element'."); return 0 }; n }
+fn size_observe(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_RESIZE_OBSERVER)
+    if i == BAD { return EXC }
+    let n: u32 = target_arg(mut rt, a, "ResizeObserver")
+    if n == 0 { return EXC }
+    let b: u64 = rt.option(rt.arg(a, 1), "box")
+    if b == EXC { return EXC }
+    let gen: u16 = rt.page.doc.nodes[n].gen
+    rt.page.web.resize[i].targets.retain { t => t.node != n }
+    rt.page.web.resize[i].targets.push(page.ResizeTarget { node: n, gen, border: js.is_str(b) && rt.str_is(b, "border-box") })
+    if rt.page.web.resize[i].object == page.NO_HANDLE { let h: u32 = rt.persist(a.this); rt.page.web.resize[i].object = h }
+    rt.page.web.resize_left += 1
+    rt.page.web.seen_layout = std.u64.MAX
+    UNDEF
+}
+fn size_unobserve(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_RESIZE_OBSERVER)
+    if i == BAD { return EXC }
+    let n: u32 = node_of(rt, rt.arg(a, 0))
+    rt.page.web.resize[i].targets.retain { t => t.node != n }
+    if rt.page.web.resize[i].targets.len() == 0 { return size_disconnect(mut rt, a) }
+    UNDEF
+}
+fn size_disconnect(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_RESIZE_OBSERVER)
+    if i == BAD { return EXC }
+    rt.page.web.resize[i].targets.clear()
+    let h: u32 = std.mem.replace(mut rt.page.web.resize[i].object, page.NO_HANDLE)
+    if h != page.NO_HANDLE { rt.release(h) }
+    UNDEF
+}
+/// Content box size and its offset in the border box.
+fn content_box(rt: js.Rt, n: u32) -> layout.Rect {
+    let b: u32 = rt.page.tree.box_of(n)
+    if b == 0 { return layout.Rect {} }
+    let x: view layout.Bx = rt.page.tree.b[b]
+    layout.Rect { x: x.p.l, y: x.p.t, w: std.f32.max(x.w - x.b.l - x.b.r - x.p.l - x.p.r, 0.0), h: std.f32.max(x.h - x.b.t - x.b.b - x.p.t - x.p.b, 0.0) }
+}
+fn border_box(rt: js.Rt, n: u32) -> (f32, f32) { let b: u32 = rt.page.tree.box_of(n); if b == 0 { (0.0, 0.0) } else { (rt.page.tree.b[b].w, rt.page.tree.b[b].h) } }
+fn size_box(mut rt: js.Rt, w: f32, h: f32) -> u64 { let o: u64 = rt.new_object(); rt.put_named(o, "inlineSize", js.num(w.to_f64())); rt.put_named(o, "blockSize", js.num(h.to_f64())); rt.new_array([o]) }
+
+fn observers_due(rt: js.Rt) -> bool { rt.page.web.resize_left + rt.page.web.crossing_left > 0 && rt.page.web.seen_layout != stamp(rt) + rt.page.web.scrolls }
+fn run_observers(mut rt: js.Rt) {
+    if !observers_due(rt) { return }
+    rt.page.refresh()
+    // Callbacks may change sizes; a few rounds settle that, more are left to the next frame as browsers do.
+    for _ in 0u64..4 { rt.page.web.seen_layout = stamp(rt) + rt.page.web.scrolls; if !run_resize(mut rt) { break }; rt.page.refresh() }
+    run_crossing(mut rt)
+}
+fn run_resize(mut rt: js.Rt) -> bool {
+    let any: bool = false
+    for i in 0..rt.page.web.resize.len() {
+        if rt.page.web.resize[i].targets.len() == 0 { continue }
+        let mark: u64 = rt.root_mark()
+        let list: u64 = rt.new_array([])
+        rt.root(list)
+        for k in 0..rt.page.web.resize[i].targets.len() {
+            let t: page.ResizeTarget = rt.page.web.resize[i].targets[k]
+            if !rt.page.doc.is_live(t.node, t.gen) { continue }
+            let c: layout.Rect = content_box(rt, t.node)
+            let (bw, bh) = border_box(rt, t.node)
+            let w: f32 = if t.border { bw } else { c.w }
+            let h: f32 = if t.border { bh } else { c.h }
+            // The first look reports too, except for things without a box: 0 by 0 is where they start.
+            if w == t.w && h == t.h || t.w < 0.0 && w == 0.0 && h == 0.0 && rt.page.tree.box_of(t.node) == 0 { continue }
+            rt.page.web.resize[i].targets[k].w = w
+            rt.page.web.resize[i].targets[k].h = h
+            let p: u64 = rt.proto(W_RESIZE_OBSERVER_ENTRY)
+            let e: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 5)
+            rt.array_push(list, e)
+            let tw: u64 = wrap(mut rt, t.node)
+            rt.put_named(e, "target", tw)
+            let r: u64 = new_rect(mut rt, c.x.to_f64(), c.y.to_f64(), c.w.to_f64(), c.h.to_f64())
+            rt.put_named(e, "contentRect", r)
+            let b1: u64 = size_box(mut rt, c.w, c.h)
+            rt.put_named(e, "contentBoxSize", b1)
+            let b2: u64 = size_box(mut rt, bw, bh)
+            rt.put_named(e, "borderBoxSize", b2)
+            let b3: u64 = size_box(mut rt, c.w * rt.page.env.dpr, c.h * rt.page.env.dpr)
+            rt.put_named(e, "devicePixelContentBoxSize", b3)
+        }
+        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.resize[i].object != page.NO_HANDLE { any = true; let o: u64 = rt.held_value(rt.page.web.resize[i].object); rt.root(o); rt.callback_call(rt.host_value(o), o, [list, o]) }
+        rt.unroot_to(mark)
+    }
+    if any { report_events(mut rt) }
+    any
+}
+
+fn crossobserver_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_INTERSECTION_OBSERVER)
+    if p == 0 { return EXC }
+    let f: u64 = observer_callback(mut rt, a, "IntersectionObserver")
+    if f == EXC { return EXC }
+    let o: u64 = rt.arg(a, 1)
+    let w: page.CrossingObserver = page.CrossingObserver { object: page.NO_HANDLE, callback: page.NO_HANDLE }
+    if !js.is_nullish(o) {
+        let r: u64 = rt.option(o, "root")
+        if r == EXC { return EXC }
+        w.root = node_of(rt, r)
+        if w.root != 0 && !rt.page.doc.is_element(w.root) { w.root = 0 }
+        let m: u64 = rt.option(o, "rootMargin")
+        if m == EXC { return EXC }
+        if m != UNDEF {
+            let .Some(s) = rt.to_text(m) else { return EXC }
+            let parts: Vec<str> = tokens_of_all(s)
+            if parts.len() > 4 { return throw_dom(mut rt, "SyntaxError", "Failed to construct 'IntersectionObserver': Extra text found at the end of rootMargin.") }
+            let v: Vec<(f32, bool)> = []
+            for x in parts {
+                let pct: bool = x.ends_with("%")
+                let n: Option<f64> = if pct { dom.parse_float(x[0..x.len() - 1]) } else if x.ends_with("px") { dom.parse_float(x[0..x.len() - 2]) } else if x == "0" { .Some(0.0) } else { .None }
+                if n is .Some(y) { v.push((y.to_f32(), pct)) } else { return throw_dom(mut rt, "SyntaxError", "Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.") }
+            }
+            if v.len() > 0 { for k in 0u64..4 { let j: u64 = if v.len() == 1 { 0 } else if v.len() == 2 { k % 2 } else if v.len() == 3 { if k == 3 { 1 } else { k } } else { k }; w.margins[k] = v[j].0; w.in_percent[k] = v[j].1 } }
+        }
+        let t: u64 = rt.option(o, "threshold")
+        if t == EXC { return EXC }
+        if t != UNDEF {
+            let l: Vec<u64> = [t]
+            if js.is_obj(t) { let .Some(x) = rt.list_from(t) else { return EXC }; l = x }
+            w.thresholds = []
+            for x in l { let .Some(y) = rt.to_f64(x) else { return EXC }; if !(y >= 0.0 && y <= 1.0) { return rt.throw_range("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0.0 and 1.0") }; w.thresholds.push(y) }
+            if w.thresholds.len() == 0 { w.thresholds.push(0.0) }
+            w.thresholds.sort_by { p, q => if p < q { Ordering.Less } else if p > q { Ordering.Greater } else { Ordering.Equal } }
+        }
+    }
+    let v: u64 = rt.new_host_from(p, TAG_OBSERVER, rt.page.web.crossing.len().to_u32())
+    rt.set_host_value(v, f)
+    rt.page.web.crossing.push(w)
+    v
+}
+fn tokens_of_all(s: str) -> Vec<str> { let out: Vec<str> = []; for x in s.replace("\t", " ").replace("\n", " ").split(" ") { if x != "" { out.push(x.clone()) } }; out }
+fn crossobserver_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "observe", f: cross_observe, len: 1, kind: M }, .{ name: "unobserve", f: cross_unobserve, len: 1, kind: M }, .{ name: "disconnect", f: cross_disconnect, kind: M }, .{ name: "takeRecords", f: no_animations, kind: M }, .{ name: "root", f: cross_root, kind: G }, .{ name: "rootMargin", f: cross_margin, kind: G }, .{ name: "thresholds", f: cross_thresholds, kind: G }])
+    rt.tag(p, "IntersectionObserver")
+}
+fn cross_root(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER); if i == BAD { return EXC }; let n: u32 = rt.page.web.crossing[i].root; wrap(mut rt, n) }
+fn cross_margin(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER)
+    if i == BAD { return EXC }
+    let out: str = ""
+    for k in 0u64..4 { if k > 0 { out.push(" ") }; css.push_num(mut out, rt.page.web.crossing[i].margins[k].to_f64()); out.push(if rt.page.web.crossing[i].in_percent[k] { "%" } else { "px" }) }
+    rt.str(out)
+}
+fn cross_thresholds(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER); if i == BAD { return EXC }; let l: Vec<u64> = []; for t in rt.page.web.crossing[i].thresholds { l.push(js.num(t)) }; rt.new_array(l) }
+fn cross_observe(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER)
+    if i == BAD { return EXC }
+    let n: u32 = target_arg(mut rt, a, "IntersectionObserver")
+    if n == 0 { return EXC }
+    for t in rt.page.web.crossing[i].targets { if t.node == n { return UNDEF } }
+    let gen: u16 = rt.page.doc.nodes[n].gen
+    rt.page.web.crossing[i].targets.push(page.CrossingTarget { node: n, gen })
+    if rt.page.web.crossing[i].object == page.NO_HANDLE { let h: u32 = rt.persist(a.this); rt.page.web.crossing[i].object = h }
+    rt.page.web.crossing_left += 1
+    rt.page.web.seen_layout = std.u64.MAX
+    UNDEF
+}
+fn cross_unobserve(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER)
+    if i == BAD { return EXC }
+    let n: u32 = node_of(rt, rt.arg(a, 0))
+    rt.page.web.crossing[i].targets.retain { t => t.node != n }
+    if rt.page.web.crossing[i].targets.len() == 0 { return cross_disconnect(mut rt, a) }
+    UNDEF
+}
+fn cross_disconnect(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = observer_this(mut rt, a, W_INTERSECTION_OBSERVER)
+    if i == BAD { return EXC }
+    rt.page.web.crossing[i].targets.clear()
+    let h: u32 = std.mem.replace(mut rt.page.web.crossing[i].object, page.NO_HANDLE)
+    if h != page.NO_HANDLE { rt.release(h) }
+    UNDEF
+}
+fn meet(a: layout.Rect, b: layout.Rect) -> Option<layout.Rect> {
+    let x: f32 = std.f32.max(a.x, b.x)
+    let y: f32 = std.f32.max(a.y, b.y)
+    let r: f32 = std.f32.min(a.x + a.w, b.x + b.w)
+    let s: f32 = std.f32.min(a.y + a.h, b.y + b.h)
+    if r < x || s < y { .None } else { .Some(layout.Rect { x, y, w: r - x, h: s - y }) }
+}
+fn run_crossing(mut rt: js.Rt) {
+    for i in 0..rt.page.web.crossing.len() {
+        if rt.page.web.crossing[i].targets.len() == 0 { continue }
+        let mark: u64 = rt.root_mark()
+        let list: u64 = rt.new_array([])
+        rt.root(list)
+        let root: u32 = rt.page.web.crossing[i].root
+        let base: layout.Rect = if root == 0 { layout.Rect { w: rt.page.env.width, h: rt.page.env.height } } else { rt.page.rect_of(root) }
+        let m: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0u64..4 { let v: f32 = rt.page.web.crossing[i].margins[k]; m[k] = if rt.page.web.crossing[i].in_percent[k] { v / 100.0 * (if k % 2 == 0 { base.h } else { base.w }) } else { v } }
+        let area: layout.Rect = layout.Rect { x: base.x - m[3], y: base.y - m[0], w: base.w + m[1] + m[3], h: base.h + m[0] + m[2] }
+        for k in 0..rt.page.web.crossing[i].targets.len() {
+            let t: page.CrossingTarget = rt.page.web.crossing[i].targets[k]
+            if !rt.page.doc.is_live(t.node, t.gen) { continue }
+            let r: layout.Rect = rt.page.rect_of(t.node)
+            let shown: Option<layout.Rect> = if rt.page.tree.box_of(t.node) == 0 { .None } else { .Some(r) }
+            // Scroll containers between the target and the root cut it.
+            let up: u32 = if shown is .None { 0 } else { rt.page.scroll_parent(t.node) }
+            while up != 0 && up != root && up != rt.page.doc.html() && shown is .Some(s) { shown = meet(s, rt.page.rect_of(up)); let next: u32 = rt.page.scroll_parent(up); if next == up { break }; up = next }
+            if shown is .Some(s) { shown = meet(s, area) }
+            let on: bool = shown is .Some(_)
+            let cut: layout.Rect = shown ?? layout.Rect {}
+            let whole: f64 = r.w.to_f64() * r.h.to_f64()
+            let ratio: f64 = if !on { 0.0 } else if whole > 0.0 { std.f64.min(cut.w.to_f64() * cut.h.to_f64() / whole, 1.0) } else { 1.0 }
+            let step: i32 = 0
+            if on { step = 1; for h in rt.page.web.crossing[i].thresholds { if ratio >= h && h > 0.0 { step += 1 } } }
+            if step == t.step { continue }
+            rt.page.web.crossing[i].targets[k].step = step
+            // An observer with only higher thresholds counts as crossing from its lowest on.
+            let counts: bool = on && ratio >= rt.page.web.crossing[i].thresholds[0]
+            let p: u64 = rt.proto(W_INTERSECTION_OBSERVER_ENTRY)
+            let e: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 7)
+            rt.array_push(list, e)
+            let tw: u64 = wrap(mut rt, t.node)
+            rt.put_named(e, "target", tw)
+            rt.put_named(e, "isIntersecting", js.bool(counts))
+            rt.put_named(e, "intersectionRatio", js.num(ratio))
+            for (name, q) in [("boundingClientRect", r), ("intersectionRect", cut), ("rootBounds", area)] { let v: u64 = new_rect(mut rt, q.x.to_f64(), q.y.to_f64(), q.w.to_f64(), q.h.to_f64()); rt.put_named(e, name, v) }
+            rt.put_named(e, "time", js.num(rt.page.now()))
+        }
+        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.crossing[i].object != page.NO_HANDLE { let o: u64 = rt.held_value(rt.page.web.crossing[i].object); rt.root(o); rt.callback_call(rt.host_value(o), o, [list, o]); report_events(mut rt) }
+        rt.unroot_to(mark)
+    }
+}
+
+// ---- PerformanceObserver says what it knows and never calls back
+
+fn perfobserver_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let p: u64 = rt.ctor_proto(a, W_PERFORMANCE_OBSERVER); if p == 0 || observer_callback(mut rt, a, "PerformanceObserver") == EXC { EXC } else { rt.new_host_from(p, TAG_PLAIN, 0) } }
+fn perfobserver_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [.{ name: "observe", f: give_undef, kind: M }, .{ name: "disconnect", f: give_undef, kind: M }, .{ name: "takeRecords", f: no_animations, kind: M }])
+    rt.members(c, [.{ name: "supportedEntryTypes", f: entry_types, kind: G }])
+    rt.tag(p, "PerformanceObserver")
+}
+fn entry_types(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; text_array(mut rt, ["mark", "measure"]) }
+

@@ -1,0 +1,635 @@
+/// Range, Selection, TreeWalker and NodeIterator, and editing in `contenteditable` elements.
+namespace web
+
+// A Range's payload is its place in `doc.ranges`, which the document keeps right through edits.
+
+fn new_range(mut rt: js.Rt, r: dom.Range) -> u64 { let i: u32 = rt.page.doc.add_range(move r); rt.new_host(W_RANGE, TAG_RANGE, i) }
+fn create_range(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; new_range(mut rt, dom.Range { start: n, end: n }) }
+fn range_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_RANGE)
+    if p == 0 { return EXC }
+    let n: u32 = rt.page.doc.root
+    let i: u32 = rt.page.doc.add_range(dom.Range { start: n, end: n })
+    rt.new_host_from(p, TAG_RANGE, i)
+}
+fn staticrange_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_STATIC_RANGE)
+    if p == 0 { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    let v: [u64; 4] = [0, 0, 0, 0]
+    let names: [str; 4] = ["startContainer", "startOffset", "endContainer", "endOffset"]
+    for i in 0u64..4 { v[i] = rt.get_named(o, names[i]); if v[i] == EXC { return EXC } }
+    if node_of(rt, v[0]) == 0 || node_of(rt, v[2]) == 0 { return rt.throw_type("Failed to construct 'StaticRange': member startContainer is not of type 'Node'.") }
+    let i: u32 = rt.page.doc.add_range(dom.Range { start: node_of(rt, v[0]), start_at: js.as_int(v[1]).to_u32(), end: node_of(rt, v[2]), end_at: js.as_int(v[3]).to_u32() })
+    rt.new_host_from(p, TAG_RANGE, i)
+}
+fn this_range(mut rt: js.Rt, a: js.Args) -> u32 { if rt.host_tag(a.this) == TAG_RANGE { return rt.host_payload(a.this) }; rt.throw_type("Illegal invocation"); BAD }
+fn absrange_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("startContainer", 0u32), ("startOffset", 1), ("endContainer", 2), ("endOffset", 3), ("collapsed", 4)] { add_meta(mut rt, p, n, range_field, G, 0, i) }
+    rt.tag(p, "AbstractRange")
+}
+fn range_field(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    match meta_of(rt, a) { 0 => wrap(mut rt, r.start), 1 => js.int(r.start_at.to_i32()), 2 => wrap(mut rt, r.end), 3 => js.int(r.end_at.to_i32()), _ => js.bool(r.start == r.end && r.start_at == r.end_at) }
+}
+fn range_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "commonAncestorContainer", f: range_common, kind: G },
+        .{ name: "setStart", f: range_set_start, len: 2, kind: M }, .{ name: "setEnd", f: range_set_end, len: 2, kind: M },
+        .{ name: "setStartBefore", f: range_start_before, len: 1, kind: M }, .{ name: "setStartAfter", f: range_start_after, len: 1, kind: M },
+        .{ name: "setEndBefore", f: range_end_before, len: 1, kind: M }, .{ name: "setEndAfter", f: range_end_after, len: 1, kind: M },
+        .{ name: "collapse", f: range_collapse, kind: M }, .{ name: "selectNode", f: range_select, len: 1, kind: M }, .{ name: "selectNodeContents", f: range_select_contents, len: 1, kind: M },
+        .{ name: "compareBoundaryPoints", f: range_compare, len: 2, kind: M }, .{ name: "comparePoint", f: range_compare_point, len: 2, kind: M }, .{ name: "isPointInRange", f: range_has_point, len: 2, kind: M }, .{ name: "intersectsNode", f: range_intersects, len: 1, kind: M },
+        .{ name: "deleteContents", f: range_delete, kind: M }, .{ name: "extractContents", f: range_extract, kind: M }, .{ name: "cloneContents", f: range_clone_contents, kind: M },
+        .{ name: "insertNode", f: range_insert, len: 1, kind: M }, .{ name: "surroundContents", f: range_surround, len: 1, kind: M },
+        .{ name: "cloneRange", f: range_clone, kind: M }, .{ name: "detach", f: give_undef, kind: M }, .{ name: "toString", f: range_string, kind: M },
+        .{ name: "createContextualFragment", f: range_fragment, len: 1, kind: M }, .{ name: "getClientRects", f: range_rects, kind: M }, .{ name: "getBoundingClientRect", f: range_rect, kind: M },
+    ])
+    for (n, v) in [("START_TO_START", 0i32), ("START_TO_END", 1), ("END_TO_END", 2), ("END_TO_START", 3)] { rt.constants(c, [(n.clone(), v)]); rt.constants(p, [(n.clone(), v)]) }
+    rt.tag(p, "Range")
+}
+fn common_node(d: dom.Doc, a: u32, b: u32) -> u32 { let at: u32 = a; while at != 0 && !d.contains(at, b) { at = d.nodes[at].parent }; at }
+fn range_common(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; let n: u32 = common_node(rt.page.doc, r.start, r.end); wrap(mut rt, n) }
+/// Sets one end; the other follows when they would cross or lie in different trees.
+fn put_end(mut rt: js.Rt, i: u32, n: u32, at: u32, start: bool) {
+    let r: dom.Range = rt.page.doc.ranges[i]
+    if start {
+        if rt.page.doc.root_of(n) != rt.page.doc.root_of(r.end) || rt.page.doc.compare_points(n, at, r.end, r.end_at) > 0 { r.end = n; r.end_at = at }
+        r.start = n
+        r.start_at = at
+    } else {
+        if rt.page.doc.root_of(n) != rt.page.doc.root_of(r.start) || rt.page.doc.compare_points(n, at, r.start, r.start_at) < 0 { r.start = n; r.start_at = at }
+        r.end = n
+        r.end_at = at
+    }
+    rt.page.doc.ranges[i] = r
+    if i == rt.page.web.selection { selection_moved(mut rt) }
+}
+/// Arguments `node, offset`; node 0 after throwing.
+fn point_arg(mut rt: js.Rt, a: js.Args, what: str) -> (u32, u32) {
+    let n: u32 = arg_node(mut rt, a, 0, what)
+    if n == 0 { return (0, 0) }
+    let .Some(at) = rt.to_i32(rt.arg(a, 1)) else { return (0, 0) }
+    if at < 0 || at.to_u32() > rt.page.doc.node_length(n) { throw_dom(mut rt, "IndexSizeError", "Failed to execute '$what' on 'Range': The offset $at is larger than the node's length (${rt.page.doc.node_length(n)})."); return (0, 0) }
+    (n, at.to_u32())
+}
+fn range_set_start(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let (n, at) = point_arg(mut rt, a, "setStart"); if n == 0 { return EXC }; put_end(mut rt, i, n, at, true); UNDEF }
+fn range_set_end(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let (n, at) = point_arg(mut rt, a, "setEnd"); if n == 0 { return EXC }; put_end(mut rt, i, n, at, false); UNDEF }
+fn range_beside(mut rt: js.Rt, a: js.Args, start: bool, after: bool) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "setStartBefore")
+    if n == 0 { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return throw_dom(mut rt, "InvalidNodeTypeError", "Failed to execute 'setStartBefore' on 'Range': the given Node has no parent.") }
+    let at: u32 = rt.page.doc.index(n) + (if after { 1u32 } else { 0 })
+    put_end(mut rt, i, p, at, start)
+    UNDEF
+}
+fn range_start_before(mut rt: js.Rt, a: js.Args) -> u64 { range_beside(mut rt, a, true, false) }
+fn range_start_after(mut rt: js.Rt, a: js.Args) -> u64 { range_beside(mut rt, a, true, true) }
+fn range_end_before(mut rt: js.Rt, a: js.Args) -> u64 { range_beside(mut rt, a, false, false) }
+fn range_end_after(mut rt: js.Rt, a: js.Args) -> u64 { range_beside(mut rt, a, false, true) }
+fn range_collapse(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; if rt.truthy(rt.arg(a, 0)) { put_end(mut rt, i, r.start, r.start_at, false) } else { put_end(mut rt, i, r.end, r.end_at, true) }; UNDEF }
+fn range_select(mut rt: js.Rt, a: js.Args) -> u64 { if range_beside(mut rt, a, true, false) == EXC { EXC } else { range_beside(mut rt, a, false, true) } }
+fn range_select_contents(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let n: u32 = arg_node(mut rt, a, 0, "selectNodeContents"); if n == 0 { return EXC }; let len: u32 = rt.page.doc.node_length(n); put_end(mut rt, i, n, 0, true); put_end(mut rt, i, n, len, false); UNDEF }
+fn range_compare(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let .Some(how) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    if rt.host_tag(rt.arg(a, 1)) != TAG_RANGE { return rt.throw_type("Failed to execute 'compareBoundaryPoints' on 'Range': parameter 2 is not of type 'Range'.") }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    let q: dom.Range = rt.page.doc.ranges[rt.host_payload(rt.arg(a, 1))]
+    if rt.page.doc.root_of(r.start) != rt.page.doc.root_of(q.start) { return throw_dom(mut rt, "WrongDocumentError", "Failed to execute 'compareBoundaryPoints' on 'Range': The source range is in a different document than this range.") }
+    js.int(match how { 0 => rt.page.doc.compare_points(r.start, r.start_at, q.start, q.start_at), 1 => rt.page.doc.compare_points(r.end, r.end_at, q.start, q.start_at), 2 => rt.page.doc.compare_points(r.end, r.end_at, q.end, q.end_at), 3 => rt.page.doc.compare_points(r.start, r.start_at, q.end, q.end_at), _ => return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'compareBoundaryPoints' on 'Range': The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.") })
+}
+fn point_place(d: dom.Doc, r: dom.Range, n: u32, at: u32) -> i32 { if d.compare_points(n, at, r.start, r.start_at) < 0 { -1 } else if d.compare_points(n, at, r.end, r.end_at) > 0 { 1 } else { 0 } }
+fn range_compare_point(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let (n, at) = point_arg(mut rt, a, "comparePoint"); if n == 0 { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; if rt.page.doc.root_of(n) != rt.page.doc.root_of(r.start) { return throw_dom(mut rt, "WrongDocumentError", "Failed to execute 'comparePoint' on 'Range': The node provided is not in this Range's tree.") }; js.int(point_place(rt.page.doc, r, n, at)) }
+fn range_has_point(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let (n, at) = point_arg(mut rt, a, "isPointInRange"); if n == 0 { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; js.bool(rt.page.doc.root_of(n) == rt.page.doc.root_of(r.start) && point_place(rt.page.doc, r, n, at) == 0) }
+fn range_intersects(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "intersectsNode")
+    if n == 0 { return EXC }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    if rt.page.doc.root_of(n) != rt.page.doc.root_of(r.start) { return FALSE }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return TRUE }
+    let at: u32 = rt.page.doc.index(n)
+    js.bool(rt.page.doc.compare_points(p, at, r.end, r.end_at) < 0 && rt.page.doc.compare_points(p, at + 1, r.start, r.start_at) > 0)
+}
+fn range_clone(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; new_range(mut rt, dom.Range { start: r.start, start_at: r.start_at, end: r.end, end_at: r.end_at }) }
+fn range_text(d: dom.Doc, i: u32) -> str {
+    let r: dom.Range = d.ranges[i]
+    let out: str = ""
+    if r.start == r.end && d.kind(r.start) is .Text { return dom.slice16(d.data(r.start), r.start_at, r.end_at - r.start_at) }
+    let top: u32 = common_node(d, r.start, r.end)
+    if top == 0 { return out }
+    let at: u32 = top
+    while at != 0 {
+        if d.kind(at) is .Text {
+            if at == r.start { out.push(dom.slice16(d.data(at), r.start_at, std.u32.MAX - r.start_at)) }
+            else if at == r.end { out.push(dom.slice16(d.data(at), 0, r.end_at)); return out }
+            else if d.compare_points(at, 0, r.start, r.start_at) > 0 && d.compare_points(at, d.node_length(at), r.end, r.end_at) <= 0 { out.push(d.data(at)) }
+        }
+        at = d.next_in(at, top)
+    }
+    out
+}
+fn range_string(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let s: str = range_text(rt.page.doc, i); rt.str(s) }
+
+/// Takes what lies between two points out of the tree, or copies it. Answers a fragment.
+fn cut_out(mut rt: js.Rt, r: dom.Range, copy: bool) -> u32 {
+    let f: u32 = rt.page.doc.new_fragment()
+    let w: u64 = wrap(mut rt, f)
+    rt.root(w)
+    if r.start == r.end && r.start_at == r.end_at { return f }
+    if r.start == r.end && has_data(rt.page.doc.kind(r.start)) {
+        let c: u32 = rt.page.doc.clone_node(r.start, false)
+        let s: str = dom.slice16(rt.page.doc.data(r.start), r.start_at, r.end_at - r.start_at)
+        rt.page.doc.set_data(c, s)
+        rt.page.doc.append(f, c)
+        if !copy { let _: Result<(), dom.Error> = try rt.page.doc.replace_data(r.start, r.start_at, r.end_at - r.start_at, "") }
+        return f
+    }
+    let top: u32 = common_node(rt.page.doc, r.start, r.end)
+    cut_level(mut rt, r, top, f, copy)
+    f
+}
+/// Goes through the children of `n` that lie in the range, whole or in part.
+fn cut_level(mut rt: js.Rt, r: dom.Range, n: u32, into: u32, copy: bool) {
+    let kids: Vec<u32> = []
+    rt.page.doc.push_children(n, mut kids)
+    // Decide first: taking things out moves the points.
+    let plan: Vec<(u32, u32)> = []
+    for k in 0..kids.len() {
+        let c: u32 = kids[k]
+        let i: u32 = k.to_u32()
+        let starts: bool = rt.page.doc.contains(c, r.start)
+        let ends: bool = rt.page.doc.contains(c, r.end)
+        if starts || ends { plan.push((c, 1)); continue }
+        if rt.page.doc.compare_points(n, i, r.start, r.start_at) >= 0 && rt.page.doc.compare_points(n, i + 1, r.end, r.end_at) <= 0 { plan.push((c, 2)) }
+    }
+    for (c, how) in plan {
+        if how == 2 { if copy { let x: u32 = rt.page.doc.clone_node(c, true); rt.page.doc.append(into, x) } else { rt.page.doc.append(into, c) }; continue }
+        let x: u32 = rt.page.doc.clone_node(c, false)
+        rt.page.doc.append(into, x)
+        if has_data(rt.page.doc.kind(c)) {
+            let len: u32 = rt.page.doc.node_length(c)
+            let from: u32 = if c == r.start { r.start_at } else { 0 }
+            let to: u32 = if c == r.end { r.end_at } else { len }
+            let s: str = dom.slice16(rt.page.doc.data(c), from, to - from)
+            rt.page.doc.set_data(x, s)
+            if !copy { let _: Result<(), dom.Error> = try rt.page.doc.replace_data(c, from, to - from, "") }
+        } else { cut_level(mut rt, r, c, x, copy) }
+    }
+}
+fn take_out(mut rt: js.Rt, i: u32) -> u32 {
+    let r: dom.Range = rt.page.doc.ranges[i]
+    // Where the range collapses to: its start, or beside the partly taken ancestor of the start.
+    let n: u32 = r.start
+    let at: u32 = r.start_at
+    if !rt.page.doc.contains(r.start, r.end) {
+        while rt.page.doc.nodes[n].parent != 0 && !rt.page.doc.contains(rt.page.doc.nodes[n].parent, r.end) { n = rt.page.doc.nodes[n].parent }
+        at = rt.page.doc.index(n) + 1
+        n = rt.page.doc.nodes[n].parent
+    }
+    let f: u32 = cut_out(mut rt, r, false)
+    if n != 0 { at = std.num.min(at, rt.page.doc.node_length(n)); rt.page.doc.ranges[i] = dom.Range { start: n, start_at: at, end: n, end_at: at } }
+    touched(mut rt)
+    f
+}
+fn range_delete(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; take_out(mut rt, i); UNDEF }
+fn range_extract(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let f: u32 = take_out(mut rt, i); wrap(mut rt, f) }
+fn range_clone_contents(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let r: dom.Range = rt.page.doc.ranges[i]; let f: u32 = cut_out(mut rt, r, true); wrap(mut rt, f) }
+fn put_in_range(mut rt: js.Rt, i: u32, x: u32) -> bool {
+    let r: dom.Range = rt.page.doc.ranges[i]
+    let p: u32 = r.start
+    let before: u32 = 0
+    if rt.page.doc.kind(p) is .Text {
+        before = if r.start_at == 0 { p } else { (try rt.page.doc.split_text(p, r.start_at)).ok() ?? 0 }
+        p = rt.page.doc.nodes[p].parent
+        if p == 0 { throw_dom(mut rt, "HierarchyRequestError", "Failed to execute 'insertNode' on 'Range': This operation would split a text node, but there's no parent into which to insert."); return false }
+    } else { before = rt.page.doc.child_at(p, r.start_at) }
+    let last: u32 = if rt.page.doc.kind(x) is .Fragment { rt.page.doc.nodes[x].last } else { x }
+    if !insert(mut rt, p, x, before, "insertNode") { return false }
+    let q: dom.Range = rt.page.doc.ranges[i]
+    if last != 0 && q.start == q.end && q.start_at == q.end_at { let at: u32 = rt.page.doc.index(last) + 1; rt.page.doc.ranges[i] = dom.Range { start: q.start, start_at: q.start_at, end: p, end_at: at } }
+    true
+}
+fn range_insert(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let n: u32 = arg_node(mut rt, a, 0, "insertNode"); if n == 0 || !put_in_range(mut rt, i, n) { EXC } else { UNDEF } }
+fn range_surround(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "surroundContents")
+    if n == 0 { return EXC }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    let s: u32 = if rt.page.doc.kind(r.start) is .Text { rt.page.doc.nodes[r.start].parent } else { r.start }
+    let e: u32 = if rt.page.doc.kind(r.end) is .Text { rt.page.doc.nodes[r.end].parent } else { r.end }
+    if s != e { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.") }
+    let f: u32 = take_out(mut rt, i)
+    rt.page.doc.replace_children(n, 0)
+    if !put_in_range(mut rt, i, n) || !insert(mut rt, n, f, 0, "surroundContents") { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    let at: u32 = rt.page.doc.index(n)
+    rt.page.doc.ranges[i] = dom.Range { start: p, start_at: at, end: p, end_at: at + 1 }
+    UNDEF
+}
+fn range_fragment(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let n: u32 = rt.page.doc.ranges[i].start
+    let c: u32 = if rt.page.doc.is_element(n) { n } else { rt.page.doc.parent_elem(n) }
+    if c == 0 || rt.page.doc.is_html(c, dom.names.HTML) { c = rt.page.doc.new_element(dom.names.BODY, .Html) }
+    let f: u32 = rt.page.doc.parse_fragment(c, s)
+    // Unlike innerHTML, scripts made this way run when they get into the page.
+    let at: u32 = f
+    while at != 0 { rt.page.doc.nodes[at].flags = rt.page.doc.nodes[at].flags & ~dom.SCRIPT_STARTED; at = rt.page.doc.next_in(at, f) }
+    wrap(mut rt, f)
+}
+/// The boxes of what a range covers.
+fn rects_of_range(mut rt: js.Rt, i: u32) -> Vec<layout.Rect> {
+    rt.page.refresh()
+    let r: dom.Range = rt.page.doc.ranges[i]
+    let out: Vec<layout.Rect> = []
+    let top: u32 = common_node(rt.page.doc, r.start, r.end)
+    let at: u32 = top
+    while at != 0 {
+        if rt.page.doc.kind(at) is .Text {
+            let len: u32 = rt.page.doc.node_length(at)
+            let from: u32 = if at == r.start { r.start_at } else if rt.page.doc.compare_points(at, 0, r.start, r.start_at) < 0 { len } else { 0 }
+            let to: u32 = if at == r.end { r.end_at } else if rt.page.doc.compare_points(at, len, r.end, r.end_at) > 0 { 0 } else { len }
+            if from < to || at == r.start && at == r.end { let s: str = rt.page.doc.data(at).to_owned(); for q in rt.page.text_rects(at, dom.spot16(s, from).byte, dom.spot16(s, to).byte) { out.push(q) } }
+        } else if rt.page.doc.is_element(at) && at != top {
+            let p: u32 = rt.page.doc.nodes[at].parent
+            let k: u32 = rt.page.doc.index(at)
+            if rt.page.doc.compare_points(p, k, r.start, r.start_at) >= 0 && rt.page.doc.compare_points(p, k + 1, r.end, r.end_at) <= 0 { for q in rt.page.rects_of(at) { out.push(q) } }
+        }
+        at = rt.page.doc.next_in(at, top)
+    }
+    out
+}
+fn range_rects(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_range(mut rt, a); if i == BAD { return EXC }; let l: Vec<layout.Rect> = rects_of_range(mut rt, i); rect_list(mut rt, l) }
+fn range_rect(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = this_range(mut rt, a)
+    if i == BAD { return EXC }
+    let all: layout.Rect = layout.Rect {}
+    let first: bool = true
+    for q in rects_of_range(mut rt, i) { all = if first { q } else { all.union(q) }; first = false }
+    new_rect(mut rt, all.x.to_f64(), all.y.to_f64(), all.w.to_f64(), all.h.to_f64())
+}
+
+// ---- Selection
+
+/// `document.getSelection()`: one object for the page.
+fn get_selection(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let g: u64 = window_of(rt)
+    let v: u64 = hidden(rt, g, H_SELECTION)
+    if v != UNDEF { return v }
+    v = rt.new_host(W_SELECTION, TAG_SELECTION, 0)
+    set_hidden(mut rt, g, H_SELECTION, v)
+    v
+}
+fn selection_moved(mut rt: js.Rt) {
+    if rt.page.web.selection_due { return }
+    rt.page.web.selection_due = true
+    let n: u32 = rt.page.doc.root
+    let w: u64 = wrap(mut rt, n)
+    fire_later(mut rt, w, "selectionchange", 0)
+}
+/// Selects from one point to the other; the second is where the caret stands.
+pub fn select_points(mut rt: js.Rt, a: u32, a_at: u32, f: u32, f_at: u32) {
+    if rt.page.web.selection == page.NO_HANDLE { rt.page.web.selection = rt.page.doc.add_range(dom.Range { start: a, end: a }) }
+    let back: bool = rt.page.doc.root_of(a) == rt.page.doc.root_of(f) && rt.page.doc.compare_points(a, a_at, f, f_at) > 0
+    let i: u32 = rt.page.web.selection
+    rt.page.web.selection_back = back
+    rt.page.doc.ranges[i] = if back { dom.Range { start: f, start_at: f_at, end: a, end_at: a_at } } else { dom.Range { start: a, start_at: a_at, end: f, end_at: f_at } }
+    selection_moved(mut rt)
+}
+pub fn clear_selection(mut rt: js.Rt) { if rt.page.web.selection != page.NO_HANDLE { rt.page.web.selection = page.NO_HANDLE; set_hidden_range(mut rt, UNDEF); selection_moved(mut rt) } }
+fn set_hidden_range(mut rt: js.Rt, v: u64) { let s: u64 = get_selection(mut rt, js.Args { base: 0, n: 0, this: UNDEF }); rt.set_host_value(s, v) }
+/// The selection's ends in the order the user made them: anchor, focus. Node 0 without one.
+fn selection_ends(rt: js.Rt) -> (u32, u32, u32, u32) {
+    let i: u32 = rt.page.web.selection
+    if i == page.NO_HANDLE { return (0, 0, 0, 0) }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    if !rt.page.doc.is_connected(r.start) { return (0, 0, 0, 0) }
+    if rt.page.web.selection_back { (r.end, r.end_at, r.start, r.start_at) } else { (r.start, r.start_at, r.end, r.end_at) }
+}
+fn selection_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("anchorNode", 0u32), ("anchorOffset", 1), ("focusNode", 2), ("focusOffset", 3), ("isCollapsed", 4), ("rangeCount", 5), ("type", 6), ("direction", 7), ("baseNode", 0), ("baseOffset", 1), ("extentNode", 2), ("extentOffset", 3)] { add_meta(mut rt, p, n, sel_field, G, 0, i) }
+    rt.members(p, [
+        .{ name: "getRangeAt", f: sel_range, len: 1, kind: M }, .{ name: "addRange", f: sel_add, len: 1, kind: M }, .{ name: "removeRange", f: sel_remove, len: 1, kind: M }, .{ name: "removeAllRanges", f: sel_clear, kind: M }, .{ name: "empty", f: sel_clear, kind: M },
+        .{ name: "collapse", f: sel_collapse, len: 1, kind: M }, .{ name: "setPosition", f: sel_collapse, len: 1, kind: M }, .{ name: "collapseToStart", f: sel_to_start, kind: M }, .{ name: "collapseToEnd", f: sel_to_end, kind: M },
+        .{ name: "extend", f: sel_extend, len: 1, kind: M }, .{ name: "setBaseAndExtent", f: sel_set, len: 4, kind: M }, .{ name: "selectAllChildren", f: sel_children, len: 1, kind: M },
+        .{ name: "deleteFromDocument", f: sel_delete, kind: M }, .{ name: "containsNode", f: sel_contains, len: 1, kind: M }, .{ name: "toString", f: sel_string, kind: M },
+    ])
+    rt.tag(p, "Selection")
+}
+fn sel_field(mut rt: js.Rt, a: js.Args) -> u64 {
+    let (an, ao, f, fo) = selection_ends(rt)
+    let same: bool = an == f && ao == fo
+    match meta_of(rt, a) {
+        0 => wrap(mut rt, an), 1 => js.int(ao.to_i32()), 2 => wrap(mut rt, f), 3 => js.int(fo.to_i32()), 4 => js.bool(same), 5 => js.int(if an == 0 { 0i32 } else { 1 })
+        6 => rt.str(if an == 0 { "None" } else if same { "Caret" } else { "Range" })
+        _ => { let b: bool = rt.page.web.selection_back; rt.str(if an == 0 || same { "none" } else if b { "backward" } else { "forward" }) }
+    }
+}
+fn sel_range(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let (an, _, _, _) = selection_ends(rt)
+    if i != 0 || an == 0 { return throw_dom(mut rt, "IndexSizeError", "Failed to execute 'getRangeAt' on 'Selection': $i is not a valid index.") }
+    let v: u64 = rt.host_value(a.this)
+    let r: u32 = rt.page.web.selection
+    if rt.host_tag(v) == TAG_RANGE && rt.host_payload(v) == r { return v }
+    v = rt.new_host(W_RANGE, TAG_RANGE, r)
+    rt.set_host_value(a.this, v)
+    v
+}
+fn sel_add(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if rt.host_tag(v) != TAG_RANGE { return rt.throw_type("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.") }
+    let (an, _, _, _) = selection_ends(rt)
+    let i: u32 = rt.host_payload(v)
+    if an != 0 || rt.page.doc.root_of(rt.page.doc.ranges[i].start) != rt.page.doc.root { return UNDEF }
+    rt.page.web.selection = i
+    rt.page.web.selection_back = false
+    rt.set_host_value(a.this, v)
+    selection_moved(mut rt)
+    UNDEF
+}
+fn sel_remove(mut rt: js.Rt, a: js.Args) -> u64 { let v: u64 = rt.arg(a, 0); if rt.host_tag(v) != TAG_RANGE || rt.host_payload(v) != rt.page.web.selection { return throw_dom(mut rt, "NotFoundError", "Failed to execute 'removeRange' on 'Selection': the given range isn't in document.") }; clear_selection(mut rt); UNDEF }
+fn sel_clear(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; clear_selection(mut rt); UNDEF }
+fn sel_collapse(mut rt: js.Rt, a: js.Args) -> u64 {
+    if js.is_nullish(rt.arg(a, 0)) { clear_selection(mut rt); return UNDEF }
+    let (n, at) = point_arg(mut rt, if a.n < 2 { a } else { a }, "collapse")
+    if n == 0 { return EXC }
+    select_points(mut rt, n, at, n, at)
+    UNDEF
+}
+fn sel_edge(mut rt: js.Rt, end: bool) -> u64 {
+    let i: u32 = rt.page.web.selection
+    if i == page.NO_HANDLE { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'collapseToStart' on 'Selection': there is no selection.") }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    if end { select_points(mut rt, r.end, r.end_at, r.end, r.end_at) } else { select_points(mut rt, r.start, r.start_at, r.start, r.start_at) }
+    UNDEF
+}
+fn sel_to_start(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; sel_edge(mut rt, false) }
+fn sel_to_end(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; sel_edge(mut rt, true) }
+fn sel_extend(mut rt: js.Rt, a: js.Args) -> u64 {
+    let (an, ao, _, _) = selection_ends(rt)
+    if an == 0 { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.") }
+    let (n, at) = point_arg(mut rt, a, "extend")
+    if n == 0 { return EXC }
+    select_points(mut rt, an, ao, n, at)
+    UNDEF
+}
+fn sel_set(mut rt: js.Rt, a: js.Args) -> u64 {
+    let (n, at) = point_arg(mut rt, a, "setBaseAndExtent")
+    if n == 0 { return EXC }
+    let (m, bt) = point_arg(mut rt, js.Args { base: a.base + 2, n: if a.n > 2 { a.n - 2 } else { 0 }, ..a }, "setBaseAndExtent")
+    if m == 0 { return EXC }
+    select_points(mut rt, n, at, m, bt)
+    UNDEF
+}
+fn sel_children(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = arg_node(mut rt, a, 0, "selectAllChildren"); if n == 0 { return EXC }; let k: u32 = rt.page.doc.child_count(n); select_points(mut rt, n, 0, n, k); UNDEF }
+fn sel_delete(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let i: u32 = rt.page.web.selection; if i != page.NO_HANDLE { take_out(mut rt, i) }; UNDEF }
+fn sel_contains(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = arg_node(mut rt, a, 0, "containsNode")
+    if n == 0 { return EXC }
+    let i: u32 = rt.page.web.selection
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if i == page.NO_HANDLE || p == 0 { return FALSE }
+    let r: dom.Range = rt.page.doc.ranges[i]
+    let k: u32 = rt.page.doc.index(n)
+    let part: bool = rt.truthy(rt.arg(a, 1))
+    let s: i32 = rt.page.doc.compare_points(p, if part { k + 1 } else { k }, r.start, r.start_at)
+    let e: i32 = rt.page.doc.compare_points(p, if part { k } else { k + 1 }, r.end, r.end_at)
+    js.bool(if part { s > 0 && e < 0 } else { s >= 0 && e <= 0 })
+}
+fn sel_string(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let i: u32 = rt.page.web.selection; let s: str = if i == page.NO_HANDLE { "" } else { range_text(rt.page.doc, i) }; rt.str(s) }
+
+// ---- Typing into contenteditable
+
+/// The caret's text node and offset inside `host`, made when there is none.
+fn caret_in(mut rt: js.Rt, host: u32) -> (u32, u32) {
+    let (_, _, f, fo) = selection_ends(rt)
+    if f == 0 || !rt.page.doc.contains(host, f) {
+        let last: u32 = rt.page.doc.last_inside(host)
+        if rt.page.doc.kind(last) is .Text { let len: u32 = rt.page.doc.node_length(last); return (last, len) }
+        let k: u32 = rt.page.doc.child_count(host)
+        return (host, k)
+    }
+    (f, fo)
+}
+fn edit_rich(mut rt: js.Rt, host: u32, s: str) {
+    let i: u32 = rt.page.web.selection
+    if i != page.NO_HANDLE { let r: dom.Range = rt.page.doc.ranges[i]; if (r.start != r.end || r.start_at != r.end_at) && rt.page.doc.contains(host, r.start) && rt.page.doc.contains(host, r.end) { take_out(mut rt, i) } }
+    let (n, at) = caret_in(mut rt, host)
+    if s == "\n" {
+        // A new paragraph where the text is already in blocks, else a line break.
+        let b: u32 = rt.page.doc.new_element(dom.names.BR, .Html)
+        if rt.page.doc.kind(n) is .Text {
+            let rest: u32 = (try rt.page.doc.split_text(n, at)).ok() ?? 0
+            let p: u32 = rt.page.doc.nodes[n].parent
+            rt.page.doc.insert_before(p, b, rest)
+            touched(mut rt)
+            select_points(mut rt, rest, 0, rest, 0)
+        } else { let x: u32 = rt.page.doc.child_at(n, at); rt.page.doc.insert_before(n, b, x); touched(mut rt); let k: u32 = rt.page.doc.index(b) + 1; select_points(mut rt, n, k, n, k) }
+        return
+    }
+    if rt.page.doc.kind(n) is .Text {
+        let _: Result<(), dom.Error> = try rt.page.doc.replace_data(n, at, 0, s)
+        touched(mut rt)
+        let to: u32 = at + dom.len16(s)
+        select_points(mut rt, n, to, n, to)
+        return
+    }
+    let t: u32 = rt.page.doc.new_text(s.clone())
+    let x: u32 = rt.page.doc.child_at(n, at)
+    rt.page.doc.insert_before(n, t, x)
+    touched(mut rt)
+    let to: u32 = dom.len16(s)
+    select_points(mut rt, t, to, t, to)
+}
+fn delete_rich(mut rt: js.Rt, host: u32, back: bool) {
+    let i: u32 = rt.page.web.selection
+    if i != page.NO_HANDLE { let r: dom.Range = rt.page.doc.ranges[i]; if r.start != r.end || r.start_at != r.end_at { take_out(mut rt, i); return } }
+    let (n, at) = caret_in(mut rt, host)
+    if !(rt.page.doc.kind(n) is .Text) { return }
+    let len: u32 = rt.page.doc.node_length(n)
+    if back && at > 0 { let _: Result<(), dom.Error> = try rt.page.doc.replace_data(n, at - 1, 1, ""); touched(mut rt); select_points(mut rt, n, at - 1, n, at - 1) }
+    else if !back && at < len { let _: Result<(), dom.Error> = try rt.page.doc.replace_data(n, at, 1, ""); touched(mut rt); select_points(mut rt, n, at, n, at) }
+}
+
+// ---- TreeWalker and NodeIterator. State sits in an array: root, what to show, filter, current node.
+
+fn show_bit(k: dom.Kind) -> u32 { match k { .Element => 1, .Text => 4, .ProcessingInstruction => 64, .Comment => 128, .Document => 256, .Doctype => 512, .Fragment | .ShadowRoot => 1024, _ => 0 } }
+fn walk_state(mut rt: js.Rt, a: js.Args, what: str) -> u64 {
+    let n: u32 = arg_node(mut rt, a, 0, what)
+    if n == 0 { return EXC }
+    let show: f64 = 4294967295.0
+    if rt.arg(a, 1) != UNDEF { let .Some(x) = rt.to_i32(rt.arg(a, 1)) else { return EXC }; show = x.to_u32().to_f64() }
+    let f: u64 = rt.arg(a, 2)
+    if f == UNDEF { f = NULL }
+    if f != NULL && !js.is_obj(f) { return rt.throw_type("Failed to execute '$what' on 'Document': parameter 3 is not of type 'NodeFilter'.") }
+    rt.new_array([rt.arg(a, 0), js.num(show), f, rt.arg(a, 0)])
+}
+fn create_walker(mut rt: js.Rt, a: js.Args) -> u64 { let s: u64 = walk_state(mut rt, a, "createTreeWalker"); if s == EXC { return EXC }; let o: u64 = rt.new_host(W_TREE_WALKER, TAG_WALKER, 0); rt.set_host_value(o, s); o }
+fn create_iterator(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = walk_state(mut rt, a, "createNodeIterator")
+    if s == EXC { return EXC }
+    let root: u32 = node_of(rt, rt.arg(a, 0))
+    let i: u32 = rt.page.doc.add_iter(dom.Iter { root, at: root })
+    let o: u64 = rt.new_host(W_NODE_ITERATOR, TAG_NODEITER, i)
+    rt.set_host_value(o, s)
+    o
+}
+/// 1 accept, 2 reject, 3 skip, 0 after throwing.
+fn accept_node(mut rt: js.Rt, o: u64, n: u32) -> i32 {
+    let s: u64 = js.ref_of(rt.host_value(o))
+    let show: u32 = js.f64_of(rt.elem_raw(s, 1)).to_u32()
+    if show & show_bit(rt.page.doc.kind(n)) == 0 { return 3 }
+    let f: u64 = rt.elem_raw(s, 2)
+    if f == NULL { return 1 }
+    let g: u64 = f
+    let this: u64 = UNDEF
+    if !rt.is_callable(f) { g = rt.get_named(f, "acceptNode"); this = f; if g == EXC { return 0 }; if !rt.is_callable(g) { rt.throw_type("NodeFilter's acceptNode is not a function"); return 0 } }
+    let w: u64 = wrap(mut rt, n)
+    let r: u64 = rt.call(g, this, [w])
+    if r == EXC { return 0 }
+    let x: i32 = if r == TRUE { 1 } else { rt.to_i32(r) ?? 0 }
+    if x < 1 || x > 3 { 3 } else { x }
+}
+fn walker_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("root", 0u32), ("whatToShow", 1), ("filter", 2), ("currentNode", 3)] { add_meta(mut rt, p, n, walk_field, G, 0, i) }
+    rt.members(p, [.{ name: "currentNode", f: walker_set, len: 1, kind: S }])
+    for (n, i) in [("parentNode", 0u32), ("firstChild", 1), ("lastChild", 2), ("previousSibling", 3), ("nextSibling", 4), ("previousNode", 5), ("nextNode", 6)] { add_meta(mut rt, p, n, walker_go, M, 0, i) }
+    rt.tag(p, "TreeWalker")
+}
+fn walk_field(mut rt: js.Rt, a: js.Args) -> u64 { let t: u32 = rt.host_tag(a.this); if t != TAG_WALKER && t != TAG_NODEITER { return rt.throw_type("Illegal invocation") }; rt.elem_raw(js.ref_of(rt.host_value(a.this)), meta_of(rt, a).to_u64()) }
+fn walker_set(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_WALKER { return rt.throw_type("Illegal invocation") }; if node_of(rt, rt.arg(a, 0)) == 0 { return rt.throw_type("Failed to set the 'currentNode' property on 'TreeWalker': parameter 1 is not of type 'Node'.") }; rt.put_elem(js.ref_of(rt.host_value(a.this)), 3, rt.arg(a, 0)); UNDEF }
+fn walker_go(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) != TAG_WALKER { return rt.throw_type("Illegal invocation") }
+    let s: u64 = js.ref_of(rt.host_value(a.this))
+    let root: u32 = node_of(rt, rt.elem_raw(s, 0))
+    let at: u32 = node_of(rt, rt.elem_raw(s, 3))
+    let hit: u32 = walk_from(mut rt, a.this, root, at, meta_of(rt, a))
+    if hit == BAD { return EXC }
+    if hit == 0 { return NULL }
+    let w: u64 = wrap(mut rt, hit)
+    rt.put_elem(s, 3, w)
+    w
+}
+fn walk_from(mut rt: js.Rt, o: u64, root: u32, from: u32, how: u32) -> u32 {
+    let n: u32 = from
+    match how {
+        0 => {
+            while n != 0 && n != root { n = rt.page.doc.nodes[n].parent; if n != 0 { let r: i32 = accept_node(mut rt, o, n); if r == 0 { return BAD }; if r == 1 { return n } } }
+            0
+        }
+        1 | 2 => {
+            n = if how == 1 { rt.page.doc.nodes[n].first } else { rt.page.doc.nodes[n].last }
+            while n != 0 {
+                let r: i32 = accept_node(mut rt, o, n)
+                if r == 0 { return BAD }
+                if r == 1 { return n }
+                if r == 3 { let c: u32 = if how == 1 { rt.page.doc.nodes[n].first } else { rt.page.doc.nodes[n].last }; if c != 0 { n = c; continue } }
+                loop {
+                    let next: u32 = if how == 1 { rt.page.doc.nodes[n].next } else { rt.page.doc.nodes[n].prev }
+                    if next != 0 { n = next; break }
+                    let p: u32 = rt.page.doc.nodes[n].parent
+                    if p == 0 || p == root || p == from { return 0 }
+                    n = p
+                }
+            }
+            0
+        }
+        3 | 4 => {
+            if n == root { return 0 }
+            loop {
+                let next: u32 = if how == 4 { rt.page.doc.nodes[n].next } else { rt.page.doc.nodes[n].prev }
+                while next != 0 {
+                    n = next
+                    let r: i32 = accept_node(mut rt, o, n)
+                    if r == 0 { return BAD }
+                    if r == 1 { return n }
+                    next = if how == 4 { rt.page.doc.nodes[n].first } else { rt.page.doc.nodes[n].last }
+                    if r == 2 || next == 0 { next = if how == 4 { rt.page.doc.nodes[n].next } else { rt.page.doc.nodes[n].prev } }
+                }
+                n = rt.page.doc.nodes[n].parent
+                if n == 0 || n == root { return 0 }
+                let r: i32 = accept_node(mut rt, o, n)
+                if r == 0 { return BAD }
+                if r == 1 { return 0 }
+            }
+            0
+        }
+        5 => {
+            while n != root {
+                let p: u32 = rt.page.doc.nodes[n].prev
+                while p != 0 {
+                    n = p
+                    let r: i32 = accept_node(mut rt, o, n)
+                    if r == 0 { return BAD }
+                    while r != 2 && rt.page.doc.nodes[n].last != 0 { n = rt.page.doc.nodes[n].last; r = accept_node(mut rt, o, n); if r == 0 { return BAD } }
+                    if r == 1 { return n }
+                    p = rt.page.doc.nodes[n].prev
+                }
+                if n == root || rt.page.doc.nodes[n].parent == 0 { return 0 }
+                n = rt.page.doc.nodes[n].parent
+                let r: i32 = accept_node(mut rt, o, n)
+                if r == 0 { return BAD }
+                if r == 1 { return n }
+            }
+            0
+        }
+        _ => {
+            let r: i32 = 1
+            loop {
+                let next: u32 = if r == 2 { rt.page.doc.skip_in(n, root) } else { rt.page.doc.next_in(n, root) }
+                if next == 0 { return 0 }
+                n = next
+                r = accept_node(mut rt, o, n)
+                if r == 0 { return BAD }
+                if r == 1 { return n }
+            }
+            0
+        }
+    }
+}
+fn nodeiter_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("root", 0u32), ("whatToShow", 1), ("filter", 2)] { add_meta(mut rt, p, n, walk_field, G, 0, i) }
+    rt.members(p, [.{ name: "nextNode", f: iter_next, kind: M }, .{ name: "previousNode", f: iter_prev, kind: M }, .{ name: "detach", f: give_undef, kind: M }, .{ name: "referenceNode", f: iter_ref, kind: G }, .{ name: "pointerBeforeReferenceNode", f: iter_before, kind: G }])
+    rt.tag(p, "NodeIterator")
+}
+fn this_iter(mut rt: js.Rt, a: js.Args) -> u32 { if rt.host_tag(a.this) == TAG_NODEITER { return rt.host_payload(a.this) }; rt.throw_type("Illegal invocation"); BAD }
+fn iter_ref(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_iter(mut rt, a); if i == BAD { return EXC }; let n: u32 = rt.page.doc.iters[i].at; wrap(mut rt, n) }
+fn iter_before(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = this_iter(mut rt, a); if i == BAD { EXC } else { js.bool(rt.page.doc.iters[i].before) } }
+fn iter_go(mut rt: js.Rt, a: js.Args, fwd: bool) -> u64 {
+    let i: u32 = this_iter(mut rt, a)
+    if i == BAD { return EXC }
+    let it: dom.Iter = rt.page.doc.iters[i]
+    let n: u32 = it.at
+    let before: bool = it.before
+    loop {
+        if fwd { if before { before = false } else { let x: u32 = rt.page.doc.next_in(n, it.root); if x == 0 { return NULL }; n = x } }
+        else { if !before { before = true } else { let x: u32 = rt.page.doc.prev_in(n, it.root); if x == 0 { return NULL }; n = x } }
+        let r: i32 = accept_node(mut rt, a.this, n)
+        if r == 0 { return EXC }
+        if r == 1 { break }
+    }
+    rt.page.doc.iters[i].at = n
+    rt.page.doc.iters[i].before = before
+    wrap(mut rt, n)
+}
+fn iter_next(mut rt: js.Rt, a: js.Args) -> u64 { iter_go(mut rt, a, true) }
+fn iter_prev(mut rt: js.Rt, a: js.Args) -> u64 { iter_go(mut rt, a, false) }

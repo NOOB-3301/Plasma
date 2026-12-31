@@ -1,0 +1,728 @@
+/// Form controls, forms, their validity, dialogs, details and popovers.
+namespace web
+
+// ---- Shared by controls
+
+fn control_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    let class: u32 = class_of_proto(rt, p)
+    add_control(mut rt, p, class != W_H_OBJECT_ELEMENT && class != W_H_FIELD_SET_ELEMENT)
+    if class == W_H_FIELD_SET_ELEMENT { rt.members(p, [.{ name: "elements", f: form_elements, kind: G }, .{ name: "type", f: control_type, kind: G }]) }
+    if class == W_H_BUTTON_ELEMENT { rt.members(p, [.{ name: "formAction", f: get_form_action, kind: G }, .{ name: "formAction", f: set_form_action, len: 1, kind: S }]); add_invokers(mut rt, p) }
+}
+fn add_control(mut rt: js.Rt, p: u64, labels: bool) {
+    rt.members(p, [
+        .{ name: "form", f: control_form, kind: G },
+        .{ name: "willValidate", f: will_validate, kind: G }, .{ name: "validity", f: get_validity, kind: G }, .{ name: "validationMessage", f: validation_message, kind: G },
+        .{ name: "checkValidity", f: check_validity, kind: M }, .{ name: "reportValidity", f: report_validity, kind: M }, .{ name: "setCustomValidity", f: set_custom_validity, len: 1, kind: M },
+    ])
+    if labels { rt.members(p, [.{ name: "labels", f: control_labels, kind: G }]) }
+}
+fn control_form(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let f: u32 = rt.page.doc.form_owner(n); wrap(mut rt, f) }
+fn control_labels(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_input(n, .Hidden) { return NULL }
+    new_list(mut rt, W_NODE_LIST, L_LABELS, n, UNDEF)
+}
+fn control_type(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let many: bool = rt.page.doc.has_attr(n, dom.names.MULTIPLE)
+    rt.str(match rt.page.doc.nodes[n].name { dom.names.FIELDSET => "fieldset", dom.names.TEXTAREA => "textarea", dom.names.OUTPUT => "output", _ => if many { "select-multiple" } else { "select-one" } })
+}
+fn get_form_action(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.FORMACTION).to_owned(); let u: str = if s == "" { rt.page.url.clone() } else { rt.page.resolve(s) ?? s }; rt.str(u) }
+fn set_form_action(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.FORMACTION, s); UNDEF }
+
+/// `popoverTargetElement` and `commandForElement`.
+fn add_invokers(mut rt: js.Rt, p: u64) {
+    add_meta(mut rt, p, "popoverTargetElement", get_invoked, G, 0, 0)
+    add_meta(mut rt, p, "popoverTargetElement", set_invoked, S, 1, 0)
+    add_meta(mut rt, p, "commandForElement", get_invoked, G, 0, 1)
+    add_meta(mut rt, p, "commandForElement", set_invoked, S, 1, 1)
+}
+fn invoked_attr(mut rt: js.Rt, i: u32) -> u32 { rt.page.doc.atoms.intern(if i == 0 { "popovertarget" } else { "commandfor" }) }
+fn elem_by_ref(rt: js.Rt, n: u32, k: u32) -> u32 { let s: str = rt.page.doc.attr_or_empty(n, k).to_owned(); let id: u32 = rt.page.doc.atoms.lookup(s) ?? 0; if id == 0 { 0 } else { rt.page.doc.id_in_tree(n, id) } }
+fn get_invoked(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = invoked_attr(mut rt, meta_of(rt, a)); let t: u32 = elem_by_ref(rt, n, k); wrap(mut rt, t) }
+fn set_invoked(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = invoked_attr(mut rt, meta_of(rt, a))
+    let t: u32 = node_of(rt, rt.arg(a, 0))
+    if t == 0 { drop_attr(mut rt, n, k); return UNDEF }
+    let id: str = rt.page.doc.attr_or_empty(t, dom.names.ID).to_owned()
+    if id == "" { rt.page.unsupported("popoverTargetElement of an element without id") }
+    put_attr(mut rt, n, k, id)
+    UNDEF
+}
+
+// ---- Validity
+
+/// Asks the regular expression engine about `pattern` and tells the document, for `:invalid`.
+fn note_pattern(mut rt: js.Rt, n: u32) {
+    let .Some(x) = rt.page.doc.attr(n, dom.names.PATTERN) else { return }
+    let pat: str = x.to_owned()
+    let v: str = rt.page.doc.value(n)
+    let bad: bool = false
+    if v != "" {
+        let s: u64 = rt.str("^(?:$pat)$$")
+        let f: u64 = rt.str("v")
+        let id: u32 = rt.regex_compile(s, f)
+        if id == js.NONE { rt.exc = UNDEF } else {
+            let subject: u64 = rt.str(v)
+            bad = rt.regex_exec(id, subject, 0, false) != 1
+            rt.exc = UNDEF
+        }
+    }
+    let was: bool = if rt.page.doc.elem(n).form is .Some(fs) { fs.view().bad_pattern } else { false }
+    if was != bad { rt.page.doc.edit_form(n) { mut fs => fs.bad_pattern = bad }; rt.page.doc.state_changed(n) }
+}
+fn validity_of(mut rt: js.Rt, n: u32) -> u32 {
+    note_pattern(mut rt, n)
+    let bad: bool = if rt.page.doc.elem(n).form is .Some(fs) { fs.view().bad_pattern } else { false }
+    rt.page.doc.validity(n) { _, _ => !bad }
+}
+fn will_validate(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.will_validate(n)) } }
+fn get_validity(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let v: u64 = hidden(rt, a.this, H_VALIDITY)
+    if v != UNDEF { return v }
+    v = rt.new_host(W_VALIDITY_STATE, TAG_VALIDITY, n)
+    rt.set_host_value(v, a.this)
+    set_hidden(mut rt, a.this, H_VALIDITY, v)
+    v
+}
+fn validity_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, bit) in [("valueMissing", dom.VALUE_MISSING), ("typeMismatch", dom.TYPE_MISMATCH), ("patternMismatch", dom.PATTERN_MISMATCH), ("tooLong", dom.TOO_LONG), ("tooShort", dom.TOO_SHORT), ("rangeUnderflow", dom.RANGE_UNDERFLOW), ("rangeOverflow", dom.RANGE_OVERFLOW), ("stepMismatch", dom.STEP_MISMATCH), ("badInput", 256u32), ("customError", dom.CUSTOM_ERROR), ("valid", 0)] { add_meta(mut rt, p, n, validity_bit, G, 0, bit) }
+    rt.tag(p, "ValidityState")
+}
+fn validity_bit(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) != TAG_VALIDITY { return rt.throw_type("Illegal invocation") }
+    let n: u32 = rt.host_payload(a.this)
+    let f: u32 = validity_of(mut rt, n)
+    let bit: u32 = meta_of(rt, a)
+    js.bool(if bit == 0 { f == 0 } else { f & bit != 0 })
+}
+fn validation_message(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let f: u32 = if rt.page.doc.will_validate(n) { validity_of(mut rt, n) } else { 0 }
+    let s: str = if f == 0 { "" } else { rt.page.doc.validation_message(n, f) }
+    rt.str(s)
+}
+fn set_custom_validity(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    rt.page.doc.edit_form(n) { mut f => f.custom_validity = s.clone() }
+    rt.page.doc.state_changed(n)
+    UNDEF
+}
+/// Whether a control satisfies its constraints; sends `invalid` when not. `handled` says a listener took care.
+fn check_control(mut rt: js.Rt, n: u32, mut handled: bool) -> bool {
+    if !rt.page.doc.will_validate(n) || validity_of(mut rt, n) == 0 { return true }
+    let w: u64 = wrap(mut rt, n)
+    handled = !fire_with(mut rt, w, "invalid", EV_CANCELABLE)
+    false
+}
+/// Checks a form's controls; `loud` focuses the first bad one, as a browser that shows its bubble does.
+fn check_form(mut rt: js.Rt, form: u32, loud: bool) -> bool {
+    let first: u32 = 0
+    let fine: bool = true
+    for n in rt.page.doc.form_elements(form) {
+        let handled: bool = false
+        if !check_control(mut rt, n, mut handled) { fine = false; if !handled && first == 0 { first = n } }
+    }
+    if loud && first != 0 { focus_node(mut rt, first, true) }
+    fine
+}
+fn check_validity(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_html(n, dom.names.FORM) { return js.bool(check_form(mut rt, n, false)) }
+    let h: bool = false
+    js.bool(check_control(mut rt, n, mut h))
+}
+fn report_validity(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_html(n, dom.names.FORM) { return js.bool(check_form(mut rt, n, true)) }
+    let h: bool = false
+    let ok: bool = check_control(mut rt, n, mut h)
+    if !ok && !h { focus_node(mut rt, n, true) }
+    js.bool(ok)
+}
+
+// ---- input and textarea
+
+fn add_text_control(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "value", f: get_value, kind: G }, .{ name: "value", f: set_value, len: 1, kind: S },
+        .{ name: "selectionStart", f: get_sel_start, kind: G }, .{ name: "selectionStart", f: set_sel_start, len: 1, kind: S },
+        .{ name: "selectionEnd", f: get_sel_end, kind: G }, .{ name: "selectionEnd", f: set_sel_end, len: 1, kind: S },
+        .{ name: "selectionDirection", f: get_sel_dir, kind: G }, .{ name: "selectionDirection", f: set_sel_dir, len: 1, kind: S },
+        .{ name: "setSelectionRange", f: set_sel_range, len: 2, kind: M }, .{ name: "setRangeText", f: set_range_text, len: 1, kind: M }, .{ name: "select", f: select_all_text, kind: M },
+    ])
+}
+fn input_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    add_control(mut rt, p, true)
+    add_text_control(mut rt, p)
+    add_invokers(mut rt, p)
+    rt.members(p, [
+        .{ name: "checked", f: get_checked, kind: G }, .{ name: "checked", f: set_checked, len: 1, kind: S },
+        .{ name: "indeterminate", f: get_indeterminate, kind: G }, .{ name: "indeterminate", f: set_indeterminate, len: 1, kind: S },
+        .{ name: "valueAsNumber", f: get_value_number, kind: G }, .{ name: "valueAsNumber", f: set_value_number, len: 1, kind: S },
+        .{ name: "valueAsDate", f: get_value_date, kind: G }, .{ name: "valueAsDate", f: set_value_date, len: 1, kind: S },
+        .{ name: "stepUp", f: step_up, kind: M }, .{ name: "stepDown", f: step_down, kind: M },
+        .{ name: "files", f: get_files, kind: G }, .{ name: "files", f: set_files, len: 1, kind: S }, .{ name: "list", f: get_datalist, kind: G }, .{ name: "showPicker", f: show_picker, kind: M },
+        .{ name: "formAction", f: get_form_action, kind: G }, .{ name: "formAction", f: set_form_action, len: 1, kind: S },
+        .{ name: "width", f: give_zero, kind: G }, .{ name: "height", f: give_zero, kind: G },
+    ])
+}
+fn textarea_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    add_control(mut rt, p, true)
+    add_text_control(mut rt, p)
+    rt.members(p, [.{ name: "type", f: control_type, kind: G }, .{ name: "defaultValue", f: child_text, kind: G }, .{ name: "defaultValue", f: node_set_text, len: 1, kind: S }, .{ name: "textLength", f: text_length, kind: G }])
+}
+fn get_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_input(n, .File) { let s: str = if rt.page.doc.elem(n).form is .Some(f) { if f.view().files.len() > 0 { "C:\\fakepath\\${f.view().files[0].name}" } else { "" } } else { "" }; return rt.str(s) }
+    let s: str = rt.page.doc.value(n)
+    rt.str(s)
+}
+fn set_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    if rt.page.doc.is_input(n, .File) {
+        if s != "" { return throw_dom(mut rt, "InvalidStateError", "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.") }
+        rt.page.doc.edit_form(n) { mut f => f.files = [] }
+        set_hidden(mut rt, a.this, H_FILES, UNDEF)
+        return UNDEF
+    }
+    rt.page.doc.set_value(n, s)
+    note_pattern(mut rt, n)
+    touched(mut rt)
+    UNDEF
+}
+fn text_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.int(dom.len16(rt.page.doc.value(n)).to_i32()) } }
+fn get_checked(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.is_checked(n)) } }
+fn set_checked(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let on: bool = rt.truthy(rt.arg(a, 0)); rt.page.doc.set_checked(n, on); touched(mut rt); UNDEF }
+fn get_indeterminate(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(if rt.page.doc.elem(n).form is .Some(f) { f.view().indeterminate } else { false }) } }
+fn set_indeterminate(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let on: bool = rt.truthy(rt.arg(a, 0)); rt.page.doc.set_indeterminate(n, on); touched(mut rt); UNDEF }
+/// Only text-like inputs have a selection scripts may see.
+fn has_selection(d: dom.Doc, n: u32) -> bool {
+    d.is_html(n, dom.names.TEXTAREA) || (match d.input_type(n) { .Text | .Search | .Tel | .Url | .Password => true, _ => false })
+}
+fn get_sel_start(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if !has_selection(rt.page.doc, n) { return NULL }; let (x, _) = rt.page.doc.selection(n); js.int(x.to_i32()) }
+fn get_sel_end(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if !has_selection(rt.page.doc, n) { return NULL }; let (_, y) = rt.page.doc.selection(n); js.int(y.to_i32()) }
+fn is_backward(d: dom.Doc, n: u32) -> bool { if d.elem(n).form is .Some(f) { f.view().sel_backward } else { false } }
+fn get_sel_dir(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if !has_selection(rt.page.doc, n) { return NULL }; let b: bool = is_backward(rt.page.doc, n); rt.str(if b { "backward" } else { "none" }) }
+fn no_selection(mut rt: js.Rt, what: str) -> u64 { throw_dom(mut rt, "InvalidStateError", "Failed to execute '$what' on 'HTMLInputElement': The input element's type does not support selection.") }
+fn put_selection(mut rt: js.Rt, n: u32, x: u32, y: u32, back: bool) {
+    let was: (u32, u32) = rt.page.doc.selection(n)
+    rt.page.doc.set_selection(n, x, y, back)
+    let now: (u32, u32) = rt.page.doc.selection(n)
+    if was.0 != now.0 || was.1 != now.1 { let w: u64 = wrap(mut rt, n); fire_later(mut rt, w, "select", EV_BUBBLES) }
+}
+fn set_sel_start(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_selection(rt.page.doc, n) { return no_selection(mut rt, "selectionStart") }
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let (_, y) = rt.page.doc.selection(n)
+    let x: u32 = std.num.max(i, 0).to_u32()
+    put_selection(mut rt, n, x, std.num.max(x, y), false)
+    UNDEF
+}
+fn set_sel_end(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_selection(rt.page.doc, n) { return no_selection(mut rt, "selectionEnd") }
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let (x, _) = rt.page.doc.selection(n)
+    put_selection(mut rt, n, x, std.num.max(i, 0).to_u32(), false)
+    UNDEF
+}
+fn set_sel_dir(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let (x, y) = rt.page.doc.selection(n)
+    put_selection(mut rt, n, x, y, s == "backward")
+    UNDEF
+}
+fn set_sel_range(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_selection(rt.page.doc, n) { return no_selection(mut rt, "setSelectionRange") }
+    let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(y) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+    let d: u64 = rt.arg(a, 2)
+    let back: bool = js.is_str(d) && rt.str_is(d, "backward")
+    put_selection(mut rt, n, std.num.max(x, 0).to_u32(), std.num.max(y, 0).to_u32(), back)
+    UNDEF
+}
+fn select_all_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_text_control(n) { let end: u32 = dom.len16(rt.page.doc.value(n)); put_selection(mut rt, n, 0, end, false) }
+    UNDEF
+}
+fn set_range_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_selection(rt.page.doc, n) { return no_selection(mut rt, "setRangeText") }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let (sx, sy) = rt.page.doc.selection(n)
+    let x: u32 = sx
+    let y: u32 = sy
+    if a.n > 1 {
+        let .Some(p) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+        let .Some(q) = rt.to_i32(rt.arg(a, 2)) else { return EXC }
+        if p > q { return throw_dom(mut rt, "IndexSizeError", "Failed to execute 'setRangeText' on 'HTMLInputElement': The provided start value ($p) is larger than the provided end value ($q).") }
+        x = std.num.max(p, 0).to_u32()
+        y = std.num.max(q, 0).to_u32()
+    }
+    let v: str = rt.page.doc.value(n)
+    let len: u32 = dom.len16(v)
+    x = std.num.min(x, len)
+    y = std.num.min(y, len)
+    let .Some(mode) = text_or(mut rt, a, 3, "preserve") else { return EXC }
+    rt.page.doc.set_value(n, dom.splice16(v, x, y - x, s))
+    let add: u32 = dom.len16(s)
+    let end: u32 = x + add
+    let (p, q) = match mode {
+        "select" => (x, end), "start" => (x, x), "end" => (end, end)
+        _ => {
+            (if sx > y { sx - (y - x) + add } else if sx > x { x } else { sx }, if sy > y { sy - (y - x) + add } else if sy > x { end } else { sy })
+        }
+    }
+    rt.page.doc.set_selection(n, p, q, false)
+    touched(mut rt)
+    UNDEF
+}
+fn get_value_number(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let v: Option<f64> = dom.to_number(rt.page.doc.input_type(n), rt.page.doc.value(n))
+    js.num(v ?? std.f64.NAN)
+}
+fn set_value_number(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let t: dom.InputType = rt.page.doc.input_type(n)
+    if !t.is_numeric() { return throw_dom(mut rt, "InvalidStateError", "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.") }
+    let s: str = if x.is_nan() { "" } else { dom.from_number(t, x) }
+    rt.page.doc.set_value(n, s)
+    touched(mut rt)
+    UNDEF
+}
+fn is_date_type(t: dom.InputType) -> bool { t is .Date | .Month | .Week | .Time }
+fn get_value_date(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let t: dom.InputType = rt.page.doc.input_type(n)
+    if !is_date_type(t) { return NULL }
+    let .Some(x) = dom.to_number(t, rt.page.doc.value(n)) else { return NULL }
+    let c: u64 = js.OBJ0 | rt.ctor(js.C_DATE)
+    rt.construct(c, [js.num(x)], c)
+}
+fn set_value_date(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let t: dom.InputType = rt.page.doc.input_type(n)
+    if !is_date_type(t) { return throw_dom(mut rt, "InvalidStateError", "Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.") }
+    let v: u64 = rt.arg(a, 0)
+    if v == NULL { rt.page.doc.set_value(n, ""); touched(mut rt); return UNDEF }
+    let .Some(x) = rt.to_f64(v) else { return EXC }
+    rt.page.doc.set_value(n, if x.is_nan() { "" } else { dom.from_number(t, x) })
+    touched(mut rt)
+    UNDEF
+}
+fn step_input(mut rt: js.Rt, a: js.Args, sign: i64) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: i32 = 1
+    if a.n > 0 { let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; k = x }
+    if !rt.page.doc.input_type(n).is_numeric() { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'stepUp' on 'HTMLInputElement': This form element is not steppable.") }
+    let _: bool = rt.page.doc.step_by(n, k.to_i64() * sign)
+    touched(mut rt)
+    UNDEF
+}
+fn step_up(mut rt: js.Rt, a: js.Args) -> u64 { step_input(mut rt, a, 1) }
+fn step_down(mut rt: js.Rt, a: js.Args) -> u64 { step_input(mut rt, a, -1) }
+fn get_files(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.doc.is_input(n, .File) { return NULL }
+    let have: u64 = hidden(rt, a.this, H_FILES)
+    if have != UNDEF { return have }
+    let files: Vec<dom.File> = if rt.page.doc.elem(n).form is .Some(f) { f.view().files.clone() } else { [] }
+    let l: u64 = file_list(mut rt, files)
+    set_hidden(mut rt, a.this, H_FILES, l)
+    l
+}
+/// A FileList: an array with `item`, frozen in practice because nobody writes to it.
+fn file_list(mut rt: js.Rt, files: Vec<dom.File>) -> u64 {
+    let l: u64 = rt.array_with(files.len())
+    rt.root(l)
+    for f in files { let o: u64 = file_object(mut rt, f); rt.array_push(l, o) }
+    rt.method(js.ref_of(l), "item", 1, file_item)
+    l
+}
+fn file_item(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; if !js.is_obj(a.this) { return EXC }; let v: u64 = if i < 0 { UNDEF } else { rt.get(a.this, js.index_key(i.to_u64())) }; if v == UNDEF { NULL } else { v } }
+fn set_files(mut rt: js.Rt, a: js.Args) -> u64 {
+    if this_elem(mut rt, a) == 0 { return EXC }
+    let v: u64 = rt.arg(a, 0)
+    if js.is_nullish(v) { return UNDEF }
+    rt.page.unsupported("setting input.files from a script")
+    set_hidden(mut rt, a.this, H_FILES, v)
+    UNDEF
+}
+/// The user chose files: the driver calls this, for tests' `setInputFiles` too.
+pub fn choose_files(mut rt: js.Rt, n: u32, move files: Vec<dom.File>) {
+    rt.page.doc.edit_form(n) { mut f => f.files = files.clone() }
+    rt.page.doc.state_changed(n)
+    let w: u64 = wrap(mut rt, n)
+    set_hidden(mut rt, w, H_FILES, UNDEF)
+    fire_with(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED)
+    let _: bool = fire_with(mut rt, w, "change", EV_BUBBLES)
+}
+fn get_datalist(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = elem_by_ref(rt, n, dom.names.LIST); wrap(mut rt, if t != 0 && rt.page.doc.is_html(t, dom.names.DATALIST) { t } else { 0 }) }
+fn show_picker(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if rt.page.doc.is_input(n, .File) { rt.page.out.push(.ChooseFiles { node: n }) }; UNDEF }
+fn datalist_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "options", f: datalist_options, kind: G }]); rt.tag(p, "HTMLDataListElement") }
+fn datalist_options(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { kept_list(mut rt, n, H_LIST, W_H_COLLECTION, L_LIST_OPTIONS) } }
+
+// ---- select and option
+
+fn select_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    add_control(mut rt, p, true)
+    rt.members(p, [
+        .{ name: "type", f: control_type, kind: G }, .{ name: "options", f: select_options, kind: G }, .{ name: "selectedOptions", f: selected_options, kind: G },
+        .{ name: "length", f: select_length, kind: G }, .{ name: "length", f: select_set_length, len: 1, kind: S },
+        .{ name: "value", f: get_value, kind: G }, .{ name: "value", f: select_set_value, len: 1, kind: S },
+        .{ name: "selectedIndex", f: select_index, kind: G }, .{ name: "selectedIndex", f: select_set_index, len: 1, kind: S },
+        .{ name: "item", f: select_item, len: 1, kind: M }, .{ name: "namedItem", f: select_named, len: 1, kind: M }, .{ name: "add", f: select_add, len: 1, kind: M }, .{ name: "remove", f: select_remove, kind: M },
+        .{ name: "showPicker", f: give_undef, kind: M },
+    ])
+}
+fn select_options(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { kept_list(mut rt, n, H_LIST, W_H_OPTIONS_COLLECTION, L_OPTIONS) } }
+fn selected_options(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { new_list(mut rt, W_H_COLLECTION, L_SELECTED, n, UNDEF) } }
+fn select_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.uint(collect_nodes(mut rt, L_OPTIONS, n, "").len()) } }
+fn select_set_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; set_option_count(mut rt, n, i); UNDEF }
+fn select_set_value(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; rt.page.doc.set_select_value(n, s); touched(mut rt); UNDEF }
+fn select_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.int(rt.page.doc.selected_index(n)) } }
+fn select_set_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; rt.page.doc.set_selected_index(n, i); touched(mut rt); UNDEF }
+fn select_item(mut rt: js.Rt, a: js.Args) -> u64 { let l: u64 = select_options(mut rt, a); if l == EXC { EXC } else { list_item(mut rt, js.Args { this: l, ..a }) } }
+fn select_named(mut rt: js.Rt, a: js.Args) -> u64 { let l: u64 = select_options(mut rt, a); if l == EXC { EXC } else { list_named(mut rt, js.Args { this: l, ..a }) } }
+fn select_add(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { add_option(mut rt, n, rt.arg(a, 0), rt.arg(a, 1)) } }
+fn select_remove(mut rt: js.Rt, a: js.Args) -> u64 { if a.n == 0 { return child_remove(mut rt, a) }; let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; remove_option(mut rt, n, i); UNDEF }
+fn option_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [
+        .{ name: "form", f: option_form, kind: G }, .{ name: "selected", f: get_selected, kind: G }, .{ name: "selected", f: set_selected, len: 1, kind: S },
+        .{ name: "value", f: option_value, kind: G }, .{ name: "value", f: option_set_value, len: 1, kind: S },
+        .{ name: "text", f: option_text, kind: G }, .{ name: "text", f: node_set_text, len: 1, kind: S }, .{ name: "index", f: option_index, kind: G },
+        .{ name: "label", f: option_label, kind: G }, .{ name: "label", f: option_set_label, len: 1, kind: S },
+    ])
+}
+fn option_form(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: u32 = rt.page.doc.select_of(n); let f: u32 = if s == 0 { 0 } else { rt.page.doc.form_owner(s) }; wrap(mut rt, f) }
+fn get_selected(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.is_selected(n)) } }
+fn set_selected(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let on: bool = rt.truthy(rt.arg(a, 0)); rt.page.doc.set_selected(n, on); touched(mut rt); UNDEF }
+fn option_value(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.option_value(n); rt.str(s) }
+fn option_set_value(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.VALUE, s); UNDEF }
+fn option_text(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.option_text(n); rt.str(s) }
+fn option_label(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.LABEL).to_owned(); if s != "" { rt.str(s) } else { option_text(mut rt, a) } }
+fn option_set_label(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.LABEL, s); UNDEF }
+fn option_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: u32 = rt.page.doc.select_of(n); let v: u64 = place_in(mut rt, s, L_OPTIONS, n); if v == js.int(-1) { js.int(0) } else { v } }
+
+// ---- output, label, legend, meter
+
+fn output_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    add_control(mut rt, p, true)
+    rt.members(p, [.{ name: "type", f: control_type, kind: G }, .{ name: "value", f: node_text, kind: G }, .{ name: "value", f: node_set_text, len: 1, kind: S }, .{ name: "defaultValue", f: node_text, kind: G }])
+}
+fn label_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "control", f: label_control, kind: G }, .{ name: "form", f: label_form, kind: G }]) }
+fn label_control(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = rt.page.doc.labeled_control(n); wrap(mut rt, t) }
+fn label_form(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = rt.page.doc.labeled_control(n); let f: u32 = if t == 0 { 0 } else { rt.page.doc.form_owner(t) }; wrap(mut rt, f) }
+fn legend_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "form", f: legend_form, kind: G }]); rt.tag(p, "HTMLLegendElement") }
+fn legend_form(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let up: u32 = rt.page.doc.parent_elem(n); let f: u32 = if up != 0 && rt.page.doc.is_html(up, dom.names.FIELDSET) { rt.page.doc.form_owner(up) } else { 0 }; wrap(mut rt, f) }
+/// `progress` and `meter`: numbers held within their limits.
+fn meter_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    let bar: bool = class_of_proto(rt, p) == W_H_PROGRESS_ELEMENT
+    rt.tag(p, if bar { "HTMLProgressElement" } else { "HTMLMeterElement" })
+    for (n, i) in [("value", 0u32), ("max", 1), ("min", 2), ("low", 3), ("high", 4), ("optimum", 5)] {
+        if bar && i > 1 { continue }
+        add_meta(mut rt, p, n, meter_get, G, 0, i)
+        add_meta(mut rt, p, n, meter_set, S, 1, i)
+    }
+    rt.members(p, [.{ name: "position", f: progress_position, kind: G }, .{ name: "labels", f: control_labels, kind: G }])
+}
+fn meter_attr(rt: js.Rt, n: u32, name: str) -> Option<f64> { if rt.page.doc.attr_named(n, name) is .Some(v) { dom.parse_float(v.to_owned()) } else { .None } }
+fn meter_value(rt: js.Rt, n: u32, i: u32) -> f64 {
+    if rt.page.doc.is_html(n, dom.names.PROGRESS) {
+        let m: f64 = meter_attr(rt, n, "max") ?? 1.0
+        let max: f64 = if m > 0.0 { m } else { 1.0 }
+        return if i == 1 { max } else { std.f64.clamp(meter_attr(rt, n, "value") ?? 0.0, 0.0, max) }
+    }
+    let min: f64 = meter_attr(rt, n, "min") ?? 0.0
+    let max: f64 = std.f64.max(meter_attr(rt, n, "max") ?? 1.0, min)
+    match i {
+        1 => max, 2 => min, 0 => std.f64.clamp(meter_attr(rt, n, "value") ?? 0.0, min, max), 3 => std.f64.clamp(meter_attr(rt, n, "low") ?? min, min, max)
+        4 => std.f64.clamp(meter_attr(rt, n, "high") ?? max, min, max), _ => std.f64.clamp(meter_attr(rt, n, "optimum") ?? (min + max) / 2.0, min, max)
+    }
+}
+fn meter_get(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.num(meter_value(rt, n, meta_of(rt, a))) } }
+fn meter_set(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let name: str = called_name(mut rt, a)
+    let k: u32 = rt.page.doc.atoms.intern(name)
+    let v: u64 = rt.num_str(x)
+    let s: str = rt.to_utf8(v)
+    put_attr(mut rt, n, k, s)
+    UNDEF
+}
+fn progress_position(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if meter_attr(rt, n, "value") is .None { js.int(-1) } else { js.num(meter_value(rt, n, 0) / meter_value(rt, n, 1)) } }
+
+// ---- form
+
+fn form_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [
+        .{ name: "elements", f: form_elements, kind: G }, .{ name: "length", f: form_length, kind: G }, .{ name: "submit", f: form_submit, kind: M }, .{ name: "requestSubmit", f: request_submit, kind: M }, .{ name: "reset", f: form_reset, kind: M },
+        .{ name: "checkValidity", f: check_validity, kind: M }, .{ name: "reportValidity", f: report_validity, kind: M },
+        .{ name: "action", f: form_action, kind: G }, .{ name: "action", f: form_set_action, len: 1, kind: S }, .{ name: "relList", f: rel_list, kind: G }, .{ name: "@@iterator", f: form_iterator },
+    ])
+}
+fn form_elements(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { kept_list(mut rt, n, H_LIST, W_H_FORM_CONTROLS_COLLECTION, L_ELEMENTS) } }
+fn form_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.uint(rt.page.doc.form_elements(n).len()) } }
+fn form_iterator(mut rt: js.Rt, a: js.Args) -> u64 { let l: u64 = form_elements(mut rt, a); if l == EXC { return EXC }; rt.root(l); let f: u64 = rt.get(l, js.SYM_iterator); if f == EXC { EXC } else { rt.call(f, l, []) } }
+fn form_action(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.ACTION).to_owned(); let u: str = if s == "" { rt.page.url.clone() } else { rt.page.resolve(s) ?? s }; rt.str(u) }
+fn form_set_action(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.ACTION, s); UNDEF }
+fn form_submit(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; send_form(mut rt, n, 0); UNDEF }
+fn request_submit(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let b: u32 = 0
+    if !js.is_nullish(rt.arg(a, 0)) {
+        b = node_of(rt, rt.arg(a, 0))
+        if b == 0 || !rt.page.doc.is_submit_button(b) { return rt.throw_type("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.") }
+        if rt.page.doc.form_owner(b) != n { return throw_dom(mut rt, "NotFoundError", "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.") }
+    }
+    submit_form(mut rt, n, b)
+    UNDEF
+}
+fn form_reset(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; reset_form(mut rt, n); UNDEF }
+fn reset_form(mut rt: js.Rt, n: u32) {
+    let w: u64 = wrap(mut rt, n)
+    if fire_with(mut rt, w, "reset", EV_BUBBLES | EV_CANCELABLE) { rt.page.doc.reset_form(n); touched(mut rt) }
+}
+/// Submits as a user does: checks the controls, asks the `submit` listeners, then sends.
+pub fn submit_form(mut rt: js.Rt, form: u32, button: u32) {
+    if !rt.page.doc.has_flag(form, dom.CONNECTED) || rt.page.web.submitting.contains(form) { return }
+    rt.page.web.submitting.push(form)
+    let how: dom.Submission = rt.page.doc.submission(form, button)
+    for n in rt.page.doc.form_elements(form) { rt.page.doc.edit_form(n) { mut f => f.interacted = true }; rt.page.doc.state_changed(n) }
+    let go: bool = how.no_validate || check_form(mut rt, form, true)
+    if go {
+        let e: u64 = new_event(mut rt, W_SUBMIT_EVENT, "submit", EV_BUBBLES | EV_CANCELABLE)
+        rt.root(e)
+        let b: u64 = wrap(mut rt, button)
+        set_field(mut rt, e, "submitter", b)
+        let w: u64 = wrap(mut rt, form)
+        go = dispatch(mut rt, w, e)
+    }
+    rt.page.web.submitting.retain { x => x != form }
+    if go { send_form(mut rt, form, button) }
+}
+fn send_form(mut rt: js.Rt, form: u32, button: u32) {
+    if !rt.page.doc.has_flag(form, dom.CONNECTED) { return }
+    let how: dom.Submission = rt.page.doc.submission(form, button)
+    if how.method is .Dialog {
+        let d: u32 = form
+        while d != 0 && !rt.page.doc.is_html(d, dom.names.DIALOG) { d = rt.page.doc.parent_elem(d) }
+        let v: Option<str> = if button != 0 && rt.page.doc.attr(button, dom.names.VALUE) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        if d != 0 { close_dialog(mut rt, d, v) }
+        return
+    }
+    let entries: Vec<dom.Entry> = rt.page.doc.form_entries(form, button, 0, 0)
+    let to: str = if how.action == "" { rt.page.url.clone() } else { rt.page.resolve(how.action) ?? "" }
+    let .Some(u) = net.url_parse(to) else { return }
+    let r: net.Request = rt.page.request(to, .Document)
+    if how.method is .Get {
+        let _: bool = net.url_set(mut u, .Search, dom.encode_url(entries))
+        r.url = net.url_get(u, .Href)
+    } else {
+        r.method = "POST"
+        match how.encoding {
+            .Url => { r.headers.set("Content-Type", "application/x-www-form-urlencoded"); r.body = .Some(std.bytes.of_str(dom.encode_url(entries))) }
+            .Plain => { r.headers.set("Content-Type", "text/plain"); r.body = .Some(std.bytes.of_str(dom.encode_plain(entries))) }
+            .Multipart => {
+                let mark: str = "----PlasmaFormBoundary${rt.page.next_id()}x7MA4YWxkTrZu0gW"
+                r.headers.set("Content-Type", "multipart/form-data; boundary=$mark")
+                r.body = .Some(dom.encode_multipart(entries, mark))
+            }
+        }
+    }
+    if how.target != "" && how.target != "_self" && how.target != "_top" && how.target != "_parent" { rt.page.out.push(.OpenTab { req: move r, name: how.target.clone(), opener: false }) }
+    else { rt.page.out.push(.Navigate { req: move r, replace: false }) }
+}
+
+// ---- details, dialog, popover
+
+/// After `open` came or went: the group's others close, and `toggle` follows as a task.
+fn details_changed(mut rt: js.Rt, n: u32, open: bool) {
+    if open { close_group(mut rt, n) }
+    toggle_later(mut rt, n, open)
+}
+fn close_group(mut rt: js.Rt, n: u32) {
+    let name: str = rt.page.doc.attr_or_empty(n, dom.names.NAME).to_owned()
+    if name == "" { return }
+    let top: u32 = rt.page.doc.root_of(n)
+    let others: Vec<u32> = []
+    let at: u32 = top
+    while at != 0 {
+        if at != n && rt.page.doc.is_html(at, dom.names.DETAILS) && rt.page.doc.has_attr(at, dom.names.OPEN) && rt.page.doc.attr_or_empty(at, dom.names.NAME) == name { others.push(at) }
+        at = rt.page.doc.next_in(at, top)
+    }
+    for x in others { drop_attr(mut rt, x, dom.names.OPEN) }
+}
+fn toggle_event(mut rt: js.Rt, ty: str, open: bool, flags: u32) -> u64 {
+    let e: u64 = new_event(mut rt, W_TOGGLE_EVENT, ty, flags)
+    let o: u64 = rt.str("open")
+    let c: u64 = rt.str("closed")
+    set_field(mut rt, e, "oldState", if open { c } else { o })
+    set_field(mut rt, e, "newState", if open { o } else { c })
+    e
+}
+fn toggle_later(mut rt: js.Rt, n: u32, open: bool) {
+    let e: u64 = toggle_event(mut rt, "toggle", open, 0)
+    let w: u64 = wrap(mut rt, n)
+    dispatch_later(mut rt, w, e)
+}
+fn dialog_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [
+        .{ name: "show", f: dialog_show, kind: M }, .{ name: "showModal", f: dialog_show_modal, kind: M }, .{ name: "close", f: dialog_close, kind: M }, .{ name: "requestClose", f: dialog_request_close, kind: M },
+        .{ name: "returnValue", f: dialog_return, kind: G }, .{ name: "returnValue", f: dialog_set_return, len: 1, kind: S },
+    ])
+}
+fn is_modal(d: dom.Doc, n: u32) -> bool { if d.elem(n).form is .Some(f) { f.view().modal } else { false } }
+fn open_dialog(mut rt: js.Rt, n: u32, modal: bool) -> u64 {
+    if rt.page.doc.has_attr(n, dom.names.OPEN) {
+        if is_modal(rt.page.doc, n) == modal { return UNDEF }
+        return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a ${if modal { "non-modal" } else { "modal" }}.")
+    }
+    if modal && !rt.page.doc.has_flag(n, dom.CONNECTED) { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.") }
+    let e: u64 = toggle_event(mut rt, "beforetoggle", true, EV_CANCELABLE)
+    let w: u64 = wrap(mut rt, n)
+    if !dispatch(mut rt, w, e) || rt.page.doc.has_attr(n, dom.names.OPEN) { return UNDEF }
+    toggle_later(mut rt, n, true)
+    put_attr(mut rt, n, dom.names.OPEN, "")
+    if modal {
+        rt.page.doc.edit_form(n) { mut f => f.modal = true }
+        rt.page.doc.state_changed(n)
+        rt.page.web.top_layer.push(n)
+    }
+    let before: u32 = rt.page.doc.focus
+    rt.page.web.came_from.insert(n, before)
+    let want: u32 = first_focus(mut rt, n)
+    if want != 0 { focus_node(mut rt, want, false) } else if modal { blur_node(mut rt) }
+    UNDEF
+}
+/// What gets the focus when a dialog opens: `autofocus`, else the first thing that can have it, else the dialog.
+fn first_focus(mut rt: js.Rt, n: u32) -> u32 {
+    rt.page.refresh_styles()
+    let k: u32 = dom.names.AUTOFOCUS
+    let first: u32 = 0
+    let at: u32 = rt.page.doc.next_elem_in(n, n)
+    while at != 0 {
+        if can_focus(rt, at) { if rt.page.doc.has_attr(at, k) { return at }; if first == 0 { first = at } }
+        at = rt.page.doc.next_elem_in(at, n)
+    }
+    if first != 0 { first } else { n }
+}
+pub fn close_dialog(mut rt: js.Rt, n: u32, value: Option<str>) {
+    if !rt.page.doc.has_attr(n, dom.names.OPEN) { return }
+    let e: u64 = toggle_event(mut rt, "beforetoggle", false, 0)
+    let w: u64 = wrap(mut rt, n)
+    dispatch(mut rt, w, e)
+    toggle_later(mut rt, n, false)
+    drop_attr(mut rt, n, dom.names.OPEN)
+    rt.page.doc.edit_form(n) { mut f => f.modal = false }
+    rt.page.doc.state_changed(n)
+    rt.page.web.top_layer.retain { x => x != n }
+    if value is .Some(v) { rt.page.web.returns.insert(n, v.clone()) }
+    let back: u32 = rt.page.web.came_from.remove(n) ?? 0
+    if back != 0 && rt.page.doc.nodes[back].kind is .Element && rt.page.doc.has_flag(back, dom.CONNECTED) && (rt.page.doc.focus == 0 || rt.page.doc.contains_shadow(n, rt.page.doc.focus)) { focus_node(mut rt, back, false) }
+    else if rt.page.doc.focus != 0 && rt.page.doc.contains_shadow(n, rt.page.doc.focus) { blur_node(mut rt) }
+    fire_later(mut rt, w, "close", 0)
+}
+/// Escape or `requestClose`: `cancel` first, and close unless a listener says no.
+pub fn cancel_dialog(mut rt: js.Rt, n: u32, value: Option<str>) {
+    let w: u64 = wrap(mut rt, n)
+    if fire_with(mut rt, w, "cancel", EV_CANCELABLE) { close_dialog(mut rt, n, value) }
+}
+fn dialog_show(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { open_dialog(mut rt, n, false) } }
+fn dialog_show_modal(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { open_dialog(mut rt, n, true) } }
+fn opt_text(mut rt: js.Rt, a: js.Args) -> Option<Option<str>> { if rt.arg(a, 0) == UNDEF { return .Some(.None) }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return .None }; .Some(.Some(s)) }
+fn dialog_close(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(v) = opt_text(mut rt, a) else { return EXC }; close_dialog(mut rt, n, v); UNDEF }
+fn dialog_request_close(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(v) = opt_text(mut rt, a) else { return EXC }; if rt.page.doc.has_attr(n, dom.names.OPEN) { cancel_dialog(mut rt, n, v) }; UNDEF }
+fn dialog_return(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.web.returns.lookup(n) ?? ""; rt.str(s) }
+fn dialog_set_return(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; rt.page.web.returns.insert(n, s); UNDEF }
+
+fn popover_kind(rt: js.Rt, n: u32) -> str { if rt.page.doc.attr_named(n, "popover") is .Some(v) { match std.text.ascii_lower_str(v.to_owned()) { "" | "auto" => "auto", "hint" => "hint", _ => "manual" } } else { "" } }
+fn get_popover(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: str = popover_kind(rt, n); if k == "" { NULL } else { rt.str(k) } }
+fn set_popover(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = rt.page.doc.atoms.intern("popover"); if rt.arg(a, 0) == NULL { drop_attr(mut rt, n, k); return UNDEF }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, k, s); UNDEF }
+fn is_popover_open(d: dom.Doc, n: u32) -> bool { if d.elem(n).form is .Some(f) { f.view().popover_open } else { false } }
+/// Shows or hides a popover with its events; an `auto` one closes the others that aren't around it.
+pub fn switch_popover(mut rt: js.Rt, n: u32, open: bool) {
+    if is_popover_open(rt.page.doc, n) == open { return }
+    let e: u64 = toggle_event(mut rt, "beforetoggle", open, if open { EV_CANCELABLE } else { 0 })
+    let w: u64 = wrap(mut rt, n)
+    if !dispatch(mut rt, w, e) || is_popover_open(rt.page.doc, n) == open { return }
+    if open && popover_kind(rt, n) == "auto" { close_popovers(mut rt, n) }
+    rt.page.doc.edit_form(n) { mut f => f.popover_open = open }
+    rt.page.doc.state_changed(n)
+    rt.page.web.top_layer.retain { x => x != n }
+    if open {
+        rt.page.web.top_layer.push(n)
+        rt.page.refresh_styles()
+        let at: u32 = rt.page.doc.next_elem_in(n, n)
+        while at != 0 { if rt.page.doc.has_attr(at, dom.names.AUTOFOCUS) && can_focus(rt, at) { focus_node(mut rt, at, false); break }; at = rt.page.doc.next_elem_in(at, n) }
+    }
+    toggle_later(mut rt, n, open)
+    touched(mut rt)
+}
+/// Closes `auto` popovers that don't hold `keep` (0 = all).
+pub fn close_popovers(mut rt: js.Rt, keep: u32) {
+    for x in rt.page.web.top_layer.clone() { if is_popover_open(rt.page.doc, x) && popover_kind(rt, x) != "manual" && (keep == 0 || !rt.page.doc.contains_shadow(x, keep)) { switch_popover(mut rt, x, false) } }
+}
+fn need_popover(mut rt: js.Rt, a: js.Args, what: str) -> u32 {
+    let n: u32 = this_elem(mut rt, a)
+    if n != 0 && popover_kind(rt, n) == "" { throw_dom(mut rt, "NotSupportedError", "Failed to execute '$what' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute."); return 0 }
+    n
+}
+fn show_popover(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = need_popover(mut rt, a, "showPopover"); if n == 0 { return EXC }; if is_popover_open(rt.page.doc, n) { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'showPopover' on 'HTMLElement': The popover is already showing.") }; switch_popover(mut rt, n, true); UNDEF }
+fn hide_popover(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = need_popover(mut rt, a, "hidePopover"); if n == 0 { return EXC }; switch_popover(mut rt, n, false); UNDEF }
+fn toggle_popover(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = need_popover(mut rt, a, "togglePopover")
+    if n == 0 { return EXC }
+    let open: bool = !is_popover_open(rt.page.doc, n)
+    let v: u64 = rt.arg(a, 0)
+    if js.is_bool(v) { open = v == TRUE } else if js.is_obj(v) { let f: u64 = rt.get_named(v, "force"); if f == EXC { return EXC }; if f != UNDEF { open = rt.truthy(f) } }
+    switch_popover(mut rt, n, open)
+    js.bool(is_popover_open(rt.page.doc, n))
+}

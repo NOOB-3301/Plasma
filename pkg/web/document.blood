@@ -1,0 +1,352 @@
+/// Document, and the small classes that make or print documents.
+namespace web
+
+fn document_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    add_parent_node(mut rt, p)
+    rt.members(p, [
+        .{ name: "implementation", f: doc_implementation, kind: G },
+        .{ name: "URL", f: doc_url, kind: G }, .{ name: "documentURI", f: doc_url, kind: G },
+        .{ name: "compatMode", f: doc_compat, kind: G }, .{ name: "contentType", f: doc_type, kind: G },
+        .{ name: "characterSet", f: doc_charset, kind: G }, .{ name: "charset", f: doc_charset, kind: G }, .{ name: "inputEncoding", f: doc_charset, kind: G },
+        .{ name: "doctype", f: doc_doctype, kind: G }, .{ name: "documentElement", f: doc_html, kind: G },
+        .{ name: "head", f: doc_head, kind: G }, .{ name: "body", f: doc_body, kind: G }, .{ name: "body", f: doc_set_body, len: 1, kind: S },
+        .{ name: "title", f: doc_title, kind: G }, .{ name: "title", f: doc_set_title, len: 1, kind: S },
+        .{ name: "dir", f: doc_dir, kind: G }, .{ name: "dir", f: doc_set_dir, len: 1, kind: S },
+        .{ name: "currentScript", f: doc_script, kind: G }, .{ name: "defaultView", f: doc_view, kind: G },
+        .{ name: "readyState", f: doc_ready, kind: G }, .{ name: "visibilityState", f: doc_visibility, kind: G }, .{ name: "hidden", f: doc_hidden, kind: G },
+        .{ name: "referrer", f: doc_referrer, kind: G }, .{ name: "cookie", f: doc_cookie, kind: G }, .{ name: "cookie", f: doc_set_cookie, len: 1, kind: S },
+        .{ name: "domain", f: doc_domain, kind: G }, .{ name: "lastModified", f: doc_modified, kind: G },
+        .{ name: "location", f: doc_location, kind: G }, .{ name: "location", f: set_location, len: 1, kind: S },
+        .{ name: "activeElement", f: active_element, kind: G }, .{ name: "hasFocus", f: doc_has_focus, kind: M },
+        .{ name: "scrollingElement", f: doc_html, kind: G }, .{ name: "fonts", f: doc_fonts, kind: G },
+        .{ name: "fullscreenElement", f: give_null, kind: G }, .{ name: "pointerLockElement", f: give_null, kind: G }, .{ name: "fullscreenEnabled", f: give_false, kind: G },
+        .{ name: "designMode", f: doc_design, kind: G },
+        .{ name: "getElementById", f: doc_by_id, len: 1, kind: M },
+        .{ name: "getElementsByTagName", f: by_tag, len: 1, kind: M }, .{ name: "getElementsByClassName", f: by_class, len: 1, kind: M },
+        .{ name: "getElementsByTagNameNS", f: by_tag_ns, len: 2, kind: M }, .{ name: "getElementsByName", f: by_name, len: 1, kind: M },
+        .{ name: "createElement", f: create_element, len: 1, kind: M }, .{ name: "createElementNS", f: create_element_ns, len: 2, kind: M },
+        .{ name: "createTextNode", f: create_text, len: 1, kind: M }, .{ name: "createComment", f: create_comment, len: 1, kind: M },
+        .{ name: "createDocumentFragment", f: create_fragment, kind: M }, .{ name: "createProcessingInstruction", f: create_instruction, len: 2, kind: M },
+        .{ name: "createAttribute", f: create_attr, len: 1, kind: M }, .{ name: "createAttributeNS", f: create_attr_ns, len: 2, kind: M },
+        .{ name: "createEvent", f: create_event, len: 1, kind: M }, .{ name: "createRange", f: create_range, kind: M },
+        .{ name: "createTreeWalker", f: create_walker, len: 1, kind: M }, .{ name: "createNodeIterator", f: create_iterator, len: 1, kind: M },
+        .{ name: "importNode", f: import_node, len: 1, kind: M }, .{ name: "adoptNode", f: adopt_node, len: 1, kind: M },
+        .{ name: "getSelection", f: get_selection, kind: M },
+        .{ name: "elementFromPoint", f: element_from_point, len: 2, kind: M }, .{ name: "elementsFromPoint", f: elements_from_point, len: 2, kind: M },
+        .{ name: "caretPositionFromPoint", f: caret_position, len: 2, kind: M }, .{ name: "caretRangeFromPoint", f: caret_range, len: 2, kind: M },
+        .{ name: "execCommand", f: exec_command, len: 1, kind: M }, .{ name: "queryCommandSupported", f: give_false, len: 1, kind: M }, .{ name: "queryCommandState", f: give_false, len: 1, kind: M },
+        .{ name: "write", f: doc_write, kind: M }, .{ name: "writeln", f: doc_writeln, kind: M }, .{ name: "open", f: doc_open, kind: M }, .{ name: "close", f: give_undef, kind: M },
+        .{ name: "styleSheets", f: style_sheets, kind: G }, .{ name: "getAnimations", f: no_animations, kind: M },
+        .{ name: "adoptedStyleSheets", f: get_adopted, kind: G }, .{ name: "adoptedStyleSheets", f: set_adopted, len: 1, kind: S },
+    ])
+    for (n, k) in [("images", L_IMAGES), ("links", L_LINKS), ("forms", L_FORMS), ("scripts", L_SCRIPTS)] { add_meta(mut rt, p, n, doc_list, G, 0, k) }
+    add_handlers(mut rt, p, GLOBAL_HANDLERS)
+    add_handlers(mut rt, p, "readystatechange visibilitychange fullscreenchange fullscreenerror pointerlockchange pointerlockerror")
+    rt.tag(p, "Document")
+}
+
+fn give_null(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); NULL }
+fn give_false(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); FALSE }
+fn give_true(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); TRUE }
+fn give_undef(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); UNDEF }
+fn give_zero(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); js.int(0) }
+fn give_empty(mut rt: js.Rt, a: js.Args) -> u64 { let _: u32 = a.n; rt.empty_str }
+
+fn is_main(rt: js.Rt, n: u32) -> bool { n == rt.page.doc.root }
+fn doc_implementation(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = hidden(rt, a.this, H_OTHER)
+    if v != UNDEF { return v }
+    v = plain(mut rt, W_DOM_IMPLEMENTATION)
+    set_hidden(mut rt, a.this, H_OTHER, v)
+    v
+}
+fn doc_url(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.url.clone(); rt.str(s) }
+fn doc_compat(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let q: bool = rt.page.doc.quirks; rt.str(if q { "BackCompat" } else { "CSS1Compat" }) }
+fn doc_type(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("text/html") }
+fn doc_charset(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("UTF-8") }
+fn doc_design(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("off") }
+fn doc_modified(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("01/01/2026 00:00:00") }
+fn doc_doctype(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let at: u32 = rt.page.doc.nodes[n].first
+    while at != 0 && !(rt.page.doc.kind(at) is .Doctype) { at = rt.page.doc.nodes[at].next }
+    wrap(mut rt, at)
+}
+fn doc_html(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let e: u32 = rt.page.doc.first_elem(n); wrap(mut rt, e) }
+fn head_of(d: dom.Doc, n: u32) -> u32 {
+    let h: u32 = d.first_elem(n)
+    if h == 0 || !d.is_html(h, dom.names.HTML) { return 0 }
+    let at: u32 = d.first_elem(h)
+    while at != 0 && !d.is_html(at, dom.names.HEAD) { at = d.next_elem(at) }
+    at
+}
+fn doc_head(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let e: u32 = head_of(rt.page.doc, n); wrap(mut rt, e) }
+fn doc_body(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let e: u32 = rt.page.doc.body_of(n); wrap(mut rt, e) }
+fn doc_set_body(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let b: u32 = node_of(rt, rt.arg(a, 0))
+    if b == 0 || !rt.page.doc.is_html(b, dom.names.BODY) { return throw_dom(mut rt, "HierarchyRequestError", "Failed to set the 'body' property on 'Document': The new body element is not a 'BODY' element.") }
+    let old: u32 = rt.page.doc.body_of(n)
+    if old == b { return UNDEF }
+    let h: u32 = rt.page.doc.first_elem(n)
+    if h == 0 { return throw_dom(mut rt, "HierarchyRequestError", "Failed to set the 'body' property on 'Document': No document element exists.") }
+    if old != 0 { rt.page.doc.replace(h, b, old) } else { rt.page.doc.append(h, b) }
+    touched(mut rt)
+    UNDEF
+}
+fn title_elem(d: dom.Doc, n: u32) -> u32 {
+    let at: u32 = d.next_elem_in(n, n)
+    while at != 0 && !d.is_html(at, dom.names.TITLE) { at = d.next_elem_in(at, n) }
+    at
+}
+/// The main document's title as `document.title` gives it.
+pub fn title_of(rt: js.Rt) -> str { let t: u32 = title_elem(rt.page.doc, rt.page.doc.root); if t == 0 { "" } else { dom.collapse(rt.page.doc.child_text(t)) } }
+fn doc_title(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let t: u32 = title_elem(rt.page.doc, n); let s: str = if t == 0 { "" } else { dom.collapse(rt.page.doc.child_text(t)) }; rt.str(s) }
+fn doc_set_title(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let t: u32 = title_elem(rt.page.doc, n)
+    if t == 0 {
+        let h: u32 = head_of(rt.page.doc, n)
+        if h == 0 { return UNDEF }
+        t = rt.page.doc.new_element(dom.names.TITLE, .Html)
+        rt.page.doc.append(h, t)
+    }
+    rt.page.doc.set_text_content(t, s)
+    touched(mut rt)
+    UNDEF
+}
+fn doc_dir(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let h: u32 = rt.page.doc.first_elem(n); let s: str = if h == 0 { "" } else { rt.page.doc.attr_or_empty(h, dom.names.DIR).to_owned() }; rt.str(s) }
+fn doc_set_dir(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let h: u32 = rt.page.doc.first_elem(n); if h != 0 { put_attr(mut rt, h, dom.names.DIR, s) }; UNDEF }
+fn doc_script(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let n: u32 = rt.page.web.current_script; wrap(mut rt, n) }
+fn doc_view(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; if is_main(rt, n) { window_of(rt) } else { NULL } }
+fn doc_ready(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let r: page.Ready = if is_main(rt, n) { rt.page.ready } else { page.Ready.Complete }
+    rt.str(match r { .Loading => "loading", .Interactive => "interactive", .Complete => "complete" })
+}
+fn doc_visibility(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let v: bool = rt.page.visible; rt.str(if v { "visible" } else { "hidden" }) }
+fn doc_hidden(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.bool(!rt.page.visible) }
+fn doc_referrer(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = rt.page.referrer.clone(); rt.str(s) }
+fn unix_now(rt: js.Rt) -> i64 { (rt.page.clock.origin_ms + rt.page.now()).to_i64() }
+fn doc_cookie(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let .Some(u) = net.url_parse(rt.page.url) else { return rt.empty_str }
+    let out: str = ""
+    for c in rt.page.cookies.cookies_for(u, .Script, unix_now(rt)) {
+        if out != "" { out.push("; ") }
+        if c.name != "" { out.push(c.name); out.push("=") }
+        out.push(c.value)
+    }
+    rt.str(out)
+}
+fn doc_set_cookie(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(u) = net.url_parse(rt.page.url) else { return UNDEF }
+    let now: i64 = unix_now(rt)
+    let _r: Result<(), str> = rt.page.cookies.set_from_header(u, s, now, false, false)
+    let url: str = rt.page.url.clone()
+    rt.page.out.push(.SetCookie { url, text: s })
+    UNDEF
+}
+fn doc_domain(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = url_part(rt.page.url, .Hostname); rt.str(s) }
+fn url_part(url: str, part: net.UrlPart) -> str { if net.url_parse(url) is .Some(u) { net.url_get(u, part) } else { "" } }
+fn doc_location(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let g: u64 = window_of(rt); rt.get_named(g, "location") }
+fn doc_has_focus(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.bool(rt.page.focused) }
+fn doc_list(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; new_list(mut rt, W_H_COLLECTION, meta_of(rt, a), n, UNDEF) }
+
+fn doc_by_id(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 || !rt.need_args(a, 1, "getElementById' on 'Document") { return EXC }
+    if !is_main(rt, n) { return by_id_below(mut rt, a) }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(id) = rt.page.doc.atoms.lookup(s) else { return NULL }
+    let hit: u32 = if id == 0 { 0 } else { rt.page.doc.by_id(id) }
+    wrap(mut rt, hit)
+}
+fn by_tag(mut rt: js.Rt, a: js.Args) -> u64 { list_by(mut rt, a, L_TAG, 0, W_H_COLLECTION) }
+fn by_class(mut rt: js.Rt, a: js.Args) -> u64 { list_by(mut rt, a, L_CLASS, 0, W_H_COLLECTION) }
+fn by_tag_ns(mut rt: js.Rt, a: js.Args) -> u64 { list_by(mut rt, a, L_TAG, 1, W_H_COLLECTION) }
+fn by_name(mut rt: js.Rt, a: js.Args) -> u64 { list_by(mut rt, a, L_NAME, 0, W_NODE_LIST) }
+fn list_by(mut rt: js.Rt, a: js.Args, kind: u32, i: u32, class: u32) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let s: u64 = rt.to_str(rt.arg(a, i))
+    if s == EXC { EXC } else { new_list(mut rt, class, kind, n, s) }
+}
+
+fn good_name(s: str) -> bool {
+    if s == "" { return false }
+    let c: u8 = s.byte(0)
+    let l: u8 = c | 32
+    if !(l >= 'a' && l <= 'z' || c >= 128 || c == '_' || c == ':') { return false }
+    for i in 0..s.len() { let b: u8 = s.byte(i); if b <= ' ' || b == '>' || b == '/' || b == '=' && i > 0 { return false } }
+    true
+}
+fn bad_name(mut rt: js.Rt, what: str, s: str) -> u64 { throw_dom(mut rt, "InvalidCharacterError", "Failed to execute '$what' on 'Document': The tag name provided ('$s') is not a valid name.") }
+fn create_element(mut rt: js.Rt, a: js.Args) -> u64 {
+    if this_node(mut rt, a) == 0 || !rt.need_args(a, 1, "createElement' on 'Document") { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let k: u32 = rt.page.doc.atoms.lookup(s) ?? 0
+    if k == 0 || k >= dom.names.COUNT {
+        if !good_name(s) { return bad_name(mut rt, "createElement", s) }
+        k = rt.page.doc.atoms.intern_lower(s)
+    }
+    if rt.page.web.custom.len() > 0 && rt.page.web.custom_ids.get_view(k) is .Some(d) { return create_custom(mut rt, d) }
+    if js.is_obj(rt.arg(a, 1)) {
+        let is: u64 = rt.get_named(rt.arg(a, 1), "is")
+        if is == EXC { return EXC }
+        if is != UNDEF { rt.page.unsupported("customized built-in elements (is=)") }
+    }
+    let n: u32 = rt.page.doc.new_element(k, .Html)
+    wrap(mut rt, n)
+}
+fn create_element_ns(mut rt: js.Rt, a: js.Args) -> u64 {
+    if this_node(mut rt, a) == 0 || !rt.need_args(a, 2, "createElementNS' on 'Document") { return EXC }
+    let .Some(ns) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let .Some(q) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    if !good_name(q) { return bad_name(mut rt, "createElementNS", q) }
+    let i: u64 = q.find(":") ?? std.u64.MAX
+    let pre: str = if i == std.u64.MAX { "" } else { q[0..i].clone() }
+    let local: str = if i == std.u64.MAX { q.clone() } else { q[i + 1..].clone() }
+    if pre != "" && ns == "" { return throw_dom(mut rt, "NamespaceError", "Failed to execute 'createElementNS' on 'Document': The namespace URI provided ('') is not valid for the qualified name provided ('$q').") }
+    if ns == dom.HTML_URI && pre == "" && rt.page.web.custom.len() > 0 {
+        let k: u32 = rt.page.doc.atoms.intern(local)
+        if rt.page.web.custom_ids.get_view(k) is .Some(d) { return create_custom(mut rt, d) }
+    }
+    let n: u32 = rt.page.doc.new_element_ns(ns, pre, local)
+    wrap(mut rt, n)
+}
+fn create_text(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let n: u32 = rt.page.doc.new_text(s); wrap(mut rt, n) }
+fn create_comment(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let n: u32 = rt.page.doc.new_comment(s); wrap(mut rt, n) }
+fn create_fragment(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let n: u32 = rt.page.doc.new_fragment(); wrap(mut rt, n) }
+fn create_instruction(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    let k: u32 = rt.page.doc.atoms.intern(t)
+    let n: u32 = rt.page.doc.new_instruction(k, s)
+    wrap(mut rt, n)
+}
+fn create_event(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let class: u32 = match std.text.ascii_lower_str(s) {
+        "event" | "events" | "htmlevents" => W_EVENT, "customevent" => W_CUSTOM_EVENT, "mouseevent" | "mouseevents" => W_MOUSE_EVENT
+        "uievent" | "uievents" => W_UI_EVENT, "keyboardevent" => W_KEYBOARD_EVENT, "focusevent" => W_FOCUS_EVENT, "messageevent" => W_MESSAGE_EVENT
+        _ => return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'createEvent' on 'Document': The provided event type ('$s') is invalid.")
+    }
+    let p: u64 = rt.proto(class)
+    let t: u64 = rt.empty_str
+    make_event(mut rt, p, class, t, 0)
+}
+fn import_node(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = arg_node(mut rt, a, 0, "importNode")
+    if n == 0 { return EXC }
+    let c: u32 = copy_node(mut rt, n, rt.truthy(rt.arg(a, 1)))
+    wrap(mut rt, c)
+}
+fn adopt_node(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = arg_node(mut rt, a, 0, "adoptNode")
+    if n == 0 { return EXC }
+    if rt.page.doc.nodes[n].parent != 0 { rt.page.doc.remove(n); touched(mut rt) }
+    rt.arg(a, 0)
+}
+/// The focused element as `root` (a document or shadow root) may see it.
+fn active_element(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let f: u32 = rt.page.doc.focus
+    if f != 0 && !rt.page.doc.has_flag(f, dom.CONNECTED) { f = 0 }
+    if f != 0 {
+        f = retarget(rt.page.doc, f, n)
+        if rt.page.doc.root_of(f) == n { return wrap(mut rt, f) }
+    }
+    let b: u32 = if is_main(rt, n) { rt.page.doc.body() } else { 0 }
+    wrap(mut rt, b)
+}
+/// Text goes to the parser when it is still at work, see `take_written`.
+fn doc_write(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: str = ""
+    for i in 0..a.n { let .Some(t) = rt.to_text(rt.arg(a, i)) else { return EXC }; s.push(t) }
+    if rt.page.ready is .Loading { rt.page.web.written.push(s) } else { rt.page.unsupported("document.write after loading") }
+    UNDEF
+}
+fn doc_writeln(mut rt: js.Rt, a: js.Args) -> u64 { let r: u64 = doc_write(mut rt, a); if rt.page.ready is .Loading { rt.page.web.written.push("\n") }; r }
+fn doc_open(mut rt: js.Rt, a: js.Args) -> u64 { if !(rt.page.ready is .Loading) { rt.page.unsupported("document.open after loading") }; a.this }
+/// What scripts wrote with `document.write` since the last call: feed it to the parser at its script's place.
+pub fn take_written(mut rt: js.Rt) -> str { std.mem.replace(mut rt.page.web.written, "") }
+fn exec_command(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    if s == "copy" || s == "cut" {
+        let t: str = selected_text(rt)
+        if t == "" { return FALSE }
+        rt.page.clipboard = t
+        return TRUE
+    }
+    if s == "insertText" {
+        let .Some(t) = rt.to_text(rt.arg(a, 2)) else { return EXC }
+        return js.bool(type_text(mut rt, t))
+    }
+    rt.page.unsupported("document.execCommand('$s')")
+    FALSE
+}
+
+// ---- DOMImplementation, DOMParser, XMLSerializer
+
+fn implementation_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "createHTMLDocument", f: make_html_document, kind: M }, .{ name: "createDocument", f: make_document, len: 2, kind: M },
+        .{ name: "createDocumentType", f: make_doctype, len: 3, kind: M }, .{ name: "hasFeature", f: give_true, kind: M },
+    ])
+    rt.tag(p, "DOMImplementation")
+}
+fn make_html_document(mut rt: js.Rt, a: js.Args) -> u64 {
+    let title: str = ""
+    if rt.arg(a, 0) != UNDEF { let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return EXC }; title = "<title></title>"; let n: u32 = rt.page.doc.new_document(); rt.page.doc.parse_document(n, "<!DOCTYPE html><head>$title</head><body></body>"); let e: u32 = title_elem(rt.page.doc, n); rt.page.doc.set_text_content(e, t); return wrap(mut rt, n) }
+    let n: u32 = rt.page.doc.new_document()
+    rt.page.doc.parse_document(n, "<!DOCTYPE html><head>$title</head><body></body>")
+    wrap(mut rt, n)
+}
+fn make_document(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(ns) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let .Some(q) = text_or_empty(mut rt, rt.arg(a, 1)) else { return EXC }
+    let n: u32 = rt.page.doc.new_document()
+    if q != "" { let e: u32 = rt.page.doc.new_element_ns(ns, "", q); rt.page.doc.append(n, e) }
+    rt.node_wrapper(n, W_XML_DOCUMENT, TAG_NODE)
+}
+fn make_doctype(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(q) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(x) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    let .Some(y) = rt.to_text(rt.arg(a, 2)) else { return EXC }
+    let k: u32 = rt.page.doc.atoms.intern(q)
+    let n: u32 = rt.page.doc.new_doctype(k, x, y)
+    wrap(mut rt, n)
+}
+fn parser_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let p: u64 = rt.ctor_proto(a, W_DOM_PARSER); if p == 0 { EXC } else { rt.new_host_from(p, TAG_PLAIN, 0) } }
+fn parser_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "parseFromString", f: parse_from_string, len: 2, kind: M }]); rt.tag(p, "DOMParser") }
+fn parse_from_string(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 2, "parseFromString' on 'DOMParser") { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    if t != "text/html" {
+        // There is no XML parser: an HTML one would accept what an XML one must refuse.
+        rt.page.unsupported("DOMParser for $t")
+        return throw_dom(mut rt, "NotSupportedError", "unsupported: DOMParser for '$t'")
+    }
+    let n: u32 = rt.page.doc.new_document()
+    rt.page.doc.parse_document(n, s)
+    wrap(mut rt, n)
+}
+fn serializer_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let p: u64 = rt.ctor_proto(a, W_XML_SERIALIZER); if p == 0 { EXC } else { rt.new_host_from(p, TAG_PLAIN, 0) } }
+fn serializer_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "serializeToString", f: serialize_to_string, len: 1, kind: M }]); rt.tag(p, "XMLSerializer") }
+fn serialize_to_string(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = arg_node(mut rt, a, 0, "serializeToString")
+    if n == 0 { return EXC }
+    let s: str = rt.page.doc.to_xml(n)
+    rt.str(s)
+}

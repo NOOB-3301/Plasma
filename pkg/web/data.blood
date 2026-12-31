@@ -1,0 +1,648 @@
+/// Structured clones, message ports, storage, performance, crypto, clipboard and data transfer.
+namespace web
+
+// ---- Structured clone, as bytes. `history.state` keeps that form, since it outlives its document.
+
+const P_UNDEF: u8 = 0
+const P_NULL: u8 = 1
+const P_TRUE: u8 = 2
+const P_FALSE: u8 = 3
+const P_INT: u8 = 4
+const P_NUM: u8 = 5
+const P_STR: u8 = 6
+const P_ARRAY: u8 = 7
+const P_OBJECT: u8 = 8
+const P_REF: u8 = 9
+const P_DATE: u8 = 10
+const P_MAP: u8 = 11
+const P_SET: u8 = 12
+const P_REGEXP: u8 = 13
+const P_BUFFER: u8 = 14
+const P_TYPED: u8 = 15
+const P_ERROR: u8 = 16
+const P_BIG: u8 = 17
+const P_PRIM: u8 = 18
+const P_HOLE: u8 = 19
+const P_FILE: u8 = 20
+
+priv struct Packer { out: std.bytes.Bytes, seen: Map<u64, u32> = Map.new() }
+
+/// The clone of a value as bytes; none after throwing (DataCloneError, or what a getter threw).
+pub fn pack(mut rt: js.Rt, v: u64) -> Option<Vec<u8>> {
+    let p: Packer = Packer { out: std.bytes.Bytes.new() }
+    if !pack_value(mut rt, mut p, v) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move p.out))
+}
+fn no_clone(mut rt: js.Rt, v: u64) -> bool { let s: str = if rt.is_callable(v) { let t: u64 = rt.to_str(v); if t == EXC { rt.exc = UNDEF; "function" } else { rt.to_utf8(t) } } else { rt.describe(v) }; let e: u64 = dom_error(mut rt, "DataCloneError", "Failed to execute 'structuredClone' on 'Window': $s could not be cloned."); rt.throw(e); false }
+fn pack_str(mut rt: js.Rt, mut p: Packer, v: u64) {
+    let t: js.Text = rt.text(v)
+    p.out.push_byte(if t.wide { 1 } else { 0 })
+    p.out.push_u32_le(t.len.to_u32())
+    if t.wide { for u in rt.units(t) { p.out.push_u16_le(u) } } else { p.out.push_bytes(rt.latin1(t)) }
+}
+fn pack_value(mut rt: js.Rt, mut p: Packer, v: u64) -> bool {
+    if js.is_str(v) { p.out.push_byte(P_STR); pack_str(mut rt, mut p, v); return true }
+    if !js.is_obj(v) {
+        if v == UNDEF { p.out.push_byte(P_UNDEF) } else if v == NULL { p.out.push_byte(P_NULL) } else if v == TRUE { p.out.push_byte(P_TRUE) } else if v == FALSE { p.out.push_byte(P_FALSE) }
+        else if js.is_int(v) { p.out.push_byte(P_INT); p.out.push_u32_le(js.as_int(v).to_u32()) }
+        else if js.is_num(v) { p.out.push_byte(P_NUM); p.out.push_u64_le(std.f64.to_bits(js.f64_of(v))) }
+        else if js.is_big(v) { p.out.push_byte(P_BIG); let s: u64 = rt.prim_str(v); pack_str(mut rt, mut p, s) }
+        else { return no_clone(mut rt, v) }
+        return true
+    }
+    if p.seen.lookup(v) is .Some(i) { p.out.push_byte(P_REF); p.out.push_u32_le(i); return true }
+    let o: u64 = js.ref_of(v)
+    let kind: u64 = rt.kind(o)
+    let id: u32 = p.seen.len().to_u32()
+    p.seen.insert(v, id)
+    if kind == js.K_ARRAY {
+        let n: u64 = rt.array_len(o)
+        p.out.push_byte(P_ARRAY)
+        p.out.push_u32_le(n.to_u32())
+        for i in 0..n {
+            let has: u64 = rt.has_own(o, js.index_key(i))
+            if has == EXC { return false }
+            if has != TRUE { p.out.push_byte(P_HOLE); continue }
+            let x: u64 = rt.get(v, js.index_key(i))
+            if x == EXC || !pack_value(mut rt, mut p, x) { return false }
+        }
+        return true
+    }
+    match kind {
+        js.K_DATE => { p.out.push_byte(P_DATE); p.out.push_u64_le(std.f64.to_bits(js.f64_of(rt.heap[o + 2]))); return true }
+        js.K_MAP | js.K_SET => {
+            p.out.push_byte(if kind == js.K_MAP { P_MAP } else { P_SET })
+            p.out.push_u32_le(rt.map_size(o).to_u32())
+            let list: Vec<u64> = []
+            let c: js.Cursor = rt.map_cursor(o)
+            loop { let e: u64 = rt.map_next(mut c); if e == 0 { break }; list.push(rt.heap[e]); if kind == js.K_MAP { list.push(rt.heap[e + 1]) } }
+            for x in list { if !pack_value(mut rt, mut p, x) { return false } }
+            return true
+        }
+        js.K_REGEXP => { p.out.push_byte(P_REGEXP); let s: u64 = rt.get_named(v, "source"); if s == EXC { return false }; pack_str(mut rt, mut p, s); let f: u64 = rt.get_named(v, "flags"); if f == EXC { return false }; pack_str(mut rt, mut p, f); return true }
+        js.K_BUFFER => { p.out.push_byte(P_BUFFER); let b: u64 = rt.heap[o + 2]; p.out.push_u32_le(rt.buffers[b].len().to_u32()); p.out.push_bytes(rt.buffers[b]); return true }
+        js.K_TYPED => { p.out.push_byte(P_TYPED); p.out.push_u32_le(rt.heap[o + 5].to_u32()); p.out.push_u32_le(rt.heap[o + 3].to_u32()); p.out.push_u32_le(rt.typed_len(o).to_u32()); let b: u64 = rt.heap[o + 2]; return pack_value(mut rt, mut p, b) }
+        js.K_PRIM => { p.out.push_byte(P_PRIM); let x: u64 = rt.heap[o + 2]; return pack_value(mut rt, mut p, x) }
+        js.K_ERROR => {
+            p.out.push_byte(P_ERROR)
+            for k in [js.A_name, js.A_message, js.A_stack] { let x: u64 = rt.get(v, k); if x == EXC { return false }; let s: u64 = if x == UNDEF { rt.empty_str } else { rt.to_str(x) }; if s == EXC { return false }; rt.root(s); pack_str(mut rt, mut p, s) }
+            return true
+        }
+        js.K_HOST => {
+            if is_blob(rt, v) { let f: dom.File = file_of(mut rt, v); p.out.push_byte(P_FILE); p.out.push_byte(if is_file(rt, v) { 1 } else { 0 }); for s in [f.name, f.mime] { p.out.push_u32_le(s.len().to_u32()); p.out.push_str(s) }; p.out.push_u64_le(std.f64.to_bits(f.modified_ms)); p.out.push_u32_le(f.bytes.len().to_u32()); p.out.push_bytes(f.bytes); return true }
+            return no_clone(mut rt, v)
+        }
+        js.K_OBJECT | js.K_ARGS => {}
+        _ => return no_clone(mut rt, v)
+    }
+    let .Some(keys) = rt.own_keys(o) else { return false }
+    let use_: Vec<u32> = []
+    for k in keys { if !rt.is_symbol_key(k) && rt.get_own(o, k).attrs & js.E != 0 { use_.push(k) } }
+    p.out.push_byte(P_OBJECT)
+    p.out.push_u32_le(use_.len().to_u32())
+    for k in use_ {
+        let s: u64 = rt.key_str(k)
+        pack_str(mut rt, mut p, s)
+        let x: u64 = rt.get(v, k)
+        if x == EXC { return false }
+        let mark: u64 = rt.root_mark()
+        rt.root(x)
+        let ok: bool = pack_value(mut rt, mut p, x)
+        rt.unroot_to(mark)
+        if !ok { return false }
+    }
+    true
+}
+
+priv struct Unpacker { at: u64 = 0, made: Vec<u64> = [] }
+/// Makes the value again. Runs no scripts, but for the constructors of dates and regular expressions.
+pub fn unpack(mut rt: js.Rt, b: Vec<u8>) -> u64 {
+    let mark: u64 = rt.root_mark()
+    let u: Unpacker = Unpacker {}
+    let v: u64 = unpack_value(mut rt, mut u, b)
+    rt.unroot_to(mark)
+    v
+}
+fn get32(mut u: Unpacker, b: Vec<u8>) -> u64 { let i: u64 = u.at; u.at += 4; b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24) }
+fn get_num(mut u: Unpacker, b: Vec<u8>) -> f64 { let lo: u64 = get32(mut u, b); let hi: u64 = get32(mut u, b); std.f64.from_bits(lo | (hi << 32)) }
+fn get_str(mut rt: js.Rt, mut u: Unpacker, b: Vec<u8>) -> u64 {
+    let wide: bool = b[u.at] == 1
+    u.at += 1
+    let n: u64 = get32(mut u, b)
+    let i: u64 = u.at
+    if !wide { u.at += n; return rt.str_latin1(b.view_of()[i..i + n]) }
+    u.at += n * 2
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for k in 0..n { units.push(b[i + k * 2].to_u16() | (b[i + k * 2 + 1].to_u16() << 8)) }
+    rt.str_utf16(units)
+}
+fn get_text(mut u: Unpacker, b: Vec<u8>) -> str { let n: u64 = get32(mut u, b); let i: u64 = u.at; u.at += n; std.text.from_utf8_lossy(b.view_of()[i..i + n]) }
+fn unpack_value(mut rt: js.Rt, mut u: Unpacker, b: Vec<u8>) -> u64 {
+    let k: u8 = b[u.at]
+    u.at += 1
+    match k {
+        P_UNDEF => UNDEF, P_NULL => NULL, P_TRUE => TRUE, P_FALSE => FALSE
+        P_INT => js.int(get32(mut u, b).to_i32()), P_NUM => js.num(get_num(mut u, b)), P_STR => get_str(mut rt, mut u, b)
+        P_REF => { let i: u64 = get32(mut u, b); u.made[i] }
+        P_BIG => { let s: u64 = get_str(mut rt, mut u, b); let g: u64 = window_of(rt); let f: u64 = rt.get_named(g, "BigInt"); let v: u64 = rt.call(f, UNDEF, [s]); if v == EXC { rt.exc = UNDEF; UNDEF } else { v } }
+        P_ARRAY => {
+            let n: u64 = get32(mut u, b)
+            let a: u64 = rt.array_with(n)
+            rt.root(a)
+            u.made.push(a)
+            let hole: bool = false
+            for i in 0..n { if b[u.at] == P_HOLE { u.at += 1; hole = true; continue }; let v: u64 = unpack_value(mut rt, mut u, b); if hole { rt.put(a, js.index_key(i), v) } else { rt.array_push(a, v) } }
+            if rt.array_len(js.ref_of(a)) != n { let _: u64 = rt.set(a, js.A_length, js.uint(n), false) }
+            a
+        }
+        P_OBJECT => {
+            let n: u64 = get32(mut u, b)
+            let o: u64 = rt.object_with(std.num.min(n, 32))
+            rt.root(o)
+            u.made.push(o)
+            for _ in 0..n { let s: u64 = get_str(mut rt, mut u, b); let key: u32 = rt.to_key(s); let v: u64 = unpack_value(mut rt, mut u, b); rt.put(o, key, v) }
+            o
+        }
+        P_DATE => { let at: u64 = u.made.len(); u.made.push(UNDEF); let t: f64 = get_num(mut u, b); let c: u64 = js.OBJ0 | rt.ctor(js.C_DATE); let v: u64 = rt.construct(c, [js.num(t)], c); rt.root(v); u.made[at] = v; v }
+        P_MAP | P_SET => {
+            let n: u64 = get32(mut u, b)
+            let p: u64 = rt.proto(if k == P_MAP { js.C_MAP } else { js.C_SET })
+            let o: u64 = rt.new_table_object(if k == P_MAP { js.K_MAP } else { js.K_SET }, p)
+            rt.root(o)
+            u.made.push(o)
+            for _ in 0..n { let x: u64 = unpack_value(mut rt, mut u, b); let y: u64 = if k == P_MAP { unpack_value(mut rt, mut u, b) } else { x }; rt.map_put(js.ref_of(o), x, y) }
+            o
+        }
+        P_REGEXP => { let at: u64 = u.made.len(); u.made.push(UNDEF); let s: u64 = get_str(mut rt, mut u, b); let f: u64 = get_str(mut rt, mut u, b); let c: u64 = js.OBJ0 | rt.ctor(js.C_REGEXP); let v: u64 = rt.construct(c, [s, f], c); rt.root(v); u.made[at] = v; v }
+        P_BUFFER => { let n: u64 = get32(mut u, b); let i: u64 = u.at; u.at += n; let v: u64 = rt.new_buffer(b.view_of()[i..i + n].to_vec()); rt.root(v); u.made.push(v); v }
+        P_TYPED => {
+            let at: u64 = u.made.len()
+            u.made.push(UNDEF)
+            let t: u64 = get32(mut u, b)
+            let off: u64 = get32(mut u, b)
+            let n: u64 = get32(mut u, b)
+            let buf: u64 = unpack_value(mut rt, mut u, b)
+            let c: u64 = js.OBJ0 | rt.ctor(js.C_INT8ARRAY + t.to_u32())
+            let v: u64 = rt.construct(c, [buf, js.uint(off), js.uint(n)], c)
+            rt.root(v)
+            u.made[at] = v
+            v
+        }
+        P_PRIM => { let at: u64 = u.made.len(); u.made.push(UNDEF); let x: u64 = unpack_value(mut rt, mut u, b); let v: u64 = rt.to_object(x); rt.root(v); u.made[at] = v; v }
+        P_ERROR => {
+            let name: u64 = get_str(mut rt, mut u, b)
+            let msg: u64 = get_str(mut rt, mut u, b)
+            let stack: u64 = get_str(mut rt, mut u, b)
+            let n: str = rt.to_utf8(name)
+            let m: str = rt.to_utf8(msg)
+            let class: u32 = match n { "TypeError" => js.C_TYPE_ERROR, "RangeError" => js.C_RANGE_ERROR, "SyntaxError" => js.C_SYNTAX_ERROR, "ReferenceError" => js.C_REFERENCE_ERROR, "EvalError" => js.C_EVAL_ERROR, "URIError" => js.C_URI_ERROR, _ => js.C_ERROR }
+            let e: u64 = rt.new_error(class, m)
+            rt.root(e)
+            rt.def(js.ref_of(e), js.A_stack, stack, js.WC)
+            u.made.push(e)
+            e
+        }
+        _ => {
+            let is_file: bool = b[u.at] == 1
+            u.at += 1
+            let name: str = get_text(mut u, b)
+            let mime: str = get_text(mut u, b)
+            let modified_ms: f64 = get_num(mut u, b)
+            let n: u64 = get32(mut u, b)
+            let i: u64 = u.at
+            u.at += n
+            let data: Vec<u8> = b.view_of()[i..i + n].to_vec()
+            let v: u64 = if is_file { file_object(mut rt, dom.File { name, mime, bytes: move data, modified_ms }) } else { blob_new(mut rt, move data, mime) }
+            rt.root(v)
+            u.made.push(v)
+            v
+        }
+    }
+}
+/// A clone in one go; EXC after throwing.
+pub fn clone_value(mut rt: js.Rt, v: u64) -> u64 {
+    if !js.is_obj(v) && !js.is_sym(v) { return v }
+    let .Some(b) = pack(mut rt, v) else { return EXC }
+    unpack(mut rt, b)
+}
+fn structured_clone(mut rt: js.Rt, a: js.Args) -> u64 { if !rt.need_args(a, 1, "structuredClone' on 'Window") { return EXC }; clone_value(mut rt, rt.arg(a, 0)) }
+
+// ---- Messages
+
+/// The ports named for transfer, as an array for the event. EXC after throwing.
+fn ports_of(mut rt: js.Rt, v: u64) -> u64 {
+    let l: u64 = v
+    if js.is_obj(v) && !rt.is_kind(v, js.K_ARRAY) { l = rt.get_named(v, "transfer"); if l == EXC { return EXC } }
+    let out: u64 = rt.new_array([])
+    if js.is_nullish(l) || !js.is_obj(l) { return out }
+    rt.root(out)
+    let .Some(xs) = rt.list_from(l) else { return EXC }
+    for x in xs { if rt.host_tag(x) == TAG_PORT { rt.array_push(out, x) } }
+    out
+}
+fn message_event(mut rt: js.Rt, data: u64, ports: u64, origin: str) -> u64 {
+    rt.root(data)
+    rt.root(ports)
+    let e: u64 = new_event(mut rt, W_MESSAGE_EVENT, "message", 0)
+    rt.root(e)
+    set_slot(mut rt, e, SLOT_FIELDS, data)
+    if origin != "" { let o: u64 = rt.str(origin); set_slot(mut rt, e, SLOT_FIELDS + 1, o) }
+    if ports != UNDEF { set_slot(mut rt, e, SLOT_FIELDS + 4, ports) }
+    e
+}
+fn win_post(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "postMessage' on 'Window") { return EXC }
+    let to: str = "*"
+    let o: u64 = rt.arg(a, 1)
+    if js.is_obj(o) { let t: u64 = rt.get_named(o, "targetOrigin"); if t == EXC { return EXC }; if t != UNDEF { let .Some(s) = rt.to_text(t) else { return EXC }; to = s } } else if o != UNDEF { let .Some(s) = rt.to_text(o) else { return EXC }; to = s }
+    let ports: u64 = ports_of(mut rt, if a.n > 2 { rt.arg(a, 2) } else if js.is_obj(o) { o } else { UNDEF })
+    if ports == EXC { return EXC }
+    rt.root(ports)
+    let v: u64 = clone_value(mut rt, rt.arg(a, 0))
+    if v == EXC { return EXC }
+    let mine: str = url_part(rt.page.url, .Origin)
+    if to != "*" && to != "/" && url_part(to, .Origin) != mine { return UNDEF }
+    let e: u64 = message_event(mut rt, v, ports, mine)
+    let g: u64 = window_of(rt)
+    set_slot(mut rt, e, SLOT_FIELDS + 3, g)
+    dispatch_later(mut rt, g, e)
+    UNDEF
+}
+fn channel_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_MESSAGE_CHANNEL)
+    if p == 0 { return EXC }
+    let c: u64 = rt.new_host_from(p, TAG_PLAIN, 0)
+    rt.root(c)
+    let x: u64 = rt.new_host(W_MESSAGE_PORT, TAG_PORT, 0)
+    rt.root(x)
+    let y: u64 = rt.new_host(W_MESSAGE_PORT, TAG_PORT, 0)
+    rt.set_host_value(x, y)
+    rt.set_host_value(y, x)
+    set_hidden(mut rt, c, H_OTHER, x)
+    set_hidden(mut rt, c, H_QUEUE, y)
+    c
+}
+fn channel_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "port1", f: channel_one, kind: G }, .{ name: "port2", f: channel_two, kind: G }]); rt.tag(p, "MessageChannel") }
+fn channel_one(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) == js.NONE { return rt.throw_type("Illegal invocation") }; hidden(rt, a.this, H_OTHER) }
+fn channel_two(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) == js.NONE { return rt.throw_type("Illegal invocation") }; hidden(rt, a.this, H_QUEUE) }
+fn port_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "postMessage", f: port_post, len: 1, kind: M }, .{ name: "start", f: port_start, kind: M }, .{ name: "close", f: port_close, kind: M }, .{ name: "onmessage", f: port_get, kind: G }, .{ name: "onmessage", f: port_set, len: 1, kind: S }])
+    add_handlers(mut rt, p, "messageerror close")
+    rt.tag(p, "MessagePort")
+}
+const PORT_OPEN: u32 = 1
+const PORT_CLOSED: u32 = 2
+fn port_bits(mut rt: js.Rt, p: u64, on: u32) { let o: u64 = js.ref_of(p); rt.heap[o + 2] = rt.heap[o + 2] | on.to_u64() }
+/// Messages for a port wait in its queue until it is started, by `start()` or by setting `onmessage`.
+fn port_post(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) != TAG_PORT { return rt.throw_type("Illegal invocation") }
+    let peer: u64 = rt.host_value(a.this)
+    let ports: u64 = UNDEF
+    if a.n > 1 { ports = ports_of(mut rt, rt.arg(a, 1)); if ports == EXC { return EXC }; rt.root(ports) }
+    let v: u64 = clone_value(mut rt, rt.arg(a, 0))
+    if v == EXC { return EXC }
+    if peer == UNDEF || rt.host_payload(peer) & PORT_CLOSED != 0 { return UNDEF }
+    if rt.host_payload(peer) & PORT_OPEN == 0 {
+        let q: u64 = hidden(rt, peer, H_QUEUE)
+        if q == UNDEF { rt.root(v); q = rt.new_array([]); set_hidden(mut rt, peer, H_QUEUE, q) }
+        rt.array_push(q, v)
+        rt.array_push(q, ports)
+        return UNDEF
+    }
+    let f: u64 = rt.closure("%port", 0, port_deliver, peer, v)
+    if ports != UNDEF && rt.array_len(js.ref_of(ports)) > 0 { rt.root(f); let e: u64 = message_event(mut rt, v, ports, ""); rt.heap[js.ref_of(f) + 4] = e }
+    queue_task(mut rt, f)
+    UNDEF
+}
+fn port_deliver(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.data(a, 0)
+    if rt.host_payload(p) & PORT_CLOSED != 0 { return UNDEF }
+    let v: u64 = rt.data(a, 1)
+    let e: u64 = if rt.host_tag(v) == TAG_EVENT { v } else { message_event(mut rt, v, UNDEF, "") }
+    dispatch(mut rt, p, e)
+    UNDEF
+}
+fn open_port(mut rt: js.Rt, p: u64) {
+    if rt.host_payload(p) & PORT_OPEN != 0 { return }
+    port_bits(mut rt, p, PORT_OPEN)
+    let q: u64 = hidden(rt, p, H_QUEUE)
+    if q == UNDEF { return }
+    set_hidden(mut rt, p, H_QUEUE, UNDEF)
+    rt.root(q)
+    let i: u64 = 0
+    while i < rt.array_len(js.ref_of(q)) {
+        let v: u64 = rt.elem_raw(js.ref_of(q), i)
+        let e: u64 = message_event(mut rt, v, rt.elem_raw(js.ref_of(q), i + 1), "")
+        dispatch_later(mut rt, p, e)
+        i += 2
+    }
+}
+fn port_start(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_PORT { return rt.throw_type("Illegal invocation") }; open_port(mut rt, a.this); UNDEF }
+fn port_close(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_PORT { return rt.throw_type("Illegal invocation") }; port_bits(mut rt, a.this, PORT_CLOSED); UNDEF }
+fn port_get(mut rt: js.Rt, a: js.Args) -> u64 { get_handler(mut rt, a) }
+fn port_set(mut rt: js.Rt, a: js.Args) -> u64 { if set_handler(mut rt, a) == EXC { return EXC }; port_start(mut rt, a) }
+
+// ---- Storage
+
+const QUOTA: u64 = 5_242_880
+fn install_storage_hooks(mut rt: js.Rt) { rt.hook_host(TAG_STORAGE, js.HostHooks { own: st_own, set: st_set, delete: st_delete, keys: st_keys }) }
+fn storage_object(mut rt: js.Rt, which: u32) -> u64 {
+    if rt.page.url.starts_with("data:") || rt.page.url.starts_with("about:") && which == 0 && rt.page.url != "about:blank" { return throw_dom(mut rt, "SecurityError", "Failed to read the 'localStorage' property from 'Window': Access is denied for this document.") }
+    let h: u32 = rt.page.web.storage_objects[which.to_u64()]
+    if h != page.NO_HANDLE { return rt.held_value(h) }
+    let v: u64 = rt.new_host(W_STORAGE, TAG_STORAGE, which)
+    let k: u32 = rt.persist(v)
+    rt.page.web.storage_objects[which.to_u64()] = k
+    v
+}
+fn get_local(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; storage_object(mut rt, 0) }
+fn get_session(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; storage_object(mut rt, 1) }
+fn storage_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "length", f: st_length, kind: G }, .{ name: "key", f: st_key, len: 1, kind: M }, .{ name: "getItem", f: st_get, len: 1, kind: M }, .{ name: "setItem", f: st_put, len: 2, kind: M }, .{ name: "removeItem", f: st_remove, len: 1, kind: M }, .{ name: "clear", f: st_clear, kind: M }])
+    rt.tag(p, "Storage")
+}
+fn st_read(rt: js.Rt, which: u32, k: str) -> Option<str> { if which == 0 { rt.page.local.items.lookup(k) } else { rt.page.session.items.lookup(k) } }
+fn st_names(rt: js.Rt, which: u32) -> Vec<str> { if which == 0 { rt.page.local.items.keys_view().to_vec() } else { rt.page.session.items.keys_view().to_vec() } }
+fn st_note(mut rt: js.Rt, which: u32, move key: Option<str>, move old: Option<str>, move new: Option<str>) { if which == 0 { rt.page.local.version += 1; rt.page.out.push(.StorageChanged { key, old, new }) } else { rt.page.session.version += 1 } }
+fn st_write(mut rt: js.Rt, which: u32, k: str, v: str) -> bool {
+    let old: Option<str> = st_read(rt, which, k)
+    if old is .Some(o) { if o == v { return true } }
+    let used: u64 = if which == 0 { rt.page.local.used } else { rt.page.session.used }
+    let gone: u64 = if old is .Some(o) { o.len() } else { 0 }
+    let more: u64 = if old is .Some(_) { v.len() } else { v.len() + k.len() }
+    if used + more - gone > QUOTA { throw_dom(mut rt, "QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value of '$k' exceeded the quota."); return false }
+    if which == 0 { rt.page.local.used = used + more - gone; rt.page.local.items.insert(k.clone(), v.clone()) } else { rt.page.session.used = used + more - gone; rt.page.session.items.insert(k.clone(), v.clone()) }
+    st_note(mut rt, which, .Some(k.clone()), old, .Some(v.clone()))
+    true
+}
+fn st_drop(mut rt: js.Rt, which: u32, k: str) {
+    let old: Option<str> = if which == 0 { rt.page.local.items.shift_remove(k) } else { rt.page.session.items.shift_remove(k) }
+    let .Some(o) = old else { return }
+    let size: u64 = o.len() + k.len()
+    if which == 0 { rt.page.local.used -= std.num.min(size, rt.page.local.used) } else { rt.page.session.used -= std.num.min(size, rt.page.session.used) }
+    st_note(mut rt, which, .Some(k.clone()), .Some(o), .None)
+}
+fn this_store(mut rt: js.Rt, a: js.Args) -> u32 { if rt.host_tag(a.this) == TAG_STORAGE { return rt.host_payload(a.this) }; rt.throw_type("Illegal invocation"); BAD }
+fn st_length(mut rt: js.Rt, a: js.Args) -> u64 { let w: u32 = this_store(mut rt, a); if w == BAD { return EXC }; js.uint(if w == 0 { rt.page.local.items.len() } else { rt.page.session.items.len() }) }
+fn st_key(mut rt: js.Rt, a: js.Args) -> u64 { let w: u32 = this_store(mut rt, a); if w == BAD { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; let l: Vec<str> = st_names(rt, w); if i < 0 || i.to_u64() >= l.len() { NULL } else { rt.str(l[i.to_u64()]) } }
+fn st_get(mut rt: js.Rt, a: js.Args) -> u64 { let w: u32 = this_store(mut rt, a); if w == BAD { return EXC }; let .Some(k) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let v: Option<str> = st_read(rt, w, k); str_or_null(mut rt, v) }
+fn st_put(mut rt: js.Rt, a: js.Args) -> u64 { let w: u32 = this_store(mut rt, a); if w == BAD || !rt.need_args(a, 2, "setItem' on 'Storage") { return EXC }; let .Some(k) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let .Some(v) = rt.to_text(rt.arg(a, 1)) else { return EXC }; if st_write(mut rt, w, k, v) { UNDEF } else { EXC } }
+fn st_remove(mut rt: js.Rt, a: js.Args) -> u64 { let w: u32 = this_store(mut rt, a); if w == BAD { return EXC }; let .Some(k) = rt.to_text(rt.arg(a, 0)) else { return EXC }; st_drop(mut rt, w, k); UNDEF }
+fn st_clear(mut rt: js.Rt, a: js.Args) -> u64 {
+    let w: u32 = this_store(mut rt, a)
+    if w == BAD { return EXC }
+    if st_names(rt, w).len() == 0 { return UNDEF }
+    if w == 0 { rt.page.local.items = Map.new(); rt.page.local.used = 0 } else { rt.page.session.items = Map.new(); rt.page.session.used = 0 }
+    st_note(mut rt, w, .None, .None, .None)
+    UNDEF
+}
+fn st_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if rt.is_symbol_key(k) || !js.is_index(k) && rt.has(rt.proto_of(o), k) == TRUE { return js.Desc {} }
+    let name: str = rt.key_text(k)
+    let .Some(s) = st_read(rt, rt.host_payload(js.OBJ0 | o), name) else { return js.Desc {} }
+    let v: u64 = rt.str(s)
+    js.data_desc(v, js.WEC)
+}
+fn st_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
+    if rt.is_symbol_key(k) || !js.is_index(k) && rt.has(rt.proto_of(o), k) == TRUE { return ABSENT }
+    let .Some(s) = rt.to_text(v) else { return EXC }
+    let name: str = rt.key_text(k)
+    if st_write(mut rt, rt.host_payload(js.OBJ0 | o), name, s) { TRUE } else { EXC }
+}
+fn st_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { if rt.is_symbol_key(k) { return ABSENT }; let name: str = rt.key_text(k); let w: u32 = rt.host_payload(js.OBJ0 | o); st_drop(mut rt, w, name); TRUE }
+fn st_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { for s in st_names(rt, rt.host_payload(js.OBJ0 | o)) { let k: u64 = rt.str(s); out.push(rt.to_key(k)) } }
+/// Another tab changed localStorage: the driver has put the values in `Page.local`; this tells the scripts.
+pub fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) {
+    let e: u64 = new_event(mut rt, W_STORAGE_EVENT, "storage", 0)
+    rt.root(e)
+    for (n, v) in [("key", key.clone()), ("oldValue", old.clone()), ("newValue", new.clone())] { let x: u64 = str_or_null(mut rt, v); set_field(mut rt, e, n, x) }
+    let u: u64 = rt.str(url)
+    set_field(mut rt, e, "url", u)
+    let s: u64 = storage_object(mut rt, 0)
+    if s != EXC { set_field(mut rt, e, "storageArea", s) } else { rt.exc = UNDEF }
+    let g: u64 = window_of(rt)
+    let _: bool = dispatch(mut rt, g, e)
+}
+
+// ---- performance
+
+fn make_performance(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_PERFORMANCE) }
+fn performance_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "now", f: perf_now, kind: M }, .{ name: "timeOrigin", f: perf_origin, kind: G }, .{ name: "mark", f: perf_mark, len: 1, kind: M }, .{ name: "measure", f: perf_measure, len: 1, kind: M }, .{ name: "clearMarks", f: perf_clear_marks, kind: M }, .{ name: "clearMeasures", f: perf_clear_measures, kind: M },
+        .{ name: "getEntries", f: perf_entries, kind: M }, .{ name: "getEntriesByType", f: perf_by_type, len: 1, kind: M }, .{ name: "getEntriesByName", f: perf_by_name, len: 1, kind: M }, .{ name: "toJSON", f: perf_json, kind: M }, .{ name: "timing", f: perf_timing, kind: G },
+        .{ name: "clearResourceTimings", f: give_undef, kind: M }, .{ name: "setResourceTimingBufferSize", f: give_undef, len: 1, kind: M },
+    ])
+    rt.tag(p, "Performance")
+}
+fn perf_now(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.now()) }
+fn perf_origin(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.clock.origin_ms) }
+fn perf_json(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); rt.put_named(o, "timeOrigin", js.num(rt.page.clock.origin_ms)); o }
+fn perf_timing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); let t: u64 = js.num(rt.page.clock.origin_ms.floor()); for n in ["navigationStart", "fetchStart", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"] { rt.put_named(o, n, t) }; o }
+fn entry_object(mut rt: js.Rt, i: u64) -> u64 {
+    let m: page.Mark = rt.page.web.marks[i].clone()
+    let p: u64 = rt.proto(if m.measure { W_PERFORMANCE_MEASURE } else { W_PERFORMANCE_MARK })
+    let o: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 5)
+    rt.root(o)
+    let n: u64 = rt.str(m.name)
+    rt.put_named(o, "name", n)
+    let t: u64 = rt.str(if m.measure { "measure" } else { "mark" })
+    rt.put_named(o, "entryType", t)
+    rt.put_named(o, "startTime", js.num(m.start))
+    rt.put_named(o, "duration", js.num(m.duration))
+    rt.put_named(o, "detail", if m.detail == page.NO_HANDLE { NULL } else { rt.held_value(m.detail) })
+    o
+}
+fn detail_of(mut rt: js.Rt, o: u64) -> Option<u32> {
+    if !js.is_obj(o) { return .Some(page.NO_HANDLE) }
+    let d: u64 = rt.get_named(o, "detail")
+    if d == EXC { return .None }
+    if js.is_nullish(d) { return .Some(page.NO_HANDLE) }
+    let v: u64 = clone_value(mut rt, d)
+    if v == EXC { .None } else { .Some(rt.persist(v)) }
+}
+fn perf_mark(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(name) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let o: u64 = rt.arg(a, 1)
+    let start: f64 = rt.page.now()
+    if js.is_obj(o) { let s: u64 = rt.get_named(o, "startTime"); if s == EXC { return EXC }; if s != UNDEF { let .Some(x) = rt.to_f64(s) else { return EXC }; start = x } }
+    let .Some(detail) = detail_of(mut rt, o) else { return EXC }
+    rt.page.web.marks.push(page.Mark { name, measure: false, start, detail })
+    entry_object(mut rt, rt.page.web.marks.len() - 1)
+}
+/// A time given as a number or as a mark's name.
+fn mark_time(mut rt: js.Rt, v: u64, dflt: f64) -> Option<f64> {
+    if v == UNDEF { return .Some(dflt) }
+    if js.is_num(v) { return .Some(js.f64_of(v)) }
+    let .Some(s) = rt.to_text(v) else { return .None }
+    let i: u64 = rt.page.web.marks.len()
+    while i > 0 { i -= 1; if !rt.page.web.marks[i].measure && rt.page.web.marks[i].name == s { return .Some(rt.page.web.marks[i].start) } }
+    throw_dom(mut rt, "SyntaxError", "Failed to execute 'measure' on 'Performance': The mark '$s' does not exist.")
+    .None
+}
+fn perf_measure(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(name) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let o: u64 = rt.arg(a, 1)
+    let from: u64 = o
+    let to: u64 = rt.arg(a, 2)
+    let dur: u64 = UNDEF
+    if js.is_obj(o) { from = rt.get_named(o, "start"); if from == EXC { return EXC }; to = rt.get_named(o, "end"); if to == EXC { return EXC }; dur = rt.get_named(o, "duration"); if dur == EXC { return EXC } }
+    let .Some(end0) = mark_time(mut rt, to, rt.page.now()) else { return EXC }
+    let .Some(start0) = mark_time(mut rt, from, 0.0) else { return EXC }
+    let start: f64 = start0
+    let end: f64 = end0
+    if js.is_num(dur) { if from == UNDEF { start = end - js.f64_of(dur) } else { end = start + js.f64_of(dur) } }
+    let .Some(detail) = detail_of(mut rt, o) else { return EXC }
+    rt.page.web.marks.push(page.Mark { name, measure: true, start, duration: end - start, detail })
+    entry_object(mut rt, rt.page.web.marks.len() - 1)
+}
+fn perf_clear(mut rt: js.Rt, a: js.Args, measure: bool) -> u64 {
+    let all: bool = rt.arg(a, 0) == UNDEF
+    let name: str = if all { "" } else { rt.to_text(rt.arg(a, 0)) ?? "" }
+    rt.page.web.marks.retain { m => m.measure != measure || !all && m.name != name }
+    UNDEF
+}
+fn perf_clear_marks(mut rt: js.Rt, a: js.Args) -> u64 { perf_clear(mut rt, a, false) }
+fn perf_clear_measures(mut rt: js.Rt, a: js.Args) -> u64 { perf_clear(mut rt, a, true) }
+fn pick_entries(mut rt: js.Rt, name: str, ty: str) -> u64 {
+    let out: u64 = rt.new_array([])
+    rt.root(out)
+    for i in 0..rt.page.web.marks.len() {
+        if name != "" && rt.page.web.marks[i].name != name || ty != "" && ty != (if rt.page.web.marks[i].measure { "measure" } else { "mark" }) { continue }
+        let e: u64 = entry_object(mut rt, i)
+        rt.array_push(out, e)
+    }
+    out
+}
+fn perf_entries(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; pick_entries(mut rt, "", "") }
+fn perf_by_type(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; pick_entries(mut rt, "", s) }
+fn perf_by_name(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let .Some(t) = text_or(mut rt, a, 1, "") else { return EXC }; pick_entries(mut rt, s, t) }
+fn perfentry_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "toJSON", f: rect_json, kind: M }]); rt.tag(p, "PerformanceEntry") }
+
+// ---- crypto. The driver seeds the generator from the system before scripts run.
+
+fn next_random(mut rt: js.Rt) -> u64 {
+    let r: std.rand.Rng = std.rand.seeded(rt.page.web.random)
+    let v: u64 = r.next()
+    rt.page.web.random = rt.page.web.random.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    v
+}
+fn make_crypto(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_CRYPTO) }
+fn crypto_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "getRandomValues", f: random_values, len: 1, kind: M }, .{ name: "randomUUID", f: crypto_uuid, kind: M }, .{ name: "subtle", f: get_subtle, kind: G }])
+    rt.tag(p, "Crypto")
+}
+fn random_values(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if !rt.is_kind(v, js.K_TYPED) { return rt.throw_type("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.") }
+    let o: u64 = js.ref_of(v)
+    let size: u64 = rt.typed_len(o) * js.elem_bytes(rt.heap[o + 5])
+    if size > 65536 { return throw_dom(mut rt, "QuotaExceededError", "Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length ($size) exceeds the number of bytes of entropy available via this API (65536).") }
+    let b: u64 = rt.view_buffer(o)
+    let from: u64 = rt.heap[o + 3]
+    let r: u64 = 0
+    for i in 0..size { if i % 8 == 0 { r = next_random(mut rt) }; rt.buffers[b][from + i] = (r >> (i % 8 * 8)).to_u8() }
+    v
+}
+fn crypto_uuid(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let x: u64 = next_random(mut rt)
+    let y: u64 = next_random(mut rt)
+    let b: Vec<u8> = []
+    for i in 0u64..8 { b.push((x >> (i * 8)).to_u8()) }
+    for i in 0u64..8 { b.push((y >> (i * 8)).to_u8()) }
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h: str = std.enc.hex_str(b)
+    rt.str("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+}
+fn get_subtle(mut rt: js.Rt, a: js.Args) -> u64 { let v: u64 = hidden(rt, a.this, H_OTHER); if v != UNDEF { return v }; v = plain(mut rt, W_SUBTLE_CRYPTO); set_hidden(mut rt, a.this, H_OTHER, v); v }
+fn subtle_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "digest", f: subtle_digest, len: 2, kind: M }])
+    for n in ["encrypt", "decrypt", "sign", "verify", "generateKey", "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"] { rt.members(p, [.{ name: n.clone(), f: subtle_missing, kind: M }]) }
+    rt.tag(p, "SubtleCrypto")
+}
+fn subtle_missing(mut rt: js.Rt, a: js.Args) -> u64 { let n: str = called_name(mut rt, a); rt.page.unsupported("crypto.subtle.$n"); let e: u64 = dom_error(mut rt, "NotSupportedError", "unsupported: crypto.subtle.$n"); rejected(mut rt, e) }
+/// The bytes of an ArrayBuffer or a view of one.
+pub fn bytes_of(rt: js.Rt, v: u64) -> Option<Vec<u8>> {
+    if !js.is_obj(v) { return .None }
+    let o: u64 = js.ref_of(v)
+    match rt.kind(o) {
+        js.K_BUFFER => .Some(rt.buffers[rt.heap[o + 2]].clone())
+        js.K_TYPED | js.K_DATAVIEW => { let b: u64 = rt.view_buffer(o); let from: u64 = rt.heap[o + 3]; let n: u64 = if rt.kind(o) == js.K_TYPED { rt.typed_len(o) * js.elem_bytes(rt.heap[o + 5]) } else { std.num.min(rt.heap[o + 4], rt.buffers[b].len() - from) }; .Some(rt.buffers[b].view_of()[from..from + n].to_vec()) }
+        _ => .None
+    }
+}
+fn subtle_digest(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if js.is_obj(v) { v = rt.get(v, js.A_name); if v == EXC { let e: u64 = rt.take_exc(); return rejected(mut rt, e) } }
+    let .Some(alg) = rt.to_text(v) else { let e: u64 = rt.take_exc(); return rejected(mut rt, e) }
+    let .Some(data) = bytes_of(rt, rt.arg(a, 1)) else { let e: u64 = rt.new_error(js.C_TYPE_ERROR, "Failed to execute 'digest' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."); return rejected(mut rt, e) }
+    let out: Vec<u8> = match std.text.ascii_upper_str(alg) {
+        "SHA-1" => std.crypto.sha1(data).to_vec(), "SHA-256" => std.crypto.sha256(data).to_vec(), "SHA-384" => std.crypto.sha384(data).to_vec(), "SHA-512" => std.crypto.sha512(data).to_vec()
+        _ => { let e: u64 = dom_error(mut rt, "NotSupportedError", "Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Unrecognized name"); return rejected(mut rt, e) }
+    }
+    let b: u64 = rt.new_buffer(move out)
+    rt.resolved_promise(b)
+}
+
+// ---- DataTransfer and navigator.clipboard. A transfer's value is an array of type, text pairs.
+
+fn new_transfer(mut rt: js.Rt) -> u64 { let s: u64 = rt.new_array([]); let v: u64 = rt.new_host(W_DATA_TRANSFER, TAG_TRANSFER, 0); rt.set_host_value(v, s); v }
+fn transfer_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let p: u64 = rt.ctor_proto(a, W_DATA_TRANSFER); if p == 0 { return EXC }; let s: u64 = rt.new_array([]); let v: u64 = rt.new_host_from(p, TAG_TRANSFER, 0); rt.set_host_value(v, s); v }
+fn transfer_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "getData", f: dt_get, len: 1, kind: M }, .{ name: "setData", f: dt_set, len: 2, kind: M }, .{ name: "clearData", f: dt_clear, kind: M }, .{ name: "setDragImage", f: give_undef, len: 3, kind: M }, .{ name: "types", f: dt_types, kind: G }, .{ name: "files", f: dt_files, kind: G }, .{ name: "items", f: dt_items, kind: G }])
+    for n in ["dropEffect", "effectAllowed"] { let k: u32 = rt.atom(n); let v: u64 = rt.str(if n == "dropEffect" { "none" } else { "uninitialized" }); rt.def(p, k, v, js.WEC) }
+    rt.tag(p, "DataTransfer")
+}
+fn mime_word(s: str) -> str { match std.text.ascii_lower_str(s) { "text" => "text/plain", "url" => "text/uri-list", t => t.clone() } }
+fn transfer_get(mut rt: js.Rt, t: u64, ty: str) -> str { let o: u64 = js.ref_of(rt.host_value(t)); let i: u64 = 0; while i < rt.array_len(o) { if rt.str_is(rt.elem_raw(o, i), ty) { return rt.to_utf8(rt.elem_raw(o, i + 1)) }; i += 2 }; "" }
+fn transfer_put(mut rt: js.Rt, t: u64, ty: str, s: str) {
+    let l: u64 = rt.host_value(t)
+    let o: u64 = js.ref_of(l)
+    let v: u64 = rt.str(s)
+    let i: u64 = 0
+    while i < rt.array_len(o) { if rt.str_is(rt.elem_raw(o, i), ty) { rt.put_elem(o, i + 1, v); return }; i += 2 }
+    rt.root(v)
+    let k: u64 = rt.str(ty)
+    rt.array_push(l, k)
+    rt.array_push(l, v)
+}
+fn is_transfer(mut rt: js.Rt, a: js.Args) -> bool { if rt.host_tag(a.this) == TAG_TRANSFER { return true }; rt.throw_type("Illegal invocation"); false }
+fn dt_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_transfer(mut rt, a) { return EXC }; let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let s: str = transfer_get(mut rt, a.this, mime_word(t)); rt.str(s) }
+fn dt_set(mut rt: js.Rt, a: js.Args) -> u64 { if !is_transfer(mut rt, a) { return EXC }; let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }; transfer_put(mut rt, a.this, mime_word(t), s); UNDEF }
+fn dt_clear(mut rt: js.Rt, a: js.Args) -> u64 { if !is_transfer(mut rt, a) { return EXC }; let l: u64 = rt.new_array([]); if a.n > 0 { let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let w: str = mime_word(t); let o: u64 = js.ref_of(rt.host_value(a.this)); let i: u64 = 0; while i < rt.array_len(o) { if !rt.str_is(rt.elem_raw(o, i), w) { rt.array_push(l, rt.elem_raw(o, i)); rt.array_push(l, rt.elem_raw(o, i + 1)) }; i += 2 } }; rt.set_host_value(a.this, l); UNDEF }
+fn dt_types(mut rt: js.Rt, a: js.Args) -> u64 { if !is_transfer(mut rt, a) { return EXC }; let o: u64 = js.ref_of(rt.host_value(a.this)); let l: u64 = rt.new_array([]); let i: u64 = 0; while i < rt.array_len(o) { rt.array_push(l, rt.elem_raw(o, i)); i += 2 }; l }
+fn dt_files(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; file_list(mut rt, []) }
+fn dt_items(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_transfer(mut rt, a) { return EXC }
+    let o: u64 = js.ref_of(rt.host_value(a.this))
+    let l: u64 = rt.new_array([])
+    rt.root(l)
+    let i: u64 = 0
+    while i < rt.array_len(o) {
+        let x: u64 = rt.new_object()
+        rt.array_push(l, x)
+        let k: u64 = rt.str("string")
+        rt.put_named(x, "kind", k)
+        rt.put_named(x, "type", rt.elem_raw(o, i))
+        let f: u64 = rt.closure("getAsString", 1, dt_as_string, rt.elem_raw(o, i + 1), UNDEF)
+        rt.put_named(x, "getAsString", f)
+        let g: u64 = rt.closure("getAsFile", 0, give_null, UNDEF, UNDEF)
+        rt.put_named(x, "getAsFile", g)
+        i += 2
+    }
+    l
+}
+fn dt_as_string(mut rt: js.Rt, a: js.Args) -> u64 { let f: u64 = rt.arg(a, 0); if rt.is_callable(f) { rt.queue_call(f, rt.data(a, 0)) }; UNDEF }
+fn get_clipboard(mut rt: js.Rt, a: js.Args) -> u64 { let v: u64 = hidden(rt, a.this, H_QUEUE); if v != UNDEF { return v }; v = plain(mut rt, W_CLIPBOARD); set_hidden(mut rt, a.this, H_QUEUE, v); v }
+fn clipboard_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "readText", f: clip_read, kind: M }, .{ name: "writeText", f: clip_write, len: 1, kind: M }, .{ name: "read", f: clip_missing, kind: M }, .{ name: "write", f: clip_missing, len: 1, kind: M }]); rt.tag(p, "Clipboard") }
+fn clip_read(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = rt.page.clipboard.clone(); let v: u64 = rt.str(s); rt.resolved_promise(v) }
+fn clip_write(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { let e: u64 = rt.take_exc(); return rejected(mut rt, e) }; rt.page.clipboard = s; rt.resolved_promise(UNDEF) }
+fn clip_missing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("clipboard items"); let e: u64 = dom_error(mut rt, "NotAllowedError", "unsupported: clipboard items"); rejected(mut rt, e) }

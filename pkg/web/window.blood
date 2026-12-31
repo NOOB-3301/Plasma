@@ -1,0 +1,560 @@
+/// The window: its properties, timers and tasks, location, history, navigator, dialogs, media queries.
+namespace web
+
+fn install_core(mut rt: js.Rt) { install_keys(mut rt); install_lists(mut rt); install_element_hooks(mut rt); install_cssom_hooks(mut rt); install_storage_hooks(mut rt) }
+
+fn install_window(mut rt: js.Rt) {
+    let g: u64 = rt.global
+    let wp: u64 = rt.proto(W_WINDOW)
+    let _: u64 = rt.set_proto(g, js.OBJ0 | wp)
+    rt.tag(wp, "Window")
+    for n in ["window", "self", "frames", "parent", "top"] { let k: u32 = rt.atom(n); rt.def(g, k, js.OBJ0 | g, js.WEC) }
+    rt.lazy_value(g, "document", make_document_global, js.E)
+    rt.lazy_value(g, "navigator", make_navigator, js.E | js.C)
+    rt.lazy_value(g, "history", make_history, js.E | js.C)
+    rt.lazy_value(g, "screen", make_screen, js.E | js.C)
+    rt.lazy_value(g, "visualViewport", make_viewport, js.E | js.C)
+    rt.lazy_value(g, "performance", make_performance, js.WEC)
+    rt.lazy_value(g, "crypto", make_crypto, js.E | js.C)
+    rt.lazy_value(g, "customElements", make_custom, js.E | js.C)
+    rt.lazy_value(g, "CSS", make_css, js.WC)
+    rt.lazy_value(g, "console", make_console, js.WC)
+    rt.lazy_value(g, "NodeFilter", make_nodefilter, js.WC)
+    rt.members(g, [
+        .{ name: "location", f: get_location, kind: G }, .{ name: "location", f: set_location, len: 1, kind: S },
+        .{ name: "event", f: get_window_event, kind: G }, .{ name: "origin", f: get_origin, kind: G }, .{ name: "closed", f: give_false, kind: G }, .{ name: "opener", f: give_null, kind: G }, .{ name: "frameElement", f: give_null, kind: G }, .{ name: "length", f: frame_count, kind: G },
+        .{ name: "isSecureContext", f: is_secure, kind: G }, .{ name: "crossOriginIsolated", f: give_false, kind: G }, .{ name: "devicePixelRatio", f: get_dpr, kind: G },
+        .{ name: "localStorage", f: get_local, kind: G }, .{ name: "sessionStorage", f: get_session, kind: G },
+        .{ name: "setTimeout", f: set_timeout, len: 1, kind: M }, .{ name: "setInterval", f: set_interval, len: 1, kind: M }, .{ name: "clearTimeout", f: clear_timer, kind: M }, .{ name: "clearInterval", f: clear_timer, kind: M },
+        .{ name: "queueMicrotask", f: queue_microtask, len: 1, kind: M }, .{ name: "requestAnimationFrame", f: request_frame, len: 1, kind: M }, .{ name: "cancelAnimationFrame", f: cancel_frame, len: 1, kind: M },
+        .{ name: "requestIdleCallback", f: request_idle, len: 1, kind: M }, .{ name: "cancelIdleCallback", f: clear_timer, len: 1, kind: M },
+        .{ name: "alert", f: win_alert, kind: M }, .{ name: "confirm", f: win_confirm, kind: M }, .{ name: "prompt", f: win_prompt, kind: M }, .{ name: "print", f: win_print, kind: M },
+        .{ name: "open", f: win_open, kind: M }, .{ name: "close", f: win_close, kind: M }, .{ name: "focus", f: give_undef, kind: M }, .{ name: "blur", f: give_undef, kind: M }, .{ name: "stop", f: give_undef, kind: M },
+        .{ name: "getComputedStyle", f: computed_style, len: 1, kind: M }, .{ name: "matchMedia", f: match_media, len: 1, kind: M }, .{ name: "getSelection", f: get_selection, kind: M },
+        .{ name: "scroll", f: win_scroll_to, kind: M }, .{ name: "scrollTo", f: win_scroll_to, kind: M }, .{ name: "scrollBy", f: win_scroll_by, kind: M },
+        .{ name: "postMessage", f: win_post, len: 1, kind: M }, .{ name: "structuredClone", f: structured_clone, len: 1, kind: M }, .{ name: "reportError", f: win_report, len: 1, kind: M },
+    ])
+    for (n, i) in [("innerWidth", 0u32), ("innerHeight", 1), ("outerWidth", 0), ("outerHeight", 1), ("scrollX", 2), ("scrollY", 3), ("pageXOffset", 2), ("pageYOffset", 3), ("screenX", 4), ("screenY", 4), ("screenLeft", 4), ("screenTop", 4)] { add_meta(mut rt, g, n, win_size, G, 0, i) }
+    let e: u64 = rt.empty_str
+    let k: u32 = js.A_name
+    rt.def(g, k, e, js.WEC)
+    let sk: u32 = rt.atom("status")
+    rt.def(g, sk, e, js.WEC)
+    add_handlers(mut rt, g, GLOBAL_HANDLERS)
+    add_handlers(mut rt, g, WINDOW_HANDLERS)
+}
+
+fn make_document_global(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let n: u32 = rt.page.doc.root; wrap(mut rt, n) }
+fn get_window_event(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; hidden(rt, window_of(rt), H_EVENT) }
+fn get_origin(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = url_part(rt.page.url, .Origin); rt.str(if s == "" { "null" } else { s }) }
+fn is_secure(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.bool(if net.url_parse(rt.page.url) is .Some(u) { net.is_trustworthy(u) } else { false }) }
+fn get_dpr(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.env.dpr.to_f64()) }
+/// Embedded frames hold no pages here, so there are none to count; one in the page is reported.
+fn frame_count(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.int(0) }
+fn win_size(mut rt: js.Rt, a: js.Args) -> u64 {
+    match meta_of(rt, a) { 0 => js.num(rt.page.env.width.to_f64()), 1 => js.num(rt.page.env.height.to_f64()), 2 => { let (x, _) = page_scroll(rt); js.num(x) }, 3 => { let (_, y) = page_scroll(rt); js.num(y) }, _ => js.int(0) }
+}
+
+// ---- Timers, tasks and frames
+
+fn add_timer(mut rt: js.Rt, f: u64, args: u64, delay: f64, every: f64, kind: page.TimerKind) -> u32 {
+    let id: u32 = rt.page.next_id()
+    let callback: u32 = rt.persist(f)
+    let extra: u32 = if args == UNDEF { page.NO_HANDLE } else { rt.persist(args) }
+    rt.page.web.timer_seq += 1
+    let level: u32 = rt.page.web.timer_level + 1
+    let wait: f64 = if kind is .Script && level > 5 && delay < 4.0 { 4.0 } else { delay }
+    let at: f64 = if kind is .Script { rt.page.now() + wait } else { delay }
+    rt.page.timers.push(page.Timer { id, at, seq: rt.page.web.timer_seq, every, level: if kind is .Script { level } else { 0 }, kind, callback, args: extra })
+    id
+}
+fn timer_native(mut rt: js.Rt, a: js.Args, repeat: bool) -> u64 {
+    if !rt.need_args(a, 1, if repeat { "setInterval' on 'Window" } else { "setTimeout' on 'Window" }) { return EXC }
+    let f: u64 = rt.arg(a, 0)
+    let ms: f64 = 0.0
+    if rt.arg(a, 1) != UNDEF { let .Some(x) = rt.to_f64(rt.arg(a, 1)) else { return EXC }; ms = if x > 0.0 && x < 2147483648.0 { x.floor() } else { 0.0 } }
+    if !rt.is_callable(f) {
+        let .Some(src) = rt.to_text(f) else { return EXC }
+        let g: u64 = rt.run_script("(function () {\n$src\n})", "timer")
+        if g == EXC { return EXC }
+        f = g
+        rt.root(f)
+    }
+    let args: u64 = UNDEF
+    if a.n > 2 { args = rt.new_array([]); for i in 2..a.n { rt.array_push(args, rt.arg(a, i)) } }
+    let id: u32 = add_timer(mut rt, f, args, ms, if repeat { std.f64.max(ms, 1.0) } else { -1.0 }, .Script)
+    js.uint(id.to_u64())
+}
+fn set_timeout(mut rt: js.Rt, a: js.Args) -> u64 { timer_native(mut rt, a, false) }
+fn set_interval(mut rt: js.Rt, a: js.Args) -> u64 { timer_native(mut rt, a, true) }
+fn clear_timer(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if js.is_nullish(v) { return UNDEF }
+    let .Some(id) = rt.to_i32(v) else { return EXC }
+    for i in 0..rt.page.timers.len() { if rt.page.timers[i].id == id.to_u32() { drop_timer(mut rt, i); break } }
+    UNDEF
+}
+fn drop_timer(mut rt: js.Rt, i: u64) {
+    let t: page.Timer = (try rt.page.timers.swap_remove(i)).ok() ?? page.Timer { id: 0, at: 0.0, seq: 0 }
+    if t.callback != page.NO_HANDLE { rt.release(t.callback) }
+    if t.args != page.NO_HANDLE { rt.release(t.args) }
+}
+/// Runs `f` as a task of its own, soon.
+pub fn queue_task(mut rt: js.Rt, f: u64) { let _: u32 = add_timer(mut rt, f, UNDEF, 0.0, -1.0, .Task) }
+fn run_dispatch(mut rt: js.Rt, a: js.Args) -> u64 {
+    let e: u64 = rt.data(a, 1)
+    let ty: u64 = slot(rt, e, SLOT_TYPE)
+    if rt.str_is(ty, "selectionchange") { rt.page.web.selection_due = false }
+    dispatch(mut rt, rt.data(a, 0), e)
+    UNDEF
+}
+/// Sends the event as a task of its own.
+pub fn dispatch_later(mut rt: js.Rt, t: u64, e: u64) { let f: u64 = rt.closure("%dispatch", 0, run_dispatch, t, e); queue_task(mut rt, f) }
+fn fire_later(mut rt: js.Rt, t: u64, ty: str, flags: u32) { let e: u64 = new_event(mut rt, W_EVENT, ty, flags); dispatch_later(mut rt, t, e) }
+
+fn queue_microtask(mut rt: js.Rt, a: js.Args) -> u64 { let f: u64 = rt.arg(a, 0); if !rt.is_callable(f) { return rt.throw_type("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.") }; rt.queue_call(f, UNDEF); UNDEF }
+fn request_frame(mut rt: js.Rt, a: js.Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_type("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.") }
+    let id: u32 = rt.page.next_id()
+    let callback: u32 = rt.persist(f)
+    rt.page.frames.push(page.Frame { id, callback })
+    js.uint(id.to_u64())
+}
+fn cancel_frame(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(id) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    for i in 0..rt.page.frames.len() { if rt.page.frames[i].id == id.to_u32() { let h: u32 = rt.page.frames[i].callback; rt.release(h); let _ = try rt.page.frames.remove(i); break } }
+    UNDEF
+}
+fn request_idle(mut rt: js.Rt, a: js.Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_type("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.") }
+    let at: f64 = rt.page.now()
+    let id: u32 = add_timer(mut rt, f, UNDEF, at, -1.0, .Idle)
+    js.uint(id.to_u64())
+}
+fn idle_left(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let _: u64 = rt.top; js.num(20.0) }
+
+const FRAME_MS: f64 = 16.666666666666668
+
+/// Runs one thing that is due: a task, a timer, the callbacks of a frame, or a transition's end. False when nothing
+/// was due. The driver calls it until then, between looks at the network.
+pub fn run_due(mut rt: js.Rt) -> bool {
+    let now: f64 = rt.page.now()
+    let best: u64 = std.u64.MAX
+    for i in 0..rt.page.timers.len() {
+        let t: view page.Timer = rt.page.timers[i]
+        if t.at > now { continue }
+        if best == std.u64.MAX || is_sooner(t, rt.page.timers[best]) { best = i }
+    }
+    if best != std.u64.MAX { run_timer(mut rt, best); return true }
+    for i in 0..rt.page.endings.len() { if rt.page.endings[i].at <= now { run_ending(mut rt, i); return true } }
+    if frame_wanted(rt) && now >= rt.page.next_frame_ms { run_frame(mut rt, now); return true }
+    false
+}
+/// Tasks first, then timers by time, idle callbacks when there is nothing else.
+fn is_sooner(a: page.Timer, b: page.Timer) -> bool {
+    let ra: u32 = match a.kind { .Task => 0, .Script => 1, .Idle => 2 }
+    let rb: u32 = match b.kind { .Task => 0, .Script => 1, .Idle => 2 }
+    if ra != rb { return ra < rb }
+    if ra == 0 { return a.seq < b.seq }
+    a.at < b.at || a.at == b.at && a.seq < b.seq
+}
+/// When something is due next, in page time; none when nothing waits.
+pub fn next_due(rt: js.Rt) -> Option<f64> {
+    let at: f64 = std.f64.INFINITY
+    for t in rt.page.timers { if t.at < at { at = t.at } }
+    for e in rt.page.endings { if e.at < at { at = e.at } }
+    if frame_wanted(rt) && rt.page.next_frame_ms < at { at = rt.page.next_frame_ms }
+    if at == std.f64.INFINITY { .None } else { .Some(at) }
+}
+fn frame_wanted(rt: js.Rt) -> bool { rt.page.frames.len() > 0 || rt.page.web.scrolled.len() > 0 || observers_due(rt) }
+
+fn run_timer(mut rt: js.Rt, i: u64) {
+    let t: page.Timer = rt.page.timers[i]
+    let mark: u64 = rt.root_mark()
+    let f: u64 = rt.held_value(t.callback)
+    rt.root(f)
+    let args: Vec<u64> = []
+    if t.kind is .Idle {
+        let d: u64 = rt.new_object()
+        rt.root(d)
+        rt.put_named(d, "didTimeout", FALSE)
+        rt.method(js.ref_of(d), "timeRemaining", 0, idle_left)
+        args.push(d)
+    } else if t.args != page.NO_HANDLE { let v: u64 = rt.held_value(t.args); rt.root(v); for k in 0..rt.array_len(js.ref_of(v)) { args.push(rt.elem_raw(js.ref_of(v), k)) } }
+    if t.every < 0.0 { drop_timer(mut rt, i) } else {
+        rt.page.web.timer_seq += 1
+        rt.page.timers[i].seq = rt.page.web.timer_seq
+        rt.page.timers[i].level = t.level + 1
+        let wait: f64 = if t.level >= 5 { std.f64.max(t.every, 4.0) } else { t.every }
+        rt.page.timers[i].at = std.f64.max(t.at + wait, rt.page.now())
+    }
+    let outer: u32 = rt.page.web.timer_level
+    rt.page.web.timer_level = t.level
+    let g: u64 = window_of(rt)
+    rt.callback_call(f, g, args)
+    rt.page.web.timer_level = outer
+    rt.unroot_to(mark)
+    report_events(mut rt)
+}
+/// One turn of "update the rendering": scroll events, frame callbacks, then the observers that look at boxes.
+fn run_frame(mut rt: js.Rt, now: f64) {
+    rt.page.next_frame_ms = now + FRAME_MS
+    if rt.page.web.scrolled.len() > 0 {
+        for n in std.mem.take(mut rt.page.web.scrolled) {
+            if rt.page.doc.nodes[n].kind is .Free { continue }
+            let main: bool = n == rt.page.doc.html()
+            let at: u32 = if main { rt.page.doc.root } else { n }
+            let w: u64 = wrap(mut rt, at)
+            fire_with(mut rt, w, "scroll", if main { EV_BUBBLES } else { 0 })
+            fire_with(mut rt, w, "scrollend", if main { EV_BUBBLES } else { 0 })
+        }
+    }
+    let list: Vec<page.Frame> = std.mem.take(mut rt.page.frames)
+    let g: u64 = window_of(rt)
+    for f in list {
+        let c: u64 = rt.held_value(f.callback)
+        let mark: u64 = rt.root_mark()
+        rt.root(c)
+        rt.release(f.callback)
+        rt.callback_call(c, g, [js.num(now)])
+        rt.unroot_to(mark)
+    }
+    report_events(mut rt)
+    run_observers(mut rt)
+}
+fn run_ending(mut rt: js.Rt, i: u64) {
+    let e: page.Ending = (try rt.page.endings.remove(i)).ok() ?? page.Ending { at: 0.0, node: 0, gen: 0, name: "", animation: false, elapsed: 0.0, pseudo: "" }
+    if !rt.page.doc.is_live(e.node, e.gen) || !rt.page.doc.has_flag(e.node, dom.CONNECTED) { return }
+    let mark: u64 = rt.root_mark()
+    let w: u64 = wrap(mut rt, e.node)
+    rt.root(w)
+    for ty in if e.animation { ["animationstart", "animationend"] } else { ["transitionstart", "transitionend"] } {
+        let v: u64 = new_event(mut rt, if e.animation { W_ANIMATION_EVENT } else { W_TRANSITION_EVENT }, ty, EV_BUBBLES | (if e.animation { 0 } else { EV_CANCELABLE }))
+        rt.root(v)
+        let n: u64 = rt.str(e.name)
+        set_field(mut rt, v, if e.animation { "animationName" } else { "propertyName" }, n)
+        set_field(mut rt, v, "elapsedTime", js.num(if ty.ends_with("end") { e.elapsed } else { 0.0 }))
+        let p: u64 = rt.str(e.pseudo)
+        set_field(mut rt, v, "pseudoElement", p)
+        dispatch(mut rt, w, v)
+    }
+    rt.unroot_to(mark)
+}
+
+// ---- Dialogs, windows
+
+fn ask(mut rt: js.Rt, kind: page.DialogKind, message: str, default_text: str) -> page.DialogAnswer {
+    let ans: page.DialogAnswer = page.DialogAnswer { accept: rt.page.dialog_default.accept, text: rt.page.dialog_default.text.clone() }
+    if rt.page.dialog_answers.len() > 0 { ans = (try rt.page.dialog_answers.remove(0)).ok() ?? ans }
+    let answer: str = ans.text.clone() ?? default_text
+    rt.page.dialogs.push(page.Dialog { kind, message: message.clone(), default_text: default_text.clone(), accepted: ans.accept, answer: if kind is .Prompt && ans.accept { answer } else { "" } })
+    ans
+}
+fn win_alert(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }; ask(mut rt, .Alert, s, ""); UNDEF }
+fn win_confirm(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }; js.bool(ask(mut rt, .Confirm, s, "").accept) }
+fn win_prompt(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }
+    let .Some(d) = text_or(mut rt, a, 1, "") else { return EXC }
+    let r: page.DialogAnswer = ask(mut rt, .Prompt, s, d)
+    if !r.accept { return NULL }
+    let t: str = r.text ?? d
+    rt.str(t)
+}
+/// Asks `beforeunload` listeners whether the document may go. The driver calls it before a navigation.
+pub fn before_unload(mut rt: js.Rt) -> bool {
+    let e: u64 = new_event(mut rt, W_BEFORE_UNLOAD_EVENT, "beforeunload", EV_CANCELABLE)
+    let g: u64 = window_of(rt)
+    if dispatch(mut rt, g, e) { return true }
+    ask(mut rt, .BeforeUnload, "", "").accept
+}
+/// Tells the document that it is being left.
+pub fn on_unload(mut rt: js.Rt) {
+    let g: u64 = window_of(rt)
+    let e: u64 = new_event(mut rt, W_PAGE_TRANSITION_EVENT, "pagehide", 0)
+    let _: bool = dispatch(mut rt, g, e)
+    rt.page.visible = false
+    let n: u32 = rt.page.doc.root
+    let w: u64 = wrap(mut rt, n)
+    fire_with(mut rt, w, "visibilitychange", EV_BUBBLES)
+    let _: bool = fire(mut rt, g, "unload")
+}
+fn win_print(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("window.print"); UNDEF }
+fn win_close(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.CloseTab); UNDEF }
+fn win_open(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }
+    let .Some(name) = text_or(mut rt, a, 1, "") else { return EXC }
+    let .Some(feat) = text_or(mut rt, a, 2, "") else { return EXC }
+    let to: str = if s == "" { "about:blank" } else { rt.page.resolve(s) ?? "" }
+    if to == "" { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '$s'.") }
+    if name == "_self" || name == "_top" || name == "_parent" { navigate(mut rt, to, false); return window_of(rt) }
+    let alone: bool = feat.contains("noopener") || feat.contains("noreferrer")
+    let r: net.Request = rt.page.request(to.clone(), .Document)
+    rt.page.out.push(.OpenTab { req: move r, name: if name == "_blank" { "" } else { name }, opener: !alone })
+    if alone { return NULL }
+    // Something to hold on to; the other tab itself can't be reached from here.
+    let w: u64 = rt.new_host(W_WINDOW, TAG_OTHER_WINDOW, 0)
+    w
+}
+const TAG_OTHER_WINDOW: u32 = 26
+fn other_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    let _: u64 = o
+    if rt.is_symbol_key(k) || js.is_index(k) { return js.Desc {} }
+    let n: str = rt.key_text(k)
+    match n {
+        "closed" => js.data_desc(FALSE, js.E), "opener" => js.data_desc(window_of(rt), js.E)
+        "focus" | "blur" | "close" => { let f: u64 = rt.closure("%nothing", 0, give_undef, UNDEF, UNDEF); js.data_desc(f, js.E) }
+        "then" | "toJSON" | "constructor" => js.Desc {}
+        _ => { rt.page.unsupported("window.open(): '$n' of the other window"); js.Desc {} }
+    }
+}
+fn other_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = o + (v & 1); let n: str = rt.key_text(k); rt.page.unsupported("window.open(): setting '$n' of the other window"); TRUE }
+fn none_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { let _: u64 = rt.top + o + k.to_u64(); ABSENT }
+fn none_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { let _: u64 = rt.top + o + out.len() }
+fn win_report(mut rt: js.Rt, a: js.Args) -> u64 { let e: u64 = rt.arg(a, 0); report_error(mut rt, e); UNDEF }
+
+// ---- Location and history
+
+fn get_location(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let g: u64 = window_of(rt)
+    let v: u64 = hidden(rt, g, H_OTHER)
+    if v != UNDEF { return v }
+    v = plain(mut rt, W_LOCATION)
+    set_hidden(mut rt, g, H_OTHER, v)
+    let o: u64 = js.ref_of(v)
+    for (n, i) in [("href", 0u32), ("origin", 1), ("protocol", 2), ("host", 5), ("hostname", 6), ("port", 7), ("pathname", 8), ("search", 9), ("hash", 10)] {
+        add_meta(mut rt, o, n, location_part, G, 0, i)
+        if i != 1 { add_meta(mut rt, o, n, location_set_part, S, 1, i) }
+    }
+    rt.members(o, [.{ name: "assign", f: location_assign, len: 1, kind: M }, .{ name: "replace", f: location_replace, len: 1, kind: M }, .{ name: "reload", f: location_reload, kind: M }, .{ name: "toString", f: location_string, kind: M }])
+    rt.tag(o, "Location")
+    v
+}
+fn location_part(mut rt: js.Rt, a: js.Args) -> u64 { let i: u32 = meta_of(rt, a); let s: str = if i == 0 { rt.page.url.clone() } else { url_part(rt.page.url, part_number(i)) }; rt.str(s) }
+fn location_string(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = rt.page.url.clone(); rt.str(s) }
+fn go_to(mut rt: js.Rt, v: u64, replace: bool) -> u64 {
+    let .Some(s) = rt.to_text(v) else { return EXC }
+    let .Some(to) = rt.page.resolve(s) else { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'assign' on 'Location': '$s' is not a valid URL.") }
+    if to.starts_with("javascript:") { run_address(mut rt, to) } else { navigate(mut rt, to, replace) }
+    UNDEF
+}
+fn set_location(mut rt: js.Rt, a: js.Args) -> u64 { go_to(mut rt, rt.arg(a, 0), !(rt.page.ready is .Complete)) }
+fn location_assign(mut rt: js.Rt, a: js.Args) -> u64 { go_to(mut rt, rt.arg(a, 0), false) }
+fn location_replace(mut rt: js.Rt, a: js.Args) -> u64 { go_to(mut rt, rt.arg(a, 0), true) }
+fn location_reload(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.Reload); UNDEF }
+fn location_set_part(mut rt: js.Rt, a: js.Args) -> u64 {
+    let i: u32 = meta_of(rt, a)
+    if i == 0 { return go_to(mut rt, rt.arg(a, 0), !(rt.page.ready is .Complete)) }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(u) = net.url_parse(rt.page.url) else { return UNDEF }
+    let _: bool = net.url_set(mut u, part_number(i), s)
+    let to: str = net.url_get(u, .Href)
+    if i == 10 && to == rt.page.url { return UNDEF }
+    navigate(mut rt, to, false)
+    UNDEF
+}
+fn run_address(mut rt: js.Rt, to: str) {
+    let src: str = std.text.from_utf8_lossy(net.percent_decode(std.bytes.of_str(to[11..])))
+    if rt.run_script(src, "javascript:") == EXC { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
+}
+fn before_hash(u: str) -> str { let i: u64 = u.find("#") ?? u.len(); u[0..i] }
+/// Goes to an absolute address: within the document when only the fragment differs, else through `out`.
+pub fn navigate(mut rt: js.Rt, to: str, replace: bool) {
+    if to.contains("#") && before_hash(to) == before_hash(rt.page.url) {
+        let old: str = rt.page.url.clone()
+        let same: bool = to == old
+        add_entry(mut rt, to, [], replace || same)
+        let g: u64 = window_of(rt)
+        let e: u64 = new_event(mut rt, W_POP_STATE_EVENT, "popstate", 0)
+        dispatch(mut rt, g, e)
+        if !same { hash_changed(mut rt, old, to) }
+        scroll_to_fragment(mut rt)
+        return
+    }
+    let r: net.Request = rt.page.request(to.clone(), .Document)
+    rt.page.out.push(.Navigate { req: move r, replace })
+}
+fn hash_changed(mut rt: js.Rt, old: str, new: str) {
+    let g: u64 = window_of(rt)
+    let e: u64 = new_event(mut rt, W_HASH_CHANGE_EVENT, "hashchange", 0)
+    rt.root(e)
+    let o: u64 = rt.str(old)
+    set_field(mut rt, e, "oldURL", o)
+    let n: u64 = rt.str(new)
+    set_field(mut rt, e, "newURL", n)
+    dispatch_later(mut rt, g, e)
+}
+/// Finds what the address's fragment names, marks it `:target` and brings it into view.
+pub fn scroll_to_fragment(mut rt: js.Rt) {
+    let h: str = url_part(rt.page.url, .Hash)
+    let n: u32 = 0
+    if h.len() > 1 {
+        let name: str = std.text.from_utf8_lossy(net.percent_decode(std.bytes.of_str(h[1..])))
+        let id: u32 = rt.page.doc.atoms.lookup(name) ?? 0
+        if id != 0 { n = rt.page.doc.by_id(id) }
+        if n == 0 && std.text.ascii_lower_str(name) == "top" { let e: u32 = rt.page.doc.html(); if e != 0 { scroll_node(mut rt, e, 0.0, 0.0) } }
+    }
+    if rt.page.doc.target != n { rt.page.doc.target = n }
+    if n != 0 { reveal(mut rt, n, 0, 1) }
+}
+fn add_entry(mut rt: js.Rt, url: str, move state: Vec<u8>, replace: bool) {
+    let document: u32 = rt.page.history.document
+    let e: page.HistoryEntry = page.HistoryEntry { url: url.clone(), state, document }
+    let at: u64 = rt.page.history.at.to_u64()
+    if replace && at < rt.page.history.entries.len() { rt.page.history.entries[at] = move e } else {
+        rt.page.history.entries.truncate(at + 1)
+        rt.page.history.entries.push(move e)
+        rt.page.history.at = (rt.page.history.entries.len() - 1).to_u32()
+    }
+    rt.page.set_url(url)
+    forget_state(mut rt)
+}
+/// The cached `history.state` object belongs to the entry before.
+fn forget_state(mut rt: js.Rt) { let g: u64 = window_of(rt); set_hidden(mut rt, g, H_QUEUE, UNDEF) }
+fn make_history(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_HISTORY) }
+fn history_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "length", f: history_length, kind: G }, .{ name: "state", f: history_state, kind: G }, .{ name: "scrollRestoration", f: history_scroll, kind: G }, .{ name: "scrollRestoration", f: history_set_scroll, len: 1, kind: S },
+        .{ name: "pushState", f: history_push, len: 2, kind: M }, .{ name: "replaceState", f: history_replace, len: 2, kind: M },
+        .{ name: "go", f: history_go, kind: M }, .{ name: "back", f: history_back, kind: M }, .{ name: "forward", f: history_forward, kind: M },
+    ])
+    rt.tag(p, "History")
+}
+fn history_length(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.uint(rt.page.history.entries.len()) }
+fn history_state(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let g: u64 = window_of(rt)
+    let v: u64 = hidden(rt, g, H_QUEUE)
+    if v != UNDEF { return v }
+    let at: u64 = rt.page.history.at.to_u64()
+    let bytes: Vec<u8> = if at < rt.page.history.entries.len() { rt.page.history.entries[at].state.clone() } else { [] }
+    v = if bytes.len() == 0 { NULL } else { unpack(mut rt, bytes) }
+    set_hidden(mut rt, g, H_QUEUE, v)
+    v
+}
+fn history_scroll(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let m: bool = rt.page.history.manual_scroll; rt.str(if m { "manual" } else { "auto" }) }
+fn history_set_scroll(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; if s == "manual" || s == "auto" { rt.page.history.manual_scroll = s == "manual" }; UNDEF }
+fn put_state(mut rt: js.Rt, a: js.Args, replace: bool) -> u64 {
+    if !rt.need_args(a, 2, if replace { "replaceState' on 'History" } else { "pushState' on 'History" }) { return EXC }
+    let state: Vec<u8> = []
+    if rt.arg(a, 0) != NULL && rt.arg(a, 0) != UNDEF { let .Some(b) = pack(mut rt, rt.arg(a, 0)) else { return EXC }; state = b }
+    let to: str = rt.page.url.clone()
+    if !js.is_nullish(rt.arg(a, 2)) {
+        let .Some(s) = rt.to_text(rt.arg(a, 2)) else { return EXC }
+        let u: str = rt.page.resolve(s) ?? ""
+        if u == "" || url_part(u, .Origin) != url_part(to, .Origin) { return throw_dom(mut rt, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '${if u == "" { s } else { u }}' cannot be created in a document with origin '${url_part(to, .Origin)}' and URL '$to'.") }
+        to = u
+    }
+    add_entry(mut rt, to, state, replace)
+    UNDEF
+}
+fn history_push(mut rt: js.Rt, a: js.Args) -> u64 { put_state(mut rt, a, false) }
+fn history_replace(mut rt: js.Rt, a: js.Args) -> u64 { put_state(mut rt, a, true) }
+fn history_go(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(d) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; rt.page.out.push(if d == 0 { page.Command.Reload } else { page.Command.Traverse(d) }); UNDEF }
+fn history_back(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.Traverse(-1)); UNDEF }
+fn history_forward(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.Traverse(1)); UNDEF }
+/// Moves to another entry of the loaded document: new address and state, then `popstate` and `hashchange`.
+pub fn on_traverse(mut rt: js.Rt, at: u32) {
+    let (x, y) = page_scroll(rt)
+    let from: u64 = rt.page.history.at.to_u64()
+    if from < rt.page.history.entries.len() { rt.page.history.entries[from].scroll_x = x.to_f32(); rt.page.history.entries[from].scroll_y = y.to_f32() }
+    let old: str = rt.page.url.clone()
+    rt.page.history.at = at
+    let new: str = rt.page.history.entries[at.to_u64()].url.clone()
+    let to: (f32, f32) = (rt.page.history.entries[at.to_u64()].scroll_x, rt.page.history.entries[at.to_u64()].scroll_y)
+    rt.page.set_url(new)
+    forget_state(mut rt)
+    let g: u64 = window_of(rt)
+    let e: u64 = new_event(mut rt, W_POP_STATE_EVENT, "popstate", 0)
+    rt.root(e)
+    let s: u64 = history_state(mut rt, js.Args { base: 0, n: 0, this: UNDEF })
+    set_field(mut rt, e, "state", s)
+    dispatch(mut rt, g, e)
+    if old != new && before_hash(old) == before_hash(new) { hash_changed(mut rt, old, new) }
+    let h: u32 = rt.page.doc.html()
+    if !rt.page.history.manual_scroll && h != 0 { scroll_node(mut rt, h, to.0.to_f64(), to.1.to_f64()) }
+}
+
+// ---- navigator, screen, viewport, media queries
+
+fn make_navigator(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_NAVIGATOR) }
+fn navigator_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.tag(p, "Navigator")
+    for (n, i) in [("userAgent", 0u32), ("appVersion", 1), ("platform", 2), ("language", 3), ("languages", 4), ("vendor", 5), ("product", 6), ("appName", 7), ("appCodeName", 8), ("onLine", 9), ("hardwareConcurrency", 10), ("maxTouchPoints", 11), ("cookieEnabled", 12), ("webdriver", 13), ("pdfViewerEnabled", 14), ("doNotTrack", 15), ("productSub", 16), ("vendorSub", 17), ("deviceMemory", 18)] { add_meta(mut rt, p, n, navigator_field, G, 0, i) }
+    rt.members(p, [
+        .{ name: "clipboard", f: get_clipboard, kind: G }, .{ name: "javaEnabled", f: give_false, kind: M }, .{ name: "vibrate", f: give_true, len: 1, kind: M },
+        .{ name: "plugins", f: no_plugins, kind: G }, .{ name: "mimeTypes", f: no_plugins, kind: G }, .{ name: "userActivation", f: user_activation, kind: G },
+    ])
+}
+fn navigator_field(mut rt: js.Rt, a: js.Args) -> u64 {
+    let ua: str = rt.page.user_agent.clone()
+    match meta_of(rt, a) {
+        0 => rt.str(ua), 1 => rt.str(if ua.starts_with("Mozilla/") { ua[8..].clone() } else { ua }), 2 => rt.str(if ua.contains("Macintosh") { "MacIntel" } else { "Linux x86_64" })
+        3 => { let l: str = if rt.page.languages.len() > 0 { rt.page.languages[0].clone() } else { "en-US" }; rt.str(l) }
+        4 => { let v: u64 = hidden(rt, a.this, H_OTHER); if v != UNDEF { return v }; let l: Vec<str> = rt.page.languages.clone(); v = text_array(mut rt, l); set_hidden(mut rt, a.this, H_OTHER, v); v }
+        5 => rt.str("Google Inc."), 6 => rt.str("Gecko"), 7 => rt.str("Netscape"), 8 => rt.str("Mozilla"), 9 => js.bool(rt.page.online), 10 => js.int(4), 11 => js.int(0), 12 => TRUE, 13 => TRUE, 14 => FALSE, 15 => NULL, 16 => rt.str("20030107"), 17 => rt.empty_str, _ => js.int(8)
+    }
+}
+fn no_plugins(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.new_array([]) }
+fn user_activation(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); rt.put_named(o, "hasBeenActive", TRUE); rt.put_named(o, "isActive", TRUE); o }
+fn make_screen(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_SCREEN) }
+fn screen_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("width", 0u32), ("height", 1), ("availWidth", 0), ("availHeight", 1), ("availLeft", 4), ("availTop", 4), ("colorDepth", 5), ("pixelDepth", 5)] { add_meta(mut rt, p, n, screen_field, G, 0, i) }
+    rt.members(p, [.{ name: "orientation", f: screen_orientation, kind: G }])
+    rt.tag(p, "Screen")
+}
+fn screen_field(mut rt: js.Rt, a: js.Args) -> u64 { match meta_of(rt, a) { 0 => js.num(rt.page.env.width.to_f64()), 1 => js.num(rt.page.env.height.to_f64()), 4 => js.int(0), _ => js.int(24) } }
+fn screen_orientation(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); let w: bool = rt.page.env.width >= rt.page.env.height; let s: u64 = rt.str(if w { "landscape-primary" } else { "portrait-primary" }); rt.put_named(o, "type", s); rt.put_named(o, "angle", js.int(0)); o }
+fn make_viewport(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_VISUAL_VIEWPORT) }
+fn viewport_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    for (n, i) in [("width", 0u32), ("height", 1), ("pageLeft", 2), ("pageTop", 3), ("offsetLeft", 4), ("offsetTop", 4)] { add_meta(mut rt, p, n, win_size, G, 0, i) }
+    rt.members(p, [.{ name: "scale", f: give_one, kind: G }])
+    add_handlers(mut rt, p, "resize scroll scrollend")
+    rt.tag(p, "VisualViewport")
+}
+fn give_one(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); js.int(1) }
+
+fn match_media(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let cond: css.Cond = css.parse_media(s)
+    let on: bool = cond.holds(rt.page.env)
+    let i: u32 = rt.page.web.media.len().to_u32()
+    let v: u64 = rt.new_host(W_MEDIA_QUERY_LIST, TAG_MEDIA, i)
+    let object: u32 = rt.persist(v)
+    rt.page.web.media.push(page.MediaWatch { object, cond, text: s, on })
+    v
+}
+fn mql_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "matches", f: mql_matches, kind: G }, .{ name: "media", f: mql_media, kind: G }, .{ name: "addListener", f: mql_add, len: 1, kind: M }, .{ name: "removeListener", f: mql_remove, len: 1, kind: M }])
+    add_handlers(mut rt, p, "change")
+    rt.tag(p, "MediaQueryList")
+}
+fn mql_matches(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_MEDIA { return rt.throw_type("Illegal invocation") }; js.bool(rt.page.web.media[rt.host_payload(a.this)].cond.holds(rt.page.env)) }
+fn mql_media(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_MEDIA { return rt.throw_type("Illegal invocation") }; let s: str = rt.page.web.media[rt.host_payload(a.this)].text.clone(); rt.str(s) }
+fn mql_add(mut rt: js.Rt, a: js.Args) -> u64 { let f: u64 = rt.arg(a, 0); if js.is_obj(f) { let t: u64 = rt.str("change"); listen(mut rt, a.this, t, f, 0, UNDEF) }; UNDEF }
+fn mql_remove(mut rt: js.Rt, a: js.Args) -> u64 { let l: u64 = hidden(rt, a.this, H_LISTENERS); if l != UNDEF { let t: u64 = rt.str("change"); let i: u64 = find_listener(mut rt, l, t, rt.arg(a, 0), 0); if i != std.u64.MAX { drop_listener(mut rt, l, i) } }; UNDEF }
+/// After `Page.env` changed: `resize` when the size did, and `change` on media query lists.
+pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) {
+    let g: u64 = window_of(rt)
+    if resized { fire(mut rt, g, "resize") }
+    for i in 0..rt.page.web.media.len() {
+        let on: bool = rt.page.web.media[i].cond.holds(rt.page.env)
+        if on == rt.page.web.media[i].on { continue }
+        rt.page.web.media[i].on = on
+        let v: u64 = rt.held_value(rt.page.web.media[i].object)
+        let e: u64 = new_event(mut rt, W_MEDIA_QUERY_LIST_EVENT, "change", 0)
+        rt.root(e)
+        set_field(mut rt, e, "matches", js.bool(on))
+        let s: u64 = rt.str(rt.page.web.media[i].text)
+        set_field(mut rt, e, "media", s)
+        dispatch(mut rt, v, e)
+    }
+    rt.page.web.edits += 1
+}

@@ -1,0 +1,211 @@
+/// `console`. Lines go to `Page.console`, with arguments shown short: agents read them.
+namespace web
+
+const SHOW_LIMIT: u64 = 4000
+
+fn make_console(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let c: u64 = rt.new_object()
+    let o: u64 = js.ref_of(c)
+    for (n, l) in [("debug", 0u32), ("log", 1), ("info", 2), ("warn", 3), ("error", 4), ("dir", 1), ("dirxml", 1), ("trace", 5), ("group", 6), ("groupCollapsed", 6)] { add_meta(mut rt, o, n, con_write, M, 0, l) }
+    rt.members(o, [
+        .{ name: "assert", f: con_assert, kind: M }, .{ name: "clear", f: con_clear, kind: M }, .{ name: "count", f: con_count, kind: M }, .{ name: "countReset", f: con_count_reset, kind: M }, .{ name: "groupEnd", f: con_group_end, kind: M }, .{ name: "table", f: con_table, kind: M },
+        .{ name: "time", f: con_time, kind: M }, .{ name: "timeEnd", f: con_time_end, kind: M }, .{ name: "timeLog", f: con_time_log, kind: M }, .{ name: "timeStamp", f: give_undef, kind: M }, .{ name: "profile", f: give_undef, kind: M }, .{ name: "profileEnd", f: give_undef, kind: M },
+    ])
+    rt.tag(o, "console")
+    c
+}
+/// Where the running script called: the first frame that is a script's.
+fn here(mut rt: js.Rt) -> Place { let e: u64 = rt.new_error(js.C_ERROR, ""); place_of_error(mut rt, e) }
+/// Adds a line to the page's console. Equal lines in a row are counted.
+pub fn log_line(mut rt: js.Rt, level: page.Level, move text: str) {
+    let at: Place = here(mut rt)
+    if rt.page.web.console_depth > 0 { text = "${pad(rt.page.web.console_depth)}${text.replace("\n", "\n${pad(rt.page.web.console_depth)}")}" }
+    let n: u64 = rt.page.console.len()
+    if n > 0 && rt.page.console[n - 1].text == text && rt.page.console[n - 1].level == level && rt.page.console[n - 1].line == at.line { rt.page.console[n - 1].repeats += 1; return }
+    let at_ms: f64 = rt.page.now()
+    rt.page.console.push(page.ConsoleLine { level, text, url: at.url.clone(), line: at.line, col: at.col, at_ms })
+}
+fn pad(n: u32) -> str { let s: str = ""; for _ in 0..n { s.push("  ") }; s }
+fn con_write(mut rt: js.Rt, a: js.Args) -> u64 {
+    let l: u32 = meta_of(rt, a)
+    let s: str = format_args(mut rt, a, 0)
+    if l == 6 { log_line(mut rt, .Log, if s == "" { "console.group" } else { s }); rt.page.web.console_depth += 1; return UNDEF }
+    if l == 5 {
+        let e: u64 = rt.new_error(js.C_ERROR, "")
+        let t: str = rt.error_text(e)
+        log_line(mut rt, .Log, "Trace${if s == "" { "" } else { ": $s" }}${t[first_line(t).len()..]}")
+        return UNDEF
+    }
+    log_line(mut rt, match l { 0 => .Debug, 2 => .Info, 3 => .Warn, 4 => .Error, _ => .Log }, s)
+    UNDEF
+}
+fn con_assert(mut rt: js.Rt, a: js.Args) -> u64 { if rt.truthy(rt.arg(a, 0)) { return UNDEF }; let s: str = format_args(mut rt, a, 1); log_line(mut rt, .Error, if s == "" { "Assertion failed" } else { "Assertion failed: $s" }); UNDEF }
+fn con_clear(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.web.console_depth = 0; UNDEF }
+fn con_group_end(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; if rt.page.web.console_depth > 0 { rt.page.web.console_depth -= 1 }; UNDEF }
+fn label_of(mut rt: js.Rt, a: js.Args) -> str { if rt.arg(a, 0) == UNDEF { return "default" }; rt.to_text(rt.arg(a, 0)) ?? "default" }
+fn con_count(mut rt: js.Rt, a: js.Args) -> u64 { let l: str = label_of(mut rt, a); let n: u32 = (rt.page.web.console_counts.lookup(l) ?? 0) + 1; rt.page.web.console_counts.insert(l.clone(), n); log_line(mut rt, .Log, "$l: $n"); UNDEF }
+fn con_count_reset(mut rt: js.Rt, a: js.Args) -> u64 { let l: str = label_of(mut rt, a); let _ = rt.page.web.console_counts.remove(l); UNDEF }
+fn con_time(mut rt: js.Rt, a: js.Args) -> u64 { let l: str = label_of(mut rt, a); let t: f64 = rt.page.now(); rt.page.web.console_times.insert(l, t); UNDEF }
+fn con_passed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let l: str = label_of(mut rt, a)
+    let .Some(t) = rt.page.web.console_times.lookup(l) else { log_line(mut rt, .Warn, "Timer '$l' does not exist"); return UNDEF }
+    let ms: f64 = ((rt.page.now() - t) * 1000.0).round() / 1000.0
+    let v: u64 = rt.num_str(ms)
+    let s: str = rt.to_utf8(v)
+    let more: str = if a.n > 1 { " ${format_args(mut rt, a, 1)}" } else { "" }
+    log_line(mut rt, .Log, "$l: $s ms$more")
+    UNDEF
+}
+fn con_time_log(mut rt: js.Rt, a: js.Args) -> u64 { con_passed(mut rt, a) }
+fn con_time_end(mut rt: js.Rt, a: js.Args) -> u64 { let r: u64 = con_passed(mut rt, a); let l: str = label_of(mut rt, a); let _ = rt.page.web.console_times.remove(l); r }
+/// A table as rows of `name: value` pairs.
+fn con_table(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if !js.is_obj(v) { let s: str = format_args(mut rt, a, 0); log_line(mut rt, .Log, s); return UNDEF }
+    let out: str = ""
+    let .Some(keys) = rt.own_keys(js.ref_of(v)) else { return EXC }
+    let n: u64 = 0
+    for k in keys {
+        let d: js.Desc = rt.get_own(js.ref_of(v), k)
+        if d.attrs & js.E == 0 { continue }
+        if n >= 50 { out.push("\n..."); break }
+        if n > 0 { out.push("\n") }
+        n += 1
+        out.push(rt.key_text(k))
+        out.push(": ")
+        out.push(show_value(mut rt, d.value, 1))
+    }
+    log_line(mut rt, .Log, out)
+    UNDEF
+}
+/// The arguments from `from` on as one text, with `%s` and the like filled in.
+fn format_args(mut rt: js.Rt, a: js.Args, from: u32) -> str {
+    let out: str = ""
+    let i: u32 = from
+    if a.n > from + 1 && js.is_str(rt.arg(a, from)) {
+        let f: str = rt.to_utf8(rt.arg(a, from))
+        i += 1
+        if f.contains("%") {
+            let at: u64 = 0
+            let start: u64 = 0
+            while at + 1 < f.len() {
+                if f.byte(at) != '%' { at += 1; continue }
+                let c: u8 = f.byte(at + 1)
+                let known: bool = match c { 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'c' | '%' => true, _ => false }
+                if !known || c != '%' && i >= a.n { at += 1; continue }
+                out.push(f[start..at])
+                at += 2
+                start = at
+                if c == '%' { out.push("%"); continue }
+                let v: u64 = rt.arg(a, i)
+                i += 1
+                match c {
+                    's' => out.push(if js.is_str(v) { rt.to_utf8(v) } else { show_value(mut rt, v, 1) })
+                    'c' => {}
+                    'd' | 'i' | 'f' => { let x: f64 = if js.is_obj(v) || js.is_sym(v) { std.f64.NAN } else { rt.to_f64(v) ?? std.f64.NAN }; rt.exc = UNDEF; let t: u64 = rt.num_str(if c == 'f' || x.is_nan() { x } else { x.trunc() }); out.push(rt.to_utf8(t)) }
+                    _ => out.push(show_value(mut rt, v, 2))
+                }
+            }
+            out.push(f[start..])
+        } else { out = f }
+    }
+    let first: bool = i == from
+    while i < a.n {
+        let v: u64 = rt.arg(a, i)
+        i += 1
+        if !first { out.push(" ") }
+        first = false
+        out.push(if js.is_str(v) { rt.to_utf8(v) } else { show_value(mut rt, v, 2) })
+        if out.len() > SHOW_LIMIT { break }
+    }
+    if out.len() > SHOW_LIMIT { let cut: u64 = out.floor_char_boundary(SHOW_LIMIT); out = "${out[0..cut]}... (${out.len() - cut} more bytes)" }
+    out
+}
+/// A value as developers read it, never running getters: `{a: 1, b: [2, 3]}`. Objects deeper than `depth` show as `{...}`.
+pub fn show_value(mut rt: js.Rt, v: u64, depth: u32) -> str {
+    if js.is_str(v) { return quote(rt.to_utf8(v)) }
+    if !js.is_obj(v) { if js.is_sym(v) { return rt.key_text(v.to_u32()) }; let s: u64 = rt.prim_str(v); let t: str = rt.to_utf8(s); return if js.is_big(v) { "${t}n" } else { t } }
+    let o: u64 = js.ref_of(v)
+    let kind: u64 = rt.kind(o)
+    if kind == js.K_ERROR { return rt.error_text(v) }
+    if rt.has_flag(o, js.F_CALLABLE) { let s: str = rt.describe(v); return if s == "function" { "f()" } else if s.starts_with("class ") { s } else { "f $s()" } }
+    let n: u32 = node_of(rt, v)
+    if n != 0 { return show_node(rt, n) }
+    if rt.host_tag(v) == TAG_EVENT { let t: u64 = slot(rt, v, SLOT_TYPE); let name: str = rt.classes[event_class(rt, v)].name.clone(); return "$name(${rt.to_utf8(t)})" }
+    if kind == js.K_PROMISE { return match rt.promise_state(v) { 0 => "Promise {pending}", 1 => { let x: u64 = rt.promise_value(v); "Promise {${show_value(mut rt, x, 0)}}" }, _ => { let x: u64 = rt.promise_value(v); "Promise {rejected: ${show_value(mut rt, x, 0)}}" } } }
+    if kind == js.K_DATE || kind == js.K_REGEXP || kind == js.K_PRIM { let s: u64 = rt.to_str(v); if s != EXC { return rt.to_utf8(s) }; rt.exc = UNDEF }
+    if kind == js.K_PROXY { return "Proxy" }
+    let nk: u64 = rt.class_name_of(o)
+    let name: str = if js.is_str(nk) { rt.to_utf8(nk) } else { "" }
+    if kind == js.K_ARRAY || kind == js.K_TYPED {
+        let len: u64 = if kind == js.K_ARRAY { rt.array_len(o) } else { rt.typed_len(o) }
+        let head: str = if kind == js.K_TYPED { "$name(len) " } else { "" }
+        if depth == 0 { return "${head}Array($len)" }
+        let out: str = "$head["
+        for i in 0..std.num.min(len, 20) {
+            if i > 0 { out.push(", ") }
+            let d: js.Desc = rt.get_own(o, js.index_key(i))
+            out.push(if d.has == 0 { "" } else { show_value(mut rt, d.value, depth - 1) })
+            if out.len() > 1000 { len = i + 1; out.push(", ..."); break }
+        }
+        if len > 20 { out.push(", ... ${len - 20} more") }
+        out.push("]")
+        return out
+    }
+    if kind == js.K_MAP || kind == js.K_SET {
+        let size: u64 = rt.map_size(o)
+        let out: str = "$name($size) {"
+        if depth > 0 {
+            let c: js.Cursor = rt.map_cursor(o)
+            let i: u64 = 0
+            loop {
+                let e: u64 = rt.map_next(mut c)
+                if e == 0 { break }
+                if i > 0 { out.push(", ") }
+                if i >= 20 { out.push("..."); break }
+                i += 1
+                let k: u64 = rt.heap[e]
+                let x: u64 = rt.heap[e + 1]
+                out.push(show_value(mut rt, k, depth - 1))
+                if kind == js.K_MAP { out.push(" => "); out.push(show_value(mut rt, x, depth - 1)) }
+            }
+        }
+        out.push("}")
+        return out
+    }
+    let head: str = if name == "Object" || name == "" { "" } else { "$name " }
+    if depth == 0 { return if head == "" { "{...}" } else { "$head{...}" } }
+    let .Some(keys) = rt.own_keys(o) else { rt.exc = UNDEF; return "$head{}" }
+    let out: str = "$head{"
+    let i: u64 = 0
+    for k in keys {
+        if rt.is_symbol_key(k) { continue }
+        let d: js.Desc = rt.get_own(o, k)
+        if d.attrs & js.E == 0 { continue }
+        if i > 0 { out.push(", ") }
+        if i >= 20 || out.len() > 1000 { out.push("..."); break }
+        i += 1
+        out.push(rt.key_text(k))
+        out.push(": ")
+        out.push(if d.attrs & js.ACC != 0 { "(...)" } else { show_value(mut rt, d.value, depth - 1) })
+    }
+    out.push("}")
+    out
+}
+fn quote(s: str) -> str { let t: str = if s.len() > 300 { "${s[0..s.floor_char_boundary(300)]}..." } else { s.clone() }; "'${t.replace("\n", "\\n")}'" }
+/// `<div#id.a.b>`, `#text "..."`.
+pub fn show_node(rt: js.Rt, n: u32) -> str {
+    let d: view dom.Doc = rt.page.doc
+    match d.kind(n) {
+        .Element => {
+            let out: str = "<${d.tag(n)}"
+            let id: str = d.attr_or_empty(n, dom.names.ID).to_owned()
+            if id != "" { out.push("#$id") }
+            for c in d.elem(n).classes { if out.len() < 100 { out.push(".${d.atoms.text(c)}") } }
+            out.push(">")
+            out
+        }
+        .Text => "#text ${quote(d.data(n).to_owned())}", .Document => "#document", .Comment => "<!-- -->", _ => "#document-fragment"
+    }
+}

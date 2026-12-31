@@ -35,12 +35,12 @@ pub const W_H_AREA_ELEMENT: u32 = 73
 pub const W_H_MEDIA_ELEMENT: u32 = 74
 pub const W_H_AUDIO_ELEMENT: u32 = 75
 pub const W_H_VIDEO_ELEMENT: u32 = 76
-pub const W_HTMLBR_ELEMENT: u32 = 77
+pub const W_H_BR_ELEMENT: u32 = 77
 pub const W_H_BASE_ELEMENT: u32 = 78
 pub const W_H_BODY_ELEMENT: u32 = 79
 pub const W_H_BUTTON_ELEMENT: u32 = 80
 pub const W_H_CANVAS_ELEMENT: u32 = 81
-pub const W_HTMLD_LIST_ELEMENT: u32 = 82
+pub const W_H_D_LIST_ELEMENT: u32 = 82
 pub const W_H_DATA_ELEMENT: u32 = 83
 pub const W_H_DATA_LIST_ELEMENT: u32 = 84
 pub const W_H_DETAILS_ELEMENT: u32 = 85
@@ -49,14 +49,14 @@ pub const W_H_DIV_ELEMENT: u32 = 87
 pub const W_H_EMBED_ELEMENT: u32 = 88
 pub const W_H_FIELD_SET_ELEMENT: u32 = 89
 pub const W_H_FORM_ELEMENT: u32 = 90
-pub const W_HTMLHR_ELEMENT: u32 = 91
+pub const W_H_HR_ELEMENT: u32 = 91
 pub const W_H_HEAD_ELEMENT: u32 = 92
 pub const W_H_HEADING_ELEMENT: u32 = 93
-pub const W_H_H_ELEMENT: u32 = 94
-pub const W_HTMLI_FRAME_ELEMENT: u32 = 95
+pub const W_H_HTML_ELEMENT: u32 = 94
+pub const W_H_I_FRAME_ELEMENT: u32 = 95
 pub const W_H_IMAGE_ELEMENT: u32 = 96
 pub const W_H_INPUT_ELEMENT: u32 = 97
-pub const W_HTMLLI_ELEMENT: u32 = 98
+pub const W_H_LI_ELEMENT: u32 = 98
 pub const W_H_LABEL_ELEMENT: u32 = 99
 pub const W_H_LEGEND_ELEMENT: u32 = 100
 pub const W_H_LINK_ELEMENT: u32 = 101
@@ -65,7 +65,7 @@ pub const W_H_MENU_ELEMENT: u32 = 103
 pub const W_H_META_ELEMENT: u32 = 104
 pub const W_H_METER_ELEMENT: u32 = 105
 pub const W_H_MOD_ELEMENT: u32 = 106
-pub const W_HTMLO_LIST_ELEMENT: u32 = 107
+pub const W_H_O_LIST_ELEMENT: u32 = 107
 pub const W_H_OBJECT_ELEMENT: u32 = 108
 pub const W_H_OPT_GROUP_ELEMENT: u32 = 109
 pub const W_H_OPTION_ELEMENT: u32 = 110
@@ -92,12 +92,12 @@ pub const W_H_TEXT_AREA_ELEMENT: u32 = 130
 pub const W_H_TIME_ELEMENT: u32 = 131
 pub const W_H_TITLE_ELEMENT: u32 = 132
 pub const W_H_TRACK_ELEMENT: u32 = 133
-pub const W_HTMLU_LIST_ELEMENT: u32 = 134
+pub const W_H_U_LIST_ELEMENT: u32 = 134
 pub const W_S_ELEMENT: u32 = 135
 pub const W_S_GRAPHICS_ELEMENT: u32 = 136
 pub const W_S_GEOMETRY_ELEMENT: u32 = 137
-pub const W_SVGS_ELEMENT: u32 = 138
-pub const W_SVGG_ELEMENT: u32 = 139
+pub const W_S_SVG_ELEMENT: u32 = 138
+pub const W_S_G_ELEMENT: u32 = 139
 pub const W_S_PATH_ELEMENT: u32 = 140
 pub const W_S_RECT_ELEMENT: u32 = 141
 pub const W_S_CIRCLE_ELEMENT: u32 = 142
@@ -194,8 +194,11 @@ pub const W_VALIDITY_STATE: u32 = 232
 pub const W_DATA_TRANSFER: u32 = 233
 pub const W_CLIPBOARD: u32 = 234
 pub const W_ANIMATION: u32 = 235
+pub const W_IMAGE: u32 = 236
+pub const W_OPTION: u32 = 237
+pub const W_AUDIO: u32 = 238
 /// The first class number of `web/io_*.blood`.
-pub const W_IO: u32 = 236
+pub const W_IO: u32 = 239
 
 priv fn c(name: str, parent: u32, ctor: fn(mut js.Rt, js.Args) -> u64, len: u32, init: fn(mut js.Rt, u64, u64) -> ()) -> js.Class {
     js.Class { parent, ..js.Class.new(name, len, ctor, init) }
@@ -203,101 +206,101 @@ priv fn c(name: str, parent: u32, ctor: fn(mut js.Rt, js.Args) -> u64, len: u32,
 
 priv fn list() -> Vec<js.Class> {
     [
-        c("EventTarget", 0, js.illegal_constructor, 0, js.no_members),
-        c("Node", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("Element", W_NODE, js.illegal_constructor, 0, js.no_members),
-        c("CharacterData", W_NODE, js.illegal_constructor, 0, js.no_members),
-        c("Text", W_CHARACTER_DATA, js.illegal_constructor, 0, js.no_members),
+        c("EventTarget", 0, target_ctor, 0, target_init),
+        c("Node", W_EVENT_TARGET, js.illegal_constructor, 0, node_init),
+        c("Element", W_NODE, js.illegal_constructor, 0, element_init),
+        c("CharacterData", W_NODE, js.illegal_constructor, 0, chardata_init),
+        c("Text", W_CHARACTER_DATA, text_ctor, 0, text_init),
         c("CDATASection", W_TEXT, js.illegal_constructor, 0, js.no_members),
-        c("Comment", W_CHARACTER_DATA, js.illegal_constructor, 0, js.no_members),
-        c("ProcessingInstruction", W_CHARACTER_DATA, js.illegal_constructor, 0, js.no_members),
-        c("DocumentType", W_NODE, js.illegal_constructor, 0, js.no_members),
-        c("Document", W_NODE, js.illegal_constructor, 0, js.no_members),
+        c("Comment", W_CHARACTER_DATA, comment_ctor, 0, js.no_members),
+        c("ProcessingInstruction", W_CHARACTER_DATA, js.illegal_constructor, 0, instruction_init),
+        c("DocumentType", W_NODE, js.illegal_constructor, 0, doctype_init),
+        c("Document", W_NODE, document_ctor, 0, document_init),
         c("HTMLDocument", W_DOCUMENT, js.illegal_constructor, 0, js.no_members),
         c("XMLDocument", W_DOCUMENT, js.illegal_constructor, 0, js.no_members),
-        c("DocumentFragment", W_NODE, js.illegal_constructor, 0, js.no_members),
-        c("ShadowRoot", W_DOCUMENT_FRAGMENT, js.illegal_constructor, 0, js.no_members),
-        c("Attr", W_NODE, js.illegal_constructor, 0, js.no_members),
-        c("NodeList", 0, js.illegal_constructor, 0, js.no_members),
-        c("RadioNodeList", W_NODE_LIST, js.illegal_constructor, 0, js.no_members),
-        c("HTMLCollection", 0, js.illegal_constructor, 0, js.no_members),
+        c("DocumentFragment", W_NODE, fragment_ctor, 0, fragment_init),
+        c("ShadowRoot", W_DOCUMENT_FRAGMENT, js.illegal_constructor, 0, shadow_init),
+        c("Attr", W_NODE, js.illegal_constructor, 0, attr_init),
+        c("NodeList", 0, js.illegal_constructor, 0, nodelist_init),
+        c("RadioNodeList", W_NODE_LIST, js.illegal_constructor, 0, radiolist_init),
+        c("HTMLCollection", 0, js.illegal_constructor, 0, collection_init),
         c("HTMLFormControlsCollection", W_H_COLLECTION, js.illegal_constructor, 0, js.no_members),
-        c("HTMLOptionsCollection", W_H_COLLECTION, js.illegal_constructor, 0, js.no_members),
-        c("DOMTokenList", 0, js.illegal_constructor, 0, js.no_members),
-        c("NamedNodeMap", 0, js.illegal_constructor, 0, js.no_members),
+        c("HTMLOptionsCollection", W_H_COLLECTION, js.illegal_constructor, 0, options_init),
+        c("DOMTokenList", 0, js.illegal_constructor, 0, tokens_init),
+        c("NamedNodeMap", 0, js.illegal_constructor, 0, attrmap_init),
         c("DOMStringMap", 0, js.illegal_constructor, 0, js.no_members),
-        c("DOMImplementation", 0, js.illegal_constructor, 0, js.no_members),
-        c("DOMParser", 0, js.illegal_constructor, 0, js.no_members),
-        c("XMLSerializer", 0, js.illegal_constructor, 0, js.no_members),
-        c("HTMLElement", W_ELEMENT, js.illegal_constructor, 0, js.no_members),
+        c("DOMImplementation", 0, js.illegal_constructor, 0, implementation_init),
+        c("DOMParser", 0, parser_ctor, 0, parser_init),
+        c("XMLSerializer", 0, serializer_ctor, 0, serializer_init),
+        c("HTMLElement", W_ELEMENT, html_ctor, 0, html_init),
         c("HTMLUnknownElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLAnchorElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLAreaElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLMediaElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLAudioElement", W_H_MEDIA_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLVideoElement", W_H_MEDIA_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLBRElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLBaseElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLBodyElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLButtonElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLCanvasElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDListElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDataElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDataListElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDetailsElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDialogElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLDivElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLEmbedElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLFieldSetElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLFormElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLHRElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLHeadElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLHeadingElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLHtmlElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLIFrameElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLImageElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLInputElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLLIElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLLabelElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLLegendElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLLinkElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLMapElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLMenuElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLMetaElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLMeterElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLModElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLOListElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLObjectElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLOptGroupElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLOptionElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLOutputElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLParagraphElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLPictureElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLPreElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLProgressElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLQuoteElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLScriptElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLSelectElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLSlotElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLSourceElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLSpanElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLStyleElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableCaptionElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableCellElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableColElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableRowElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTableSectionElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTemplateElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTextAreaElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTimeElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTitleElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLTrackElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("HTMLUListElement", W_H_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("SVGElement", W_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("SVGGraphicsElement", W_S_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("SVGGeometryElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("SVGSVGElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
+        c("HTMLAnchorElement", W_H_ELEMENT, html_ctor, 0, link_init),
+        c("HTMLAreaElement", W_H_ELEMENT, html_ctor, 0, link_init),
+        c("HTMLMediaElement", W_H_ELEMENT, js.illegal_constructor, 0, media_init),
+        c("HTMLAudioElement", W_H_MEDIA_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLVideoElement", W_H_MEDIA_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLBRElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLBaseElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLBodyElement", W_H_ELEMENT, html_ctor, 0, body_init),
+        c("HTMLButtonElement", W_H_ELEMENT, html_ctor, 0, control_init),
+        c("HTMLCanvasElement", W_H_ELEMENT, html_ctor, 0, canvas_init),
+        c("HTMLDListElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLDataElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLDataListElement", W_H_ELEMENT, html_ctor, 0, datalist_init),
+        c("HTMLDetailsElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLDialogElement", W_H_ELEMENT, html_ctor, 0, dialog_init),
+        c("HTMLDivElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLEmbedElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLFieldSetElement", W_H_ELEMENT, html_ctor, 0, control_init),
+        c("HTMLFormElement", W_H_ELEMENT, html_ctor, 0, form_init),
+        c("HTMLHRElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLHeadElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLHeadingElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLHtmlElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLIFrameElement", W_H_ELEMENT, html_ctor, 0, iframe_init),
+        c("HTMLImageElement", W_H_ELEMENT, html_ctor, 0, image_init),
+        c("HTMLInputElement", W_H_ELEMENT, html_ctor, 0, input_init),
+        c("HTMLLIElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLLabelElement", W_H_ELEMENT, html_ctor, 0, label_init),
+        c("HTMLLegendElement", W_H_ELEMENT, html_ctor, 0, legend_init),
+        c("HTMLLinkElement", W_H_ELEMENT, html_ctor, 0, sheetowner_init),
+        c("HTMLMapElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLMenuElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLMetaElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLMeterElement", W_H_ELEMENT, html_ctor, 0, meter_init),
+        c("HTMLModElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLOListElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLObjectElement", W_H_ELEMENT, html_ctor, 0, control_init),
+        c("HTMLOptGroupElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLOptionElement", W_H_ELEMENT, html_ctor, 0, option_init),
+        c("HTMLOutputElement", W_H_ELEMENT, html_ctor, 0, output_init),
+        c("HTMLParagraphElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLPictureElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLPreElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLProgressElement", W_H_ELEMENT, html_ctor, 0, meter_init),
+        c("HTMLQuoteElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLScriptElement", W_H_ELEMENT, html_ctor, 0, script_init),
+        c("HTMLSelectElement", W_H_ELEMENT, html_ctor, 0, select_init),
+        c("HTMLSlotElement", W_H_ELEMENT, html_ctor, 0, slot_init),
+        c("HTMLSourceElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLSpanElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLStyleElement", W_H_ELEMENT, html_ctor, 0, sheetowner_init),
+        c("HTMLTableCaptionElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("HTMLTableCellElement", W_H_ELEMENT, html_ctor, 0, cell_init),
+        c("HTMLTableColElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLTableElement", W_H_ELEMENT, html_ctor, 0, table_init),
+        c("HTMLTableRowElement", W_H_ELEMENT, html_ctor, 0, row_init),
+        c("HTMLTableSectionElement", W_H_ELEMENT, html_ctor, 0, section_init),
+        c("HTMLTemplateElement", W_H_ELEMENT, html_ctor, 0, template_init),
+        c("HTMLTextAreaElement", W_H_ELEMENT, html_ctor, 0, textarea_init),
+        c("HTMLTimeElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLTitleElement", W_H_ELEMENT, html_ctor, 0, title_init),
+        c("HTMLTrackElement", W_H_ELEMENT, html_ctor, 0, reflect_init),
+        c("HTMLUListElement", W_H_ELEMENT, html_ctor, 0, js.no_members),
+        c("SVGElement", W_ELEMENT, js.illegal_constructor, 0, svg_init),
+        c("SVGGraphicsElement", W_S_ELEMENT, js.illegal_constructor, 0, svggraphics_init),
+        c("SVGGeometryElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, svggeometry_init),
+        c("SVGSVGElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, svgroot_init),
         c("SVGGElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
         c("SVGPathElement", W_S_GEOMETRY_ELEMENT, js.illegal_constructor, 0, js.no_members),
         c("SVGRectElement", W_S_GEOMETRY_ELEMENT, js.illegal_constructor, 0, js.no_members),
@@ -309,71 +312,71 @@ priv fn list() -> Vec<js.Class> {
         c("SVGTextElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
         c("SVGUseElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
         c("SVGDefsElement", W_S_GRAPHICS_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("MathMLElement", W_ELEMENT, js.illegal_constructor, 0, js.no_members),
-        c("AbstractRange", 0, js.illegal_constructor, 0, js.no_members),
-        c("Range", W_ABSTRACT_RANGE, js.illegal_constructor, 0, js.no_members),
-        c("StaticRange", W_ABSTRACT_RANGE, js.illegal_constructor, 1, js.no_members),
-        c("Selection", 0, js.illegal_constructor, 0, js.no_members),
-        c("TreeWalker", 0, js.illegal_constructor, 0, js.no_members),
-        c("NodeIterator", 0, js.illegal_constructor, 0, js.no_members),
-        c("Event", 0, js.illegal_constructor, 1, js.no_members),
-        c("UIEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("MouseEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("PointerEvent", W_MOUSE_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("WheelEvent", W_MOUSE_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("DragEvent", W_MOUSE_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("KeyboardEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("InputEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("FocusEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("CompositionEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("TouchEvent", W_UI_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("CustomEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("SubmitEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("FormDataEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("ClipboardEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("AnimationEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("TransitionEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("PopStateEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("HashChangeEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("PageTransitionEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("StorageEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("MessageEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("PromiseRejectionEvent", W_EVENT, js.illegal_constructor, 2, js.no_members),
-        c("ErrorEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("ProgressEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("CloseEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("BeforeUnloadEvent", W_EVENT, js.illegal_constructor, 0, js.no_members),
-        c("ToggleEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
-        c("MediaQueryListEvent", W_EVENT, js.illegal_constructor, 1, js.no_members),
+        c("MathMLElement", W_ELEMENT, js.illegal_constructor, 0, svg_init),
+        c("AbstractRange", 0, js.illegal_constructor, 0, absrange_init),
+        c("Range", W_ABSTRACT_RANGE, range_ctor, 0, range_init),
+        c("StaticRange", W_ABSTRACT_RANGE, staticrange_ctor, 1, js.no_members),
+        c("Selection", 0, js.illegal_constructor, 0, selection_init),
+        c("TreeWalker", 0, js.illegal_constructor, 0, walker_init),
+        c("NodeIterator", 0, js.illegal_constructor, 0, nodeiter_init),
+        c("Event", 0, event_ctor, 1, event_init),
+        c("UIEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("MouseEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("PointerEvent", W_MOUSE_EVENT, event_ctor, 1, event_fields),
+        c("WheelEvent", W_MOUSE_EVENT, event_ctor, 1, event_fields),
+        c("DragEvent", W_MOUSE_EVENT, event_ctor, 1, event_fields),
+        c("KeyboardEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("InputEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("FocusEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("CompositionEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("TouchEvent", W_UI_EVENT, event_ctor, 1, event_fields),
+        c("CustomEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("SubmitEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("FormDataEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("ClipboardEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("AnimationEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("TransitionEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("PopStateEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("HashChangeEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("PageTransitionEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("StorageEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("MessageEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("PromiseRejectionEvent", W_EVENT, event_ctor, 2, event_fields),
+        c("ErrorEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("ProgressEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("CloseEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("BeforeUnloadEvent", W_EVENT, js.illegal_constructor, 0, event_fields),
+        c("ToggleEvent", W_EVENT, event_ctor, 1, event_fields),
+        c("MediaQueryListEvent", W_EVENT, event_ctor, 1, event_fields),
         c("Window", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
         c("Location", 0, js.illegal_constructor, 0, js.no_members),
-        c("History", 0, js.illegal_constructor, 0, js.no_members),
-        c("Navigator", 0, js.illegal_constructor, 0, js.no_members),
-        c("Screen", 0, js.illegal_constructor, 0, js.no_members),
-        c("VisualViewport", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("MediaQueryList", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("Storage", 0, js.illegal_constructor, 0, js.no_members),
-        c("Performance", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("PerformanceEntry", 0, js.illegal_constructor, 0, js.no_members),
+        c("History", 0, js.illegal_constructor, 0, history_init),
+        c("Navigator", 0, js.illegal_constructor, 0, navigator_init),
+        c("Screen", 0, js.illegal_constructor, 0, screen_init),
+        c("VisualViewport", W_EVENT_TARGET, js.illegal_constructor, 0, viewport_init),
+        c("MediaQueryList", W_EVENT_TARGET, js.illegal_constructor, 0, mql_init),
+        c("Storage", 0, js.illegal_constructor, 0, storage_init),
+        c("Performance", W_EVENT_TARGET, js.illegal_constructor, 0, performance_init),
+        c("PerformanceEntry", 0, js.illegal_constructor, 0, perfentry_init),
         c("PerformanceMark", W_PERFORMANCE_ENTRY, js.illegal_constructor, 0, js.no_members),
         c("PerformanceMeasure", W_PERFORMANCE_ENTRY, js.illegal_constructor, 0, js.no_members),
-        c("PerformanceObserver", 0, js.illegal_constructor, 1, js.no_members),
-        c("Crypto", 0, js.illegal_constructor, 0, js.no_members),
-        c("SubtleCrypto", 0, js.illegal_constructor, 0, js.no_members),
-        c("MutationObserver", 0, js.illegal_constructor, 1, js.no_members),
+        c("PerformanceObserver", 0, perfobserver_ctor, 1, perfobserver_init),
+        c("Crypto", 0, js.illegal_constructor, 0, crypto_init),
+        c("SubtleCrypto", 0, js.illegal_constructor, 0, subtle_init),
+        c("MutationObserver", 0, mutobserver_ctor, 1, mutobserver_init),
         c("MutationRecord", 0, js.illegal_constructor, 0, js.no_members),
-        c("ResizeObserver", 0, js.illegal_constructor, 1, js.no_members),
+        c("ResizeObserver", 0, resizeobserver_ctor, 1, resizeobserver_init),
         c("ResizeObserverEntry", 0, js.illegal_constructor, 0, js.no_members),
-        c("IntersectionObserver", 0, js.illegal_constructor, 1, js.no_members),
+        c("IntersectionObserver", 0, crossobserver_ctor, 1, crossobserver_init),
         c("IntersectionObserverEntry", 0, js.illegal_constructor, 0, js.no_members),
-        c("CustomElementRegistry", 0, js.illegal_constructor, 0, js.no_members),
-        c("ElementInternals", 0, js.illegal_constructor, 0, js.no_members),
-        c("CSSStyleDeclaration", 0, js.illegal_constructor, 0, js.no_members),
+        c("CustomElementRegistry", 0, js.illegal_constructor, 0, custom_init),
+        c("ElementInternals", 0, js.illegal_constructor, 0, internals_init),
+        c("CSSStyleDeclaration", 0, js.illegal_constructor, 0, styledecl_init),
         c("StyleSheet", 0, js.illegal_constructor, 0, js.no_members),
-        c("CSSStyleSheet", W_STYLE_SHEET, js.illegal_constructor, 0, js.no_members),
-        c("StyleSheetList", 0, js.illegal_constructor, 0, js.no_members),
-        c("CSSRuleList", 0, js.illegal_constructor, 0, js.no_members),
-        c("CSSRule", 0, js.illegal_constructor, 0, js.no_members),
+        c("CSSStyleSheet", W_STYLE_SHEET, sheet_ctor, 0, sheet_init),
+        c("StyleSheetList", 0, js.illegal_constructor, 0, collection_like_init),
+        c("CSSRuleList", 0, js.illegal_constructor, 0, collection_like_init),
+        c("CSSRule", 0, js.illegal_constructor, 0, rule_init),
         c("CSSStyleRule", W_CSS_RULE, js.illegal_constructor, 0, js.no_members),
         c("CSSGroupingRule", W_CSS_RULE, js.illegal_constructor, 0, js.no_members),
         c("CSSMediaRule", W_CSS_GROUPING_RULE, js.illegal_constructor, 0, js.no_members),
@@ -384,17 +387,20 @@ priv fn list() -> Vec<js.Class> {
         c("CSSKeyframeRule", W_CSS_RULE, js.illegal_constructor, 0, js.no_members),
         c("CSSFontFaceRule", W_CSS_RULE, js.illegal_constructor, 0, js.no_members),
         c("CSSImportRule", W_CSS_RULE, js.illegal_constructor, 0, js.no_members),
-        c("DOMRectReadOnly", 0, js.illegal_constructor, 0, js.no_members),
-        c("DOMRect", W_DOM_RECT_READ_ONLY, js.illegal_constructor, 0, js.no_members),
-        c("DOMPoint", 0, js.illegal_constructor, 0, js.no_members),
-        c("FontFaceSet", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("MessageChannel", 0, js.illegal_constructor, 0, js.no_members),
-        c("MessagePort", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("DOMException", js.C_ERROR, js.illegal_constructor, 0, js.no_members),
-        c("ValidityState", 0, js.illegal_constructor, 0, js.no_members),
-        c("DataTransfer", 0, js.illegal_constructor, 0, js.no_members),
-        c("Clipboard", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
-        c("Animation", W_EVENT_TARGET, js.illegal_constructor, 0, js.no_members),
+        c("DOMRectReadOnly", 0, rect_ctor, 0, rect_init),
+        c("DOMRect", W_DOM_RECT_READ_ONLY, rect_ctor, 0, js.no_members),
+        c("DOMPoint", 0, point_ctor, 0, js.no_members),
+        c("FontFaceSet", W_EVENT_TARGET, js.illegal_constructor, 0, fontset_init),
+        c("MessageChannel", 0, channel_ctor, 0, channel_init),
+        c("MessagePort", W_EVENT_TARGET, js.illegal_constructor, 0, port_init),
+        c("DOMException", js.C_ERROR, domexception_ctor, 0, domexception_init),
+        c("ValidityState", 0, js.illegal_constructor, 0, validity_init),
+        c("DataTransfer", 0, transfer_ctor, 0, transfer_init),
+        c("Clipboard", W_EVENT_TARGET, js.illegal_constructor, 0, clipboard_init),
+        c("Animation", W_EVENT_TARGET, js.illegal_constructor, 0, animation_init),
+        c("Image", 0, image_ctor, 0, image_ctor_init),
+        c("Option", 0, option_ctor, 0, option_ctor_init),
+        c("Audio", 0, audio_ctor, 0, audio_ctor_init),
     ]
 }
 
@@ -405,4 +411,7 @@ pub fn install(mut rt: js.Rt) {
     for k in move list() { rt.add_class(move k) }
     assert rt.classes.len() == W_IO.to_u64()
     install_io(mut rt)
+    install_core(mut rt)
+    install_window(mut rt)
+    install_missing(mut rt)
 }

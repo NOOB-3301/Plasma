@@ -7,6 +7,8 @@ pub struct Web {
     pub meta_base: u32 = 0
     pub edits: u64 = 0                 // with `doc.epoch`, tells live lists when to look again
     pub laid_out: u64 = 0              // layouts done
+    pub reflects: Vec<Reflect> = []    // attributes that show as properties
+    pub not_async: Vec<u32> = []       // scripts whose `async` a script has set
     pub keys: Vec<u32> = []            // hidden property names, see `web/core.blood`
     pub atoms: Vec<u32> = []           // JavaScript atom -> DOM atom + 1, for names that never go away
     pub selectors: css.SelectorCache = css.SelectorCache.new()
@@ -35,16 +37,48 @@ pub struct Web {
     pub sheets: Vec<UsedSheet> = []             // of <style> and <link> elements
     pub adopted: Vec<(u32, Vec<u32>)> = []      // document or shadow root -> sheets
     pub sheets_stale: bool = false
+    pub sheet_objects: Map<u32, u32> = Map.new() // CSSStyleSheet objects by sheet
+    pub style_node: u32 = 0                     // whose `style` attribute `style_decls` holds, parsed from `style_text`
+    pub style_text: str = ""
+    pub style_decls: css.Decls = css.Decls {}
+    pub fonts_ready: u32 = NO_HANDLE            // the promise `document.fonts.ready` while fonts load
+    pub written: str = ""                       // from document.write, for the parser
     pub loads: Vec<Load> = []                   // what was asked of `out` and has not been answered
+    pub faces: Vec<FaceSources> = []
+    pub font_rules: Vec<u32> = []               // @font-face rules that `faces` has
+    pub fonts_version: u64 = std.u64.MAX
+    pub slots: Map<u32, Vec<u32>> = Map.new()   // what each slot showed at its last `slotchange`
     pub images: Map<u32, ImageInfo> = Map.new() // by element
     // Forms and user input
     pub top_layer: Vec<u32> = []                // open modal dialogs and popovers, last one on top
     pub returns: Map<u32, str> = Map.new()      // dialog.returnValue
+    pub came_from: Map<u32, u32> = Map.new()    // what had the focus before a dialog opened
+    pub submitting: Vec<u32> = []
     pub focus_value: str = ""                   // value of the focused text box when it was last committed
-    pub commit_node: u32 = 0
+    pub commit_node: u32 = 0                    // text box typed in since, whose `change` is due
+    pub clicking: Vec<u32> = []                 // elements whose `click()` is running
+    pub selection: u32 = NO_HANDLE              // the document's selection, an index into doc.ranges
+    pub selection_back: bool = false
+    pub selection_due: bool = false             // a `selectionchange` is on its way
+    // The mouse
+    pub mouse_x: f64 = 0.0
+    pub mouse_y: f64 = 0.0
+    pub over: u32 = 0
+    pub pressed: u32 = 0
+    pub drag_from: u32 = 0
+    pub buttons: u32 = 0
     pub storage_objects: [u32; 2] = [NO_HANDLE, NO_HANDLE]
     pub marks: Vec<Mark> = []                   // performance.mark and measure
+    pub console_depth: u32 = 0
+    pub console_counts: Map<str, u32> = Map.new()
+    pub console_times: Map<str, f64> = Map.new()
+    pub random: u64 = 0x5EED0F91A53A11        // state of `crypto`; the driver seeds it
+    pub timer_seq: u32 = 0
+    pub timer_level: u32 = 0                    // how deep timers set timers, of the one that runs now
 }
+
+/// An attribute that shows as a property; `web/html.blood` explains the kinds.
+pub struct Reflect { pub attr: u32, pub kind: u8, pub values: Vec<str> = [], pub missing: str = "", pub invalid: str = "", pub number: i32 = 0 }
 
 pub struct MutationObserver {
     pub object: u32 = NO_HANDLE        // held while it watches something
@@ -99,7 +133,9 @@ pub struct UsedSheet { pub node: u32, pub sheet: u32 }
 
 @derive(Copy, Eq, Show)
 pub enum LoadKind { Script, Style, Image, Font, Preload }
-pub struct Load { pub id: u32, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "" }
+pub struct Load { pub id: u32, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "", pub ordered: bool = false, pub text: Option<str> = .None, pub failed: bool = false, pub held: u32 = NO_HANDLE }
+/// Where the file of a web font may come from, by number in `Page.fonts`.
+pub struct FaceSources { pub src: Vec<str> = [], pub base: str = "", pub next: u64 = 0 }
 
 pub struct ImageInfo { pub url: str, pub width: u32 = 0, pub height: u32 = 0, pub done: bool = false, pub failed: bool = false }
 

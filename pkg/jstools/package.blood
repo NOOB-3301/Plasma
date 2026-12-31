@@ -2,5 +2,5 @@
 Package {
     name: "jstools"
     caps: [.Fs, .Stdio, .Env, .Process, .Clock]
-    deps: [Dep { name: "js" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "jslib" }]
+    deps: [Dep { name: "js" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "jslib" }, Dep { name: "web" }]
 }

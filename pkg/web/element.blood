@@ -1,0 +1,651 @@
+/// Element: attributes and their objects, class lists, datasets, markup in and out, and which class a tag has.
+namespace web
+
+fn element_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    add_parent_node(mut rt, p)
+    add_child_node(mut rt, p)
+    rt.members(p, [
+        .{ name: "namespaceURI", f: el_ns, kind: G }, .{ name: "prefix", f: el_prefix, kind: G }, .{ name: "localName", f: el_local, kind: G }, .{ name: "tagName", f: node_name, kind: G },
+        .{ name: "classList", f: el_class_list, kind: G }, .{ name: "classList", f: el_set_class_list, len: 1, kind: S },
+        .{ name: "attributes", f: el_attributes, kind: G },
+        .{ name: "hasAttributes", f: el_has_attrs, kind: M }, .{ name: "getAttributeNames", f: el_attr_names, kind: M },
+        .{ name: "getAttribute", f: el_get_attr, len: 1, kind: M }, .{ name: "getAttributeNS", f: el_get_attr_ns, len: 2, kind: M },
+        .{ name: "setAttribute", f: el_set_attr, len: 2, kind: M }, .{ name: "setAttributeNS", f: el_set_attr_ns, len: 3, kind: M },
+        .{ name: "removeAttribute", f: el_remove_attr, len: 1, kind: M }, .{ name: "removeAttributeNS", f: el_remove_attr_ns, len: 2, kind: M },
+        .{ name: "hasAttribute", f: el_has_attr, len: 1, kind: M }, .{ name: "hasAttributeNS", f: el_has_attr_ns, len: 2, kind: M },
+        .{ name: "toggleAttribute", f: el_toggle_attr, len: 1, kind: M },
+        .{ name: "getAttributeNode", f: el_attr_node, len: 1, kind: M }, .{ name: "setAttributeNode", f: el_set_attr_node, len: 1, kind: M }, .{ name: "removeAttributeNode", f: el_remove_attr_node, len: 1, kind: M },
+        .{ name: "matches", f: el_matches, len: 1, kind: M }, .{ name: "webkitMatchesSelector", f: el_matches, len: 1, kind: M }, .{ name: "closest", f: el_closest, len: 1, kind: M },
+        .{ name: "getElementsByTagName", f: by_tag, len: 1, kind: M }, .{ name: "getElementsByClassName", f: by_class, len: 1, kind: M }, .{ name: "getElementsByTagNameNS", f: by_tag_ns, len: 2, kind: M },
+        .{ name: "innerHTML", f: get_inner_html, kind: G }, .{ name: "innerHTML", f: set_inner_html, len: 1, kind: S },
+        .{ name: "outerHTML", f: get_outer_html, kind: G }, .{ name: "outerHTML", f: set_outer_html, len: 1, kind: S },
+        .{ name: "setHTMLUnsafe", f: set_html_unsafe, len: 1, kind: M }, .{ name: "getHTML", f: get_html, kind: M },
+        .{ name: "insertAdjacentHTML", f: adjacent_html, len: 2, kind: M }, .{ name: "insertAdjacentText", f: adjacent_text, len: 2, kind: M }, .{ name: "insertAdjacentElement", f: adjacent_element, len: 2, kind: M },
+        .{ name: "attachShadow", f: attach_shadow, len: 1, kind: M }, .{ name: "shadowRoot", f: shadow_root, kind: G }, .{ name: "assignedSlot", f: node_slot, kind: G },
+        .{ name: "part", f: el_part, kind: G },
+        .{ name: "requestFullscreen", f: no_fullscreen, kind: M }, .{ name: "setPointerCapture", f: give_undef, len: 1, kind: M }, .{ name: "releasePointerCapture", f: give_undef, len: 1, kind: M }, .{ name: "hasPointerCapture", f: give_false, len: 1, kind: M },
+        .{ name: "animate", f: el_animate, len: 1, kind: M }, .{ name: "getAnimations", f: no_animations, kind: M },
+    ])
+    add_geometry(mut rt, p)
+    reflect(mut rt, p, ELEMENT_ATTRS)
+    rt.tag(p, "Element")
+}
+
+// ---- Classes of elements
+
+fn html_class(d: dom.Doc, name: u32) -> u32 {
+    match name {
+        dom.names.DIV => W_H_DIV_ELEMENT, dom.names.SPAN => W_H_SPAN_ELEMENT, dom.names.A => W_H_ANCHOR_ELEMENT, dom.names.AREA => W_H_AREA_ELEMENT
+        dom.names.AUDIO => W_H_AUDIO_ELEMENT, dom.names.VIDEO => W_H_VIDEO_ELEMENT, dom.names.BR => W_H_BR_ELEMENT, dom.names.BASE => W_H_BASE_ELEMENT
+        dom.names.BODY => W_H_BODY_ELEMENT, dom.names.BUTTON => W_H_BUTTON_ELEMENT, dom.names.CANVAS => W_H_CANVAS_ELEMENT, dom.names.DL => W_H_D_LIST_ELEMENT
+        dom.names.DATA => W_H_DATA_ELEMENT, dom.names.DATALIST => W_H_DATA_LIST_ELEMENT, dom.names.DETAILS => W_H_DETAILS_ELEMENT, dom.names.DIALOG => W_H_DIALOG_ELEMENT
+        dom.names.EMBED => W_H_EMBED_ELEMENT, dom.names.FIELDSET => W_H_FIELD_SET_ELEMENT, dom.names.FORM => W_H_FORM_ELEMENT, dom.names.HR => W_H_HR_ELEMENT
+        dom.names.HEAD => W_H_HEAD_ELEMENT, dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 => W_H_HEADING_ELEMENT
+        dom.names.HTML => W_H_HTML_ELEMENT, dom.names.IFRAME => W_H_I_FRAME_ELEMENT, dom.names.IMG => W_H_IMAGE_ELEMENT, dom.names.INPUT => W_H_INPUT_ELEMENT
+        dom.names.LI => W_H_LI_ELEMENT, dom.names.LABEL => W_H_LABEL_ELEMENT, dom.names.LEGEND => W_H_LEGEND_ELEMENT, dom.names.LINK => W_H_LINK_ELEMENT
+        dom.names.MAP => W_H_MAP_ELEMENT, dom.names.MENU => W_H_MENU_ELEMENT, dom.names.META => W_H_META_ELEMENT, dom.names.METER => W_H_METER_ELEMENT
+        dom.names.INS | dom.names.DEL => W_H_MOD_ELEMENT, dom.names.OL => W_H_O_LIST_ELEMENT, dom.names.OBJECT => W_H_OBJECT_ELEMENT, dom.names.OPTGROUP => W_H_OPT_GROUP_ELEMENT
+        dom.names.OPTION => W_H_OPTION_ELEMENT, dom.names.OUTPUT => W_H_OUTPUT_ELEMENT, dom.names.P => W_H_PARAGRAPH_ELEMENT, dom.names.PICTURE => W_H_PICTURE_ELEMENT
+        dom.names.PRE => W_H_PRE_ELEMENT, dom.names.PROGRESS => W_H_PROGRESS_ELEMENT, dom.names.Q | dom.names.BLOCKQUOTE => W_H_QUOTE_ELEMENT, dom.names.SCRIPT => W_H_SCRIPT_ELEMENT
+        dom.names.SELECT => W_H_SELECT_ELEMENT, dom.names.SLOT => W_H_SLOT_ELEMENT, dom.names.SOURCE => W_H_SOURCE_ELEMENT, dom.names.STYLE => W_H_STYLE_ELEMENT
+        dom.names.CAPTION => W_H_TABLE_CAPTION_ELEMENT, dom.names.TD | dom.names.TH => W_H_TABLE_CELL_ELEMENT, dom.names.COL | dom.names.COLGROUP => W_H_TABLE_COL_ELEMENT
+        dom.names.TABLE => W_H_TABLE_ELEMENT, dom.names.TR => W_H_TABLE_ROW_ELEMENT, dom.names.TBODY | dom.names.THEAD | dom.names.TFOOT => W_H_TABLE_SECTION_ELEMENT
+        dom.names.TEMPLATE => W_H_TEMPLATE_ELEMENT, dom.names.TEXTAREA => W_H_TEXT_AREA_ELEMENT, dom.names.TIME => W_H_TIME_ELEMENT, dom.names.TITLE => W_H_TITLE_ELEMENT
+        dom.names.TRACK => W_H_TRACK_ELEMENT, dom.names.UL => W_H_U_LIST_ELEMENT
+        _ => {
+            if d.atoms.is_custom(name) { return W_H_ELEMENT }
+            match d.atoms.text(name) {
+                "abbr" | "acronym" | "address" | "article" | "aside" | "b" | "basefont" | "bdi" | "bdo" | "big" | "center" | "cite" | "code" | "dd" | "dfn" | "dt" | "em"
+                    | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "i" | "kbd" | "main" | "mark" | "nav" | "nobr" | "noembed" | "noframes" | "noscript" | "plaintext" | "rb" | "rp" | "rt" | "rtc"
+                    | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strike" | "strong" | "sub" | "summary" | "sup" | "tt" | "u" | "var" | "wbr" => W_H_ELEMENT
+                _ => W_H_UNKNOWN_ELEMENT
+            }
+        }
+    }
+}
+fn svg_class(name: str) -> u32 {
+    match name {
+        "svg" => W_S_SVG_ELEMENT, "g" => W_S_G_ELEMENT, "path" => W_S_PATH_ELEMENT, "rect" => W_S_RECT_ELEMENT, "circle" => W_S_CIRCLE_ELEMENT, "ellipse" => W_S_ELLIPSE_ELEMENT
+        "line" => W_S_LINE_ELEMENT, "polyline" => W_S_POLYLINE_ELEMENT, "polygon" => W_S_POLYGON_ELEMENT, "text" => W_S_TEXT_ELEMENT, "use" => W_S_USE_ELEMENT, "defs" => W_S_DEFS_ELEMENT
+        _ => W_S_ELEMENT
+    }
+}
+
+// ---- Attributes
+
+/// Sets an attribute and does what follows from it.
+pub fn put_attr(mut rt: js.Rt, n: u32, name: u32, value: str) {
+    if name == dom.names.OPEN && rt.page.doc.is_html(n, dom.names.DETAILS) && !rt.page.doc.has_attr(n, name) { rt.page.doc.set_attr(n, name, value.clone()); details_changed(mut rt, n, true) }
+    else { rt.page.doc.set_attr(n, name, value.clone()) }
+    if rt.page.doc.nodes[n].wrapper != 0 { forget_handler(mut rt, n, name) }
+    touched(mut rt)
+}
+/// An `on...` attribute takes the place of a handler set by script.
+fn forget_handler(mut rt: js.Rt, n: u32, name: u32) {
+    if !rt.page.doc.atoms.text(name).starts_with("on") { return }
+    let ty: str = rt.page.doc.atoms.text(name)[2..].clone()
+    let w: u64 = wrap(mut rt, n)
+    let i: u64 = handler_place(mut rt, w, ty)
+    if i != std.u64.MAX { let l: u64 = hidden(rt, w, H_LISTENERS); drop_listener(mut rt, l, i) }
+}
+pub fn drop_attr(mut rt: js.Rt, n: u32, name: u32) {
+    if !rt.page.doc.has_attr(n, name) { return }
+    let _: Option<str> = rt.page.doc.remove_attr(n, name)
+    if name == dom.names.OPEN && rt.page.doc.is_html(n, dom.names.DETAILS) { details_changed(mut rt, n, false) }
+    if rt.page.doc.nodes[n].wrapper != 0 { forget_handler(mut rt, n, name) }
+    touched(mut rt)
+}
+/// The atom of an attribute name given by a script: lower case for HTML elements. 0 after throwing.
+fn attr_atom(mut rt: js.Rt, n: u32, v: u64, what: str) -> u32 {
+    let .Some(s) = rt.to_text(v) else { return 0 }
+    let k: u32 = rt.page.doc.atoms.lookup(s) ?? 0
+    if k != 0 && k < dom.names.COUNT { return k }
+    let good: bool = s != ""
+    for i in 0..s.len() { let b: u8 = s.byte(i); if b <= ' ' || b == '>' || b == '/' || b == '=' { good = false } }
+    if !good { throw_dom(mut rt, "InvalidCharacterError", "Failed to execute '$what' on 'Element': '$s' is not a valid attribute name."); return 0 }
+    if rt.page.doc.nodes[n].ns is .Html { rt.page.doc.atoms.intern_lower(s) } else { rt.page.doc.atoms.intern(s) }
+}
+/// The atom for looking an attribute up; 0 when no element can have it. `BAD` after throwing.
+fn known_atom(mut rt: js.Rt, n: u32, v: u64) -> u32 {
+    let .Some(s) = rt.to_text(v) else { return BAD }
+    if rt.page.doc.atoms.lookup(s) is .Some(k) { if k < dom.names.COUNT || !(rt.page.doc.nodes[n].ns is .Html) { return k } }
+    let t: str = if rt.page.doc.nodes[n].ns is .Html { std.text.ascii_lower_str(s) } else { s }
+    rt.page.doc.atoms.lookup(t) ?? 0
+}
+fn el_get_attr(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 || !rt.need_args(a, 1, "getAttribute' on 'Element") { return EXC }
+    let k: u32 = known_atom(mut rt, n, rt.arg(a, 0))
+    if k == BAD { return EXC }
+    if k == 0 { return NULL }
+    let s: str = if rt.page.doc.attr(n, k) is .Some(v) { v.to_owned() } else { return NULL }
+    rt.str(s)
+}
+fn el_set_attr(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 || !rt.need_args(a, 2, "setAttribute' on 'Element") { return EXC }
+    let k: u32 = attr_atom(mut rt, n, rt.arg(a, 0), "setAttribute")
+    if k == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    put_attr(mut rt, n, k, s)
+    UNDEF
+}
+fn el_remove_attr(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = known_atom(mut rt, n, rt.arg(a, 0))
+    if k == BAD { return EXC }
+    if k != 0 { drop_attr(mut rt, n, k) }
+    UNDEF
+}
+fn el_has_attr(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = known_atom(mut rt, n, rt.arg(a, 0))
+    if k == BAD { EXC } else { js.bool(k != 0 && rt.page.doc.has_attr(n, k)) }
+}
+fn el_toggle_attr(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = attr_atom(mut rt, n, rt.arg(a, 0), "toggleAttribute")
+    if k == 0 { return EXC }
+    let has: bool = rt.page.doc.has_attr(n, k)
+    let want: bool = if rt.arg(a, 1) == UNDEF { !has } else { rt.truthy(rt.arg(a, 1)) }
+    if want && !has { put_attr(mut rt, n, k, "") }
+    if !want && has { drop_attr(mut rt, n, k) }
+    js.bool(want)
+}
+/// With a namespace only the known ones keep their prefix (`xlink:href`); an attribute is stored by its written name.
+fn ns_attr_name(uri: str, q: str) -> str {
+    let local: str = if (q.find(":") ?? 0u64) != 0 { let i: u64 = q.find(":") ?? 0; q[i + 1..].clone() } else { q.clone() }
+    match uri {
+        "http://www.w3.org/1999/xlink" => "xlink:$local"
+        "http://www.w3.org/XML/1998/namespace" => "xml:$local"
+        "http://www.w3.org/2000/xmlns/" => if local == "xmlns" { "xmlns" } else { "xmlns:$local" }
+        _ => q.clone()
+    }
+}
+fn ns_atom(mut rt: js.Rt, a: js.Args) -> u32 {
+    let .Some(uri) = text_or_empty(mut rt, rt.arg(a, 0)) else { return 0 }
+    let .Some(q) = rt.to_text(rt.arg(a, 1)) else { return 0 }
+    rt.page.doc.atoms.intern(ns_attr_name(uri, q))
+}
+fn el_get_attr_ns(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = ns_atom(mut rt, a)
+    if k == 0 { return EXC }
+    let s: str = if rt.page.doc.attr(n, k) is .Some(v) { v.to_owned() } else { return NULL }
+    rt.str(s)
+}
+fn el_set_attr_ns(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = ns_atom(mut rt, a)
+    if k == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 2)) else { return EXC }
+    put_attr(mut rt, n, k, s)
+    UNDEF
+}
+fn el_remove_attr_ns(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = ns_atom(mut rt, a); if k == 0 { return EXC }; drop_attr(mut rt, n, k); UNDEF }
+fn el_has_attr_ns(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = ns_atom(mut rt, a); if k == 0 { EXC } else { js.bool(rt.page.doc.has_attr(n, k)) } }
+fn el_has_attrs(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.elem(n).attrs.len() > 0) } }
+fn attr_names_of(d: dom.Doc, n: u32) -> Vec<str> { let out: Vec<str> = []; for x in d.elem(n).attrs { out.push(d.atoms.text(x.name).to_owned()) }; out }
+fn el_attr_names(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    text_array(mut rt, attr_names_of(rt.page.doc, n))
+}
+fn text_array(mut rt: js.Rt, list: Vec<str>) -> u64 { let out: u64 = rt.array_with(list.len()); for s in list { let v: u64 = rt.str(s); rt.array_push(out, v) }; out }
+
+// Attr objects: the element (0 = none) as payload, [name, value while it has no element] as value.
+fn make_attr(mut rt: js.Rt, n: u32, name: str, value: str) -> u64 {
+    let k: u64 = rt.str(name)
+    let v: u64 = rt.str(value)
+    let owner: u64 = wrap(mut rt, n)
+    let s: u64 = rt.new_array([k, v, owner])
+    let o: u64 = rt.new_host(W_ATTR, TAG_ATTR, n)
+    rt.set_host_value(o, s)
+    o
+}
+fn this_attr(mut rt: js.Rt, a: js.Args) -> bool { if rt.host_tag(a.this) == TAG_ATTR { return true }; rt.throw_type("Illegal invocation"); false }
+fn attr_text(mut rt: js.Rt, o: u64) -> str { let v: u64 = rt.elem_raw(js.ref_of(rt.host_value(o)), 0); rt.to_utf8(v) }
+fn attr_name(mut rt: js.Rt, a: js.Args) -> u64 { if !this_attr(mut rt, a) { EXC } else { rt.elem_raw(js.ref_of(rt.host_value(a.this)), 0) } }
+fn attr_local(mut rt: js.Rt, a: js.Args) -> u64 { if !this_attr(mut rt, a) { return EXC }; let s: str = attr_text(mut rt, a.this); let i: u64 = s.find(":") ?? std.u64.MAX; rt.str(if i == std.u64.MAX { s } else { s[i + 1..].clone() }) }
+fn attr_prefix(mut rt: js.Rt, a: js.Args) -> u64 { if !this_attr(mut rt, a) { return EXC }; let s: str = attr_text(mut rt, a.this); let i: u64 = s.find(":") ?? 0; if i == 0 { NULL } else { rt.str(s[0..i]) } }
+fn attr_ns_uri(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !this_attr(mut rt, a) { return EXC }
+    let s: str = attr_text(mut rt, a.this)
+    if s.starts_with("xlink:") { rt.str("http://www.w3.org/1999/xlink") } else if s.starts_with("xml:") { rt.str("http://www.w3.org/XML/1998/namespace") } else if s.starts_with("xmlns") { rt.str("http://www.w3.org/2000/xmlns/") } else { NULL }
+}
+fn attr_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !this_attr(mut rt, a) { return EXC }
+    let n: u32 = rt.host_payload(a.this)
+    if n == 0 { return rt.elem_raw(js.ref_of(rt.host_value(a.this)), 1) }
+    let k: str = attr_text(mut rt, a.this)
+    let s: str = if rt.page.doc.attr_named(n, k) is .Some(v) { v.to_owned() } else { return rt.elem_raw(js.ref_of(rt.host_value(a.this)), 1) }
+    rt.str(s)
+}
+fn attr_set_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !this_attr(mut rt, a) { return EXC }
+    let .Some(s) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let n: u32 = rt.host_payload(a.this)
+    let v: u64 = rt.str(s)
+    rt.put_elem(js.ref_of(rt.host_value(a.this)), 1, v)
+    if n != 0 { let t: str = attr_text(mut rt, a.this); let k: u32 = rt.page.doc.atoms.intern(t); put_attr(mut rt, n, k, s) }
+    UNDEF
+}
+fn attr_owner(mut rt: js.Rt, a: js.Args) -> u64 { if !this_attr(mut rt, a) { return EXC }; let n: u32 = rt.host_payload(a.this); wrap(mut rt, n) }
+fn attr_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "name", f: attr_name, kind: G }, .{ name: "localName", f: attr_local, kind: G }, .{ name: "prefix", f: attr_prefix, kind: G }, .{ name: "namespaceURI", f: attr_ns_uri, kind: G },
+        .{ name: "value", f: attr_value, kind: G }, .{ name: "value", f: attr_set_value, len: 1, kind: S }, .{ name: "ownerElement", f: attr_owner, kind: G }, .{ name: "specified", f: give_true, kind: G },
+    ])
+    rt.tag(p, "Attr")
+}
+fn create_attr(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; make_attr(mut rt, 0, std.text.ascii_lower_str(s), "") }
+fn create_attr_ns(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(u) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }; make_attr(mut rt, 0, ns_attr_name(u, s), "") }
+fn attr_object(mut rt: js.Rt, n: u32, k: u32) -> u64 {
+    let v: str = if k != 0 && rt.page.doc.attr(n, k) is .Some(x) { x.to_owned() } else { return NULL }
+    let name: str = rt.page.doc.atoms.text(k).to_owned()
+    make_attr(mut rt, n, name, v)
+}
+fn el_attr_node(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = known_atom(mut rt, n, rt.arg(a, 0)); if k == BAD { EXC } else { attr_object(mut rt, n, k) } }
+fn el_set_attr_node(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    if rt.host_tag(o) != TAG_ATTR { return rt.throw_type("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.") }
+    let from: u32 = rt.host_payload(o)
+    if from != 0 && from != n { return throw_dom(mut rt, "InUseAttributeError", "Failed to execute 'setAttributeNode' on 'Element': The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.") }
+    let t: str = attr_text(mut rt, o)
+    let k: u32 = rt.page.doc.atoms.intern(t)
+    let old: u64 = attr_object(mut rt, n, k)
+    let v: u64 = rt.elem_raw(js.ref_of(rt.host_value(o)), 1)
+    let s: str = rt.to_utf8(v)
+    let x: u64 = js.ref_of(o)
+    rt.heap[x + 2] = (rt.heap[x + 2] >> 32 << 32) | n.to_u64()
+    put_attr(mut rt, n, k, s)
+    old
+}
+fn el_remove_attr_node(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    if rt.host_tag(o) != TAG_ATTR { return rt.throw_type("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.") }
+    let t: str = attr_text(mut rt, o)
+    let k: u32 = rt.page.doc.atoms.intern(t)
+    drop_attr(mut rt, n, k)
+    o
+}
+
+// NamedNodeMap
+fn el_attributes(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let v: u64 = hidden(rt, a.this, H_ATTRS)
+    if v != UNDEF { return v }
+    v = rt.new_host(W_NAMED_NODE_MAP, TAG_ATTRMAP, n)
+    rt.set_host_value(v, a.this)
+    set_hidden(mut rt, a.this, H_ATTRS, v)
+    v
+}
+fn attrmap_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "length", f: map_length, kind: G }, .{ name: "item", f: map_item, len: 1, kind: M }, .{ name: "getNamedItem", f: map_get, len: 1, kind: M },
+        .{ name: "setNamedItem", f: map_set, len: 1, kind: M }, .{ name: "removeNamedItem", f: map_remove, len: 1, kind: M },
+    ])
+    let ap: u64 = rt.proto(js.C_ARRAY)
+    let f: u64 = rt.get_named(js.OBJ0 | ap, "values")
+    rt.def(p, js.SYM_iterator, f, js.WC)
+    rt.tag(p, "NamedNodeMap")
+}
+fn map_node(mut rt: js.Rt, a: js.Args) -> u32 { if rt.host_tag(a.this) == TAG_ATTRMAP { return rt.host_payload(a.this) }; rt.throw_type("Illegal invocation"); 0 }
+fn map_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = map_node(mut rt, a); if n == 0 { EXC } else { js.uint(rt.page.doc.elem(n).attrs.len()) } }
+fn map_at(mut rt: js.Rt, n: u32, i: u64) -> u64 { if i >= rt.page.doc.elem(n).attrs.len() { return NULL }; let k: u32 = rt.page.doc.elem(n).attrs[i].name; attr_object(mut rt, n, k) }
+fn map_item(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = map_node(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; map_at(mut rt, n, i.to_u32().to_u64()) }
+fn map_get(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = map_node(mut rt, a); if n == 0 { return EXC }; let k: u32 = known_atom(mut rt, n, rt.arg(a, 0)); if k == BAD { EXC } else { attr_object(mut rt, n, k) } }
+fn map_set(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = map_node(mut rt, a); if n == 0 { return EXC }; let w: u64 = wrap(mut rt, n); el_set_attr_node(mut rt, js.Args { this: w, ..a }) }
+fn map_remove(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = map_node(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = known_atom(mut rt, n, rt.arg(a, 0))
+    let o: u64 = if k == BAD { return EXC } else { attr_object(mut rt, n, k) }
+    if o == NULL { return throw_dom(mut rt, "NotFoundError", "Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with that name was found.") }
+    drop_attr(mut rt, n, k)
+    o
+}
+fn map_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    if js.is_index(k) { let v: u64 = map_at(mut rt, n, js.index_of(k)); return if v == NULL { js.Desc {} } else { js.data_desc(v, js.E | js.C) } }
+    if rt.is_symbol_key(k) || rt.has(rt.proto_of(o), k) == TRUE { return js.Desc {} }
+    let t: str = rt.key_text(k)
+    let v: u64 = attr_object(mut rt, n, rt.page.doc.atoms.lookup(t) ?? 0)
+    if v == NULL { js.Desc {} } else { js.data_desc(v, js.C) }
+}
+fn no_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = rt.top + o + (v & 1); if js.is_index(k) { FALSE } else { ABSENT } }
+fn no_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { let _: u64 = rt.top + o; if js.is_index(k) { FALSE } else { ABSENT } }
+fn map_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { let n: u32 = rt.host_payload(js.OBJ0 | o); for i in 0..rt.page.doc.elem(n).attrs.len() { out.push(js.index_key(i)) } }
+
+// ---- DOMTokenList: the attribute's atom as payload, the element as value
+
+fn token_list(mut rt: js.Rt, w: u64, which: u64, attr: u32) -> u64 {
+    let v: u64 = hidden(rt, w, which)
+    if v != UNDEF { return v }
+    v = rt.new_host(W_DOM_TOKEN_LIST, TAG_TOKENS, attr)
+    rt.set_host_value(v, w)
+    set_hidden(mut rt, w, which, v)
+    v
+}
+fn el_class_list(mut rt: js.Rt, a: js.Args) -> u64 { if this_elem(mut rt, a) == 0 { EXC } else { token_list(mut rt, a.this, H_CLASSLIST, dom.names.CLASS) } }
+fn el_set_class_list(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.CLASS, s); UNDEF }
+fn el_part(mut rt: js.Rt, a: js.Args) -> u64 { if this_elem(mut rt, a) == 0 { return EXC }; let k: u32 = rt.page.doc.atoms.intern("part"); token_list(mut rt, a.this, H_TOKENS, k) }
+fn tokens_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && dom.is_space(s.byte(i)) { i += 1 }
+        let from: u64 = i
+        while i < s.len() && !dom.is_space(s.byte(i)) { i += 1 }
+        if i > from { let t: str = s[from..i].clone(); if !out.contains(t) { out.push(t) } }
+    }
+    out
+}
+fn this_tokens(mut rt: js.Rt, a: js.Args) -> u32 { if rt.host_tag(a.this) == TAG_TOKENS { return node_of(rt, rt.host_value(a.this)) }; rt.throw_type("Illegal invocation"); 0 }
+fn read_tokens(rt: js.Rt, a: js.Args, n: u32) -> Vec<str> { tokens_of(rt.page.doc.attr_or_empty(n, rt.host_payload(a.this)).to_owned()) }
+fn write_tokens(mut rt: js.Rt, a: js.Args, n: u32, list: Vec<str>) {
+    let k: u32 = rt.host_payload(a.this)
+    if list.len() == 0 && !rt.page.doc.has_attr(n, k) { return }
+    put_attr(mut rt, n, k, std.text.join(list, " "))
+}
+fn token_arg(mut rt: js.Rt, a: js.Args, i: u32, what: str) -> Option<str> {
+    let .Some(s) = rt.to_text(rt.arg(a, i)) else { return .None }
+    if s == "" { throw_dom(mut rt, "SyntaxError", "Failed to execute '$what' on 'DOMTokenList': The token provided must not be empty."); return .None }
+    for j in 0..s.len() { if dom.is_space(s.byte(j)) { throw_dom(mut rt, "InvalidCharacterError", "Failed to execute '$what' on 'DOMTokenList': The token provided ('$s') contains HTML space characters, which are not valid in tokens."); return .None } }
+    .Some(s)
+}
+fn tokens_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "length", f: tk_length, kind: G }, .{ name: "value", f: tk_value, kind: G }, .{ name: "value", f: tk_set_value, len: 1, kind: S },
+        .{ name: "item", f: tk_item, len: 1, kind: M }, .{ name: "contains", f: tk_contains, len: 1, kind: M }, .{ name: "add", f: tk_add, kind: M }, .{ name: "remove", f: tk_remove, kind: M },
+        .{ name: "toggle", f: tk_toggle, len: 1, kind: M }, .{ name: "replace", f: tk_replace, len: 2, kind: M }, .{ name: "supports", f: tk_supports, len: 1, kind: M }, .{ name: "toString", f: tk_value, kind: M },
+    ])
+    borrow_from_array(mut rt, p, ["entries", "forEach", "keys", "values"])
+    let f: u64 = rt.get_named(js.OBJ0 | p, "values")
+    rt.def(p, js.SYM_iterator, f, js.WC)
+    rt.tag(p, "DOMTokenList")
+}
+fn tk_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_tokens(mut rt, a); if n == 0 { EXC } else { js.uint(read_tokens(rt, a, n).len()) } }
+fn tk_value(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_tokens(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, rt.host_payload(a.this)).to_owned(); rt.str(s) }
+fn tk_set_value(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_tokens(mut rt, a); if n == 0 { return EXC }; let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; let k: u32 = rt.host_payload(a.this); put_attr(mut rt, n, k, s); UNDEF }
+fn tk_item(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_tokens(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; let l: Vec<str> = read_tokens(rt, a, n); if i < 0 || i.to_u64() >= l.len() { NULL } else { rt.str(l[i.to_u64()]) } }
+fn tk_contains(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    if rt.host_payload(a.this) == dom.names.CLASS { let k: u32 = rt.page.doc.atoms.lookup(s) ?? 0; return js.bool(k != 0 && rt.page.doc.has_class(n, k)) }
+    js.bool(read_tokens(rt, a, n).contains(s))
+}
+fn tk_add(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let list: Vec<str> = read_tokens(rt, a, n)
+    for i in 0..a.n { let .Some(s) = token_arg(mut rt, a, i, "add") else { return EXC }; if !list.contains(s) { list.push(s) } }
+    write_tokens(mut rt, a, n, list)
+    UNDEF
+}
+fn tk_remove(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let list: Vec<str> = read_tokens(rt, a, n)
+    for i in 0..a.n { let .Some(s) = token_arg(mut rt, a, i, "remove") else { return EXC }; list.retain { x => x != s } }
+    write_tokens(mut rt, a, n, list)
+    UNDEF
+}
+fn tk_toggle(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = token_arg(mut rt, a, 0, "toggle") else { return EXC }
+    let list: Vec<str> = read_tokens(rt, a, n)
+    let has: bool = list.contains(s)
+    let want: bool = if rt.arg(a, 1) == UNDEF { !has } else { rt.truthy(rt.arg(a, 1)) }
+    if want == has { return js.bool(want) }
+    if want { list.push(s) } else { list.retain { x => x != s } }
+    write_tokens(mut rt, a, n, list)
+    js.bool(want)
+}
+fn tk_replace(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = token_arg(mut rt, a, 0, "replace") else { return EXC }
+    let .Some(t) = token_arg(mut rt, a, 1, "replace") else { return EXC }
+    let list: Vec<str> = read_tokens(rt, a, n)
+    if !list.contains(s) { return FALSE }
+    let out: Vec<str> = []
+    for x in list { let y: str = if x == s { t.clone() } else { x.clone() }; if !out.contains(y) { out.push(y) } }
+    write_tokens(mut rt, a, n, out)
+    TRUE
+}
+fn tk_supports(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_tokens(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    if rt.host_payload(a.this) != dom.names.REL { return rt.throw_type("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.") }
+    js.bool(match std.text.ascii_lower_str(s) { "stylesheet" | "preload" | "modulepreload" | "icon" | "noopener" | "noreferrer" => true, _ => false })
+}
+fn tk_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if !js.is_index(k) { return js.Desc {} }
+    let l: u64 = js.OBJ0 | o
+    let n: u32 = node_of(rt, rt.host_value(l))
+    let list: Vec<str> = tokens_of(rt.page.doc.attr_or_empty(n, rt.host_payload(l)).to_owned())
+    let i: u64 = js.index_of(k)
+    if i >= list.len() { return js.Desc {} }
+    let v: u64 = rt.str(list[i])
+    js.data_desc(v, js.E | js.C)
+}
+fn tk_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) {
+    let l: u64 = js.OBJ0 | o
+    let n: u32 = node_of(rt, rt.host_value(l))
+    for i in 0..tokens_of(rt.page.doc.attr_or_empty(n, rt.host_payload(l)).to_owned()).len() { out.push(js.index_key(i)) }
+}
+
+// ---- dataset
+
+fn el_dataset(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let v: u64 = hidden(rt, a.this, H_DATASET)
+    if v != UNDEF { return v }
+    v = rt.new_host(W_DOM_STRING_MAP, TAG_DATASET, n)
+    rt.set_host_value(v, a.this)
+    set_hidden(mut rt, a.this, H_DATASET, v)
+    v
+}
+fn data_attr(name: str) -> str {
+    let out: str = "data-"
+    for i in 0..name.len() { let b: u8 = name.byte(i); if b >= 'A' && b <= 'Z' { out.push("-"); out.push(std.text.ascii_lower_str(name[i..i + 1].clone())) } else if b < 128 { out.push(name[i..i + 1]) } else { return "data-${std.text.ascii_lower_str(name)}" } }
+    out
+}
+fn data_name(attr: str) -> str {
+    let s: str = attr[5..]
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '-' && i + 1 < s.len() && s.byte(i + 1) >= 'a' && s.byte(i + 1) <= 'z' { out.push(std.text.ascii_upper_str(s[i + 1..i + 2].clone())); i += 2; continue }
+        let j: u64 = i + 1
+        while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+        out.push(s[i..j])
+        i = j
+    }
+    out
+}
+fn ds_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if rt.is_symbol_key(k) { return js.Desc {} }
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    let name: str = data_attr(rt.key_text(k))
+    let s: str = if rt.page.doc.attr_named(n, name) is .Some(v) { v.to_owned() } else { return js.Desc {} }
+    let v: u64 = rt.str(s)
+    js.data_desc(v, js.WEC)
+}
+fn ds_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
+    if rt.is_symbol_key(k) { return ABSENT }
+    let .Some(s) = rt.to_text(v) else { return EXC }
+    let name: str = rt.key_text(k)
+    let i: u64 = 0
+    while i + 1 < name.len() { if name.byte(i) == '-' && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z' { return throw_dom(mut rt, "SyntaxError", "Failed to set a named property '$name' on 'DOMStringMap': '$name' is not a valid property name.") }; i += 1 }
+    let atom: u32 = rt.page.doc.atoms.intern(data_attr(name))
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    put_attr(mut rt, n, atom, s)
+    TRUE
+}
+fn ds_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 {
+    if rt.is_symbol_key(k) { return ABSENT }
+    let atom: u32 = rt.page.doc.atoms.lookup(data_attr(rt.key_text(k))) ?? 0
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    if atom != 0 { drop_attr(mut rt, n, atom) }
+    TRUE
+}
+fn ds_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) {
+    let n: u32 = rt.host_payload(js.OBJ0 | o)
+    for s in attr_names_of(rt.page.doc, n) { if s.starts_with("data-") { out.push(rt.atom(data_name(s))) } }
+}
+fn install_element_hooks(mut rt: js.Rt) {
+    rt.hook_host(TAG_ATTRMAP, js.HostHooks { own: map_own, set: no_set, delete: no_delete, keys: map_keys })
+    rt.hook_host(TAG_TOKENS, js.HostHooks { own: tk_own, set: no_set, delete: no_delete, keys: tk_keys })
+    rt.hook_host(TAG_DATASET, js.HostHooks { own: ds_own, set: ds_set, delete: ds_delete, keys: ds_keys })
+}
+
+// ---- Names, selectors, markup
+
+fn el_ns(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.ns_uri(n); if s == "" { NULL } else { rt.str(s) } }
+fn el_prefix(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let k: u32 = rt.page.doc.prefix(n); if k == 0 { return NULL }; let s: str = rt.page.doc.atoms.text(k).to_owned(); rt.str(s) }
+fn el_local(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.tag(n).to_owned(); rt.str(s) }
+fn el_matches(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(id) = selector_arg(mut rt, a, "matches' on 'Element") else { return EXC }
+    let yes: bool = false
+    if rt.page.web.selectors.selectors(id) is .Some(s) { yes = css.matches(rt.page.doc, s, n, css.Where { scope: n }) }
+    js.bool(yes)
+}
+fn el_closest(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(id) = selector_arg(mut rt, a, "closest' on 'Element") else { return EXC }
+    let hit: u32 = 0
+    if rt.page.web.selectors.selectors(id) is .Some(s) { hit = css.closest(rt.page.doc, n, s) }
+    wrap(mut rt, hit)
+}
+/// Where markup goes for `innerHTML`: a template keeps it in its content.
+fn markup_home(d: dom.Doc, n: u32) -> u32 { if d.is_html(n, dom.names.TEMPLATE) { d.elem(n).content } else { n } }
+fn get_inner_html(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.inner_html(n); rt.str(s) }
+fn get_outer_html(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.outer_html(n); rt.str(s) }
+fn get_html(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(on) = flag(mut rt, rt.arg(a, 0), "serializableShadowRoots") else { return EXC }
+    if on { rt.page.unsupported("getHTML with shadow roots") }
+    get_inner_html(mut rt, a)
+}
+fn put_markup(mut rt: js.Rt, a: js.Args, shadow: bool) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let home: u32 = markup_home(rt.page.doc, n)
+    // Plain text needs no parser.
+    if !s.contains("<") && !s.contains("&") && !s.contains("\r") && !s.contains("\0") && !shadow { rt.page.doc.set_text_content(home, s); touched(mut rt); return UNDEF }
+    let context: u32 = if rt.page.doc.kind(n) is .ShadowRoot { rt.page.doc.up(n) } else { n }
+    let f: u32 = rt.page.doc.parse_fragment(context, s, true, shadow)
+    rt.page.doc.replace_children(home, f)
+    touched(mut rt)
+    UNDEF
+}
+fn set_inner_html(mut rt: js.Rt, a: js.Args) -> u64 { put_markup(mut rt, a, false) }
+fn set_html_unsafe(mut rt: js.Rt, a: js.Args) -> u64 { put_markup(mut rt, a, true) }
+fn set_outer_html(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return UNDEF }
+    if rt.page.doc.kind(p) is .Document { return throw_dom(mut rt, "NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.") }
+    let context: u32 = if rt.page.doc.is_element(p) { p } else { rt.page.doc.new_element(dom.names.BODY, .Html) }
+    let f: u32 = rt.page.doc.parse_fragment(context, s)
+    rt.page.doc.replace(p, f, n)
+    touched(mut rt)
+    UNDEF
+}
+/// Inserts `x` as `insertAdjacent...` say. False after throwing; `done` tells whether there was a place.
+fn put_adjacent(mut rt: js.Rt, n: u32, place: str, x: u32, what: str) -> bool {
+    let d: dom.Node = rt.page.doc.nodes[n]
+    match std.text.ascii_lower_str(place) {
+        "beforebegin" => if d.parent == 0 { true } else { insert(mut rt, d.parent, x, n, what) }
+        "afterbegin" => insert(mut rt, n, x, d.first, what)
+        "beforeend" => insert(mut rt, n, x, 0, what)
+        "afterend" => if d.parent == 0 { true } else { insert(mut rt, d.parent, x, d.next, what) }
+        _ => { throw_dom(mut rt, "SyntaxError", "Failed to execute '$what' on 'Element': The value provided ('$place') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'."); false }
+    }
+}
+fn adjacent_html(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(place) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    let low: str = std.text.ascii_lower_str(place)
+    let outside: bool = low == "beforebegin" || low == "afterend"
+    let context: u32 = if outside { rt.page.doc.nodes[n].parent } else { n }
+    if outside && (context == 0 || rt.page.doc.kind(context) is .Document) { return throw_dom(mut rt, "NoModificationAllowedError", "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.") }
+    if !rt.page.doc.is_element(context) { context = rt.page.doc.new_element(dom.names.BODY, .Html) }
+    let f: u32 = rt.page.doc.parse_fragment(context, s)
+    if put_adjacent(mut rt, n, place, f, "insertAdjacentHTML") { UNDEF } else { EXC }
+}
+fn adjacent_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(place) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    let t: u32 = rt.page.doc.new_text(s)
+    if put_adjacent(mut rt, n, place, t, "insertAdjacentText") { UNDEF } else { EXC }
+}
+fn adjacent_element(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(place) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let x: u32 = arg_node(mut rt, a, 1, "insertAdjacentElement")
+    if x == 0 || !put_adjacent(mut rt, n, place, x, "insertAdjacentElement") { EXC } else { rt.arg(a, 1) }
+}
+
+fn attach_shadow(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 || !rt.need_args(a, 1, "attachShadow' on 'Element") { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    let m: u64 = rt.option(o, "mode")
+    if m == EXC { return EXC }
+    let .Some(mode) = rt.to_text(m) else { return EXC }
+    if mode != "open" && mode != "closed" { return rt.throw_type("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': The provided value '$mode' is not a valid enum value of type ShadowRootMode.") }
+    let flags: u32 = if mode == "closed" { dom.SHADOW_CLOSED } else { 0 }
+    for (name, bit) in [("delegatesFocus", dom.SHADOW_DELEGATES_FOCUS), ("clonable", dom.SHADOW_CLONABLE), ("serializable", dom.SHADOW_SERIALIZABLE)] { let .Some(on) = flag(mut rt, o, name) else { return EXC }; if on { flags = flags | bit } }
+    if !rt.page.doc.can_host_shadow(n) { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow") }
+    let have: u32 = rt.page.doc.shadow_of(n)
+    if have != 0 {
+        if !rt.page.doc.has_flag(have, dom.SHADOW_DECLARATIVE) { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.") }
+        rt.page.doc.nodes[have].flags = rt.page.doc.nodes[have].flags & ~dom.SHADOW_DECLARATIVE
+        rt.page.doc.replace_children(have, 0)
+        touched(mut rt)
+        return wrap(mut rt, have)
+    }
+    let r: u32 = rt.page.doc.attach_shadow(n, flags)
+    touched(mut rt)
+    wrap(mut rt, r)
+}
+fn shadow_root(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let r: u32 = rt.page.doc.shadow_of(n)
+    if r == 0 || rt.page.doc.has_flag(r, dom.SHADOW_CLOSED) { NULL } else { wrap(mut rt, r) }
+}
+fn no_fullscreen(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("fullscreen"); let e: u64 = rt.new_error(js.C_TYPE_ERROR, "unsupported: fullscreen"); let p: u64 = rt.new_promise(); rt.reject_promise(p, e); p }

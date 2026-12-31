@@ -1,0 +1,520 @@
+/// What elements ask for when they arrive, and what the driver answers: scripts, stylesheets, images, fonts, slots
+/// and the reactions of custom elements.
+namespace web
+
+/// One thing the document noticed about an element pages act on.
+fn arrived(mut rt: js.Rt, e: dom.Event) {
+    let n: u32 = e.node
+    if !rt.page.doc.is_element(n) { return }
+    if e.kind is .Slotted { slots_changed(mut rt, n); return }
+    if rt.page.doc.nodes[n].ns is .Html && rt.page.web.custom.len() > 0 {
+        if rt.page.web.custom_ids.lookup(rt.page.doc.nodes[n].name) is .Some(id) { custom_arrived(mut rt, id, e); return }
+    }
+    if !(rt.page.doc.nodes[n].ns is .Html) { if rt.page.doc.atoms.text(rt.page.doc.nodes[n].name) == "style" && !(e.kind is .Attribute) { style_changed(mut rt, n) }; return }
+    match rt.page.doc.nodes[n].name {
+        dom.names.SCRIPT => { if !(e.kind is .Disconnected) { prepare_script(mut rt, n) } }
+        dom.names.STYLE => { if !(e.kind is .Attribute) || e.name == dom.names.MEDIA || e.name == dom.names.TYPE { style_changed(mut rt, n) } }
+        dom.names.LINK => link_changed(mut rt, n, e)
+        dom.names.IMG => { if e.kind is .Connected || e.kind is .Attribute && (e.name == dom.names.SRC || rt.page.doc.atoms.text(e.name) == "srcset") { image_changed(mut rt, n, e.kind is .Attribute) } }
+        dom.names.BASE => find_base(mut rt)
+        dom.names.IFRAME => { if e.kind is .Connected { rt.page.unsupported("iframe") } }
+        _ => {}
+    }
+}
+fn custom_arrived(mut rt: js.Rt, id: u32, e: dom.Event) {
+    let n: u32 = e.node
+    match e.kind {
+        .Connected => {
+            if !rt.page.doc.has_flag(n, dom.DEFINED) && !upgrade(mut rt, n, id) { return }
+            if rt.page.doc.is_connected(n) { react(mut rt, n, rt.page.web.custom[id].connected, []) }
+        }
+        .Disconnected => { if rt.page.doc.has_flag(n, dom.DEFINED) { react(mut rt, n, rt.page.web.custom[id].disconnected, []) } }
+        .Attribute => {
+            if !rt.page.doc.has_flag(n, dom.DEFINED) || !rt.page.web.custom[id].observed.contains(e.name) { return }
+            let now: Option<str> = if rt.page.doc.attr(n, e.name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+            attr_reaction(mut rt, n, id, e.name, e.old.clone(), now)
+        }
+        _ => {}
+    }
+}
+/// `slotchange` at the slots of a shadow host whose assigned nodes are others now.
+fn slots_changed(mut rt: js.Rt, host: u32) {
+    let top: u32 = rt.page.doc.shadow_of(host)
+    if top == 0 { return }
+    let at: u32 = top
+    while at != 0 {
+        if rt.page.doc.is_html(at, dom.names.SLOT) {
+            let list: Vec<u32> = []
+            let x: u32 = rt.page.doc.first_assigned(at)
+            while x != 0 { list.push(x); x = rt.page.doc.next_assigned(x) }
+            let same: bool = if rt.page.web.slots.lookup(at) is .Some(old) { old == list } else { list.len() == 0 }
+            if !same {
+                rt.page.web.slots.insert(at, list)
+                let w: u64 = wrap(mut rt, at)
+                let f: u64 = rt.closure("%slotchange", 0, fire_slotchange, w, UNDEF)
+                rt.queue_call(f, UNDEF)
+            }
+        }
+        at = rt.page.doc.next_in(at, top)
+    }
+}
+fn fire_slotchange(mut rt: js.Rt, a: js.Args) -> u64 { let t: u64 = rt.data(a, 0); fire_with(mut rt, t, "slotchange", EV_BUBBLES); UNDEF }
+fn find_base(mut rt: js.Rt) {
+    let at: u32 = rt.page.doc.root
+    rt.page.base = ""
+    while at != 0 {
+        if rt.page.doc.is_html(at, dom.names.BASE) && rt.page.doc.has_attr(at, dom.names.HREF) { let h: str = rt.page.doc.attr_or_empty(at, dom.names.HREF).to_owned(); if rt.page.resolve(h) is .Some(u) { rt.page.base = u }; return }
+        at = rt.page.doc.next_in(at, rt.page.doc.root)
+    }
+}
+
+// ---- Scripts that scripts put in the page. Those the parser meets are the driver's to run, in document order.
+
+fn is_js_type(t: str) -> bool { match t { "" | "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "text/x-javascript" | "text/x-ecmascript" => true, _ => false } }
+fn prepare_script(mut rt: js.Rt, n: u32) {
+    let d: view dom.Doc = rt.page.doc
+    if !d.is_connected(n) || d.nodes[n].flags & (dom.SCRIPT_STARTED | dom.PARSER_INSERTED) != 0 { return }
+    let ty: str = std.text.ascii_lower_str(d.attr_or_empty(n, dom.names.TYPE).trim())
+    let module: bool = ty == "module"
+    let has_src: bool = d.has_attr(n, dom.names.SRC)
+    let text: str = d.child_text(n)
+    if !has_src && text == "" || !module && (!is_js_type(ty) || d.has_attr(n, dom.names.NOMODULE)) { return }
+    rt.page.doc.nodes[n].flags = rt.page.doc.nodes[n].flags | dom.SCRIPT_STARTED
+    let ordered: bool = !rt.page.doc.has_attr(n, dom.names.ASYNC) && rt.page.web.not_async.contains(n)
+    if !has_src && !module { run_classic(mut rt, n, text, rt.page.url.clone()); return }
+    let url: str = rt.page.url.clone()
+    if has_src {
+        let s: str = rt.page.doc.attr_or_empty(n, dom.names.SRC).to_owned()
+        let to: Option<str> = if s == "" { .None } else { rt.page.resolve(s) }
+        if to is .Some(u) { url = u } else { let w: u64 = wrap(mut rt, n); fire_later(mut rt, w, "error", 0); return }
+    }
+    let id: u32 = add_load(mut rt, .Script, n, url)
+    let at: u64 = rt.page.web.loads.len() - 1
+    rt.page.web.loads[at].ordered = ordered
+    let req: net.Request = rt.page.request(url, .Script)
+    if rt.page.doc.has_attr(n, dom.names.CROSSORIGIN) || module { req.mode = .Cors; req.credentials = .SameOrigin }
+    rt.page.out.push(.Script { id, node: n, req: move req, module, ordered, source: if has_src { .None } else { .Some(text) } })
+}
+/// Runs a classic script as the one of element `n`; errors go to `window.onerror`.
+pub fn run_classic(mut rt: js.Rt, n: u32, text: str, url: str) {
+    let before: u32 = std.mem.replace(mut rt.page.web.current_script, n)
+    let v: u64 = rt.run_script(text, url)
+    rt.page.web.current_script = before
+    if v == EXC && !rt.stopped { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
+}
+fn add_load(mut rt: js.Rt, kind: page.LoadKind, n: u32, url: str) -> u32 {
+    let id: u32 = rt.page.next_id()
+    rt.page.web.loads.push(page.Load { id, kind, node: n, gen: if n == 0 { 0 } else { rt.page.doc.nodes[n].gen }, url: url.clone() })
+    // The element must live until the answer has come: its events may be all a script waits for.
+    if n != 0 { let w: u64 = wrap(mut rt, n); let k: u32 = rt.persist(w); let at: u64 = rt.page.web.loads.len() - 1; rt.page.web.loads[at].held = k }
+    id
+}
+fn find_load(rt: js.Rt, id: u32) -> Option<u64> { for i in 0..rt.page.web.loads.len() { if rt.page.web.loads[i].id == id { return .Some(i) } }; .None }
+fn take_load(mut rt: js.Rt, i: u64) -> page.Load { let l: page.Load = rt.page.web.loads.remove(i) catch { _ => page.Load { id: 0, kind: .Script, node: 0, gen: 0 } }; if l.held != page.NO_HANDLE { rt.release(l.held) }; l }
+
+/// The text of a classic script asked for with `Command.Script` is here. `url` is the address after redirects.
+pub fn on_script_text(mut rt: js.Rt, id: u32, move text: str, move url: str) {
+    let .Some(i) = find_load(rt, id) else { return }
+    rt.page.web.loads[i].text = .Some(move text)
+    rt.page.web.loads[i].url = url
+    run_arrived(mut rt, id)
+}
+/// Runs script `id`, or the ordered ones whose turn has come.
+fn run_arrived(mut rt: js.Rt, id: u32) {
+    let .Some(i) = find_load(rt, id) else { return }
+    if !rt.page.web.loads[i].ordered { run_load(mut rt, i); return }
+    loop {
+        let first: u64 = std.u64.MAX
+        for k in 0..rt.page.web.loads.len() { if rt.page.web.loads[k].kind is .Script && rt.page.web.loads[k].ordered { first = k; break } }
+        if first == std.u64.MAX || rt.page.web.loads[first].text.is_none() && !rt.page.web.loads[first].failed { return }
+        run_load(mut rt, first)
+    }
+}
+fn run_load(mut rt: js.Rt, i: u64) {
+    let n: u32 = rt.page.web.loads[i].node
+    let w: u64 = wrap(mut rt, n)
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    let l: page.Load = take_load(mut rt, i)
+    if l.failed { fire(mut rt, w, "error") }
+    else if l.text is .Some(t) { run_classic(mut rt, n, t, l.url); rt.run_jobs(); fire(mut rt, w, "load") }
+    rt.unroot_to(mark)
+}
+/// The module of `Command.Script` with `module` set was run by the driver (`error` empty), or could not be.
+pub fn on_module_done(mut rt: js.Rt, id: u32, error: str) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let w: u64 = wrap(mut rt, rt.page.web.loads[i].node)
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    let _: page.Load = take_load(mut rt, i)
+    fire(mut rt, w, if error == "" { "load" } else { "error" })
+    rt.unroot_to(mark)
+}
+/// A script, stylesheet, image or font asked for in a command could not be had.
+pub fn on_load_failed(mut rt: js.Rt, id: u32, why: str) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let n: u32 = rt.page.web.loads[i].node
+    match rt.page.web.loads[i].kind {
+        .Script => { rt.page.web.loads[i].failed = true; run_arrived(mut rt, id); return }
+        .Font => { let l: page.Load = take_load(mut rt, i); next_font_source(mut rt, l.rule); settle_fonts(mut rt); return }
+        .Image => { let p: page.ImageInfo = image_info(rt, n); if p.url == rt.page.web.loads[i].url { p.done = true; p.failed = true; rt.page.web.images.insert(n, p) } }
+        _ => { if why == "" { return } }
+    }
+    let w: u64 = if n == 0 { UNDEF } else { wrap(mut rt, n) }
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    let _: page.Load = take_load(mut rt, i)
+    if w != UNDEF { fire(mut rt, w, "error") }
+    rt.unroot_to(mark)
+}
+fn is_current(rt: js.Rt, l: page.Load) -> bool { l.node != 0 && rt.page.doc.nodes[l.node].gen == l.gen }
+
+// ---- Stylesheets
+
+fn style_changed(mut rt: js.Rt, n: u32) {
+    if !rt.page.doc.is_connected(n) { rt.page.drop_sheet(n); return }
+    let ty: str = std.text.ascii_lower_str(rt.page.doc.attr_or_empty(n, dom.names.TYPE).trim())
+    if ty != "" && ty != "text/css" { rt.page.drop_sheet(n); return }
+    let text: str = rt.page.doc.child_text(n)
+    let base: str = rt.page.base_url()
+    forget_sheet_object(mut rt, n)
+    let id: u32 = rt.page.set_sheet(n, text, base)
+    scope_sheet(mut rt, n, id)
+    load_requests(mut rt)
+}
+fn forget_sheet_object(mut rt: js.Rt, n: u32) { let old: u32 = rt.page.sheet_of(n); if old != 0 { if rt.page.web.sheet_objects.shift_remove(old) is .Some(h) { rt.release(h) } } }
+fn scope_sheet(mut rt: js.Rt, n: u32, id: u32) { let top: u32 = rt.page.doc.root_of(n); if rt.page.doc.kind(top) is .ShadowRoot { rt.page.styles.rules.sheets[id].scope = top } }
+fn has_rel(rt: js.Rt, n: u32, word: str) -> bool { let rel: str = std.text.lower(rt.page.doc.attr_or_empty(n, dom.names.REL)); for w in rel.split(" ") { if w == word { return true } }; false }
+fn link_changed(mut rt: js.Rt, n: u32, e: dom.Event) {
+    if e.kind is .Children { return }
+    if !rt.page.doc.is_connected(n) { forget_sheet_object(mut rt, n); rt.page.drop_sheet(n); return }
+    if e.kind is .Attribute && e.name == dom.names.MEDIA { let s: u32 = rt.page.sheet_of(n); if s != 0 { let m: str = rt.page.doc.attr_or_empty(n, dom.names.MEDIA).to_owned(); rt.page.styles.rules.set_sheet_media(s, m); rt.page.web.sheets_stale = true; return } }
+    if e.kind is .Attribute && e.name != dom.names.REL && e.name != dom.names.HREF && e.name != dom.names.DISABLED && e.name != dom.names.MEDIA { return }
+    let href: str = rt.page.doc.attr_or_empty(n, dom.names.HREF).to_owned()
+    if href == "" { rt.page.drop_sheet(n); return }
+    let .Some(url) = rt.page.resolve(href) else { return }
+    if has_rel(rt, n, "stylesheet") {
+        if has_rel(rt, n, "alternate") || rt.page.doc.has_attr(n, dom.names.DISABLED) { forget_sheet_object(mut rt, n); rt.page.drop_sheet(n); return }
+        let id: u32 = add_load(mut rt, .Style, n, url)
+        let req: net.Request = rt.page.request(url, .Style)
+        rt.page.out.push(.Style { id, node: n, rule: 0, req: move req })
+        return
+    }
+    let pre: bool = has_rel(rt, n, "preload")
+    if pre || has_rel(rt, n, "modulepreload") {
+        let as_: str = std.text.lower(rt.page.doc.attr_or_empty(n, dom.names.AS))
+        let dest: net.Dest = match as_ { "style" => .Style, "image" => .Image, "font" => .Font, "fetch" => .Fetch, _ => .Script }
+        let id: u32 = add_load(mut rt, .Preload, n, url)
+        let req: net.Request = rt.page.request(url, dest)
+        rt.page.out.push(.Preload { id, node: n, req: move req })
+    }
+}
+/// The stylesheet of `Command.Style` is here.
+pub fn on_style(mut rt: js.Rt, id: u32, move text: str, move url: str) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let n: u32 = rt.page.web.loads[i].node
+    let w: u64 = if n == 0 { UNDEF } else { wrap(mut rt, n) }
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    let l: page.Load = take_load(mut rt, i)
+    if l.rule != 0 {
+        rt.page.styles.rules.import_loaded(l.rule, move text, move url, mut rt.page.doc.atoms)
+        rt.page.web.sheets_stale = true
+        load_requests(mut rt)
+    } else if is_current(rt, l) && rt.page.doc.is_connected(n) {
+        forget_sheet_object(mut rt, n)
+        let s: u32 = rt.page.set_sheet(n, move text, move url)
+        scope_sheet(mut rt, n, s)
+        load_requests(mut rt)
+        fire(mut rt, w, "load")
+    }
+    rt.unroot_to(mark)
+}
+/// A preloaded file is in the cache, or not to be had (`ok` false).
+pub fn on_preload(mut rt: js.Rt, id: u32, ok: bool) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let w: u64 = wrap(mut rt, rt.page.web.loads[i].node)
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    let _: page.Load = take_load(mut rt, i)
+    fire(mut rt, w, if ok { "load" } else { "error" })
+    rt.unroot_to(mark)
+}
+
+/// Asks for what stylesheets and the text on the page turned out to need: `@import`s and web fonts. The driver calls
+/// this after each layout too, since only then is it known which fonts are wanted.
+pub fn load_requests(mut rt: js.Rt) {
+    for m in std.mem.take(mut rt.page.styles.rules.imports) {
+        let .Some(u) = join_url(if m.base == "" { rt.page.base_url() } else { m.base.clone() }, m.url) else { continue }
+        let id: u32 = add_load(mut rt, .Style, 0, u)
+        let at: u64 = rt.page.web.loads.len() - 1
+        rt.page.web.loads[at].rule = m.rule
+        let req: net.Request = rt.page.request(u, .Style)
+        rt.page.out.push(.Style { id, node: 0, rule: m.rule, req: move req })
+    }
+    if rt.page.web.fonts_version != rt.page.styles.rules.version { rt.page.web.fonts_version = rt.page.styles.rules.version; collect_fonts(mut rt) }
+    for face in rt.page.fonts.take_wanted_web() { next_font_source(mut rt, face) }
+}
+fn collect_fonts(mut rt: js.Rt) {
+    for i in 1..rt.page.styles.rules.list.len() {
+        if !(rt.page.styles.rules.list[i].kind is .FontFace) || rt.page.styles.rules.list[i].gone || rt.page.web.font_rules.contains(i.to_u32()) { continue }
+        rt.page.web.font_rules.push(i.to_u32())
+        let face: raster.WebFace = raster.WebFace { family: "" }
+        let src: str = ""
+        for (k, v0) in rt.page.styles.rules.list[i].descs.clone() {
+            let v: str = v0.trim().clone()
+            match k {
+                "font-family" => face.family = std.text.lower(unquote(v))
+                "font-style" => face.italic = v.starts_with("italic") || v.starts_with("oblique")
+                "font-weight" => { let p: Vec<str> = v.split(" "); face.weight = weight_of(p[0]); face.weight_max = if p.len() > 1 { weight_of(p[1]) } else { face.weight } }
+                "unicode-range" => face.ranges = unicode_ranges(v)
+                "src" => src = v
+                _ => {}
+            }
+        }
+        if face.family == "" || src == "" { continue }
+        let base: str = rt.page.styles.rules.sheets[rt.page.styles.rules.list[i].sheet].url.clone()
+        let id: u32 = rt.page.fonts.add_web(move face)
+        while rt.page.web.faces.len() <= id.to_u64() { rt.page.web.faces.push(page.FaceSources {}) }
+        rt.page.web.faces[id] = page.FaceSources { src: font_sources(src), base }
+        rt.page.tree.fonts_changed()
+    }
+}
+fn hex_number(s: str, dflt: u64) -> u64 { if s == "" { return dflt }; let v: u64 = 0; for b in std.bytes.of_str(s) { let .Some(d) = net.hex_val(b) else { return dflt }; v = v * 16 + d.to_u64() }; v }
+fn join_url(base: str, s: str) -> Option<str> { let .Some(b) = net.url_parse(base) else { return .None }; let .Some(u) = net.url_resolve(b, s) else { return .None }; .Some(net.url_get(u, .Href)) }
+fn unquote(s: str) -> str { let t: str = s.trim().clone(); if t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') { t[1..t.len() - 1].clone() } else { t } }
+fn weight_of(s: str) -> u32 { match s { "normal" => 400, "bold" => 700, _ => (std.num.parse_f64(s) ?? 400.0).to_u32() } }
+fn unicode_ranges(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for p in s.split(",") {
+        let t: str = p.trim().clone()
+        if t.len() < 3 { continue }
+        let w: str = t[2..].clone()
+        if w.contains("?") { let a: u64 = hex_number(w.replace("?", "0"), 0); let b: u64 = hex_number(w.replace("?", "f"), 0); out.push((a.to_u32(), b.to_u32())); continue }
+        let q: Vec<str> = w.split("-")
+        let a: u64 = hex_number(q[0], 0)
+        let b: u64 = if q.len() > 1 { hex_number(q[1], a) } else { a }
+        out.push((a.to_u32(), b.to_u32()))
+    }
+    out
+}
+/// The entries of `src` in order: `url` ones with their address, `local` ones as `local:name`. Formats the font
+/// reader doesn't know are left out.
+fn font_sources(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let rest: str = src[i..]
+        let u: u64 = rest.find("url(") ?? std.u64.MAX
+        let l: u64 = rest.find("local(") ?? std.u64.MAX
+        if u == std.u64.MAX && l == std.u64.MAX { break }
+        let local: bool = l < u
+        let from: u64 = if local { l + 6 } else { u + 4 }
+        let quote: u8 = if from < rest.len() { rest.byte(from) } else { 0u8 }
+        let close: u64 = from
+        if quote == '"' || quote == '\'' { close += 1; while close < rest.len() && rest.byte(close) != quote { close += 1 } }
+        while close < rest.len() && rest.byte(close) != ')' { close += 1 }
+        let name: str = unquote(rest[from..close])
+        let end: u64 = close
+        while end < rest.len() && rest.byte(end) != ',' { end += 1 }
+        let tail: str = rest[std.num.min(close, end)..end]
+        let bad: bool = tail.contains("svg") || tail.contains("embedded-opentype")
+        if !bad { out.push(if local { "local:$name" } else { name }) }
+        i += end + 1
+    }
+    out
+}
+/// Tries the next entry of a face's `src`.
+fn next_font_source(mut rt: js.Rt, face: u32) {
+    if face.to_u64() >= rt.page.web.faces.len() { return }
+    while rt.page.web.faces[face].next < rt.page.web.faces[face].src.len() {
+        let s: str = rt.page.web.faces[face].src[rt.page.web.faces[face].next].clone()
+        rt.page.web.faces[face].next += 1
+        if s.starts_with("local:") { if rt.page.fonts.web_local(face, s[6..]) { rt.page.tree.fonts_changed(); return }; continue }
+        let base: str = rt.page.web.faces[face].base.clone()
+        let .Some(u) = join_url(if base == "" { rt.page.base_url() } else { base }, s) else { continue }
+        let id: u32 = add_load(mut rt, .Font, 0, u)
+        let at: u64 = rt.page.web.loads.len() - 1
+        rt.page.web.loads[at].rule = face
+        let req: net.Request = rt.page.request(u, .Font)
+        req.mode = .Cors
+        req.credentials = .SameOrigin
+        rt.page.out.push(.Font { id, face, req: move req })
+        return
+    }
+    rt.page.fonts.web_failed(face)
+    rt.page.tree.fonts_changed()
+}
+/// The file of `Command.Font` is here.
+pub fn on_font(mut rt: js.Rt, id: u32, bytes: [u8]) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let l: page.Load = take_load(mut rt, i)
+    let ok: bool = true
+    rt.page.fonts.web_loaded(l.rule, bytes) catch { _ => { ok = false } }
+    if !ok { next_font_source(mut rt, l.rule) }
+    rt.page.tree.fonts_changed()
+    settle_fonts(mut rt)
+}
+
+// ---- Images
+
+/// The address to load: from `<picture>`, `srcset` or `src`.
+fn image_source(rt: js.Rt, n: u32) -> str {
+    let d: view dom.Doc = rt.page.doc
+    let up: u32 = d.nodes[n].parent
+    if up != 0 && d.is_element(up) && d.atoms.text(d.nodes[up].name) == "picture" {
+        let k: u32 = d.nodes[up].first
+        while k != 0 && k != n {
+            if d.is_element(k) && d.atoms.text(d.nodes[k].name) == "source" {
+                let media: str = (d.attr_named(k, "media") ?? "").to_owned()
+                let ty: str = (d.attr_named(k, "type") ?? "").to_owned()
+                let set: str = (d.attr_named(k, "srcset") ?? "").to_owned()
+                let known: bool = match ty { "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" => true, _ => false }
+                if known && set != "" && (media == "" || css.parse_media(media).holds(rt.page.env)) { return best_source(set, rt.page.env.width.to_f64()) }
+            }
+            k = d.nodes[k].next
+        }
+    }
+    let set: str = (d.attr_named(n, "srcset") ?? "").to_owned()
+    if set.trim() != "" { let s: str = best_source(set, rt.page.env.width.to_f64()); if s != "" { return s } }
+    d.attr_or_empty(n, dom.names.SRC).trim().clone()
+}
+/// Picks from `srcset` for one pixel per CSS pixel: `1x`, or the narrowest that fills the window.
+fn best_source(set: str, width: f64) -> str {
+    let best: str = ""
+    let score: f64 = std.f64.INFINITY
+    let words: Vec<str> = []
+    for w in set.replace("\n", " ").replace("\t", " ").split(" ") { if w != "" { words.push(w.clone()) } }
+    let i: u64 = 0
+    while i < words.len() {
+        let u: str = words[i].clone()
+        i += 1
+        let x: f64 = 1.0
+        if u.ends_with(",") { u = u[0..u.len() - 1].clone() }
+        else if i < words.len() {
+            let t: str = words[i].replace(",", "")
+            i += 1
+            let v: f64 = std.num.parse_f64(if t.len() > 0 { t[0..t.len() - 1].clone() } else { "1" }) ?? 1.0
+            x = if t.ends_with("w") { v / std.f64.max(width, 1.0) } else { v }
+        }
+        let s: f64 = if x >= 1.0 { x } else { 1000.0 / x }
+        if s < score { score = s; best = u.clone() }
+    }
+    best
+}
+fn image_changed(mut rt: js.Rt, n: u32, again: bool) {
+    let s: str = image_source(rt, n)
+    if s == "" { let _: Option<page.ImageInfo> = rt.page.web.images.shift_remove(n); return }
+    let .Some(u) = rt.page.resolve(s) else { let w: u64 = wrap(mut rt, n); fire_later(mut rt, w, "error", 0); return }
+    if !again && rt.page.web.images.lookup(n) is .Some(p) { if p.url == u { return } }
+    rt.page.web.images.insert(n, page.ImageInfo { url: u.clone() })
+    let id: u32 = add_load(mut rt, .Image, n, u)
+    let req: net.Request = rt.page.request(u, .Image)
+    rt.page.out.push(.Image { id, node: n, req: move req })
+}
+/// The picture of `Command.Image` was read; `w` and `h` are its size in pixels.
+pub fn on_image(mut rt: js.Rt, id: u32, w: u32, h: u32) {
+    let .Some(i) = find_load(rt, id) else { return }
+    let n: u32 = rt.page.web.loads[i].node
+    let o: u64 = wrap(mut rt, n)
+    let mark: u64 = rt.root_mark()
+    rt.root(o)
+    let l: page.Load = take_load(mut rt, i)
+    let now: bool = false
+    let p: page.ImageInfo = image_info(rt, n)
+    if p.url == l.url { p.width = w; p.height = h; p.done = true; now = true; rt.page.web.images.insert(n, p) }
+    if now {
+        rt.page.tree.set_natural(n, w.to_f32(), h.to_f32())
+        rt.page.doc.mark_layout(n)
+        fire(mut rt, o, "load")
+    }
+    rt.unroot_to(mark)
+}
+fn image_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [
+        .{ name: "src", f: img_src, kind: G }, .{ name: "src", f: img_set_src, len: 1, kind: S }, .{ name: "complete", f: img_complete, kind: G }, .{ name: "currentSrc", f: img_current, kind: G },
+        .{ name: "naturalWidth", f: img_natural_w, kind: G }, .{ name: "naturalHeight", f: img_natural_h, kind: G }, .{ name: "width", f: img_w, kind: G }, .{ name: "height", f: img_h, kind: G }, .{ name: "decode", f: img_decode, kind: M },
+        .{ name: "width", f: img_set_w, len: 1, kind: S }, .{ name: "height", f: img_set_h, len: 1, kind: S },
+    ])
+}
+fn img_src(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.SRC).to_owned(); if s == "" { return rt.empty_str }; let u: str = rt.page.resolve(s) ?? s; rt.str(u) }
+fn img_set_src(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    rt.page.doc.set_attr(n, dom.names.SRC, s)
+    touched(mut rt)
+    if !rt.page.doc.is_connected(n) { image_changed(mut rt, n, true) }
+    UNDEF
+}
+fn image_info(rt: js.Rt, n: u32) -> page.ImageInfo { if rt.page.web.images.lookup(n) is .Some(p) { page.ImageInfo { url: p.url.clone(), ..p } } else { page.ImageInfo { url: "", done: true } } }
+fn img_complete(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; js.bool(image_info(rt, n).done) }
+fn img_current(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = image_info(rt, n).url.clone(); rt.str(s) }
+fn img_natural_w(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; js.uint(image_info(rt, n).width.to_u64()) }
+fn img_natural_h(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; js.uint(image_info(rt, n).height.to_u64()) }
+fn img_size(mut rt: js.Rt, a: js.Args, tall: bool) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_connected(n) { rt.page.refresh(); let r: layout.Rect = rt.page.rect_of(n); return js.int((if tall { r.h } else { r.w }).round().to_i32()) }
+    let s: str = (rt.page.doc.attr_named(n, if tall { "height" } else { "width" }) ?? "").to_owned()
+    let given: Option<i64> = try std.num.parse_i64(s)
+    if given is .Some(v) { return js.int(v.to_i32()) }
+    let p: page.ImageInfo = image_info(rt, n)
+    js.uint((if tall { p.height } else { p.width }).to_u64())
+}
+fn img_w(mut rt: js.Rt, a: js.Args) -> u64 { img_size(mut rt, a, false) }
+fn img_h(mut rt: js.Rt, a: js.Args) -> u64 { img_size(mut rt, a, true) }
+fn img_set_size(mut rt: js.Rt, a: js.Args, name: str) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(v) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; let k: u32 = rt.page.doc.atoms.intern(name); rt.page.doc.set_attr(n, k, "$v"); touched(mut rt); UNDEF }
+fn img_set_w(mut rt: js.Rt, a: js.Args) -> u64 { img_set_size(mut rt, a, "width") }
+fn img_set_h(mut rt: js.Rt, a: js.Args) -> u64 { img_set_size(mut rt, a, "height") }
+/// Settles at once: with an error when the picture failed. Waiting for one under way is left to its `load` event.
+fn img_decode(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if image_info(rt, n).failed { let e: u64 = dom_error(mut rt, "EncodingError", "The source image cannot be decoded."); return rejected(mut rt, e) }; rt.resolved_promise(UNDEF) }
+
+// ---- `new Image()`, `new Option()`, `new Audio()`
+
+fn legacy_new(mut rt: js.Rt, a: js.Args, class: u32, name: u32) -> u32 { if rt.ctor_proto(a, class) == 0 { return 0 }; rt.page.doc.new_element(name, .Html) }
+fn share_proto(mut rt: js.Rt, c: u64, class: u32) { let p: u64 = js.OBJ0 | rt.proto(class); rt.def(c, js.A_prototype, p, 0) }
+fn image_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = legacy_new(mut rt, a, W_H_IMAGE_ELEMENT, dom.names.IMG)
+    if n == 0 { return EXC }
+    for i in 0u32..2 { if a.n > i && rt.arg(a, i) != UNDEF { let .Some(v) = rt.to_i32(rt.arg(a, i)) else { return EXC }; let k: u32 = rt.page.doc.atoms.intern(if i == 0 { "width" } else { "height" }); rt.page.doc.set_attr(n, k, "$v") } }
+    wrap(mut rt, n)
+}
+fn image_ctor_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = p; share_proto(mut rt, c, W_H_IMAGE_ELEMENT) }
+fn option_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = legacy_new(mut rt, a, W_H_OPTION_ELEMENT, dom.names.OPTION)
+    if n == 0 { return EXC }
+    let .Some(t) = text_or(mut rt, a, 0, "") else { return EXC }
+    if t != "" { let x: u32 = rt.page.doc.new_text(t); rt.page.doc.append(n, x) }
+    if a.n > 1 && rt.arg(a, 1) != UNDEF { let .Some(v) = rt.to_text(rt.arg(a, 1)) else { return EXC }; rt.page.doc.set_attr(n, dom.names.VALUE, v) }
+    if rt.truthy(rt.arg(a, 2)) { rt.page.doc.set_attr(n, dom.names.SELECTED, "") }
+    let w: u64 = wrap(mut rt, n)
+    if rt.truthy(rt.arg(a, 3)) { rt.root(w); let _: u64 = rt.set_named(w, "selected", TRUE) }
+    w
+}
+fn option_ctor_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = p; share_proto(mut rt, c, W_H_OPTION_ELEMENT) }
+fn audio_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = legacy_new(mut rt, a, W_H_AUDIO_ELEMENT, dom.names.AUDIO)
+    if n == 0 { return EXC }
+    let k: u32 = rt.page.doc.atoms.intern("preload")
+    rt.page.doc.set_attr(n, k, "auto")
+    if rt.arg(a, 0) != UNDEF { let .Some(v) = rt.to_text(rt.arg(a, 0)) else { return EXC }; rt.page.doc.set_attr(n, dom.names.SRC, v) }
+    wrap(mut rt, n)
+}
+fn audio_ctor_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = p; share_proto(mut rt, c, W_H_AUDIO_ELEMENT) }
+fn make_nodefilter(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let o: u64 = rt.new_object()
+    for (n, v) in [("FILTER_ACCEPT", 1u64), ("FILTER_REJECT", 2), ("FILTER_SKIP", 3), ("SHOW_ELEMENT", 1), ("SHOW_ATTRIBUTE", 2), ("SHOW_TEXT", 4), ("SHOW_CDATA_SECTION", 8), ("SHOW_PROCESSING_INSTRUCTION", 64), ("SHOW_COMMENT", 128), ("SHOW_DOCUMENT", 256), ("SHOW_DOCUMENT_TYPE", 512), ("SHOW_DOCUMENT_FRAGMENT", 1024), ("SHOW_ALL", 4294967295)] { rt.put_named(o, n, js.uint(v)) }
+    o
+}
+
+// ---- The document's own events
+
+/// `DOMContentLoaded` (bubbles) or `readystatechange` at the document.
+pub fn fire_document(mut rt: js.Rt, ty: str) { let d: u64 = wrap(mut rt, rt.page.doc.root); let _: bool = fire_with(mut rt, d, ty, if ty == "DOMContentLoaded" { EV_BUBBLES } else { 0 }) }
+/// `load`, `pageshow`, `online` and others at the window.
+pub fn fire_window(mut rt: js.Rt, ty: str) { let g: u64 = window_of(rt); let _: bool = fire(mut rt, g, ty) }
+/// A plain event at element `n`.
+pub fn fire_node(mut rt: js.Rt, n: u32, ty: str) { if n == 0 || !rt.page.doc.is_element(n) { return }; let w: u64 = wrap(mut rt, n); let _: bool = fire(mut rt, w, ty) }

@@ -1,0 +1,531 @@
+/// EventTarget and dispatch. Events themselves are in event_classes.blood.
+///
+/// Listeners of an object sit in one hidden array, four entries each: type, callback, flags, signal. While any
+/// event is on its way, removed listeners only lose their callback, so that loops over the array stay right.
+namespace web
+
+const L_CAPTURE: i32 = 1
+const L_PASSIVE: i32 = 2
+const L_ONCE: i32 = 4
+const L_HANDLER: i32 = 8     // set through `onclick = f`
+
+fn target_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_EVENT_TARGET)
+    if p == 0 { return EXC }
+    rt.new_host_from(p, TAG_TARGET, 0)
+}
+fn target_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "addEventListener", f: add_listener, len: 2, kind: M },
+        .{ name: "dispatchEvent", f: dispatch_native, len: 1, kind: M },
+        .{ name: "removeEventListener", f: remove_listener, len: 2, kind: M },
+    ])
+    rt.tag(p, "EventTarget")
+}
+
+fn listener_target(mut rt: js.Rt, a: js.Args) -> u64 {
+    if js.is_nullish(a.this) { return window_of(rt) }
+    if rt.host_tag(a.this) != js.NONE || js.ref_of(a.this) == rt.global && js.is_obj(a.this) { return a.this }
+    rt.throw_type("Illegal invocation")
+}
+
+fn add_listener(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 2, "addEventListener' on 'EventTarget") { return EXC }
+    let t: u64 = listener_target(mut rt, a)
+    if t == EXC { return EXC }
+    let ty: u64 = rt.to_str(rt.arg(a, 0))
+    if ty == EXC { return EXC }
+    rt.root(ty)
+    let o: u64 = rt.arg(a, 2)
+    let flags: i32 = 0
+    let signal: u64 = UNDEF
+    if js.is_obj(o) {
+        for (name, bit) in [("capture", L_CAPTURE), ("passive", L_PASSIVE), ("once", L_ONCE)] {
+            let .Some(on) = flag(mut rt, o, name) else { return EXC }
+            if on { flags = flags | bit }
+        }
+        signal = rt.get_named(o, "signal")
+        if signal == EXC { return EXC }
+        if signal != UNDEF {
+            if !js.is_obj(signal) { return rt.throw_type("Failed to execute 'addEventListener' on 'EventTarget': member signal is not of type AbortSignal.") }
+            let gone: u64 = rt.get_named(signal, "aborted")
+            if gone == TRUE { return UNDEF }
+        }
+    } else if rt.truthy(o) { flags = L_CAPTURE }
+    let f: u64 = rt.arg(a, 1)
+    if js.is_nullish(f) { return UNDEF }
+    if !js.is_obj(f) { return rt.throw_type("Failed to execute 'addEventListener' on 'EventTarget': parameter 2 is not of type 'Object'.") }
+    listen(mut rt, t, ty, f, flags, signal)
+    UNDEF
+}
+
+/// Adds a listener unless it is there already.
+fn listen(mut rt: js.Rt, t: u64, ty: u64, f: u64, flags: i32, signal: u64) {
+    let l: u64 = hidden(rt, t, H_LISTENERS)
+    if l == UNDEF {
+        l = rt.array_with(4)
+        set_hidden(mut rt, t, H_LISTENERS, l)
+    } else if flags & L_HANDLER == 0 && find_listener(mut rt, l, ty, f, flags & L_CAPTURE) != std.u64.MAX { return }
+    rt.array_push(l, ty)
+    rt.array_push(l, f)
+    rt.array_push(l, js.int(flags))
+    rt.array_push(l, signal)
+}
+
+fn find_listener(mut rt: js.Rt, l: u64, ty: u64, f: u64, capture: i32) -> u64 {
+    let o: u64 = js.ref_of(l)
+    let n: u64 = rt.array_len(o)
+    let i: u64 = 0
+    while i < n {
+        if rt.elem_raw(o, i + 1) == f {
+            let bits: i32 = js.as_int(rt.elem_raw(o, i + 2))
+            if bits & L_CAPTURE == capture && bits & L_HANDLER == 0 && rt.str_eq(rt.elem_raw(o, i), ty) { return i }
+        }
+        i += 4
+    }
+    std.u64.MAX
+}
+
+fn remove_listener(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 2, "removeEventListener' on 'EventTarget") { return EXC }
+    let t: u64 = listener_target(mut rt, a)
+    if t == EXC { return EXC }
+    let ty: u64 = rt.to_str(rt.arg(a, 0))
+    if ty == EXC { return EXC }
+    rt.root(ty)
+    let o: u64 = rt.arg(a, 2)
+    let capture: i32 = 0
+    if js.is_obj(o) {
+        let .Some(on) = flag(mut rt, o, "capture") else { return EXC }
+        if on { capture = L_CAPTURE }
+    } else if rt.truthy(o) { capture = L_CAPTURE }
+    let l: u64 = hidden(rt, t, H_LISTENERS)
+    if l == UNDEF { return UNDEF }
+    let i: u64 = find_listener(mut rt, l, ty, rt.arg(a, 1), capture)
+    if i != std.u64.MAX { drop_listener(mut rt, l, i) }
+    UNDEF
+}
+
+fn drop_listener(mut rt: js.Rt, l: u64, i: u64) {
+    let o: u64 = js.ref_of(l)
+    if rt.page.web.dispatching > 0 {
+        rt.put_elem(o, i + 1, UNDEF)
+        rt.put_elem(o, i + 3, UNDEF)
+        return
+    }
+    let n: u64 = rt.array_len(o)
+    let to: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        if from != i && rt.elem_raw(o, from + 1) != UNDEF {
+            for k in 0u64..4 { let v: u64 = rt.elem_raw(o, from + k); rt.put_elem(o, to + k, v) }
+            to += 4
+        }
+        from += 4
+    }
+    let k: u32 = js.A_length
+    let _: u64 = rt.set(l, k, js.uint(to), false)
+}
+
+// ---- Handlers: `onclick` and the like
+
+const GLOBAL_HANDLERS: str = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel touchstart touchmove touchend touchcancel"
+const WINDOW_HANDLERS: str = "afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload"
+
+/// Adds `on...` accessors for these event types.
+pub fn add_handlers(mut rt: js.Rt, o: u64, types: str) {
+    for t in types.split(" ") { rt.members(o, [.{ name: "on$t", f: get_handler, kind: G }, .{ name: "on$t", f: set_handler, len: 1, kind: S }]) }
+}
+
+fn handler_place(mut rt: js.Rt, t: u64, ty: str) -> u64 {
+    let l: u64 = hidden(rt, t, H_LISTENERS)
+    if l == UNDEF { return std.u64.MAX }
+    let o: u64 = js.ref_of(l)
+    let i: u64 = 0
+    while i < rt.array_len(o) {
+        if js.as_int(rt.elem_raw(o, i + 2)) & L_HANDLER != 0 && rt.elem_raw(o, i + 1) != UNDEF && rt.str_is(rt.elem_raw(o, i), ty) { return i }
+        i += 4
+    }
+    std.u64.MAX
+}
+
+/// `body.onload` and a few others belong to the window.
+fn handler_owner(mut rt: js.Rt, a: js.Args, ty: str) -> u64 {
+    let t: u64 = listener_target(mut rt, a)
+    if t == EXC { return EXC }
+    let n: u32 = node_of(rt, t)
+    if n != 0 && rt.page.doc.is_html(n, dom.names.BODY) && is_window_handler(ty) { return window_of(rt) }
+    t
+}
+fn is_window_handler(ty: str) -> bool {
+    match ty { "blur" | "error" | "focus" | "load" | "resize" | "scroll" => true, _ => " $WINDOW_HANDLERS ".contains(" $ty ") }
+}
+
+fn get_handler(mut rt: js.Rt, a: js.Args) -> u64 {
+    let ty: str = called_name(mut rt, a)[2..]
+    let t: u64 = handler_owner(mut rt, a, ty)
+    if t == EXC { return EXC }
+    let i: u64 = handler_place(mut rt, t, ty)
+    if i != std.u64.MAX { return rt.elem_raw(js.ref_of(hidden(rt, t, H_LISTENERS)), i + 1) }
+    let n: u32 = if t == window_of(rt) { rt.page.doc.body() } else { node_of(rt, t) }
+    let f: u64 = if n == 0 { UNDEF } else { inline_handler(mut rt, n, ty) }
+    if f == UNDEF { NULL } else { f }
+}
+fn set_handler(mut rt: js.Rt, a: js.Args) -> u64 {
+    let ty: str = called_name(mut rt, a)[2..]
+    let t: u64 = handler_owner(mut rt, a, ty)
+    if t == EXC { return EXC }
+    let f: u64 = rt.arg(a, 0)
+    let i: u64 = handler_place(mut rt, t, ty)
+    let l: u64 = hidden(rt, t, H_LISTENERS)
+    if !js.is_obj(f) {
+        if i != std.u64.MAX { drop_listener(mut rt, l, i) }
+        // Null also switches off what the attribute says.
+        let n: u32 = node_of(rt, t)
+        if n != 0 && rt.page.doc.attr_named(n, "on$ty") is .Some(_) { let u: u64 = rt.str(ty); listen(mut rt, t, u, NULL, L_HANDLER, UNDEF) }
+        return UNDEF
+    }
+    if i != std.u64.MAX { rt.put_elem(js.ref_of(l), i + 1, f); return UNDEF }
+    let u: u64 = rt.str(ty)
+    listen(mut rt, t, u, f, L_HANDLER, UNDEF)
+    UNDEF
+}
+
+/// The function an `onclick="..."` attribute stands for, compiled when first needed. UNDEF without one.
+fn inline_handler(mut rt: js.Rt, n: u32, ty: str) -> u64 {
+    let src: str = ""
+    if rt.page.doc.attr_named(n, "on$ty") is .Some(s) { src = s.to_owned() } else { return UNDEF }
+    let w: u64 = wrap(mut rt, n)
+    let l: u64 = hidden(rt, w, H_INLINE)
+    if l == UNDEF { l = rt.new_array([]); set_hidden(mut rt, w, H_INLINE, l) }
+    let o: u64 = js.ref_of(l)
+    let i: u64 = 0
+    while i < rt.array_len(o) {
+        if rt.str_is(rt.elem_raw(o, i), ty) { break }
+        i += 3
+    }
+    if i < rt.array_len(o) && rt.str_is(rt.elem_raw(o, i + 1), src) { return rt.elem_raw(o, i + 2) }
+    let args: str = if ty == "error" && n == rt.page.doc.body() { "event, source, lineno, colno, error" } else { "event" }
+    let code: str = "(function (el, doc, form) { with (doc) { with (form || {}) { with (el) { return function on$ty($args) {\n$src\n} } } } })"
+    let f: u64 = rt.run_script(code, "${rt.page.url} on$ty")
+    if f != EXC {
+        rt.root(f)
+        let root: u32 = rt.page.doc.root
+        let d: u64 = wrap(mut rt, root)
+        let owner: u32 = if rt.page.doc.is_listed(n) { rt.page.doc.form_owner(n) } else { 0 }
+        let form: u64 = wrap(mut rt, owner)
+        f = rt.call(f, UNDEF, [w, d, form])
+    }
+    if f == EXC {
+        let e: u64 = rt.take_exc()
+        rt.report_error(e)
+        report_events(mut rt)
+        f = UNDEF
+    }
+    let t: u64 = rt.str(ty)
+    let s: u64 = rt.str(src)
+    rt.put_elem(o, i, t)
+    rt.put_elem(o, i + 1, s)
+    rt.put_elem(o, i + 2, f)
+    f
+}
+
+// ---- Dispatch
+
+@derive(Copy)
+priv struct Step { node: u32, gen: u16, target: u32, value: u64 = UNDEF }
+
+fn dispatch_native(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "dispatchEvent' on 'EventTarget") { return EXC }
+    let t: u64 = listener_target(mut rt, a)
+    if t == EXC { return EXC }
+    let e: u64 = rt.arg(a, 0)
+    if rt.host_tag(e) != TAG_EVENT { return rt.throw_type("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.") }
+    let f: u32 = event_flags(rt, e)
+    if f & EV_DISPATCHING != 0 || f & EV_READY == 0 { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.") }
+    set_event_flags(mut rt, e, f & ~EV_TRUSTED)
+    js.bool(dispatch(mut rt, t, e))
+}
+
+/// Sends an event to `t` and its ancestors and does what the browser does by default. False when a listener
+/// prevented that. The event must be reachable: argument or rooted.
+pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
+    let mark: u64 = rt.root_mark()
+    rt.root(t)
+    rt.root(e)
+    let n: u32 = node_of(rt, t)
+    let flags: u32 = (event_flags(rt, e) & ~(EV_STOP | EV_STOP_NOW)) | EV_DISPATCHING
+    set_event_flags(mut rt, e, flags)
+    set_slot(mut rt, e, SLOT_TARGET, t)
+    set_slot(mut rt, e, SLOT_PATH, t)
+    let ty: u64 = slot(rt, e, SLOT_TYPE)
+    let steps: Vec<Step> = []
+    let acting: u32 = 0
+    let is_click: bool = n != 0 && rt.str_is(ty, "click") && slot_count(rt, e) > SLOT_FIELDS + 2
+    if n == 0 { steps.push(Step { node: 0, gen: 0, target: 0, value: t }) } else {
+        steps = path_from(rt, n, flags & EV_COMPOSED != 0, !rt.str_is(ty, "load"))
+        if is_click {
+            for s in steps {
+                if s.node != 0 && rt.page.doc.is_element(s.node) && acts_on_click(rt.page.doc, s.node) { acting = s.node; break }
+                if flags & EV_BUBBLES == 0 { break }
+            }
+        }
+    }
+    // Checkboxes and radio buttons change before the listeners run, and change back when one says no.
+    let undo: Undo = if acting != 0 { before_click(mut rt, acting) } else { Undo {} }
+    let name: str = rt.to_utf8(ty)
+    let attr: u32 = if n == 0 { 0 } else { rt.page.doc.atoms.lookup("on$name") ?? 0 }
+    let g: u64 = window_of(rt)
+    let outer: u64 = hidden(rt, g, H_EVENT)
+    rt.root(outer)
+    set_hidden(mut rt, g, H_EVENT, e)
+    rt.page.web.dispatching += 1
+    let related: u32 = related_node(rt, e)
+    // Capture, from the top down; then the way back up.
+    let i: u64 = steps.len()
+    while i > 0 {
+        i -= 1
+        if event_flags(rt, e) & EV_STOP != 0 { break }
+        invoke(mut rt, steps[i], e, ty, name, attr, true, i == 0 || steps[i].target == steps[i].node && steps[i].node != 0, related)
+    }
+    for i in 0..steps.len() {
+        if event_flags(rt, e) & EV_STOP != 0 { break }
+        let here: bool = i == 0 || steps[i].target == steps[i].node && steps[i].node != 0
+        if !here && flags & EV_BUBBLES == 0 { continue }
+        invoke(mut rt, steps[i], e, ty, name, attr, false, here, related)
+    }
+    rt.page.web.dispatching -= 1
+    set_hidden(mut rt, g, H_EVENT, outer)
+    let after: u32 = event_flags(rt, e) & ~(EV_DISPATCHING | EV_STOP | EV_STOP_NOW | EV_PASSIVE | EV_PHASE)
+    set_event_flags(mut rt, e, after)
+    set_slot(mut rt, e, SLOT_CURRENT, NULL)
+    set_slot(mut rt, e, SLOT_PATH, UNDEF)
+    // Outside a shadow tree nobody may see what is inside.
+    if steps.len() > 0 && steps[steps.len() - 1].target != n { let w: u64 = wrap(mut rt, steps[steps.len() - 1].target); set_slot(mut rt, e, SLOT_TARGET, w) }
+    let fine: bool = after & EV_PREVENTED == 0
+    if acting != 0 { after_click(mut rt, acting, e, fine, undo) }
+    rt.unroot_to(mark)
+    fine
+}
+
+fn path_from(rt: js.Rt, n: u32, composed: bool, to_window: bool) -> Vec<Step> {
+    let d: view dom.Doc = rt.page.doc
+    let out: Vec<Step> = []
+    let at: u32 = n
+    let target: u32 = n
+    while at != 0 {
+        out.push(Step { node: at, gen: d.nodes[at].gen, target })
+        let k: dom.Kind = d.nodes[at].kind
+        if k == dom.Kind.ShadowRoot {
+            if !composed && d.root_of(target) == at { break }
+            let host: u32 = d.up(at)
+            if d.root_of(target) == at { target = host }
+            at = host
+            continue
+        }
+        if k == dom.Kind.Document {
+            if to_window && at == d.root { out.push(Step { node: 0, gen: 0, target, value: window_of(rt) }) }
+            break
+        }
+        let s: u32 = if k == dom.Kind.Element || k == dom.Kind.Text { d.assigned_slot(at) } else { 0 }
+        at = if s != 0 { s } else { d.nodes[at].parent }
+    }
+    out
+}
+
+/// Runs the listeners of one object on the way.
+fn invoke(mut rt: js.Rt, s: Step, e: u64, ty: u64, name: str, attr: u32, capture: bool, here: bool, related: u32) {
+    let t: u64 = s.value
+    let inline: u64 = UNDEF
+    if s.node != 0 {
+        if !rt.page.doc.is_live(s.node, s.gen) { return }
+        let has: bool = attr != 0 && !capture && rt.page.doc.is_element(s.node) && rt.page.doc.has_attr(s.node, attr)
+        let w: u32 = rt.page.doc.nodes[s.node].wrapper
+        if w == 0 && !has { return }
+        t = wrap(mut rt, s.node)
+        if has && !(s.node == rt.page.doc.body() && is_window_handler(name)) { inline = inline_handler(mut rt, s.node, name) }
+    } else if !capture && s.value == window_of(rt) && is_window_handler(name) {
+        let b: u32 = rt.page.doc.body()
+        if b != 0 { inline = inline_handler(mut rt, b, name) }
+    }
+    let l: u64 = hidden(rt, t, H_LISTENERS)
+    if l == UNDEF && inline == UNDEF { return }
+    let o: u64 = js.ref_of(l)
+    let n: u64 = if l == UNDEF { 0 } else { rt.array_len(o) }
+    let any: bool = inline != UNDEF
+    let i: u64 = 0
+    while i < n && !any {
+        any = rt.str_eq(rt.elem_raw(o, i), ty)
+        i += 4
+    }
+    if !any { return }
+    let mark: u64 = rt.root_mark()
+    rt.root(t)
+    rt.root(l)
+    set_slot(mut rt, e, SLOT_CURRENT, t)
+    if s.node != 0 || s.target != 0 { let w: u64 = wrap(mut rt, s.target); set_slot(mut rt, e, SLOT_TARGET, w) }
+    if related != 0 { let r: u32 = retarget(rt.page.doc, related, s.node); let w: u64 = wrap(mut rt, r); set_related(mut rt, e, w) }
+    let phase: u32 = if here { 2 } else if capture { 1 } else { 3 }
+    let f0: u32 = (event_flags(rt, e) & ~EV_PHASE) | (phase << EV_PHASE_SHIFT)
+    set_event_flags(mut rt, e, f0)
+    if inline != UNDEF && handler_place(mut rt, t, name) == std.u64.MAX { call_listener(mut rt, t, e, inline, L_HANDLER, name) }
+    i = 0
+    while i < n && event_flags(rt, e) & EV_STOP_NOW == 0 {
+        let at: u64 = i
+        i += 4
+        let bits: i32 = js.as_int(rt.elem_raw(o, at + 2))
+        if (bits & L_CAPTURE != 0) != capture || !rt.str_eq(rt.elem_raw(o, at), ty) { continue }
+        let f: u64 = rt.elem_raw(o, at + 1)
+        if !js.is_obj(f) { continue }
+        let signal: u64 = rt.elem_raw(o, at + 3)
+        if signal != UNDEF {
+            let gone: u64 = rt.get_named(signal, "aborted")
+            if gone == TRUE { rt.put_elem(o, at + 1, UNDEF); continue }
+        }
+        if bits & L_ONCE != 0 { rt.put_elem(o, at + 1, UNDEF) }
+        rt.root(f)
+        if bits & L_PASSIVE != 0 { let x: u32 = event_flags(rt, e) | EV_PASSIVE; set_event_flags(mut rt, e, x) }
+        call_listener(mut rt, t, e, f, bits, name)
+        if bits & L_PASSIVE != 0 { let x: u32 = event_flags(rt, e) & ~EV_PASSIVE; set_event_flags(mut rt, e, x) }
+    }
+    rt.unroot_to(mark)
+}
+
+fn call_listener(mut rt: js.Rt, t: u64, e: u64, f: u64, bits: i32, name: str) {
+    let g: u64 = f
+    let this: u64 = t
+    if !rt.is_callable(f) {
+        if bits & L_HANDLER != 0 { return }
+        g = rt.get_named(f, "handleEvent")
+        this = f
+        if g != EXC && !rt.is_callable(g) { g = rt.throw_type("The object's 'handleEvent' property is not a function") }
+        if g == EXC { let x: u64 = rt.take_exc(); rt.report_error(x); report_events(mut rt); return }
+    }
+    if bits & L_HANDLER != 0 && name == "error" && t == window_of(rt) && slot_count(rt, e) == SLOT_FIELDS + 5 {
+        let args: Vec<u64> = []
+        for i in 0u64..5 { args.push(slot(rt, e, SLOT_FIELDS + i)) }
+        let r: u64 = rt.callback_call(g, this, args)
+        if r == TRUE { prevent(mut rt, e) }
+        return
+    }
+    let r: u64 = rt.callback_call(g, this, [e])
+    if bits & L_HANDLER != 0 {
+        if name == "beforeunload" { if !js.is_nullish(r) { prevent(mut rt, e) } }
+        else if r == FALSE { prevent(mut rt, e) }
+    }
+    if rt.events.len() > 0 { report_events(mut rt) }
+}
+
+/// What `n` looks like from `from`: a node in a shadow tree that doesn't hold `from` shows as its host.
+fn retarget(d: dom.Doc, n: u32, from: u32) -> u32 {
+    let at: u32 = n
+    loop {
+        let root: u32 = d.root_of(at)
+        if d.kind(root) != dom.Kind.ShadowRoot || from != 0 && d.contains_shadow(root, from) { return at }
+        at = d.up(root)
+    }
+}
+
+/// Sends a plain event that doesn't bubble: `load`, `change` on a MediaQueryList and so on.
+pub fn fire(mut rt: js.Rt, t: u64, ty: str) -> bool {
+    let e: u64 = new_event(mut rt, W_EVENT, ty, 0)
+    dispatch(mut rt, t, e)
+}
+/// `fire` with EV_BUBBLES and EV_CANCELABLE as wanted.
+pub fn fire_with(mut rt: js.Rt, t: u64, ty: str, flags: u32) -> bool {
+    let e: u64 = new_event(mut rt, W_EVENT, ty, flags)
+    dispatch(mut rt, t, e)
+}
+
+// ---- Errors nobody caught
+
+/// Tells the page, and the log, about errors and rejections that `rt.events` holds. Module imports stay in the list
+/// for the driver. Call it after every turn.
+pub fn report_events(mut rt: js.Rt) {
+    let left: Vec<js.HostEvent> = []
+    while rt.events.len() > 0 {
+        let evs: Vec<js.HostEvent> = std.mem.take(mut rt.events)
+        for x in move evs {
+            match move x {
+                .Uncaught(e) => report_error(mut rt, e)
+                .Unhandled { promise, reason } => report_rejection(mut rt, promise, reason, false)
+                .Handled(p) => { let r: u64 = rt.promise_value(p); report_rejection(mut rt, p, r, true) }
+                .Import { specifier, referrer, kind, ticket } => left.push(.Import { specifier, referrer, kind, ticket })
+            }
+        }
+    }
+    rt.events = left
+}
+
+fn report_rejection(mut rt: js.Rt, promise: u64, reason: u64, handled: bool) {
+    let mark: u64 = rt.root_mark()
+    rt.root(promise)
+    rt.root(reason)
+    let e: u64 = new_event(mut rt, W_PROMISE_REJECTION_EVENT, if handled { "rejectionhandled" } else { "unhandledrejection" }, if handled { 0 } else { EV_CANCELABLE })
+    set_field(mut rt, e, "promise", promise)
+    set_field(mut rt, e, "reason", reason)
+    let g: u64 = window_of(rt)
+    if dispatch(mut rt, g, e) && !handled { log_error(mut rt, reason, true) }
+    rt.unroot_to(mark)
+}
+
+/// `reportError`: an ErrorEvent at the window, then the page's error list unless a handler said it's dealt with.
+pub fn report_error(mut rt: js.Rt, err: u64) {
+    let mark: u64 = rt.root_mark()
+    rt.root(err)
+    let at: Place = place_of_error(mut rt, err)
+    let msg: str = "Uncaught ${first_line(rt.error_text(err))}"
+    let e: u64 = new_event(mut rt, W_ERROR_EVENT, "error", EV_CANCELABLE)
+    rt.root(e)
+    let m: u64 = rt.str(msg)
+    set_field(mut rt, e, "message", m)
+    let u: u64 = rt.str(at.url)
+    set_field(mut rt, e, "filename", u)
+    set_field(mut rt, e, "lineno", js.int(at.line.to_i32()))
+    set_field(mut rt, e, "colno", js.int(at.col.to_i32()))
+    set_field(mut rt, e, "error", err)
+    let g: u64 = window_of(rt)
+    if dispatch(mut rt, g, e) { log_error(mut rt, err, false) }
+    rt.unroot_to(mark)
+}
+
+fn log_error(mut rt: js.Rt, err: u64, in_promise: bool) {
+    let at: Place = place_of_error(mut rt, err)
+    let full: str = rt.error_text(err)
+    let text: str = first_line(full).clone()
+    let stack: str = if text.len() < full.len() { full[text.len() + 1..].clone() } else { "" }
+    let at_ms: f64 = rt.page.now()
+    rt.page.errors.push(page.PageError { text, stack, url: at.url.clone(), line: at.line, col: at.col, in_promise, at_ms })
+}
+
+fn first_line(s: str) -> str { let i: u64 = s.find("\n") ?? s.len(); s[0..i] }
+
+/// A place in a source.
+pub struct Place { pub url: str = "", pub line: u32 = 0, pub col: u32 = 0 }
+
+/// Where an error was made: the first frame of its stack.
+fn place_of_error(mut rt: js.Rt, err: u64) -> Place {
+    if !rt.is_kind(err, js.K_ERROR) { return Place {} }
+    let s: u64 = rt.get(err, js.A_stack)
+    if !js.is_str(s) { rt.exc = UNDEF; return Place {} }
+    let text: str = rt.to_utf8(s)
+    for l in text.split("\n") { if l.starts_with("    at ") { return place_of_frame(l) } }
+    Place {}
+}
+/// `    at f (url:1:2)` or `    at url:1:2`.
+fn place_of_frame(l: str) -> Place {
+    let s: str = l.trim().clone()
+    if s.ends_with(")") { let i: u64 = s.find("(") ?? 0; s = s[i + 1..s.len() - 1].clone() } else if s.starts_with("at ") { s = s[3..].clone() }
+    let nums: [u32; 2] = [0, 0]
+    for k in 0u64..2 {
+        let i: u64 = s.len()
+        while i > 0 && s.byte(i - 1) != ':' { i -= 1 }
+        if i == 0 { return Place { url: s.clone() } }
+        let n: u64 = std.num.parse_u64(s[i..]) ?? std.u64.MAX
+        if n == std.u64.MAX { return Place { url: s.clone() } }
+        nums[1 - k] = n.to_u32()
+        s = s[0..i - 1].clone()
+    }
+    Place { url: s.clone(), line: nums[0], col: nums[1] }
+}

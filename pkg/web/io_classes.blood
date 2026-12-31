@@ -24,7 +24,7 @@ priv fn io_classes(mut rt: js.Rt) {
         js.Class { parent: first + IO_XHR_BASE, ..no_new("XMLHttpRequestUpload", xhr_upload_init) },
         js.Class { parent: first + IO_XHR_BASE, ..k("XMLHttpRequest", 0, xhr_ctor, xhr_init) },
         target(k("WebSocket", 1, socket_ctor, socket_init)), target(k("EventSource", 1, events_ctor, events_init)),
-        target(k("BroadcastChannel", 1, channel_ctor, channel_init)),
+        target(k("BroadcastChannel", 1, broadcast_ctor, broadcast_init)),
         k("ReadableStream", 0, rs_ctor, rs_init),
         k("ReadableStreamDefaultReader", 1, rd_ctor, rd_init),
         no_new("ReadableStreamDefaultController", rc_init),

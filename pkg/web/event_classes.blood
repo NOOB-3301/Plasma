@@ -1,0 +1,328 @@
+/// Event objects and their classes. An event is a host object whose payload holds the EV_ flags and whose value is
+/// a cell of slots: type, target, currentTarget, timeStamp, path start, then the fields its class and parents list.
+namespace web
+
+pub const EV_BUBBLES: u32 = 1
+pub const EV_CANCELABLE: u32 = 2
+pub const EV_COMPOSED: u32 = 4
+const EV_STOP: u32 = 8
+const EV_STOP_NOW: u32 = 16
+const EV_PREVENTED: u32 = 32
+const EV_PASSIVE: u32 = 64
+const EV_TRUSTED: u32 = 128
+const EV_DISPATCHING: u32 = 256
+const EV_READY: u32 = 512
+const EV_PHASE_SHIFT: u32 = 10
+const EV_PHASE: u32 = 3072
+
+const SLOT_TYPE: u64 = 0
+const SLOT_TARGET: u64 = 1
+const SLOT_CURRENT: u64 = 2
+const SLOT_TIME: u64 = 3
+const SLOT_PATH: u64 = 4
+const SLOT_FIELDS: u64 = 5
+
+/// `name:kind` lists. Kinds: n any (null), u any (undefined), i integer, f number, s text, b boolean, a array, 1 number (1).
+const MODS: str = "ctrlKey:b shiftKey:b altKey:b metaKey:b"
+priv fn fields_of(class: u32) -> str {
+    match class {
+        W_UI_EVENT => "view:n detail:i"
+        W_MOUSE_EVENT => "screenX:f screenY:f clientX:f clientY:f $MODS button:i buttons:i relatedTarget:n movementX:f movementY:f"
+        W_POINTER_EVENT => "pointerId:i width:1 height:1 pressure:f tangentialPressure:f tiltX:i tiltY:i twist:i pointerType:s isPrimary:b"
+        W_WHEEL_EVENT => "deltaX:f deltaY:f deltaZ:f deltaMode:i"
+        W_DRAG_EVENT => "dataTransfer:n"
+        W_KEYBOARD_EVENT => "key:s code:s location:i $MODS repeat:b isComposing:b charCode:i keyCode:i"
+        W_INPUT_EVENT => "data:n isComposing:b inputType:s dataTransfer:n"
+        W_FOCUS_EVENT => "relatedTarget:n"
+        W_COMPOSITION_EVENT => "data:s"
+        W_TOUCH_EVENT => "touches:a targetTouches:a changedTouches:a $MODS"
+        W_CUSTOM_EVENT => "detail:n"
+        W_SUBMIT_EVENT => "submitter:n"
+        W_FORM_DATA_EVENT => "formData:n"
+        W_CLIPBOARD_EVENT => "clipboardData:n"
+        W_ANIMATION_EVENT => "animationName:s elapsedTime:f pseudoElement:s"
+        W_TRANSITION_EVENT => "propertyName:s elapsedTime:f pseudoElement:s"
+        W_POP_STATE_EVENT => "state:n hasUAVisualTransition:b"
+        W_HASH_CHANGE_EVENT => "oldURL:s newURL:s"
+        W_PAGE_TRANSITION_EVENT => "persisted:b"
+        W_STORAGE_EVENT => "key:n oldValue:n newValue:n url:s storageArea:n"
+        W_MESSAGE_EVENT => "data:n origin:s lastEventId:s source:n ports:a"
+        W_PROMISE_REJECTION_EVENT => "promise:u reason:u"
+        W_ERROR_EVENT => "message:s filename:s lineno:i colno:i error:u"
+        W_PROGRESS_EVENT => "lengthComputable:b loaded:f total:f"
+        W_CLOSE_EVENT => "wasClean:b code:i reason:s"
+        W_TOGGLE_EVENT => "oldState:s newState:s source:n"
+        W_MEDIA_QUERY_LIST_EVENT => "matches:b media:s"
+        _ => ""
+    }
+}
+/// Fields of the class and its parents, parents first.
+priv fn all_fields(rt: js.Rt, class: u32) -> str {
+    let own: str = fields_of(class)
+    let up: u32 = rt.classes[class].parent
+    let above: str = if up == W_EVENT || up == 0 { "" } else { all_fields(rt, up) }
+    if above == "" { own } else if own == "" { above } else { "$above $own" }
+}
+
+fn event_flags(rt: js.Rt, e: u64) -> u32 { rt.host_payload(e) }
+fn set_event_flags(mut rt: js.Rt, e: u64, f: u32) { rt.heap[js.ref_of(e) + 2] = (rt.heap[js.ref_of(e) + 2] >> 32 << 32) | f.to_u64() }
+@inline
+fn slot(rt: js.Rt, e: u64, i: u64) -> u64 { rt.heap[js.ref_of(rt.host_value(e)) + 1 + i] }
+@inline
+fn set_slot(mut rt: js.Rt, e: u64, i: u64, v: u64) { let c: u64 = js.ref_of(rt.host_value(e)); rt.heap[c + 1 + i] = v }
+fn slot_count(rt: js.Rt, e: u64) -> u64 { rt.heap[js.ref_of(rt.host_value(e))] & 0xFFFF_FFFF }
+
+fn make_event(mut rt: js.Rt, proto: u64, class: u32, ty: u64, flags: u32) -> u64 {
+    let spec: str = all_fields(rt, class)
+    let n: u64 = 0
+    let kinds: Vec<u8> = []
+    if spec != "" { for f in spec.split(" ") { kinds.push(f.byte(f.len() - 1)); n += 1 } }
+    let e: u64 = rt.new_host_from(proto, TAG_EVENT, flags)
+    let c: u64 = rt.alloc_filled(js.K_VALUES, n + SLOT_FIELDS, NULL)
+    rt.set_host_value(e, js.CELL0 | c)
+    rt.heap[c + 1] = ty
+    rt.heap[c + 1 + SLOT_TIME] = js.num(rt.page.now())
+    rt.heap[c + 1 + SLOT_PATH] = UNDEF
+    for i in 0..n {
+        let v: u64 = match kinds[i] { 'n' => NULL, 'i' | 'f' => js.int(0), 's' => rt.empty_str, 'b' => FALSE, '1' => js.int(1), 'a' => rt.new_array([]), _ => UNDEF }
+        rt.heap[c + 1 + SLOT_FIELDS + i] = v
+    }
+    e
+}
+
+/// A trusted event, as the browser itself sends them. Set fields with `set_field`, then `dispatch`.
+pub fn new_event(mut rt: js.Rt, class: u32, ty: str, flags: u32) -> u64 {
+    let p: u64 = rt.proto(class)
+    let t: u64 = rt.str(ty)
+    make_event(mut rt, p, class, t, flags | EV_TRUSTED | EV_READY)
+}
+
+/// Sets a field by its JavaScript name; names the class lacks trap.
+pub fn set_field(mut rt: js.Rt, e: u64, name: str, v: u64) {
+    let i: u64 = field_place(rt, e, name)
+    assert i != std.u64.MAX
+    set_slot(mut rt, e, i, v)
+}
+pub fn get_field(rt: js.Rt, e: u64, name: str) -> u64 { let i: u64 = field_place(rt, e, name); if i == std.u64.MAX { UNDEF } else { slot(rt, e, i) } }
+
+fn field_place(rt: js.Rt, e: u64, name: str) -> u64 {
+    let class: u32 = event_class(rt, e)
+    let i: u64 = SLOT_FIELDS
+    // The last one of a name counts: a class may repeat a field of its parent.
+    let found: u64 = std.u64.MAX
+    for f in all_fields(rt, class).split(" ") { if f.len() == name.len() + 2 && f.starts_with(name) { found = i }; i += 1 }
+    found
+}
+/// The class of an event, also of a script's subclass.
+fn event_class(rt: js.Rt, e: u64) -> u32 {
+    let p: u64 = rt.proto_of(js.ref_of(e))
+    while p != 0 {
+        for i in W_EVENT..W_WINDOW { if rt.protos[i] == p { return i } }
+        p = rt.proto_of(p)
+    }
+    W_EVENT
+}
+
+fn prevent(mut rt: js.Rt, e: u64) {
+    let f: u32 = event_flags(rt, e)
+    if f & EV_CANCELABLE != 0 && f & EV_PASSIVE == 0 { set_event_flags(mut rt, e, f | EV_PREVENTED) }
+}
+
+fn related_node(rt: js.Rt, e: u64) -> u32 {
+    if slot_count(rt, e) <= SLOT_FIELDS + 2 { return 0 }
+    let v: u64 = get_field(rt, e, "relatedTarget")
+    let n: u32 = node_of(rt, v)
+    if n != 0 && rt.page.doc.kind(rt.page.doc.root_of(n)) == dom.Kind.ShadowRoot { n } else { 0 }
+}
+fn set_related(mut rt: js.Rt, e: u64, v: u64) { set_field(mut rt, e, "relatedTarget", v) }
+
+fn event_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let class: u32 = class_of_ctor(rt, a.callee.to_u64())
+    let p: u64 = rt.ctor_proto(a, class)
+    if p == 0 { return EXC }
+    if a.n == 0 { return rt.throw_type("Failed to construct '${rt.classes[class].name}': 1 argument required, but only 0 present.") }
+    let ty: u64 = rt.to_str(rt.arg(a, 0))
+    if ty == EXC { return EXC }
+    rt.root(ty)
+    let e: u64 = make_event(mut rt, p, class, ty, EV_READY)
+    let o: u64 = rt.arg(a, 1)
+    if js.is_nullish(o) { return e }
+    rt.root(e)
+    let flags: u32 = EV_READY
+    for (name, bit) in [("bubbles", EV_BUBBLES), ("cancelable", EV_CANCELABLE), ("composed", EV_COMPOSED)] {
+        let .Some(on) = flag(mut rt, o, name) else { return EXC }
+        if on { flags = flags | bit }
+    }
+    set_event_flags(mut rt, e, flags)
+    let spec: str = all_fields(rt, class)
+    if spec == "" { return e }
+    let i: u64 = SLOT_FIELDS
+    for f in spec.split(" ") {
+        let at: u64 = i
+        i += 1
+        let v: u64 = rt.get_named(o, f[0..f.len() - 2])
+        if v == EXC { return EXC }
+        if v == UNDEF { continue }
+        let x: u64 = match f.byte(f.len() - 1) {
+            'i' => { let .Some(n) = rt.to_i32(v) else { return EXC }; js.int(n) }
+            'f' | '1' => rt.to_number(v)
+            's' => rt.to_str(v)
+            'b' => js.bool(rt.truthy(v))
+            _ => v
+        }
+        if x == EXC { return EXC }
+        set_slot(mut rt, e, at, x)
+    }
+    e
+}
+
+/// Accessors for the fields a class adds.
+fn event_fields(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    let class: u32 = class_of_proto(rt, p)
+    let name: str = rt.classes[class].name.clone()
+    rt.tag(p, name)
+    let up: u32 = rt.classes[class].parent
+    let above: str = if up == W_EVENT { "" } else { all_fields(rt, up) }
+    let at: u32 = SLOT_FIELDS.to_u32() + (if above == "" { 0u32 } else { above.split(" ").len().to_u32() })
+    let own: str = fields_of(class)
+    if own != "" {
+        for f in own.split(" ") {
+            add_meta(mut rt, p, f[0..f.len() - 2], get_event_field, G, 0, at)
+            at += 1
+        }
+    }
+    match class {
+        W_UI_EVENT => rt.members(p, [.{ name: "which", f: ev_which, kind: G }])
+        W_MOUSE_EVENT => rt.members(p, [
+            .{ name: "x", f: ev_client_x, kind: G }, .{ name: "y", f: ev_client_y, kind: G },
+            .{ name: "pageX", f: ev_page_x, kind: G }, .{ name: "pageY", f: ev_page_y, kind: G },
+            .{ name: "offsetX", f: ev_offset_x, kind: G }, .{ name: "offsetY", f: ev_offset_y, kind: G },
+            .{ name: "getModifierState", f: ev_modifier, len: 1, kind: M },
+        ])
+        W_POINTER_EVENT => rt.members(p, [.{ name: "getCoalescedEvents", f: ev_no_list, kind: M }, .{ name: "getPredictedEvents", f: ev_no_list, kind: M }])
+        W_KEYBOARD_EVENT => {
+            rt.members(p, [.{ name: "getModifierState", f: ev_modifier, len: 1, kind: M }])
+            for (n, v) in [("DOM_KEY_LOCATION_STANDARD", 0i32), ("DOM_KEY_LOCATION_LEFT", 1), ("DOM_KEY_LOCATION_RIGHT", 2), ("DOM_KEY_LOCATION_NUMPAD", 3)] { rt.constants(c, [(n.clone(), v)]); rt.constants(p, [(n.clone(), v)]) }
+        }
+        W_WHEEL_EVENT => { for (n, v) in [("DOM_DELTA_PIXEL", 0i32), ("DOM_DELTA_LINE", 1), ("DOM_DELTA_PAGE", 2)] { rt.constants(c, [(n.clone(), v)]); rt.constants(p, [(n.clone(), v)]) } }
+        W_INPUT_EVENT => rt.members(p, [.{ name: "getTargetRanges", f: ev_no_list, kind: M }])
+        W_CUSTOM_EVENT => rt.members(p, [.{ name: "initCustomEvent", f: ev_init_custom, len: 1, kind: M }])
+        _ => {}
+    }
+}
+fn get_event_field(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) != TAG_EVENT { return rt.throw_type("Illegal invocation") }
+    let i: u64 = meta_of(rt, a).to_u64()
+    if i >= slot_count(rt, a.this) { return rt.throw_type("Illegal invocation") }
+    slot(rt, a.this, i)
+}
+
+fn event_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.tag(p, "Event")
+    rt.members(p, [
+        .{ name: "type", f: ev_type, kind: G },
+        .{ name: "target", f: ev_target, kind: G },
+        .{ name: "currentTarget", f: ev_current, kind: G },
+        .{ name: "srcElement", f: ev_target, kind: G },
+        .{ name: "eventPhase", f: ev_phase, kind: G },
+        .{ name: "timeStamp", f: ev_time, kind: G },
+        .{ name: "composedPath", f: ev_path, kind: M },
+        .{ name: "stopPropagation", f: ev_stop, kind: M },
+        .{ name: "stopImmediatePropagation", f: ev_stop_now, kind: M },
+        .{ name: "preventDefault", f: ev_prevent, kind: M },
+        .{ name: "initEvent", f: ev_init, len: 1, kind: M },
+        .{ name: "cancelBubble", f: ev_get_cancel, kind: G },
+        .{ name: "cancelBubble", f: ev_set_cancel, len: 1, kind: S },
+        .{ name: "returnValue", f: ev_get_return, kind: G },
+        .{ name: "returnValue", f: ev_set_return, len: 1, kind: S },
+    ])
+    for (n, bit) in [("bubbles", EV_BUBBLES), ("cancelable", EV_CANCELABLE), ("composed", EV_COMPOSED), ("defaultPrevented", EV_PREVENTED), ("isTrusted", EV_TRUSTED)] { add_meta(mut rt, p, n, ev_flag, G, 0, bit) }
+    for (n, v) in [("NONE", 0i32), ("CAPTURING_PHASE", 1), ("AT_TARGET", 2), ("BUBBLING_PHASE", 3)] { rt.constants(c, [(n.clone(), v)]); rt.constants(p, [(n.clone(), v)]) }
+}
+fn is_event(mut rt: js.Rt, a: js.Args) -> bool { if rt.host_tag(a.this) == TAG_EVENT { return true }; rt.throw_type("Illegal invocation"); false }
+fn ev_type(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { slot(rt, a.this, SLOT_TYPE) } }
+fn ev_target(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { slot(rt, a.this, SLOT_TARGET) } }
+fn ev_current(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { slot(rt, a.this, SLOT_CURRENT) } }
+fn ev_time(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { slot(rt, a.this, SLOT_TIME) } }
+fn ev_flag(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { js.bool(event_flags(rt, a.this) & meta_of(rt, a) != 0) } }
+fn ev_phase(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { js.int(((event_flags(rt, a.this) & EV_PHASE) >> EV_PHASE_SHIFT).to_i32()) } }
+fn ev_stop(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { return EXC }; let f: u32 = event_flags(rt, a.this); set_event_flags(mut rt, a.this, f | EV_STOP); UNDEF }
+fn ev_stop_now(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { return EXC }; let f: u32 = event_flags(rt, a.this); set_event_flags(mut rt, a.this, f | EV_STOP | EV_STOP_NOW); UNDEF }
+fn ev_prevent(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { return EXC }; prevent(mut rt, a.this); UNDEF }
+fn ev_get_cancel(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { js.bool(event_flags(rt, a.this) & EV_STOP != 0) } }
+fn ev_set_cancel(mut rt: js.Rt, a: js.Args) -> u64 { if rt.truthy(rt.arg(a, 0)) { ev_stop(mut rt, a) } else { UNDEF } }
+fn ev_get_return(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { EXC } else { js.bool(event_flags(rt, a.this) & EV_PREVENTED == 0) } }
+fn ev_set_return(mut rt: js.Rt, a: js.Args) -> u64 { if !is_event(mut rt, a) { return EXC }; if !rt.truthy(rt.arg(a, 0)) || event_class(rt, a.this) == W_BEFORE_UNLOAD_EVENT { prevent(mut rt, a.this) }; UNDEF }
+fn ev_init(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_event(mut rt, a) { return EXC }
+    if event_flags(rt, a.this) & EV_DISPATCHING != 0 { return UNDEF }
+    let ty: u64 = rt.to_str(rt.arg(a, 0))
+    if ty == EXC { return EXC }
+    set_slot(mut rt, a.this, SLOT_TYPE, ty)
+    let f: u32 = EV_READY
+    if rt.truthy(rt.arg(a, 1)) { f = f | EV_BUBBLES }
+    if rt.truthy(rt.arg(a, 2)) { f = f | EV_CANCELABLE }
+    set_event_flags(mut rt, a.this, f)
+    UNDEF
+}
+fn ev_init_custom(mut rt: js.Rt, a: js.Args) -> u64 {
+    if ev_init(mut rt, a) == EXC { return EXC }
+    let d: u64 = rt.arg(a, 3)
+    set_field(mut rt, a.this, "detail", if d == UNDEF { NULL } else { d })
+    UNDEF
+}
+fn ev_path(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_event(mut rt, a) { return EXC }
+    let out: u64 = rt.new_array([])
+    let f: u32 = event_flags(rt, a.this)
+    let t: u64 = slot(rt, a.this, SLOT_PATH)
+    if f & EV_DISPATCHING == 0 || t == UNDEF { return out }
+    let n: u32 = node_of(rt, t)
+    if n == 0 { rt.array_push(out, t); return out }
+    let ty: u64 = slot(rt, a.this, SLOT_TYPE)
+    let load: bool = rt.str_is(ty, "load")
+    let current: u32 = node_of(rt, slot(rt, a.this, SLOT_CURRENT))
+    for s in path_from(rt, n, f & EV_COMPOSED != 0, !load) {
+        if s.node == 0 { rt.array_push(out, s.value); continue }
+        // Closed shadow trees stay hidden from listeners outside them.
+        let root: u32 = rt.page.doc.root_of(s.node)
+        if rt.page.doc.has_flag(root, dom.SHADOW_CLOSED) && rt.page.doc.kind(root) == dom.Kind.ShadowRoot && (current == 0 || !rt.page.doc.contains_shadow(root, current)) { continue }
+        let w: u64 = wrap(mut rt, s.node)
+        rt.array_push(out, w)
+    }
+    out
+}
+fn ev_which(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_event(mut rt, a) { return EXC }
+    let k: u64 = get_field(rt, a.this, "keyCode")
+    if k != UNDEF { return k }
+    let b: u64 = get_field(rt, a.this, "button")
+    if js.is_int(b) { js.int(js.as_int(b) + 1) } else { js.int(0) }
+}
+fn ev_client(mut rt: js.Rt, a: js.Args, name: str) -> f64 { if rt.host_tag(a.this) == TAG_EVENT { let v: u64 = get_field(rt, a.this, name); if js.is_num(v) { js.f64_of(v) } else { 0.0 } } else { 0.0 } }
+fn ev_client_x(mut rt: js.Rt, a: js.Args) -> u64 { js.num(ev_client(mut rt, a, "clientX")) }
+fn ev_client_y(mut rt: js.Rt, a: js.Args) -> u64 { js.num(ev_client(mut rt, a, "clientY")) }
+fn ev_page_x(mut rt: js.Rt, a: js.Args) -> u64 { let (x, _) = page_scroll(rt); js.num(ev_client(mut rt, a, "clientX") + x) }
+fn ev_page_y(mut rt: js.Rt, a: js.Args) -> u64 { let (_, y) = page_scroll(rt); js.num(ev_client(mut rt, a, "clientY") + y) }
+/// Offsets count from the target's padding edge.
+fn ev_offset(mut rt: js.Rt, a: js.Args) -> (f64, f64) {
+    let x: f64 = ev_client(mut rt, a, "clientX")
+    let y: f64 = ev_client(mut rt, a, "clientY")
+    if !is_event(mut rt, a) { return (0.0, 0.0) }
+    let n: u32 = node_of(rt, slot(rt, a.this, SLOT_TARGET))
+    if n == 0 || !rt.page.doc.is_element(n) { return (x, y) }
+    rt.page.refresh()
+    let r: layout.Rect = rt.page.rect_of(n)
+    let c: layout.Rect = rt.page.client_rect(n)
+    (x - (r.x + c.x).to_f64(), y - (r.y + c.y).to_f64())
+}
+fn ev_offset_x(mut rt: js.Rt, a: js.Args) -> u64 { let (x, _) = ev_offset(mut rt, a); js.num(x) }
+fn ev_offset_y(mut rt: js.Rt, a: js.Args) -> u64 { let (_, y) = ev_offset(mut rt, a); js.num(y) }
+fn ev_no_list(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.new_array([]) }
+fn ev_modifier(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_event(mut rt, a) { return EXC }
+    let .Some(k) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let name: str = match k { "Control" => "ctrlKey", "Shift" => "shiftKey", "Alt" => "altKey", "Meta" => "metaKey", _ => return FALSE }
+    get_field(rt, a.this, name)
+}

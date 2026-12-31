@@ -1,0 +1,36 @@
+/// Parts of the web that aren't here. Each names itself in `Page.missing` when a page asks for it, and then behaves as
+/// in a browser without the feature.
+namespace web
+
+fn install_missing(mut rt: js.Rt) {
+    let g: u64 = rt.global
+    for n in ["Worker", "SharedWorker", "WebAssembly", "RTCPeerConnection", "indexedDB", "caches", "OffscreenCanvas", "WebGLRenderingContext", "WebGL2RenderingContext", "AudioContext", "webkitAudioContext", "MediaRecorder", "MediaSource", "EventSource", "Notification", "speechSynthesis", "ImageData", "Path2D", "createImageBitmap"] {
+        let k: u32 = rt.atom(n)
+        if rt.has_own(g, k) == TRUE { continue }
+        rt.lazy_value(g, n, missing_global, js.WC)
+    }
+}
+fn missing_global(mut rt: js.Rt, a: js.Args) -> u64 { let n: str = called_name(mut rt, a); rt.page.unsupported(n); UNDEF }
+
+fn canvas_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "getContext", f: canvas_context, len: 1, kind: M }, .{ name: "toDataURL", f: canvas_data, kind: M }, .{ name: "toBlob", f: canvas_blob, len: 1, kind: M }]) }
+fn canvas_context(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; rt.page.unsupported("canvas getContext('$s')"); NULL }
+fn canvas_data(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("canvas toDataURL"); rt.str("data:,") }
+fn canvas_blob(mut rt: js.Rt, a: js.Args) -> u64 { rt.page.unsupported("canvas toBlob"); let f: u64 = rt.arg(a, 0); if rt.is_callable(f) { rt.queue_call(f, NULL) }; UNDEF }
+
+fn iframe_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "contentWindow", f: frame_missing, kind: G }, .{ name: "contentDocument", f: frame_missing, kind: G }]) }
+fn frame_missing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("iframe"); NULL }
+
+/// Nothing plays: `play()` is refused, everything else answers like an element without a source.
+fn media_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [
+        .{ name: "play", f: media_play, kind: M }, .{ name: "pause", f: give_undef, kind: M }, .{ name: "load", f: give_undef, kind: M }, .{ name: "canPlayType", f: give_empty, len: 1, kind: M },
+        .{ name: "paused", f: give_true, kind: G }, .{ name: "ended", f: give_false, kind: G }, .{ name: "seeking", f: give_false, kind: G }, .{ name: "readyState", f: give_zero, kind: G }, .{ name: "networkState", f: give_zero, kind: G }, .{ name: "duration", f: media_nan, kind: G }, .{ name: "error", f: give_null, kind: G },
+        .{ name: "videoWidth", f: give_zero, kind: G }, .{ name: "videoHeight", f: give_zero, kind: G },
+    ])
+    for (n, v) in [("currentTime", 0i32), ("volume", 1), ("playbackRate", 1)] { let k: u32 = rt.atom(n); rt.def(p, k, js.int(v), js.WEC) }
+    let k: u32 = rt.atom("muted")
+    rt.def(p, k, FALSE, js.WEC)
+}
+fn media_nan(mut rt: js.Rt, a: js.Args) -> u64 { let _: u64 = rt.top + a.n.to_u64(); js.num(std.f64.NAN) }
+fn media_play(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("media playback"); let e: u64 = dom_error(mut rt, "NotSupportedError", "unsupported: media playback"); rejected(mut rt, e) }

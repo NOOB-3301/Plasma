@@ -1,0 +1,174 @@
+/// Custom elements: the registry, upgrades, reactions and ElementInternals.
+namespace web
+
+fn make_custom(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; plain(mut rt, W_CUSTOM_ELEMENT_REGISTRY) }
+fn custom_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "define", f: custom_define, len: 2, kind: M }, .{ name: "get", f: custom_get, len: 1, kind: M }, .{ name: "getName", f: custom_name, len: 1, kind: M }, .{ name: "whenDefined", f: custom_when, len: 1, kind: M }, .{ name: "upgrade", f: custom_upgrade, len: 1, kind: M }])
+    rt.tag(p, "CustomElementRegistry")
+}
+fn custom_find(rt: js.Rt, name: str) -> Option<u32> { let k: u32 = rt.page.doc.atoms.lookup(name) ?? 0; if k == 0 { .None } else { rt.page.web.custom_ids.lookup(k) } }
+fn good_custom_name(rt: js.Rt, s: str) -> bool {
+    let _: u64 = rt.top
+    if s == "" || s.byte(0) < 'a' || s.byte(0) > 'z' || !s.contains("-") || !good_name(s) { return false }
+    for i in 0..s.len() { let b: u8 = s.byte(i); if b >= 'A' && b <= 'Z' { return false } }
+    match s { "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph" => false, _ => true }
+}
+fn custom_define(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(name) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_constructor(f) { return rt.throw_type("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not of type 'Function'.") }
+    if !good_custom_name(rt, name) { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'define' on 'CustomElementRegistry': \"$name\" is not a valid custom element name") }
+    if custom_find(rt, name) is .Some(_) { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': the name \"$name\" has already been used with this registry") }
+    for d in rt.page.web.custom { if rt.held_value(d.ctor) == f { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': this constructor has already been used with this registry") } }
+    let ext: u64 = rt.option(rt.arg(a, 2), "extends")
+    if ext == EXC { return EXC }
+    if ext != UNDEF { rt.page.unsupported("customized built-in elements (extends)"); return throw_dom(mut rt, "NotSupportedError", "unsupported: customized built-in elements") }
+    let p: u64 = rt.get(f, js.A_prototype)
+    if p == EXC { return EXC }
+    if !js.is_obj(p) { return rt.throw_type("Failed to execute 'define' on 'CustomElementRegistry': The prototype is not an object") }
+    let atom: u32 = rt.page.doc.atoms.intern(name)
+    let calls: [u32; 4] = [page.NO_HANDLE, page.NO_HANDLE, page.NO_HANDLE, page.NO_HANDLE]
+    let names: [str; 4] = ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback"]
+    for i in 0u64..4 {
+        let v: u64 = rt.get_named(p, names[i])
+        if v == EXC { return EXC }
+        if v == UNDEF { continue }
+        if !rt.is_callable(v) { return rt.throw_type("Failed to execute 'define' on 'CustomElementRegistry': The '${names[i]}' property is not a function") }
+        calls[i] = rt.persist(v)
+    }
+    let observed: Vec<u32> = []
+    if calls[3] != page.NO_HANDLE {
+        let l: u64 = rt.get_named(f, "observedAttributes")
+        if l == EXC { return EXC }
+        if l != UNDEF { let .Some(xs) = rt.list_from(l) else { return EXC }; for x in xs { let .Some(s) = rt.to_text(x) else { return EXC }; observed.push(rt.page.doc.atoms.intern(s)) } }
+    }
+    let fa: u64 = rt.get_named(f, "formAssociated")
+    if fa == EXC { return EXC }
+    if rt.truthy(fa) { rt.page.unsupported("form-associated custom elements") }
+    let ctor: u32 = rt.persist(f)
+    let id: u32 = rt.page.web.custom.len().to_u32()
+    rt.page.web.custom.push(page.CustomDef { name: name.clone(), atom, ctor, connected: calls[0], disconnected: calls[1], adopted: calls[2], changed: calls[3], observed, form_associated: rt.truthy(fa) })
+    rt.page.web.custom_ids.insert(atom, id)
+    // Elements already in the page become what they were waiting to be, in tree order.
+    let all: Vec<u32> = []
+    let root: u32 = rt.page.doc.root
+    find_named(rt.page.doc, root, atom, mut all)
+    for n in all { if upgrade(mut rt, n, id) && rt.page.doc.has_flag(n, dom.CONNECTED) { react(mut rt, n, calls[0], []) } }
+    if rt.page.web.waiting.remove(name) is .Some(h) { let pr: u64 = rt.held_value(h); rt.release(h); rt.resolve_promise(pr, f) }
+    UNDEF
+}
+fn find_named(d: dom.Doc, top: u32, atom: u32, mut out: Vec<u32>) {
+    let at: u32 = top
+    while at != 0 {
+        if d.is_element(at) { if d.nodes[at].name == atom && d.nodes[at].ns is .Html { out.push(at) }; let s: u32 = d.shadow_of(at); if s != 0 { find_named(d, s, atom, mut out) } }
+        at = d.next_in(at, top)
+    }
+}
+fn custom_get(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; if custom_find(rt, s) is .Some(i) { rt.held_value(rt.page.web.custom[i].ctor) } else { UNDEF } }
+fn custom_name(mut rt: js.Rt, a: js.Args) -> u64 { let f: u64 = rt.arg(a, 0); for i in 0..rt.page.web.custom.len() { if rt.held_value(rt.page.web.custom[i].ctor) == f { let s: str = rt.page.web.custom[i].name.clone(); return rt.str(s) } }; NULL }
+fn custom_when(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    if custom_find(rt, s) is .Some(i) { let f: u64 = rt.held_value(rt.page.web.custom[i].ctor); return rt.resolved_promise(f) }
+    if rt.page.web.waiting.lookup(s) is .Some(h) { return rt.held_value(h) }
+    let p: u64 = rt.new_promise()
+    if !good_custom_name(rt, s) { let e: u64 = dom_error(mut rt, "SyntaxError", "Failed to execute 'whenDefined' on 'CustomElementRegistry': \"$s\" is not a valid custom element name"); rt.reject_promise(p, e); return p }
+    let h: u32 = rt.persist(p)
+    rt.page.web.waiting.insert(s, h)
+    p
+}
+fn custom_upgrade(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = arg_node(mut rt, a, 0, "upgrade"); if n == 0 { return EXC }; upgrade_below(mut rt, n); UNDEF }
+fn upgrade_below(mut rt: js.Rt, top: u32) {
+    let todo: Vec<(u32, u32)> = []
+    let at: u32 = top
+    while at != 0 {
+        if rt.page.doc.is_element(at) && !rt.page.doc.has_flag(at, dom.DEFINED) && rt.page.doc.nodes[at].ns is .Html { if rt.page.web.custom_ids.lookup(rt.page.doc.nodes[at].name) is .Some(i) { todo.push((at, i)) } }
+        at = rt.page.doc.next_in(at, top)
+    }
+    for (n, i) in todo { upgrade(mut rt, n, i) }
+}
+/// Runs a definition's constructor on an element that exists already.
+fn upgrade(mut rt: js.Rt, n: u32, id: u32) -> bool {
+    if rt.page.doc.has_flag(n, dom.DEFINED) || rt.page.web.under_construction.contains(n) { return false }
+    let f: u64 = rt.held_value(rt.page.web.custom[id].ctor)
+    let w: u64 = wrap(mut rt, n)
+    rt.root(w)
+    rt.page.web.under_construction.push(n)
+    let r: u64 = rt.construct(f, [], f)
+    rt.page.web.under_construction.retain { x => x != n }
+    if r != EXC && r != w { r = rt.throw_type("The custom element constructor did not produce the element being upgraded.") }
+    if r == EXC { let e: u64 = rt.take_exc(); report_error(mut rt, e); return false }
+    rt.page.doc.nodes[n].flags = rt.page.doc.nodes[n].flags | dom.DEFINED
+    rt.page.doc.state_changed(n)
+    // Attributes it has already count as changes.
+    let list: Vec<(u32, str)> = []
+    for x in rt.page.doc.elem(n).attrs { if rt.page.web.custom[id].observed.contains(x.name) { list.push((x.name, x.value.clone())) } }
+    for (k, v) in list { attr_reaction(mut rt, n, id, k, .None, .Some(v.clone())) }
+    true
+}
+/// `super()` in a custom element's constructor: hands out the element being upgraded, or a new one.
+fn construct_custom(mut rt: js.Rt, a: js.Args) -> u64 {
+    if a.nt == UNDEF { return rt.throw_type("Illegal constructor") }
+    let id: u32 = BAD
+    for i in 0..rt.page.web.custom.len() { if rt.held_value(rt.page.web.custom[i].ctor) == a.nt { id = i.to_u32() } }
+    if id == BAD { return rt.throw_type("Illegal constructor") }
+    let p: u64 = rt.ctor_proto(a, W_H_ELEMENT)
+    if p == 0 { return EXC }
+    let k: u64 = rt.page.web.under_construction.len()
+    if k > 0 && rt.page.doc.nodes[rt.page.web.under_construction[k - 1]].name == rt.page.web.custom[id].atom {
+        let n: u32 = rt.page.web.under_construction[k - 1]
+        let w: u64 = wrap(mut rt, n)
+        let _: u64 = rt.set_proto(js.ref_of(w), js.OBJ0 | p)
+        return w
+    }
+    let n: u32 = rt.page.doc.new_element(rt.page.web.custom[id].atom, .Html)
+    rt.page.doc.nodes[n].flags = rt.page.doc.nodes[n].flags | dom.DEFINED
+    let w: u64 = wrap(mut rt, n)
+    let _: u64 = rt.set_proto(js.ref_of(w), js.OBJ0 | p)
+    w
+}
+fn create_custom(mut rt: js.Rt, id: u32) -> u64 {
+    let f: u64 = rt.held_value(rt.page.web.custom[id].ctor)
+    let r: u64 = rt.construct(f, [], f)
+    if r != EXC && node_of(rt, r) != 0 { return r }
+    if r == EXC { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
+    let n: u32 = rt.page.doc.new_element(rt.page.web.custom[id].atom, .Html)
+    wrap(mut rt, n)
+}
+fn react(mut rt: js.Rt, n: u32, callback: u32, args: Vec<u64>) {
+    if callback == page.NO_HANDLE { return }
+    let f: u64 = rt.held_value(callback)
+    let w: u64 = wrap(mut rt, n)
+    let mark: u64 = rt.root_mark()
+    rt.root(w)
+    for x in args { rt.root(x) }
+    let v: u64 = rt.call(f, w, args)
+    if v == EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e); report_events(mut rt) }
+    rt.unroot_to(mark)
+}
+fn attr_reaction(mut rt: js.Rt, n: u32, id: u32, k: u32, old: Option<str>, new: Option<str>) {
+    let t: str = rt.page.doc.atoms.text(k).to_owned()
+    let x: u64 = rt.str(t)
+    let y: u64 = str_or_null(mut rt, old)
+    let z: u64 = str_or_null(mut rt, new)
+    react(mut rt, n, rt.page.web.custom[id].changed, [x, y, z, NULL])
+}
+fn attach_internals(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.doc.is_custom(n) { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.") }
+    if hidden(rt, a.this, H_INTERNALS) != UNDEF { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.") }
+    let v: u64 = rt.new_host(W_ELEMENT_INTERNALS, TAG_INTERNALS, n)
+    rt.set_host_value(v, a.this)
+    set_hidden(mut rt, a.this, H_INTERNALS, v)
+    v
+}
+fn internals_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "shadowRoot", f: internals_shadow, kind: G }, .{ name: "form", f: internals_form, kind: G }, .{ name: "states", f: internals_states, kind: G }, .{ name: "setFormValue", f: internals_unsupported, len: 1, kind: M }, .{ name: "setValidity", f: internals_unsupported, len: 1, kind: M }, .{ name: "checkValidity", f: give_true, kind: M }, .{ name: "reportValidity", f: give_true, kind: M }])
+    rt.tag(p, "ElementInternals")
+}
+fn internals_shadow(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_INTERNALS { return rt.throw_type("Illegal invocation") }; let r: u32 = rt.page.doc.shadow_of(rt.host_payload(a.this)); wrap(mut rt, r) }
+fn internals_form(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_INTERNALS { return rt.throw_type("Illegal invocation") }; let n: u32 = rt.host_payload(a.this); while n != 0 && !rt.page.doc.is_html(n, dom.names.FORM) { n = rt.page.doc.parent_elem(n) }; wrap(mut rt, n) }
+fn internals_states(mut rt: js.Rt, a: js.Args) -> u64 { let v: u64 = hidden(rt, a.this, H_OTHER); if v != UNDEF { return v }; rt.page.unsupported("ElementInternals.states (:state())"); let p: u64 = rt.proto(js.C_SET); v = rt.new_table_object(js.K_SET, p); set_hidden(mut rt, a.this, H_OTHER, v); v }
+fn internals_unsupported(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("form-associated custom elements"); UNDEF }

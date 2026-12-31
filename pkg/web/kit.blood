@@ -1,0 +1,109 @@
+/// Documents without a driver, for tests and tools: files come from a table, time passes when told to.
+namespace web
+
+/// Files by address, as text.
+pub struct Kit { pub files: Map<str, str> = Map.new(), pub log: Vec<str> = [] }
+
+/// Parses `html` into the document, running its classic scripts where they stand, then the deferred ones, and fires
+/// `DOMContentLoaded` and `load`. Module scripts are not run.
+pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) {
+    let p: dom.Parser = dom.Parser.new(rt.page.doc.root)
+    p.feed_str(move html)
+    p.finish()
+    let later: Vec<u32> = []
+    loop {
+        let step: dom.Step = p.next(mut rt.page.doc)
+        touched(mut rt)
+        kit.answer(mut rt)
+        match step {
+            .Script(n) => {
+                let ty: str = rt.page.doc.attr_or_empty(n, dom.names.TYPE).to_owned()
+                if is_js_type(ty) { if rt.page.doc.has_attr(n, dom.names.DEFER) { later.push(n) } else { kit.run(mut rt, n) } }
+                p.script_done()
+            }
+            _ => break
+        }
+    }
+    rt.page.ready = .Interactive
+    fire_document(mut rt, "readystatechange")
+    for n in later { kit.run(mut rt, n) }
+    fire_document(mut rt, "DOMContentLoaded")
+    kit.settle(mut rt)
+    rt.page.ready = .Complete
+    fire_document(mut rt, "readystatechange")
+    fire_window(mut rt, "load")
+    kit.settle(mut rt)
+}
+fn Kit.run(mut kit: Kit, mut rt: js.Rt, n: u32) {
+    let text: str = rt.page.doc.child_text(n)
+    let url: str = rt.page.url.clone()
+    if rt.page.doc.has_attr(n, dom.names.SRC) {
+        url = rt.page.resolve(rt.page.doc.attr_or_empty(n, dom.names.SRC)) ?? ""
+        if kit.files.lookup(url) is .Some(t) { text = t.clone() } else { kit.log.push("missing: $url"); fire_node(mut rt, n, "error"); return }
+    }
+    run_classic(mut rt, n, text, url)
+    rt.run_jobs()
+    kit.answer(mut rt)
+}
+/// Answers the commands for files; all others go to `log` by name.
+pub fn Kit.answer(mut kit: Kit, mut rt: js.Rt) {
+    for _ in 0u64..100 {
+        load_requests(mut rt)
+        if rt.page.out.len() == 0 { return }
+        for c in move std.mem.take(mut rt.page.out) {
+            match move c {
+                .Script { id, req, source, .. } => { if source is .Some(s) { on_script_text(mut rt, id, s.clone(), "") } else if kit.files.lookup(req.url) is .Some(t) { on_script_text(mut rt, id, t.clone(), req.url.clone()) } else { on_load_failed(mut rt, id, "missing") } }
+                .Style { id, req, .. } => { if kit.files.lookup(req.url) is .Some(t) { on_style(mut rt, id, t.clone(), req.url.clone()) } else { on_load_failed(mut rt, id, "missing") } }
+                .Image { id, req, .. } => { if kit.files.lookup(req.url) is .Some(_) { on_image(mut rt, id, 20, 10) } else { on_load_failed(mut rt, id, "missing") } }
+                .Font { id, .. } => on_load_failed(mut rt, id, "missing")
+                .Preload { id, .. } => on_preload(mut rt, id, true)
+                .Navigate { req, replace } => kit.log.push("navigate ${req.method} ${req.url}${if replace { " replace" } else { "" }}${if req.body is .Some(b) { " ${std.text.from_utf8_lossy(b)}" } else { "" }}")
+                .Reload => kit.log.push("reload")
+                .Traverse(d) => { let to: i64 = rt.page.history.at.to_i64() + d.to_i64(); if to >= 0 && to < rt.page.history.entries.len().to_i64() { on_traverse(mut rt, to.to_u32()) } }
+                .OpenTab { req, name, .. } => kit.log.push("open ${req.url} $name")
+                .CloseTab => kit.log.push("close")
+                .Download { req, name, .. } => kit.log.push("download ${req.url} $name")
+                .SetCookie { text, .. } => kit.log.push("cookie $text")
+                .ChooseFiles { .. } => kit.log.push("choose files")
+                .Fetch { req, .. } => kit.log.push("fetch ${req.method} ${req.url}")
+                _ => {}
+            }
+            rt.run_jobs()
+        }
+    }
+}
+/// Runs everything that is due now.
+pub fn Kit.settle(mut kit: Kit, mut rt: js.Rt) {
+    for _ in 0u64..100_000 { rt.run_jobs(); touched(mut rt); report_events(mut rt); kit.answer(mut rt); if !run_due(mut rt) { break } }
+}
+/// Lets `ms` pass, stopping at each timer on the way.
+pub fn Kit.wait(mut kit: Kit, mut rt: js.Rt, ms: f64) {
+    let end: f64 = rt.page.now() + ms
+    loop {
+        kit.settle(mut rt)
+        let next: f64 = next_due(rt) ?? std.f64.INFINITY
+        let now: f64 = rt.page.now()
+        if next > end { if end > now { rt.page.clock.ahead_ms += end - now }; break }
+        if next > now { rt.page.clock.ahead_ms += next - now + 0.001 }
+    }
+    kit.settle(mut rt)
+}
+/// The first element a selector names; 0 when there is none.
+pub fn find(mut rt: js.Rt, selector: str) -> u32 {
+    let d: u64 = wrap(mut rt, rt.page.doc.root)
+    let s: u64 = rt.str(selector)
+    let f: u64 = rt.get_named(d, "querySelector")
+    let v: u64 = rt.call(f, d, [s])
+    if v == EXC { rt.exc = UNDEF; return 0 }
+    node_of(rt, v)
+}
+/// Moves the mouse to the middle of `n` and clicks there, as a person would.
+pub fn Kit.click(mut kit: Kit, mut rt: js.Rt, n: u32) {
+    reveal(mut rt, n, 1, 1)
+    rt.page.refresh()
+    let r: layout.Rect = rt.page.rect_of(n)
+    mouse_move(mut rt, (r.x + r.w / 2.0).to_f64(), (r.y + r.h / 2.0).to_f64(), 0)
+    mouse_down(mut rt, 0, 0, 1)
+    mouse_up(mut rt, 0, 0, 1)
+    kit.settle(mut rt)
+}

@@ -1,0 +1,57 @@
+/// Loads an HTML file with its scripts and styles from disk, without network, and prints what comes of it.
+///
+///     blood run --release jstools.load.main -- [--time] [--click SELECTOR] [-e CODE] page.html
+///
+/// Prints the console, errors and unsupported features, then the text of the page.
+namespace jstools.load
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.perf.now_ns()
+    let args = std.os.args()
+    let path: str = args[args.len() - 1].clone()
+    let kit: web.Kit = web.Kit {}
+    let rt: js.Rt = js.Rt.new(page.Page.new("http://localhost/"))
+    rt.page.fonts.open()
+    web.install(mut rt)
+    let t1 = std.perf.now_ns()
+    let cut: u64 = path.rfind("/") ?? 0
+    let top: str = if cut == 0 { "." } else { path[0..cut].clone() }
+    gather(top, "", mut kit)?
+    kit.load(mut rt, std.sys.Fs.read_text(path)?)
+    while rt.page.fonts.needs_load() { let _ = rt.page.fonts.load(); rt.page.tree.fonts_changed(); rt.page.refresh() }
+    let t2 = std.perf.now_ns()
+    let timed: bool = false
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "--time" { timed = true; continue }
+        let x: str = args[i].clone()
+        i += 1
+        if a == "--click" {
+            let n: u32 = web.find(mut rt, x)
+            if n == 0 { std.sys.Stdio.write_out("no element: $x\n")? } else { kit.click(mut rt, n) }
+        }
+        if a == "-e" {
+            let v: u64 = rt.run_script(x, "code")
+            if v == js.EXC { let e: u64 = rt.take_exc(); std.sys.Stdio.write_out("Uncaught ${rt.error_text(e)}\n")? } else { std.sys.Stdio.write_out("= ${rt.describe(v)}\n")? }
+            kit.settle(mut rt)
+        }
+    }
+    for l in rt.page.console { std.sys.Stdio.write_out("${l.level}: ${l.text}\n")? }
+    for e in rt.page.errors { std.sys.Stdio.write_out("error: ${e.text} ${e.url}:${e.line}:${e.col}\n${e.stack}\n")? }
+    for s in rt.page.missing { std.sys.Stdio.write_out("unsupported: $s\n")? }
+    for l in kit.log { std.sys.Stdio.write_out("$l\n")? }
+    let v: u64 = rt.run_script("document.body.innerText", "text")
+    std.sys.Stdio.write_out("---- ${web.title_of(rt)}\n${if v == js.EXC { "(threw)" } else { rt.to_utf8(v) }}\n")?
+    if timed { std.sys.Stdio.write_err_bytes("start ${(t1 - t0) / 1000} us, load ${(t2 - t1) / 1000} us, rest ${(std.perf.now_ns() - t2) / 1000} us\n")? }
+    0
+}
+
+fn gather(dir: str, rel: str, mut kit: web.Kit) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let at: str = "$dir/${e.name}"
+        if e.kind is .Dir { if e.name != "node_modules" { gather(at, "$rel/${e.name}", mut kit)? }; continue }
+        if e.name.ends_with(".js") || e.name.ends_with(".css") || e.name.ends_with(".svg") { kit.files.insert("http://localhost$rel/${e.name}", std.sys.Fs.read_text(at)?) }
+    }
+}

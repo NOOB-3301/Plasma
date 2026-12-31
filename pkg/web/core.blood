@@ -1,0 +1,289 @@
+/// What every binding file shares: tags, hidden properties, wrappers, arguments, exceptions.
+namespace web
+
+pub const EXC: u64 = js.EXC
+pub const UNDEF: u64 = js.UNDEF
+pub const NULL: u64 = js.NULL
+pub const TRUE: u64 = js.TRUE
+pub const FALSE: u64 = js.FALSE
+const ABSENT: u64 = js.ABSENT
+const G: u8 = js.E_GETTER
+const S: u8 = js.E_SETTER
+const M: u8 = js.E_METHOD
+
+// Tags of host objects. The payload is named after each.
+pub const TAG_NODE: u32 = 1        // node
+pub const TAG_EVENT: u32 = 2       // event flags
+pub const TAG_TARGET: u32 = 3      // 0: an EventTarget without more
+pub const TAG_LIST: u32 = 4        // L_* kind
+const TAG_TOKENS: u32 = 5          // DOM atom of the attribute
+const TAG_ATTRMAP: u32 = 6         // node
+const TAG_DATASET: u32 = 7         // node
+const TAG_ATTR: u32 = 8            // node, 0 while it belongs to none
+const TAG_STYLE: u32 = 9           // what the declarations belong to, see cssom.blood
+const TAG_SHEET: u32 = 10          // sheet
+const TAG_RULES: u32 = 11          // sheet; its value is the rule around the list
+const TAG_RULE: u32 = 12           // rule
+const TAG_SHEETS: u32 = 13
+const TAG_STORAGE: u32 = 14        // 0 local, 1 session
+const TAG_RANGE: u32 = 15          // index into doc.ranges
+const TAG_SELECTION: u32 = 16
+const TAG_WALKER: u32 = 17
+const TAG_NODEITER: u32 = 18       // index into doc.iters
+const TAG_OBSERVER: u32 = 19       // index into the list of its kind
+const TAG_PLAIN: u32 = 20          // singletons: location, history, navigator and the like
+const TAG_MEDIA: u32 = 21          // index into web.media
+const TAG_PORT: u32 = 22
+const TAG_INTERNALS: u32 = 23      // node
+const TAG_VALIDITY: u32 = 24       // node
+const TAG_TRANSFER: u32 = 25
+/// Tags from here on belong to `web/io_*.blood`.
+pub const TAG_IO: u32 = 64
+
+// Hidden properties, by place in `page.web.keys`.
+const H_LISTENERS: u64 = 0
+const H_CHILDNODES: u64 = 1
+const H_CHILDREN: u64 = 2
+const H_STYLE: u64 = 3
+const H_CLASSLIST: u64 = 4
+const H_DATASET: u64 = 5
+const H_ATTRS: u64 = 6
+const H_INLINE: u64 = 7            // compiled on* attributes: type, source, function, ...
+const H_SHEET: u64 = 8
+const H_LIST: u64 = 9              // the one other list an element hands out: options, elements, rows
+const H_INTERNALS: u64 = 10
+const H_VALIDITY: u64 = 11
+const H_SELECTION: u64 = 12
+const H_EVENT: u64 = 13            // window.event
+const H_OTHER: u64 = 14            // port: its peer; transfer: its data
+const H_QUEUE: u64 = 15
+const H_FILES: u64 = 16
+const H_TOKENS: u64 = 17           // relList, htmlFor, sandbox
+const H_ADOPTED: u64 = 18
+const HIDDEN: u64 = 19
+
+fn install_keys(mut rt: js.Rt) {
+    for i in 0..HIDDEN {
+        let _: u64 = i
+        let name: u32 = rt.atom("hidden")
+        let k: u32 = rt.new_private(name).to_u32()
+        rt.atoms[k].flags = rt.atoms[k].flags | js.A_PERM
+        rt.page.web.keys.push(k)
+    }
+}
+
+/// A hidden property of an object, UNDEF when it was never set.
+fn hidden(rt: js.Rt, v: u64, which: u64) -> u64 {
+    let o: u64 = js.ref_of(v)
+    let i: u32 = rt.find(rt.shape_of(o), rt.page.web.keys[which])
+    if i == js.NONE { UNDEF } else { rt.heap[rt.slot_at(o, i)] }
+}
+fn set_hidden(mut rt: js.Rt, v: u64, which: u64, x: u64) {
+    let k: u32 = rt.page.web.keys[which]
+    rt.def(js.ref_of(v), k, x, js.WC)
+}
+
+/// The window object.
+pub fn window_of(rt: js.Rt) -> u64 { js.OBJ0 | rt.global }
+
+/// Adds an accessor or method whose function serves several names; `meta_of` gives it `meta` back.
+fn add_meta(mut rt: js.Rt, o: u64, name: str, f: fn(mut js.Rt, js.Args) -> u64, kind: u8, len: u32, meta: u32) {
+    rt.members(o, [.{ name: name.clone(), f, len, kind }])
+    let at: u64 = rt.natives.len() - 1 - rt.page.web.meta_base.to_u64()
+    while rt.page.web.meta.len() <= at { rt.page.web.meta.push(0) }
+    rt.page.web.meta[at] = meta
+}
+@inline
+fn meta_of(rt: js.Rt, a: js.Args) -> u32 { rt.page.web.meta[rt.heap[a.callee.to_u64() + 2] - rt.page.web.meta_base.to_u64()] }
+/// The name a shared function was called by.
+fn called_name(mut rt: js.Rt, a: js.Args) -> str {
+    let n: u64 = rt.heap[a.callee.to_u64() + 2]
+    rt.key_text(rt.natives[n].name)
+}
+
+// ---- Nodes
+
+/// The wrapper of a node; NULL for 0.
+@inline
+pub fn wrap(mut rt: js.Rt, n: u32) -> u64 {
+    if n == 0 { return NULL }
+    let w: u32 = rt.page.doc.nodes[n].wrapper
+    if w != 0 { return js.OBJ0 | w.to_u64() }
+    let c: u32 = class_of_node(rt.page.doc, n)
+    rt.node_wrapper(n, c, TAG_NODE)
+}
+
+fn class_of_node(d: dom.Doc, n: u32) -> u32 {
+    let x: dom.Node = d.nodes[n]
+    match x.kind {
+        .Element => match x.ns { .Html => html_class(d, x.name), .Svg => svg_class(d.atoms.text(x.name)), .MathMl => W_MATH_ML_ELEMENT, .Other => W_ELEMENT }
+        .Text => W_TEXT
+        .Comment => W_COMMENT
+        .Document => W_H_DOCUMENT
+        .Doctype => W_DOCUMENT_TYPE
+        .Fragment => W_DOCUMENT_FRAGMENT
+        .ShadowRoot => W_SHADOW_ROOT
+        .ProcessingInstruction => W_PROCESSING_INSTRUCTION
+        .Free => W_NODE
+    }
+}
+
+
+/// The node of `v`, 0 when it is no node.
+@inline
+pub fn node_of(rt: js.Rt, v: u64) -> u32 { if rt.host_tag(v) == TAG_NODE { rt.host_payload(v) } else { 0 } }
+
+/// The receiver as a node; 0 after throwing.
+@inline
+fn this_node(mut rt: js.Rt, a: js.Args) -> u32 {
+    if rt.host_tag(a.this) == TAG_NODE { return rt.host_payload(a.this) }
+    rt.throw_type("Illegal invocation")
+    0
+}
+@inline
+fn this_elem(mut rt: js.Rt, a: js.Args) -> u32 {
+    if rt.host_tag(a.this) == TAG_NODE {
+        let n: u32 = rt.host_payload(a.this)
+        if rt.page.doc.nodes[n].kind == dom.Kind.Element { return n }
+    }
+    rt.throw_type("Illegal invocation")
+    0
+}
+
+/// Argument `i` as a node; 0 after throwing.
+fn arg_node(mut rt: js.Rt, a: js.Args, i: u32, what: str) -> u32 {
+    let n: u32 = node_of(rt, rt.arg(a, i))
+    if n == 0 { rt.throw_type("Failed to execute '$what' on 'Node': parameter ${i + 1} is not of type 'Node'.") }
+    n
+}
+
+/// `null` and `undefined` give 0, other things than nodes throw and give `BAD`.
+const BAD: u32 = 0xFFFF_FFFF
+fn arg_node_or_null(mut rt: js.Rt, a: js.Args, i: u32, what: str) -> u32 {
+    if js.is_nullish(rt.arg(a, i)) { return 0 }
+    let n: u32 = arg_node(mut rt, a, i, what)
+    if n == 0 { BAD } else { n }
+}
+
+/// Call after every change of the document: delivers mutation records, runs what arrived, tells live lists.
+@inline
+pub fn touched(mut rt: js.Rt) {
+    rt.page.web.edits += 1
+    if rt.page.doc.events.len() + rt.page.doc.records.len() != 0 { settle_edits(mut rt) }
+}
+
+fn stamp(rt: js.Rt) -> u64 { rt.page.doc.epoch + rt.page.web.edits }
+
+// ---- Values
+
+/// Argument `i` as text, `dflt` when it is missing or undefined; none after throwing.
+fn text_or(mut rt: js.Rt, a: js.Args, i: u32, dflt: str) -> Option<str> {
+    let v: u64 = rt.arg(a, i)
+    if v == UNDEF { return .Some(dflt.clone()) }
+    rt.to_text(v)
+}
+fn str_or_null(mut rt: js.Rt, s: Option<str>) -> u64 { if s is .Some(t) { rt.str(t) } else { NULL } }
+
+/// `options.name` as a boolean; none after throwing.
+fn flag(mut rt: js.Rt, options: u64, name: str) -> Option<bool> {
+    let v: u64 = rt.option(options, name)
+    if v == EXC { .None } else { .Some(rt.truthy(v)) }
+}
+
+/// One of the page's own objects, like `navigator`: made once and kept as a hidden or plain property by the caller.
+fn plain(mut rt: js.Rt, class: u32) -> u64 { rt.new_host(class, TAG_PLAIN, 0) }
+
+fn js_array(mut rt: js.Rt, nodes: Vec<u32>) -> u64 {
+    let out: u64 = rt.array_with(nodes.len())
+    for n in nodes { let w: u64 = wrap(mut rt, n); rt.array_push(out, w) }
+    out
+}
+
+/// Which class has this prototype object or constructor.
+fn class_of_proto(rt: js.Rt, p: u64) -> u32 {
+    for i in FIRST..W_IO { if rt.protos[i] == p { return i } }
+    0
+}
+fn class_of_ctor(rt: js.Rt, c: u64) -> u32 {
+    for i in FIRST..W_IO { if rt.ctors[i] == c { return i } }
+    0
+}
+
+/// Gives a list class the methods arrays have, as NodeList and the like do.
+fn borrow_from_array(mut rt: js.Rt, p: u64, names: [str]) {
+    let ap: u64 = rt.proto(js.C_ARRAY)
+    for n in names {
+        let k: u32 = rt.member_key(n)
+        let f: u64 = rt.get(js.OBJ0 | ap, k)
+        rt.def(p, k, f, if n.starts_with("@@") { js.WC } else { js.WEC })
+    }
+}
+
+// ---- Exceptions
+
+const DOM_ERRORS: [str; 26] = [
+    "", "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError", "InvalidCharacterError", "",
+    "NoModificationAllowedError", "NotFoundError", "NotSupportedError", "InUseAttributeError", "InvalidStateError",
+    "SyntaxError", "InvalidModificationError", "NamespaceError", "InvalidAccessError", "", "TypeMismatchError",
+    "SecurityError", "NetworkError", "AbortError", "URLMismatchError", "QuotaExceededError", "TimeoutError",
+    "InvalidNodeTypeError", "DataCloneError",
+]
+
+/// A new DOMException with this name.
+pub fn dom_error(mut rt: js.Rt, name: str, message: str) -> u64 {
+    let e: u64 = rt.new_error(W_DOM_EXCEPTION, message)
+    let nk: u32 = js.A_name
+    let nv: u64 = rt.str(name)
+    rt.def(js.ref_of(e), nk, nv, js.WC)
+    let code: i32 = 0
+    for i in 1..DOM_ERRORS.len() { if DOM_ERRORS[i] == name { code = i.to_i32() } }
+    let ck: u32 = rt.atom("code")
+    rt.def(js.ref_of(e), ck, js.int(code), js.WC)
+    e
+}
+/// Throws a DOMException; answers EXC.
+pub fn throw_dom(mut rt: js.Rt, name: str, message: str) -> u64 {
+    let e: u64 = dom_error(mut rt, name, message)
+    rt.throw(e)
+}
+fn domexception_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    if a.nt == UNDEF { return rt.throw_type("Failed to construct 'DOMException': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    let .Some(msg) = text_or(mut rt, a, 0, "") else { return EXC }
+    let o: u64 = rt.arg(a, 1)
+    let cause: u64 = UNDEF
+    if js.is_obj(o) {
+        cause = rt.get(o, js.A_cause)
+        if cause == EXC { return EXC }
+        o = rt.get(o, js.A_name)
+        if o == EXC { return EXC }
+    }
+    let name: str = "Error"
+    if o != UNDEF { let .Some(t) = rt.to_text(o) else { return EXC }; name = t }
+    let e: u64 = dom_error(mut rt, name, msg)
+    if cause != UNDEF { rt.def(js.ref_of(e), js.A_cause, cause, js.WC) }
+    e
+}
+fn domexception_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.tag(p, "DOMException")
+    for i in 1..DOM_ERRORS.len() {
+        if DOM_ERRORS[i] == "" { continue }
+        let s: str = ""
+        // IndexSizeError -> INDEX_SIZE_ERR
+        let n: str = DOM_ERRORS[i].clone()
+        for j in 0..n.len() - 2 {
+            let b: u8 = n.byte(j)
+            if b >= 'A' && b <= 'Z' && j > 0 && n.byte(j - 1) >= 'a' { s.push("_") }
+            s.push(std.text.ascii_upper_str(n[j..j + 1].clone()))
+        }
+        rt.constants(c, [(s.clone(), i.to_i32())])
+        rt.constants(p, [(s, i.to_i32())])
+    }
+}
+fn throw_edit(mut rt: js.Rt, e: dom.Error, what: str) -> u64 {
+    match e {
+        .HierarchyRequest => throw_dom(mut rt, "HierarchyRequestError", "Failed to execute '$what' on 'Node': The new child element contains the parent, or this node type may not be inserted here.")
+        .NotFound => throw_dom(mut rt, "NotFoundError", "Failed to execute '$what' on 'Node': The node before which the new node is to be inserted is not a child of this node.")
+        .IndexSize => throw_dom(mut rt, "IndexSizeError", "Failed to execute '$what': The offset is larger than the node's length.")
+        .InvalidCharacter => throw_dom(mut rt, "InvalidCharacterError", "Failed to execute '$what': The name contains an invalid character.")
+    }
+}

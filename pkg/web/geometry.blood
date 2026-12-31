@@ -1,0 +1,266 @@
+/// Where things are: rectangles, scrolling, what is at a point. Everything brings layout up to date first.
+namespace web
+
+fn add_geometry(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "getBoundingClientRect", f: bounding_rect, kind: M }, .{ name: "getClientRects", f: client_rects, kind: M },
+        .{ name: "scrollIntoView", f: scroll_into_view, kind: M }, .{ name: "scrollIntoViewIfNeeded", f: scroll_into_view_needed, kind: M }, .{ name: "scroll", f: el_scroll_to, kind: M }, .{ name: "scrollTo", f: el_scroll_to, kind: M }, .{ name: "scrollBy", f: el_scroll_by, kind: M },
+        .{ name: "scrollTop", f: get_scroll_top, kind: G }, .{ name: "scrollTop", f: set_scroll_top, len: 1, kind: S }, .{ name: "scrollLeft", f: get_scroll_left, kind: G }, .{ name: "scrollLeft", f: set_scroll_left, len: 1, kind: S },
+        .{ name: "checkVisibility", f: check_visibility, kind: M },
+    ])
+    for (n, i) in [("clientLeft", 0u32), ("clientTop", 1), ("clientWidth", 2), ("clientHeight", 3), ("scrollWidth", 4), ("scrollHeight", 5)] { add_meta(mut rt, p, n, client_size, G, 0, i) }
+}
+/// A DOMRect with own fields, which is what scripts read most.
+fn new_rect(mut rt: js.Rt, x: f64, y: f64, w: f64, h: f64) -> u64 {
+    let p: u64 = rt.proto(W_DOM_RECT)
+    let o: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 8)
+    fill_rect(mut rt, o, x, y, w, h)
+    o
+}
+fn fill_rect(mut rt: js.Rt, o: u64, x: f64, y: f64, w: f64, h: f64) {
+    for (n, v) in [("x", x), ("y", y), ("width", w), ("height", h), ("top", std.f64.min(y, y + h)), ("right", std.f64.max(x, x + w)), ("bottom", std.f64.max(y, y + h)), ("left", std.f64.min(x, x + w))] { rt.put_named(o, n, js.num(v)) }
+}
+fn rect_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_DOM_RECT)
+    if p == 0 { return EXC }
+    let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0u32..4 { if rt.arg(a, i) != UNDEF { let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }; v[i.to_u64()] = x } }
+    let o: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 8)
+    fill_rect(mut rt, o, v[0], v[1], v[2], v[3])
+    o
+}
+fn rect_init(mut rt: js.Rt, c: u64, p: u64) { rt.method(c, "fromRect", 0, rect_from); rt.members(p, [.{ name: "toJSON", f: rect_json, kind: M }]); rt.tag(p, "DOMRect") }
+fn rect_from(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let names: [str; 4] = ["x", "y", "width", "height"]
+    for i in 0u64..4 { let x: u64 = rt.option(rt.arg(a, 0), names[i]); if x == EXC { return EXC }; if x != UNDEF { let .Some(y) = rt.to_f64(x) else { return EXC }; v[i] = y } }
+    new_rect(mut rt, v[0], v[1], v[2], v[3])
+}
+fn rect_json(mut rt: js.Rt, a: js.Args) -> u64 { let o: u64 = rt.new_object(); rt.root(o); if rt.copy_props(o, a.this, []) == EXC { EXC } else { o } }
+fn point_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, W_DOM_POINT)
+    if p == 0 { return EXC }
+    let o: u64 = js.OBJ0 | rt.new_kind(js.K_OBJECT, p, 4)
+    rt.root(o)
+    let names: [str; 4] = ["x", "y", "z", "w"]
+    for i in 0u32..4 { let x: f64 = if i == 3 { 1.0 } else { 0.0 }; if rt.arg(a, i) != UNDEF { let .Some(y) = rt.to_f64(rt.arg(a, i)) else { return EXC }; x = y }; rt.put_named(o, names[i.to_u64()], js.num(x)) }
+    o
+}
+fn rect_list(mut rt: js.Rt, l: Vec<layout.Rect>) -> u64 { let out: u64 = rt.new_array([]); for r in l { let v: u64 = new_rect(mut rt, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64()); rt.array_push(out, v) }; rt.method(js.ref_of(out), "item", 1, like_item); out }
+fn bounding_rect(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let r: layout.Rect = if rt.page.doc.has_flag(n, dom.CONNECTED) { rt.page.refresh(); rt.page.rect_of(n) } else { layout.Rect {} }
+    new_rect(mut rt, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+}
+fn client_rects(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let l: Vec<layout.Rect> = if rt.page.doc.has_flag(n, dom.CONNECTED) { rt.page.refresh(); rt.page.rects_of(n) } else { [] }
+    rect_list(mut rt, l)
+}
+fn whole(x: f32) -> u64 { js.num((x + 0.5).floor().to_f64()) }
+fn client_size(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.doc.has_flag(n, dom.CONNECTED) { return js.int(0) }
+    rt.page.refresh()
+    let i: u32 = meta_of(rt, a)
+    if i > 3 { let (w, h) = rt.page.scroll_size(n); return whole(if i == 4 { w } else { h }) }
+    let r: layout.Rect = rt.page.client_rect(n)
+    whole(match i { 0 => r.x, 1 => r.y, 2 => r.w, _ => r.h })
+}
+fn get_offset(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.doc.has_flag(n, dom.CONNECTED) { return js.int(0) }
+    rt.page.refresh()
+    let r: layout.Rect = rt.page.offset_rect(n)
+    whole(match meta_of(rt, a) { 0 => r.x, 1 => r.y, 2 => r.w, _ => r.h })
+}
+fn offset_parent(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if !rt.page.doc.has_flag(n, dom.CONNECTED) { return NULL }; rt.page.refresh(); let p: u32 = rt.page.offset_parent(n); wrap(mut rt, p) }
+fn check_visibility(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    let .Some(op) = flag(mut rt, o, "opacityProperty") else { return EXC }
+    let .Some(op2) = flag(mut rt, o, "checkOpacity") else { return EXC }
+    let .Some(vis) = flag(mut rt, o, "visibilityProperty") else { return EXC }
+    let .Some(vis2) = flag(mut rt, o, "checkVisibilityCSS") else { return EXC }
+    rt.page.refresh_styles()
+    if !rt.page.doc.has_flag(n, dom.CONNECTED) || !rt.page.styles.has(n) || rt.page.styles.get(n).display is .Contents { return FALSE }
+    if (vis || vis2) && !(rt.page.styles.get(n).inh.visibility is .Visible) { return FALSE }
+    let at: u32 = if op || op2 { n } else { 0 }
+    while at != 0 { if rt.page.doc.is_element(at) && rt.page.styles.has(at) && rt.page.styles.get(at).opacity == 0.0 { return FALSE }; at = rt.page.doc.flat_parent(at) }
+    TRUE
+}
+
+// ---- Scrolling. An element's place is kept in the document; the document element stands for the page.
+
+fn scroll_place(rt: js.Rt, n: u32) -> (f64, f64) { if n == 0 { (0.0, 0.0) } else { (rt.page.doc.elem(n).scroll_x.to_f64(), rt.page.doc.elem(n).scroll_y.to_f64()) } }
+/// How far the page is scrolled.
+pub fn page_scroll(rt: js.Rt) -> (f64, f64) { scroll_place(rt, rt.page.doc.html()) }
+/// Scrolls an element, held to what can be scrolled. The `scroll` event comes with the next frame.
+pub fn scroll_node(mut rt: js.Rt, n: u32, x: f64, y: f64) {
+    rt.page.refresh()
+    let (mx, my) = rt.page.max_scroll(n)
+    let (ox, oy) = scroll_place(rt, n)
+    let lo: f32 = std.f32.min(mx, 0.0)
+    let hi: f32 = std.f32.max(mx, 0.0)
+    let nx: f32 = std.f32.clamp(if x.is_nan() { 0.0 } else { x.to_f32() }, lo, hi)
+    let ny: f32 = std.f32.clamp(if y.is_nan() { 0.0 } else { y.to_f32() }, 0.0, std.f32.max(my, 0.0))
+    if nx.to_f64() == ox && ny.to_f64() == oy { return }
+    let e: u32 = rt.page.doc.nodes[n].data
+    rt.page.doc.elems[e].scroll_x = nx
+    rt.page.doc.elems[e].scroll_y = ny
+    rt.page.web.scrolls += 1
+    if !rt.page.web.scrolled.contains(n) { rt.page.web.scrolled.push(n) }
+}
+/// `scrollTop` and the like on `<body>` in quirks mode, and on the document element, mean the page.
+fn scroller(rt: js.Rt, n: u32) -> u32 { if rt.page.doc.quirks && n == rt.page.doc.body() { rt.page.doc.html() } else { n } }
+fn get_scroll_top(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let (_, y) = scroll_place(rt, scroller(rt, n)); js.num(y) }
+fn get_scroll_left(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let (x, _) = scroll_place(rt, scroller(rt, n)); js.num(x) }
+fn set_scroll_top(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(y) = rt.to_f64(rt.arg(a, 0)) else { return EXC }; let t: u32 = scroller(rt, n); let (x, _) = scroll_place(rt, t); if rt.page.doc.has_flag(t, dom.CONNECTED) { scroll_node(mut rt, t, x, y) }; UNDEF }
+fn set_scroll_left(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }; let t: u32 = scroller(rt, n); let (_, y) = scroll_place(rt, t); if rt.page.doc.has_flag(t, dom.CONNECTED) { scroll_node(mut rt, t, x, y) }; UNDEF }
+/// `(x, y)` or `{ left, top }`; missing parts are `dflt`. None after throwing.
+fn scroll_args(mut rt: js.Rt, a: js.Args, dflt: (f64, f64)) -> Option<(f64, f64)> {
+    let x: f64 = dflt.0
+    let y: f64 = dflt.1
+    if a.n == 1 {
+        let l: u64 = rt.option(rt.arg(a, 0), "left")
+        if l == EXC { return .None }
+        if l != UNDEF { let .Some(v) = rt.to_f64(l) else { return .None }; x = v }
+        let t: u64 = rt.option(rt.arg(a, 0), "top")
+        if t == EXC { return .None }
+        if t != UNDEF { let .Some(v) = rt.to_f64(t) else { return .None }; y = v }
+    } else if a.n > 1 {
+        let .Some(p) = rt.to_f64(rt.arg(a, 0)) else { return .None }
+        let .Some(q) = rt.to_f64(rt.arg(a, 1)) else { return .None }
+        x = p
+        y = q
+    }
+    .Some((x, y))
+}
+fn el_scroll_to(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = scroller(rt, n); let .Some(p) = scroll_args(mut rt, a, scroll_place(rt, t)) else { return EXC }; if rt.page.doc.has_flag(t, dom.CONNECTED) { scroll_node(mut rt, t, p.0, p.1) }; UNDEF }
+fn el_scroll_by(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = scroller(rt, n); let .Some(p) = scroll_args(mut rt, a, (0.0, 0.0)) else { return EXC }; let (x, y) = scroll_place(rt, t); if rt.page.doc.has_flag(t, dom.CONNECTED) { scroll_node(mut rt, t, x + p.0, y + p.1) }; UNDEF }
+fn win_scroll_to(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = rt.page.doc.html(); let .Some(p) = scroll_args(mut rt, a, scroll_place(rt, n)) else { return EXC }; if n != 0 { scroll_node(mut rt, n, p.0, p.1) }; UNDEF }
+fn win_scroll_by(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = rt.page.doc.html(); let .Some(p) = scroll_args(mut rt, a, (0.0, 0.0)) else { return EXC }; let (x, y) = scroll_place(rt, n); if n != 0 { scroll_node(mut rt, n, x + p.0, y + p.1) }; UNDEF }
+/// Scrolls everything around `n` until it shows. `block` and `inline`: 0 at the start, 1 just far enough, 2 centered,
+/// 3 at the end.
+pub fn reveal(mut rt: js.Rt, n: u32, block: u32, inline: u32) {
+    if !rt.page.doc.has_flag(n, dom.CONNECTED) { return }
+    rt.page.refresh()
+    let at: u32 = n
+    loop {
+        let up: u32 = rt.page.scroll_parent(at)
+        if up == 0 || up == at { return }
+        let r: layout.Rect = rt.page.rect_of(n)
+        let main: bool = up == rt.page.doc.html()
+        let v: layout.Rect = if main { layout.Rect { w: rt.page.env.width, h: rt.page.env.height } } else { let q: layout.Rect = rt.page.rect_of(up); let c: layout.Rect = rt.page.client_rect(up); layout.Rect { x: q.x + c.x, y: q.y + c.y, w: c.w, h: c.h } }
+        let dy: f32 = shift_for(r.y - v.y, r.h, v.h, block)
+        let dx: f32 = shift_for(r.x - v.x, r.w, v.w, inline)
+        if dx != 0.0 || dy != 0.0 { let (x, y) = scroll_place(rt, up); scroll_node(mut rt, up, x + dx.to_f64(), y + dy.to_f64()) }
+        if main { return }
+        at = up
+    }
+}
+fn shift_for(at: f32, size: f32, room: f32, how: u32) -> f32 {
+    match how {
+        0 => at, 2 => at + size / 2.0 - room / 2.0, 3 => at + size - room
+        _ => if at >= 0.0 && at + size <= room || at <= 0.0 && at + size >= room { 0.0 } else if (at < 0.0) == (size <= room) { at } else { at + size - room }
+    }
+}
+fn place_word(mut rt: js.Rt, v: u64, dflt: u32) -> u32 { if !js.is_str(v) { return dflt }; let s: str = rt.to_utf8(v); match s { "start" => 0, "nearest" => 1, "center" => 2, "end" => 3, _ => dflt } }
+fn scroll_into_view(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let o: u64 = rt.arg(a, 0)
+    let block: u32 = if o == FALSE { 3 } else { 0 }
+    let inline: u32 = 1
+    if js.is_obj(o) { let b: u64 = rt.get_named(o, "block"); if b == EXC { return EXC }; block = place_word(mut rt, b, 0); let i: u64 = rt.get_named(o, "inline"); if i == EXC { return EXC }; inline = place_word(mut rt, i, 1) }
+    reveal(mut rt, n, block, inline)
+    UNDEF
+}
+fn scroll_into_view_needed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    rt.page.refresh()
+    let r: layout.Rect = rt.page.rect_of(n)
+    if r.y >= 0.0 && r.x >= 0.0 && r.y + r.h <= rt.page.env.height && r.x + r.w <= rt.page.env.width { reveal(mut rt, n, 1, 1) } else { reveal(mut rt, n, 2, 2) }
+    UNDEF
+}
+
+// ---- Points
+
+fn hit_at(mut rt: js.Rt, a: js.Args) -> Option<u32> {
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return .None }
+    let .Some(y) = rt.to_f64(rt.arg(a, 1)) else { return .None }
+    rt.page.refresh()
+    if x < 0.0 || y < 0.0 || x > rt.page.env.width.to_f64() || y > rt.page.env.height.to_f64() { return .Some(0) }
+    let n: u32 = rt.page.hit(x.to_f32(), y.to_f32())
+    .Some(if n == 0 { rt.page.doc.html() } else { n })
+}
+fn element_from_point(mut rt: js.Rt, a: js.Args) -> u64 {
+    let root: u32 = this_node(mut rt, a)
+    if root == 0 { return EXC }
+    let .Some(n) = hit_at(mut rt, a) else { return EXC }
+    let t: u32 = if n == 0 { 0 } else { retarget(rt.page.doc, n, root) }
+    wrap(mut rt, t)
+}
+/// The hit element and those around it; elements covered by unrelated ones are left out, which is reported.
+fn elements_from_point(mut rt: js.Rt, a: js.Args) -> u64 {
+    if this_node(mut rt, a) == 0 { return EXC }
+    let .Some(n) = hit_at(mut rt, a) else { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let .Some(y) = rt.to_f64(rt.arg(a, 1)) else { return EXC }
+    let out: Vec<u32> = []
+    let at: u32 = n
+    while at != 0 { if rt.page.doc.is_element(at) { let r: layout.Rect = rt.page.rect_of(at); if at == n || x >= r.x.to_f64() && x < (r.x + r.w).to_f64() && y >= r.y.to_f64() && y < (r.y + r.h).to_f64() { out.push(at) } }; at = rt.page.doc.up(at) }
+    js_array(mut rt, out)
+}
+fn caret_point(mut rt: js.Rt, a: js.Args) -> Option<(u32, u32)> {
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return .None }
+    let .Some(y) = rt.to_f64(rt.arg(a, 1)) else { return .None }
+    rt.page.refresh()
+    let c: Option<(u32, u64)> = rt.page.tree.caret_at(layout.env(rt.page.doc, rt.page.styles, rt.page.initial), x.to_f32(), y.to_f32())
+    if c is .Some(p) { .Some((p.0, dom.offset16(rt.page.doc.data(p.0).to_owned(), p.1))) } else { .Some((0, 0)) }
+}
+fn caret_position(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(p) = caret_point(mut rt, a) else { return EXC }; if p.0 == 0 { return NULL }; let o: u64 = rt.new_object(); let w: u64 = wrap(mut rt, p.0); rt.put_named(o, "offsetNode", w); rt.put_named(o, "offset", js.int(p.1.to_i32())); o }
+fn caret_range(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(p) = caret_point(mut rt, a) else { return EXC }; if p.0 == 0 { return NULL }; new_range(mut rt, dom.Range { start: p.0, start_at: p.1, end: p.0, end_at: p.1 }) }
+
+// ---- SVG elements
+
+fn svg_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    add_html_shared(mut rt, p)
+    rt.members(p, [.{ name: "ownerSVGElement", f: svg_owner, kind: G }, .{ name: "viewportElement", f: svg_owner, kind: G }, .{ name: "className", f: svg_class_name, kind: G }])
+    add_handlers(mut rt, p, GLOBAL_HANDLERS)
+    rt.tag(p, if class_of_proto(rt, p) == W_MATH_ML_ELEMENT { "MathMLElement" } else { "SVGElement" })
+}
+fn svg_owner(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let at: u32 = rt.page.doc.parent_elem(n)
+    while at != 0 && !(rt.page.doc.nodes[at].ns is .Svg && rt.page.doc.tag(at) == "svg") { at = rt.page.doc.parent_elem(at) }
+    wrap(mut rt, at)
+}
+/// SVGAnimatedString, as far as libraries read it: `baseVal` and `animVal`.
+fn svg_class_name(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.CLASS).to_owned(); let v: u64 = rt.str(s); let o: u64 = rt.new_object(); rt.put_named(o, "baseVal", v); rt.put_named(o, "animVal", v); o }
+fn svggraphics_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "getBBox", f: svg_bbox, kind: M }, .{ name: "getCTM", f: svg_no_matrix, kind: M }, .{ name: "getScreenCTM", f: svg_no_matrix, kind: M }]); rt.tag(p, "SVGGraphicsElement") }
+/// The box in the outer `svg`'s pixels; with a `viewBox` that scales, user units differ, which is reported.
+fn svg_bbox(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    rt.page.refresh()
+    let r: layout.Rect = rt.page.rect_of(n)
+    let at: u32 = n
+    while at != 0 && !(rt.page.doc.tag(at) == "svg") { at = rt.page.doc.parent_elem(at) }
+    let o: layout.Rect = if at == 0 { layout.Rect {} } else { rt.page.rect_of(at) }
+    if at != 0 && rt.page.doc.attr_named(at, "viewBox") is .Some(_) { rt.page.unsupported("getBBox with a viewBox") }
+    new_rect(mut rt, (r.x - o.x).to_f64(), (r.y - o.y).to_f64(), r.w.to_f64(), r.h.to_f64())
+}
+fn svg_no_matrix(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("SVG getCTM"); NULL }
+fn svggeometry_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "getTotalLength", f: svg_no_length, kind: M }, .{ name: "getPointAtLength", f: svg_no_length, len: 1, kind: M }]); rt.tag(p, "SVGGeometryElement") }
+fn svg_no_length(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("SVG getTotalLength"); throw_dom(mut rt, "NotSupportedError", "unsupported: SVG path lengths") }
+fn svgroot_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "createSVGRect", f: svg_new_rect, kind: M }]); rt.tag(p, "SVGSVGElement") }
+fn svg_new_rect(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; new_rect(mut rt, 0.0, 0.0, 0.0, 0.0) }

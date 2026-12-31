@@ -313,7 +313,7 @@ pub fn events_init(mut rt: js.Rt, c: u64, p: u64) {
 
 // ---- BroadcastChannel: 0 name, 1 its handle in page.io.channels + 1, 0 when closed
 
-priv fn channel_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+priv fn broadcast_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_CHANNEL)
     if p == 0 || !ctor_args(mut rt, a, 1, "BroadcastChannel") { return js.EXC }
     let n: u64 = rt.to_str(rt.arg(a, 0))
@@ -352,14 +352,6 @@ priv fn channel_post(mut rt: js.Rt, a: js.Args) -> u64 {
     }
     js.UNDEF
 }
-/// A structured clone, by the page's own `structuredClone`; simple values are their own clones.
-priv fn clone_value(mut rt: js.Rt, v: u64) -> u64 {
-    if !js.is_obj(v) && !js.is_sym(v) { return v }
-    let f: u64 = rt.get_named(js.OBJ0 | rt.global, "structuredClone")
-    if f == js.EXC { return f }
-    if !rt.is_callable(f) { return rt.throw_type("unsupported: structuredClone") }
-    rt.call(f, js.UNDEF, [v])
-}
 priv fn channel_deliver(mut rt: js.Rt, a: js.Args) -> u64 {
     let c: u64 = rt.data(a, 0)
     if io_get(rt, c, 1) == js.int(0) { return js.UNDEF }
@@ -367,7 +359,7 @@ priv fn channel_deliver(mut rt: js.Rt, a: js.Args) -> u64 {
     fire_message(mut rt, c, "message", rt.data(a, 1), o, rt.empty_str)
     js.UNDEF
 }
-pub fn channel_init(mut rt: js.Rt, c: u64, p: u64) {
+pub fn broadcast_init(mut rt: js.Rt, c: u64, p: u64) {
     let _: u64 = c
     rt.members(p, [
         .{ name: "name", f: channel_name, kind: js.E_GETTER },

@@ -1,0 +1,595 @@
+/// Node, the ParentNode and ChildNode parts others share, CharacterData, doctypes and shadow roots.
+namespace web
+
+fn node_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "nodeType", f: node_type, kind: G },
+        .{ name: "nodeName", f: node_name, kind: G },
+        .{ name: "baseURI", f: node_base, kind: G },
+        .{ name: "isConnected", f: node_connected, kind: G },
+        .{ name: "ownerDocument", f: node_owner, kind: G },
+        .{ name: "parentNode", f: node_parent, kind: G },
+        .{ name: "parentElement", f: node_parent_elem, kind: G },
+        .{ name: "childNodes", f: node_children, kind: G },
+        .{ name: "firstChild", f: node_first, kind: G },
+        .{ name: "lastChild", f: node_last, kind: G },
+        .{ name: "previousSibling", f: node_prev, kind: G },
+        .{ name: "nextSibling", f: node_next, kind: G },
+        .{ name: "nodeValue", f: node_value, kind: G },
+        .{ name: "nodeValue", f: node_set_value, len: 1, kind: S },
+        .{ name: "textContent", f: node_text, kind: G },
+        .{ name: "textContent", f: node_set_text, len: 1, kind: S },
+        .{ name: "appendChild", f: node_append, len: 1, kind: M },
+        .{ name: "insertBefore", f: node_insert, len: 2, kind: M },
+        .{ name: "removeChild", f: node_remove_child, len: 1, kind: M },
+        .{ name: "replaceChild", f: node_replace_child, len: 2, kind: M },
+        .{ name: "cloneNode", f: node_clone, kind: M },
+        .{ name: "contains", f: node_contains, len: 1, kind: M },
+        .{ name: "compareDocumentPosition", f: node_position, len: 1, kind: M },
+        .{ name: "getRootNode", f: node_root, kind: M },
+        .{ name: "hasChildNodes", f: node_has_children, kind: M },
+        .{ name: "isEqualNode", f: node_equal, len: 1, kind: M },
+        .{ name: "isSameNode", f: node_same, len: 1, kind: M },
+        .{ name: "normalize", f: node_normalize, kind: M },
+        .{ name: "lookupNamespaceURI", f: node_lookup_ns, len: 1, kind: M },
+        .{ name: "lookupPrefix", f: node_lookup_prefix, len: 1, kind: M },
+        .{ name: "isDefaultNamespace", f: node_default_ns, len: 1, kind: M },
+    ])
+    rt.tag(p, "Node")
+    let list: [(str, i32); 18] = [
+        ("ELEMENT_NODE", 1), ("ATTRIBUTE_NODE", 2), ("TEXT_NODE", 3), ("CDATA_SECTION_NODE", 4), ("ENTITY_REFERENCE_NODE", 5),
+        ("ENTITY_NODE", 6), ("PROCESSING_INSTRUCTION_NODE", 7), ("COMMENT_NODE", 8), ("DOCUMENT_NODE", 9), ("DOCUMENT_TYPE_NODE", 10),
+        ("DOCUMENT_FRAGMENT_NODE", 11), ("NOTATION_NODE", 12), ("DOCUMENT_POSITION_DISCONNECTED", 1), ("DOCUMENT_POSITION_PRECEDING", 2),
+        ("DOCUMENT_POSITION_FOLLOWING", 4), ("DOCUMENT_POSITION_CONTAINS", 8), ("DOCUMENT_POSITION_CONTAINED_BY", 16),
+        ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32),
+    ]
+    rt.constants(c, list)
+    rt.constants(p, list)
+}
+
+fn node_type(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return js.int(2) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    js.int(match rt.page.doc.kind(n) {
+        .Element => 1i32, .Text => 3, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment | .ShadowRoot => 11, .ProcessingInstruction => 7, .Free => 0
+    })
+}
+/// `DIV` for HTML elements of an HTML document, else the qualified name.
+fn tag_name(rt: js.Rt, n: u32) -> str {
+    let t: str = rt.page.doc.tag(n).to_owned()
+    let pre: u32 = rt.page.doc.prefix(n)
+    if pre != 0 { return "${rt.page.doc.atoms.text(pre)}:$t" }
+    if rt.page.doc.nodes[n].ns is .Html { std.text.ascii_upper_str(t) } else { t }
+}
+fn node_name(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return attr_name(mut rt, a) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let s: str = match rt.page.doc.kind(n) {
+        .Element => tag_name(rt, n), .Text => "#text", .Comment => "#comment", .Document => "#document", .Fragment | .ShadowRoot => "#document-fragment"
+        _ => rt.page.doc.tag(n).to_owned()
+    }
+    rt.str(s)
+}
+fn node_base(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.base_url(); rt.str(s) }
+fn node_connected(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.is_connected(n)) } }
+/// The document a node belongs to: its tree's, or the page's while it is in none.
+fn document_of(d: dom.Doc, n: u32) -> u32 {
+    let at: u32 = n
+    loop {
+        let r: u32 = d.root_of(at)
+        match d.kind(r) { .Document => return r, .ShadowRoot => { at = d.up(r) }, _ => return d.root }
+        if at == 0 { break d.root }
+    }
+}
+fn node_owner(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.kind(n) is .Document { return NULL }
+    let d: u32 = document_of(rt.page.doc, n)
+    wrap(mut rt, d)
+}
+fn node_parent(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.nodes[n].parent; wrap(mut rt, p) }
+fn node_parent_elem(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.parent_elem(n); wrap(mut rt, p) }
+fn node_children(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; kept_list(mut rt, n, H_CHILDNODES, W_NODE_LIST, L_CHILD_NODES) }
+fn node_first(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.nodes[n].first; wrap(mut rt, p) }
+fn node_last(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.nodes[n].last; wrap(mut rt, p) }
+fn node_prev(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.nodes[n].prev; wrap(mut rt, p) }
+fn node_next(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let p: u32 = rt.page.doc.nodes[n].next; wrap(mut rt, p) }
+fn has_data(k: dom.Kind) -> bool { k is .Text || k is .Comment || k is .ProcessingInstruction }
+fn node_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return attr_value(mut rt, a) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_data(rt.page.doc.kind(n)) { return NULL }
+    let s: str = rt.page.doc.data(n).to_owned()
+    rt.str(s)
+}
+/// Text from null counts as empty, as `[LegacyNullToEmptyString]` and `DOMString?` want.
+fn text_or_empty(mut rt: js.Rt, v: u64) -> Option<str> { if v == NULL { .Some("") } else { rt.to_text(v) } }
+fn node_set_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return attr_set_value(mut rt, a) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if !has_data(rt.page.doc.kind(n)) { return UNDEF }
+    let v: u64 = rt.arg(a, 0)
+    let .Some(s) = text_or_empty(mut rt, if v == UNDEF { NULL } else { v }) else { return EXC }
+    rt.page.doc.set_data(n, s)
+    touched(mut rt)
+    UNDEF
+}
+fn node_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return attr_value(mut rt, a) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.kind(n) is .Document | .Doctype { return NULL }
+    let s: str = rt.page.doc.text_content(n)
+    rt.str(s)
+}
+fn node_set_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.host_tag(a.this) == TAG_ATTR { return attr_set_value(mut rt, a) }
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let v: u64 = rt.arg(a, 0)
+    let .Some(s) = text_or_empty(mut rt, if v == UNDEF { NULL } else { v }) else { return EXC }
+    match rt.page.doc.kind(n) {
+        .Document | .Doctype => return UNDEF
+        .Text | .Comment | .ProcessingInstruction => rt.page.doc.set_data(n, s)
+        _ => rt.page.doc.set_text_content(n, s)
+    }
+    touched(mut rt)
+    UNDEF
+}
+
+/// Puts `node` before `before` (0 = at the end) after the checks the standard asks for. False after throwing.
+fn insert(mut rt: js.Rt, parent: u32, node: u32, before: u32, what: str) -> bool {
+    if rt.page.doc.check_insert(parent, node, before, 0) is .Some(e) { throw_edit(mut rt, e, what); return false }
+    let at: u32 = if before == node { rt.page.doc.nodes[node].next } else { before }
+    rt.page.doc.insert_before(parent, node, at)
+    touched(mut rt)
+    true
+}
+fn node_append(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 || !rt.need_args(a, 1, "appendChild' on 'Node") { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "appendChild")
+    if n == 0 || !insert(mut rt, p, n, 0, "appendChild") { return EXC }
+    rt.arg(a, 0)
+}
+fn node_insert(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 || !rt.need_args(a, 2, "insertBefore' on 'Node") { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "insertBefore")
+    if n == 0 { return EXC }
+    let b: u32 = arg_node_or_null(mut rt, a, 1, "insertBefore")
+    if b == BAD || !insert(mut rt, p, n, b, "insertBefore") { return EXC }
+    rt.arg(a, 0)
+}
+fn node_remove_child(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 || !rt.need_args(a, 1, "removeChild' on 'Node") { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "removeChild")
+    if n == 0 { return EXC }
+    if rt.page.doc.nodes[n].parent != p { return throw_dom(mut rt, "NotFoundError", "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.") }
+    rt.page.doc.remove(n)
+    touched(mut rt)
+    rt.arg(a, 0)
+}
+fn node_replace_child(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 || !rt.need_args(a, 2, "replaceChild' on 'Node") { return EXC }
+    let n: u32 = arg_node(mut rt, a, 0, "replaceChild")
+    if n == 0 { return EXC }
+    let old: u32 = arg_node(mut rt, a, 1, "replaceChild")
+    if old == 0 { return EXC }
+    if rt.page.doc.check_insert(p, n, 0, old) is .Some(e) { return throw_edit(mut rt, e, "replaceChild") }
+    if n != old { rt.page.doc.replace(p, n, old); touched(mut rt) }
+    rt.arg(a, 1)
+}
+/// A copy that has not been put anywhere. Copies of defined custom elements are upgraded at once.
+fn copy_node(mut rt: js.Rt, n: u32, deep: bool) -> u32 {
+    let c: u32 = rt.page.doc.clone_node(n, deep)
+    if rt.page.web.custom.len() > 0 {
+        let w: u64 = wrap(mut rt, c)
+        rt.root(w)
+        upgrade_below(mut rt, c)
+    }
+    c
+}
+fn node_clone(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.kind(n) is .ShadowRoot { return throw_dom(mut rt, "NotSupportedError", "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable.") }
+    let c: u32 = copy_node(mut rt, n, rt.truthy(rt.arg(a, 0)))
+    wrap(mut rt, c)
+}
+fn node_contains(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let b: u32 = arg_node_or_null(mut rt, a, 0, "contains")
+    if b == BAD { EXC } else { js.bool(b != 0 && rt.page.doc.contains(n, b)) }
+}
+fn node_position(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let b: u32 = arg_node(mut rt, a, 0, "compareDocumentPosition")
+    if b == 0 { EXC } else { js.int(rt.page.doc.position(n, b).to_i32()) }
+}
+fn node_root(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(composed) = flag(mut rt, rt.arg(a, 0), "composed") else { return EXC }
+    let r: u32 = rt.page.doc.root_of(n)
+    while composed && rt.page.doc.kind(r) is .ShadowRoot { r = rt.page.doc.root_of(rt.page.doc.up(r)) }
+    wrap(mut rt, r)
+}
+fn node_has_children(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.nodes[n].first != 0) } }
+fn node_same(mut rt: js.Rt, a: js.Args) -> u64 { js.bool(a.this == rt.arg(a, 0)) }
+fn node_normalize(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; rt.page.doc.normalize(n); touched(mut rt); UNDEF }
+fn node_equal(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let b: u32 = arg_node_or_null(mut rt, a, 0, "isEqualNode")
+    if b == BAD { EXC } else { js.bool(b != 0 && equal_nodes(rt.page.doc, n, b)) }
+}
+fn equal_nodes(d: dom.Doc, a: u32, b: u32) -> bool {
+    let x: dom.Node = d.nodes[a]
+    let y: dom.Node = d.nodes[b]
+    if x.kind != y.kind || x.name != y.name && !(x.kind is .Text | .Comment) || x.ns != y.ns || d.data(a) != d.data(b) { return false }
+    if x.kind is .Element {
+        if d.elem(a).attrs.len() != d.elem(b).attrs.len() { return false }
+        for at in d.elem(a).attrs { if d.attr(b, at.name) is .Some(v) { if v != at.value { return false } } else { return false } }
+    }
+    let p: u32 = x.first
+    let q: u32 = y.first
+    while p != 0 && q != 0 {
+        if !equal_nodes(d, p, q) { return false }
+        p = d.nodes[p].next
+        q = d.nodes[q].next
+    }
+    p == q
+}
+fn ns_for(rt: js.Rt, n: u32, prefix: str) -> str {
+    let d: view dom.Doc = rt.page.doc
+    let at: u32 = if d.is_element(n) { n } else if d.kind(n) is .Document { d.first_elem(n) } else { d.parent_elem(n) }
+    while at != 0 {
+        let p: u32 = d.prefix(at)
+        if (if p == 0 { "" } else { d.atoms.text(p).to_owned() }) == prefix { return d.ns_uri(at) }
+        if d.attr_named(at, if prefix == "" { "xmlns" } else { "xmlns:$prefix" }) is .Some(v) { return v.to_owned() }
+        at = d.parent_elem(at)
+    }
+    ""
+}
+fn node_lookup_ns(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(p) = text_or_empty(mut rt, if a.n == 0 { NULL } else { rt.arg(a, 0) }) else { return EXC }
+    let s: str = if p == "xml" { "http://www.w3.org/XML/1998/namespace" } else { ns_for(rt, n, p) }
+    if s == "" { NULL } else { rt.str(s) }
+}
+fn node_default_ns(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(u) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    js.bool(ns_for(rt, n, "") == u)
+}
+fn node_lookup_prefix(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(u) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let at: u32 = if rt.page.doc.is_element(n) { n } else { rt.page.doc.first_elem(n) }
+    while at != 0 {
+        let p: u32 = rt.page.doc.prefix(at)
+        if p != 0 && rt.page.doc.ns_uri(at) == u { let s: str = rt.page.doc.atoms.text(p).to_owned(); return rt.str(s) }
+        at = rt.page.doc.parent_elem(at)
+    }
+    NULL
+}
+
+// ---- ParentNode and ChildNode
+
+fn add_parent_node(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "children", f: parent_children, kind: G },
+        .{ name: "firstElementChild", f: parent_first, kind: G },
+        .{ name: "lastElementChild", f: parent_last, kind: G },
+        .{ name: "childElementCount", f: parent_count, kind: G },
+        .{ name: "append", f: parent_append, kind: M },
+        .{ name: "prepend", f: parent_prepend, kind: M },
+        .{ name: "replaceChildren", f: parent_replace, kind: M },
+        .{ name: "querySelector", f: query_one, len: 1, kind: M },
+        .{ name: "querySelectorAll", f: query_many, len: 1, kind: M },
+    ])
+}
+fn add_child_node(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "before", f: child_before, kind: M },
+        .{ name: "after", f: child_after, kind: M },
+        .{ name: "replaceWith", f: child_replace, kind: M },
+        .{ name: "remove", f: child_remove, kind: M },
+        .{ name: "previousElementSibling", f: sibling_prev, kind: G },
+        .{ name: "nextElementSibling", f: sibling_next, kind: G },
+    ])
+}
+fn parent_children(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; kept_list(mut rt, n, H_CHILDREN, W_H_COLLECTION, L_CHILDREN) }
+fn parent_first(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let c: u32 = rt.page.doc.first_elem(n); wrap(mut rt, c) }
+fn parent_last(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let c: u32 = rt.page.doc.last_elem(n); wrap(mut rt, c) }
+fn parent_count(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { EXC } else { js.int(rt.page.doc.elem_count(n).to_i32()) } }
+fn sibling_prev(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let c: u32 = rt.page.doc.prev_elem(n); wrap(mut rt, c) }
+fn sibling_next(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let c: u32 = rt.page.doc.next_elem(n); wrap(mut rt, c) }
+
+/// The arguments as one node: strings become text, several go into a fragment. `BAD` after throwing.
+fn nodes_arg(mut rt: js.Rt, a: js.Args) -> u32 {
+    if a.n == 1 && node_of(rt, rt.arg(a, 0)) != 0 { return node_of(rt, rt.arg(a, 0)) }
+    let list: Vec<u32> = []
+    for i in 0..a.n {
+        let v: u64 = rt.arg(a, i)
+        let n: u32 = node_of(rt, v)
+        if n == 0 {
+            let .Some(s) = rt.to_text(v) else { return BAD }
+            n = rt.page.doc.new_text(s)
+            let w: u64 = wrap(mut rt, n)
+            rt.root(w)
+        }
+        list.push(n)
+    }
+    if list.len() == 1 { return list[0] }
+    let f: u32 = rt.page.doc.new_fragment()
+    let w: u64 = wrap(mut rt, f)
+    rt.root(w)
+    for n in list {
+        if rt.page.doc.check_insert(f, n, 0, 0) is .Some(e) { throw_edit(mut rt, e, "append"); return BAD }
+        rt.page.doc.append(f, n)
+    }
+    f
+}
+fn parent_append(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 { return EXC }
+    let n: u32 = nodes_arg(mut rt, a)
+    if n == BAD || !insert(mut rt, p, n, 0, "append") { EXC } else { UNDEF }
+}
+fn parent_prepend(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 { return EXC }
+    let n: u32 = nodes_arg(mut rt, a)
+    if n == BAD { return EXC }
+    let first: u32 = rt.page.doc.nodes[p].first
+    if !insert(mut rt, p, n, first, "prepend") { EXC } else { UNDEF }
+}
+fn parent_replace(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u32 = this_node(mut rt, a)
+    if p == 0 { return EXC }
+    let n: u32 = nodes_arg(mut rt, a)
+    if n == BAD { return EXC }
+    if rt.page.doc.check_insert(p, n, 0, 0) is .Some(e) { if !(rt.page.doc.kind(p) is .Document) { return throw_edit(mut rt, e, "replaceChildren") } }
+    rt.page.doc.replace_children(p, n)
+    touched(mut rt)
+    UNDEF
+}
+/// The nearest sibling that isn't among the arguments.
+fn free_sibling(rt: js.Rt, a: js.Args, n: u32, forward: bool) -> u32 {
+    let at: u32 = n
+    loop {
+        at = if forward { rt.page.doc.nodes[at].next } else { rt.page.doc.nodes[at].prev }
+        if at == 0 { return 0 }
+        let used: bool = false
+        for i in 0..a.n { if node_of(rt, rt.arg(a, i)) == at { used = true } }
+        if !used { return at }
+    }
+}
+fn child_before(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return UNDEF }
+    let left: u32 = free_sibling(rt, a, n, false)
+    let x: u32 = nodes_arg(mut rt, a)
+    if x == BAD { return EXC }
+    let at: u32 = if left == 0 { rt.page.doc.nodes[p].first } else { rt.page.doc.nodes[left].next }
+    if !insert(mut rt, p, x, at, "before") { EXC } else { UNDEF }
+}
+fn child_after(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return UNDEF }
+    let right: u32 = free_sibling(rt, a, n, true)
+    let x: u32 = nodes_arg(mut rt, a)
+    if x == BAD || !insert(mut rt, p, x, right, "after") { EXC } else { UNDEF }
+}
+fn child_replace(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let p: u32 = rt.page.doc.nodes[n].parent
+    if p == 0 { return UNDEF }
+    let right: u32 = free_sibling(rt, a, n, true)
+    let x: u32 = nodes_arg(mut rt, a)
+    if x == BAD { return EXC }
+    if rt.page.doc.nodes[n].parent == p {
+        if rt.page.doc.check_insert(p, x, 0, n) is .Some(e) { return throw_edit(mut rt, e, "replaceWith") }
+        if x != n { rt.page.doc.replace(p, x, n); touched(mut rt) }
+        return UNDEF
+    }
+    if !insert(mut rt, p, x, right, "replaceWith") { EXC } else { UNDEF }
+}
+fn child_remove(mut rt: js.Rt, a: js.Args) -> u64 {
+    // HTMLSelectElement.remove(index) has the same name.
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.nodes[n].parent != 0 { rt.page.doc.remove(n); touched(mut rt) }
+    UNDEF
+}
+
+/// The number of a parsed selector; none after throwing.
+fn selector_arg(mut rt: js.Rt, a: js.Args, what: str) -> Option<u32> {
+    if !rt.need_args(a, 1, what) { return .None }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return .None }
+    let id: Option<u32> = rt.page.web.selectors.id(s, mut rt.page.doc.atoms)
+    if id is .None { throw_dom(mut rt, "SyntaxError", "Failed to execute '$what': '$s' is not a valid selector.") }
+    id
+}
+fn query_one(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(id) = selector_arg(mut rt, a, "querySelector' on 'Element") else { return EXC }
+    let hit: u32 = 0
+    if rt.page.web.selectors.selectors(id) is .Some(s) { hit = css.query_first(rt.page.doc, n, s) }
+    wrap(mut rt, hit)
+}
+fn query_many(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(id) = selector_arg(mut rt, a, "querySelectorAll' on 'Element") else { return EXC }
+    let hits: Vec<u32> = []
+    if rt.page.web.selectors.selectors(id) is .Some(s) { css.query_all(rt.page.doc, n, s, mut hits) }
+    fixed_list(mut rt, hits)
+}
+
+// ---- Text, comments, doctypes, fragments, shadow roots
+
+fn chardata_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "data", f: node_value, kind: G }, .{ name: "data", f: node_set_value, len: 1, kind: S },
+        .{ name: "length", f: data_length, kind: G },
+        .{ name: "substringData", f: data_sub, len: 2, kind: M },
+        .{ name: "appendData", f: data_append, len: 1, kind: M },
+        .{ name: "insertData", f: data_insert, len: 2, kind: M },
+        .{ name: "deleteData", f: data_delete, len: 2, kind: M },
+        .{ name: "replaceData", f: data_replace, len: 3, kind: M },
+    ])
+    add_child_node(mut rt, p)
+    rt.tag(p, "CharacterData")
+}
+fn data_length(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { EXC } else { js.int(rt.page.doc.node_length(n).to_i32()) } }
+fn data_sub(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(from) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(count) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+    if from.to_u32() > rt.page.doc.node_length(n) { return throw_edit(mut rt, .IndexSize, "substringData") }
+    let s: str = dom.slice16(rt.page.doc.data(n), from.to_u32(), count.to_u32())
+    rt.str(s)
+}
+fn splice_data(mut rt: js.Rt, n: u32, from: u32, count: u32, with: str) -> u64 {
+    let r: Result<(), dom.Error> = try rt.page.doc.replace_data(n, from, count, with)
+    if r is .Err(e) { return throw_edit(mut rt, e, "replaceData") }
+    touched(mut rt)
+    UNDEF
+}
+fn data_append(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let at: u32 = rt.page.doc.node_length(n)
+    splice_data(mut rt, n, at, 0, s)
+}
+fn data_insert(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(at) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    splice_data(mut rt, n, at.to_u32(), 0, s)
+}
+fn data_delete(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(at) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(k) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+    splice_data(mut rt, n, at.to_u32(), k.to_u32(), "")
+}
+fn data_replace(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(at) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(k) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 2)) else { return EXC }
+    splice_data(mut rt, n, at.to_u32(), k.to_u32(), s)
+}
+fn node_ctor(mut rt: js.Rt, a: js.Args, class: u32, n: u32) -> u64 {
+    let p: u64 = rt.ctor_proto(a, class)
+    if p == 0 { return EXC }
+    let w: u64 = wrap(mut rt, n)
+    if p != rt.proto(class) { let _: u64 = rt.set_proto(js.ref_of(w), js.OBJ0 | p) }
+    w
+}
+fn text_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }; let n: u32 = rt.page.doc.new_text(s); node_ctor(mut rt, a, W_TEXT, n) }
+fn comment_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = text_or(mut rt, a, 0, "") else { return EXC }; let n: u32 = rt.page.doc.new_comment(s); node_ctor(mut rt, a, W_COMMENT, n) }
+fn fragment_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = rt.page.doc.new_fragment(); node_ctor(mut rt, a, W_DOCUMENT_FRAGMENT, n) }
+fn document_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = rt.page.doc.new_document(); node_ctor(mut rt, a, W_DOCUMENT, n) }
+fn text_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "splitText", f: text_split, len: 1, kind: M }, .{ name: "wholeText", f: text_whole, kind: G }, .{ name: "assignedSlot", f: node_slot, kind: G },
+    ])
+    rt.tag(p, "Text")
+}
+fn text_split(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(at) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let r: Result<u32, dom.Error> = try rt.page.doc.split_text(n, at.to_u32())
+    match r { .Err(e) => throw_edit(mut rt, e, "splitText"), .Ok(m) => { touched(mut rt); wrap(mut rt, m) } }
+}
+fn text_whole(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let at: u32 = n
+    while rt.page.doc.nodes[at].prev != 0 && rt.page.doc.kind(rt.page.doc.nodes[at].prev) is .Text { at = rt.page.doc.nodes[at].prev }
+    let s: str = ""
+    while at != 0 && rt.page.doc.kind(at) is .Text { s.push(rt.page.doc.data(at)); at = rt.page.doc.nodes[at].next }
+    rt.str(s)
+}
+/// `assignedSlot`, hidden for closed shadow roots.
+fn node_slot(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let s: u32 = rt.page.doc.assigned_slot(n)
+    if s != 0 && rt.page.doc.has_flag(rt.page.doc.root_of(s), dom.SHADOW_CLOSED) { s = 0 }
+    wrap(mut rt, s)
+}
+fn instruction_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "target", f: node_name, kind: G }]); rt.tag(p, "ProcessingInstruction") }
+fn doctype_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "name", f: node_name, kind: G }, .{ name: "publicId", f: doctype_public, kind: G }, .{ name: "systemId", f: doctype_system, kind: G }])
+    add_child_node(mut rt, p)
+    rt.tag(p, "DocumentType")
+}
+fn doctype_public(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.doctypes[rt.page.doc.nodes[n].data].public_id.clone(); rt.str(s) }
+fn doctype_system(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.doctypes[rt.page.doc.nodes[n].data].system_id.clone(); rt.str(s) }
+fn fragment_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    add_parent_node(mut rt, p)
+    rt.members(p, [.{ name: "getElementById", f: by_id_below, len: 1, kind: M }])
+    rt.tag(p, "DocumentFragment")
+}
+fn by_id_below(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_node(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let id: u32 = rt.page.doc.atoms.lookup(s) ?? 0
+    let hit: u32 = rt.page.doc.find_id(n, id)
+    wrap(mut rt, hit)
+}
+fn shadow_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "host", f: shadow_host, kind: G }, .{ name: "mode", f: shadow_mode, kind: G },
+        .{ name: "delegatesFocus", f: shadow_delegates, kind: G }, .{ name: "slotAssignment", f: shadow_slotting, kind: G },
+        .{ name: "innerHTML", f: get_inner_html, kind: G }, .{ name: "innerHTML", f: set_inner_html, len: 1, kind: S },
+        .{ name: "setHTMLUnsafe", f: set_html_unsafe, len: 1, kind: M }, .{ name: "getHTML", f: get_html, kind: M },
+        .{ name: "activeElement", f: active_element, kind: G },
+        .{ name: "elementFromPoint", f: element_from_point, len: 2, kind: M }, .{ name: "elementsFromPoint", f: elements_from_point, len: 2, kind: M },
+        .{ name: "styleSheets", f: style_sheets, kind: G }, .{ name: "getAnimations", f: no_animations, kind: M },
+        .{ name: "adoptedStyleSheets", f: get_adopted, kind: G }, .{ name: "adoptedStyleSheets", f: set_adopted, len: 1, kind: S },
+    ])
+    add_handlers(mut rt, p, "slotchange")
+    rt.tag(p, "ShadowRoot")
+}
+fn shadow_host(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let h: u32 = rt.page.doc.up(n); wrap(mut rt, h) }
+fn shadow_mode(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { return EXC }; let c: bool = rt.page.doc.has_flag(n, dom.SHADOW_CLOSED); rt.str(if c { "closed" } else { "open" }) }
+fn shadow_delegates(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_node(mut rt, a); if n == 0 { EXC } else { js.bool(rt.page.doc.has_flag(n, dom.SHADOW_DELEGATES_FOCUS)) } }
+fn shadow_slotting(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("named") }
+fn no_animations(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.new_array([]) }

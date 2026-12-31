@@ -319,7 +319,6 @@ pub fn install_io(mut rt: js.Rt) {
         rt.page.io.iter_protos.push(h)
     }
     io_classes(mut rt)
-    io_shim(mut rt)
 }
 
 // ---- Later

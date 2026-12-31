@@ -1,0 +1,481 @@
+/// Attributes that show as properties, from one table; and what HTMLElement itself has.
+///
+/// A list of `property[=attribute]:kind` words. Kinds: s text, u address, b present or not, i integer (`i7` = 7 when
+/// missing), n not negative, e one of `a|b|c`, then `;` and the answer when missing, `;` and the answer when invalid.
+namespace web
+
+const ELEMENT_ATTRS: str = "id:s className=class:s slot:s role:o ariaAtomic=aria-atomic:o ariaAutoComplete=aria-autocomplete:o ariaBusy=aria-busy:o ariaChecked=aria-checked:o ariaColCount=aria-colcount:o ariaColIndex=aria-colindex:o ariaCurrent=aria-current:o ariaDescription=aria-description:o ariaDisabled=aria-disabled:o ariaExpanded=aria-expanded:o ariaHasPopup=aria-haspopup:o ariaHidden=aria-hidden:o ariaInvalid=aria-invalid:o ariaKeyShortcuts=aria-keyshortcuts:o ariaLabel=aria-label:o ariaLevel=aria-level:o ariaLive=aria-live:o ariaModal=aria-modal:o ariaMultiLine=aria-multiline:o ariaMultiSelectable=aria-multiselectable:o ariaOrientation=aria-orientation:o ariaPlaceholder=aria-placeholder:o ariaPosInSet=aria-posinset:o ariaPressed=aria-pressed:o ariaReadOnly=aria-readonly:o ariaRequired=aria-required:o ariaRoleDescription=aria-roledescription:o ariaRowCount=aria-rowcount:o ariaRowIndex=aria-rowindex:o ariaSelected=aria-selected:o ariaSetSize=aria-setsize:o ariaSort=aria-sort:o ariaValueMax=aria-valuemax:o ariaValueMin=aria-valuemin:o ariaValueNow=aria-valuenow:o ariaValueText=aria-valuetext:o"
+const POLICY: str = "eno-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url;;"
+const CORS: str = "canonymous|use-credentials;;anonymous"
+const FORM_ATTRS: str = "formEnctype:eapplication/x-www-form-urlencoded|multipart/form-data|text/plain;;application/x-www-form-urlencoded formMethod:eget|post|dialog;;get formNoValidate:b formTarget:s"
+
+priv fn attrs_of(class: u32) -> str {
+    match class {
+        W_H_ELEMENT => "title:s lang:s dir:eltr|rtl|auto;; accessKey:s inert:b autofocus:b nonce:s enterKeyHint:eenter|done|go|next|previous|search|send;; inputMode:enone|text|tel|url|email|numeric|decimal|search;; autocapitalize:s hidden:b"
+        W_H_ANCHOR_ELEMENT => "target:s download:s ping:s rel:s hreflang:s type:s referrerPolicy:$POLICY name:s"
+        W_H_AREA_ELEMENT => "alt:s coords:s shape:s target:s download:s rel:s"
+        W_H_MEDIA_ELEMENT => "src:u crossOrigin:$CORS preload:enone|metadata|auto;metadata;auto autoplay:b loop:b controls:b defaultMuted=muted:b"
+        W_H_VIDEO_ELEMENT => "width:n height:n poster:u playsInline:b"
+        W_H_BASE_ELEMENT => "href:u target:s"
+        W_H_BUTTON_ELEMENT => "disabled:b name:s type:esubmit|reset|button;submit;submit value:s popoverTargetAction:etoggle|show|hide;toggle;toggle $FORM_ATTRS"
+        W_H_CANVAS_ELEMENT => "width:n300 height:n150"
+        W_H_DATA_ELEMENT => "value:s"
+        W_H_DETAILS_ELEMENT => "open:b name:s"
+        W_H_DIALOG_ELEMENT => "open:b closedBy:eany|closerequest|none;;"
+        W_H_DIV_ELEMENT => "align:s"
+        W_H_EMBED_ELEMENT => "src:u type:s width:s height:s"
+        W_H_FIELD_SET_ELEMENT => "disabled:b name:s"
+        W_H_FORM_ELEMENT => "acceptCharset=accept-charset:s autocomplete:eon|off;on;on enctype:eapplication/x-www-form-urlencoded|multipart/form-data|text/plain;application/x-www-form-urlencoded;application/x-www-form-urlencoded encoding=enctype:eapplication/x-www-form-urlencoded|multipart/form-data|text/plain;application/x-www-form-urlencoded;application/x-www-form-urlencoded method:eget|post|dialog;get;get name:s noValidate:b target:s rel:s"
+        W_H_I_FRAME_ELEMENT => "src:u srcdoc:s name:s allow:s allowFullscreen:b width:s height:s loading:eeager|lazy;eager;eager referrerPolicy:$POLICY sandbox:s"
+        W_H_IMAGE_ELEMENT => "alt:s src:u srcset:s sizes:s crossOrigin:$CORS useMap:s isMap:b referrerPolicy:$POLICY decoding:esync|async|auto;auto;auto loading:eeager|lazy;eager;eager fetchPriority:ehigh|low|auto;auto;auto name:s"
+        W_H_INPUT_ELEMENT => "accept:s alt:s autocomplete:s defaultChecked=checked:b dirName:s disabled:b max:s maxLength:i-1 min:s minLength:i-1 multiple:b name:s pattern:s placeholder:s readOnly:b required:b size:n20 src:u step:s type:etext|hidden|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button;text;text defaultValue=value:s capture:s popoverTargetAction:etoggle|show|hide;toggle;toggle $FORM_ATTRS"
+        W_H_LI_ELEMENT => "value:i type:s"
+        W_H_LABEL_ELEMENT => "htmlFor=for:s"
+        W_H_LINK_ELEMENT => "href:u crossOrigin:$CORS rel:s as:s media:s integrity:s hreflang:s type:s referrerPolicy:$POLICY disabled:b fetchPriority:ehigh|low|auto;auto;auto imageSrcset:s imageSizes:s"
+        W_H_MAP_ELEMENT => "name:s"
+        W_H_META_ELEMENT => "name:s httpEquiv=http-equiv:s content:s media:s charset:s"
+        W_H_MOD_ELEMENT => "cite:u dateTime:s"
+        W_H_O_LIST_ELEMENT => "reversed:b start:i1 type:s"
+        W_H_OBJECT_ELEMENT => "data:u type:s name:s width:s height:s"
+        W_H_OPT_GROUP_ELEMENT => "disabled:b label:s"
+        W_H_OPTION_ELEMENT => "disabled:b defaultSelected=selected:b"
+        W_H_OUTPUT_ELEMENT => "name:s"
+        W_H_QUOTE_ELEMENT => "cite:u"
+        W_H_SCRIPT_ELEMENT => "src:u type:s noModule:b defer:b crossOrigin:$CORS integrity:s referrerPolicy:$POLICY charset:s event:s"
+        W_H_SELECT_ELEMENT => "autocomplete:s disabled:b multiple:b name:s required:b size:n0"
+        W_H_SLOT_ELEMENT => "name:s"
+        W_H_SOURCE_ELEMENT => "src:u type:s srcset:s sizes:s media:s width:n height:n"
+        W_H_STYLE_ELEMENT => "media:s type:s"
+        W_H_TABLE_CELL_ELEMENT => "colSpan:n1 rowSpan:n1 headers:s scope:erow|col|rowgroup|colgroup;; abbr:s align:s width:s height:s"
+        W_H_TABLE_COL_ELEMENT => "span:n1 width:s"
+        W_H_TABLE_ELEMENT => "border:s cellPadding:s cellSpacing:s width:s"
+        W_H_TEMPLATE_ELEMENT => "shadowRootMode:eopen|closed;; shadowRootDelegatesFocus:b shadowRootClonable:b shadowRootSerializable:b"
+        W_H_TEXT_AREA_ELEMENT => "autocomplete:s cols:n20 dirName:s disabled:b maxLength:i-1 minLength:i-1 name:s placeholder:s readOnly:b required:b rows:n2 wrap:s"
+        W_H_TIME_ELEMENT => "dateTime:s"
+        W_H_TRACK_ELEMENT => "kind:s src:u srclang:s label:s default:b"
+        _ => ""
+    }
+}
+
+/// Adds the accessors of a list like those above.
+fn reflect(mut rt: js.Rt, p: u64, spec: str) {
+    if spec == "" { return }
+    for w in spec.split(" ") {
+        let i: u64 = w.find(":") ?? 0
+        let head: str = w[0..i]
+        let e: u64 = head.find("=") ?? std.u64.MAX
+        let prop: str = if e == std.u64.MAX { head.clone() } else { head[0..e].clone() }
+        let attr: str = if e == std.u64.MAX { std.text.lower(head) } else { head[e + 1..].clone() }
+        let kind: u8 = w.byte(i + 1)
+        let rest: str = w[i + 2..].clone()
+        let r: page.Reflect = page.Reflect { attr: rt.page.doc.atoms.intern(attr), kind }
+        if kind == 'e' || kind == 'c' {
+            let parts: Vec<str> = split_owned(rest, ";")
+            r.values = split_owned(parts[0], "|")
+            r.missing = parts[1].clone()
+            r.invalid = parts[2].clone()
+        } else if rest != "" { r.number = (std.num.parse_i64(rest) ?? 0).to_i32() }
+        rt.page.web.reflects.push(r)
+        let at: u32 = (rt.page.web.reflects.len() - 1).to_u32()
+        add_meta(mut rt, p, prop, get_reflected, G, 0, at)
+        add_meta(mut rt, p, prop, set_reflected, S, 1, at)
+    }
+}
+fn reflect_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    let class: u32 = class_of_proto(rt, p)
+    let name: str = rt.classes[class].name.clone()
+    reflect(mut rt, p, attrs_of(class))
+    rt.tag(p, name)
+}
+/// The leading integer of a text, by the rules for parsing integers.
+fn leading_int(s: str) -> Option<i32> {
+    let i: u64 = 0
+    while i < s.len() && dom.is_space(s.byte(i)) { i += 1 }
+    let neg: bool = i < s.len() && s.byte(i) == '-'
+    if neg || i < s.len() && s.byte(i) == '+' { i += 1 }
+    let from: u64 = i
+    let v: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { v = v * 10 + (s.byte(i) - '0').to_i64(); if v > 4294967295 { return .None }; i += 1 }
+    if i == from { return .None }
+    if neg { v = 0 - v }
+    if v > 2147483647 || v < 0 - 2147483648 { .None } else { .Some(v.to_i32()) }
+}
+fn get_reflected(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let at: u32 = meta_of(rt, a)
+    let k: u32 = rt.page.web.reflects[at].attr
+    let kind: u8 = rt.page.web.reflects[at].kind
+    let have: bool = rt.page.doc.has_attr(n, k)
+    if kind == 'b' { return js.bool(have) }
+    let s: str = rt.page.doc.attr_or_empty(n, k).to_owned()
+    match kind {
+        'o' => if have { rt.str(s) } else { NULL }
+        'u' => { if !have || s == "" { return rt.empty_str }; let full: str = rt.page.resolve(s) ?? s; rt.str(full) }
+        'i' | 'n' => {
+            let v: i32 = leading_int(s) ?? rt.page.web.reflects[at].number
+            if v < 0 && (kind == 'n' || rt.page.web.reflects[at].number == -1) { v = rt.page.web.reflects[at].number }
+            js.int(v)
+        }
+        'e' | 'c' => {
+            let low: str = std.text.ascii_lower_str(s)
+            let r: view page.Reflect = rt.page.web.reflects[at]
+            let out: str = if !have { r.missing.clone() } else if r.values.contains(low) { low } else { r.invalid.clone() }
+            if kind == 'c' && !have { NULL } else { rt.str(out) }
+        }
+        _ => rt.str(s)
+    }
+}
+fn set_reflected(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let at: u32 = meta_of(rt, a)
+    let k: u32 = rt.page.web.reflects[at].attr
+    let kind: u8 = rt.page.web.reflects[at].kind
+    let v: u64 = rt.arg(a, 0)
+    if kind == 'b' {
+        if !rt.truthy(v) { drop_attr(mut rt, n, k) } else if !rt.page.doc.has_attr(n, k) { put_attr(mut rt, n, k, "") }
+        return UNDEF
+    }
+    if (kind == 'o' || kind == 'c') && js.is_nullish(v) { drop_attr(mut rt, n, k); return UNDEF }
+    if kind == 'i' || kind == 'n' {
+        let .Some(i) = rt.to_i32(v) else { return EXC }
+        if i < 0 && rt.page.web.reflects[at].number == -1 { return throw_dom(mut rt, "IndexSizeError", "Failed to set the property: The value provided ($i) is negative.") }
+        put_attr(mut rt, n, k, "$i")
+        return UNDEF
+    }
+    let .Some(s) = rt.to_text(v) else { return EXC }
+    put_attr(mut rt, n, k, s)
+    UNDEF
+}
+
+// ---- HTMLElement
+
+/// `new HTMLElement()` works only as the end of a custom element's constructor.
+fn html_ctor(mut rt: js.Rt, a: js.Args) -> u64 { construct_custom(mut rt, a) }
+
+fn html_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    reflect(mut rt, p, attrs_of(W_H_ELEMENT))
+    add_html_shared(mut rt, p)
+    rt.members(p, [
+        .{ name: "innerText", f: get_inner_text, kind: G }, .{ name: "innerText", f: set_inner_text, len: 1, kind: S }, .{ name: "outerText", f: get_inner_text, kind: G },
+        .{ name: "click", f: el_click, kind: M },
+        .{ name: "draggable", f: get_draggable, kind: G }, .{ name: "draggable", f: set_draggable, len: 1, kind: S },
+        .{ name: "spellcheck", f: give_true, kind: G }, .{ name: "spellcheck", f: set_spellcheck, len: 1, kind: S }, .{ name: "translate", f: give_true, kind: G },
+        .{ name: "contentEditable", f: get_editable, kind: G }, .{ name: "contentEditable", f: set_editable, len: 1, kind: S }, .{ name: "isContentEditable", f: is_editable, kind: G },
+        .{ name: "popover", f: get_popover, kind: G }, .{ name: "popover", f: set_popover, len: 1, kind: S },
+        .{ name: "showPopover", f: show_popover, kind: M }, .{ name: "hidePopover", f: hide_popover, kind: M }, .{ name: "togglePopover", f: toggle_popover, kind: M },
+        .{ name: "attachInternals", f: attach_internals, kind: M },
+        .{ name: "offsetParent", f: offset_parent, kind: G },
+    ])
+    for (n, i) in [("offsetLeft", 0u32), ("offsetTop", 1), ("offsetWidth", 2), ("offsetHeight", 3)] { add_meta(mut rt, p, n, get_offset, G, 0, i) }
+    add_handlers(mut rt, p, GLOBAL_HANDLERS)
+    rt.tag(p, "HTMLElement")
+}
+/// What HTML and SVG elements share.
+fn add_html_shared(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "style", f: el_style, kind: G }, .{ name: "style", f: el_set_style, len: 1, kind: S },
+        .{ name: "dataset", f: el_dataset, kind: G },
+        .{ name: "tabIndex", f: get_tab_index, kind: G }, .{ name: "tabIndex", f: set_tab_index, len: 1, kind: S },
+        .{ name: "focus", f: el_focus, kind: M }, .{ name: "blur", f: el_blur, kind: M },
+    ])
+}
+fn get_tab_index(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if leading_int(rt.page.doc.attr_or_empty(n, dom.names.TABINDEX).to_owned()) is .Some(i) { return js.int(i) }
+    js.int(if focusable_by_kind(rt.page.doc, n) { 0i32 } else { -1 })
+}
+fn set_tab_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; put_attr(mut rt, n, dom.names.TABINDEX, "$i"); UNDEF }
+fn get_draggable(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let k: u32 = rt.page.doc.atoms.intern("draggable")
+    let s: str = rt.page.doc.attr_or_empty(n, k).to_owned()
+    js.bool(s == "true" || s != "false" && (rt.page.doc.is_html(n, dom.names.IMG) || rt.page.doc.is_html(n, dom.names.A) && rt.page.doc.has_attr(n, dom.names.HREF)))
+}
+fn set_bool_word(mut rt: js.Rt, a: js.Args, name: str) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let on: bool = rt.truthy(rt.arg(a, 0)); let k: u32 = rt.page.doc.atoms.intern(name); put_attr(mut rt, n, k, if on { "true" } else { "false" }); UNDEF }
+fn set_draggable(mut rt: js.Rt, a: js.Args) -> u64 { set_bool_word(mut rt, a, "draggable") }
+fn set_spellcheck(mut rt: js.Rt, a: js.Args) -> u64 { set_bool_word(mut rt, a, "spellcheck") }
+/// The element whose `contenteditable` makes `n` editable, 0 for none.
+pub fn editing_host(d: dom.Doc, n: u32) -> u32 {
+    let k: u32 = d.atoms.lookup("contenteditable") ?? 0
+    if k == 0 { return 0 }
+    let at: u32 = if d.is_element(n) { n } else { d.parent_elem(n) }
+    let host: u32 = 0
+    while at != 0 {
+        if d.attr(at, k) is .Some(v) {
+            match std.text.ascii_lower_str(v.to_owned()) { "" | "true" | "plaintext-only" => { host = at }, "false" => return host, _ => {} }
+        } else if host != 0 { return host }
+        at = d.parent_elem(at)
+    }
+    host
+}
+fn get_editable(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let s: str = if rt.page.doc.attr_named(n, "contenteditable") is .Some(v) { std.text.ascii_lower_str(v.to_owned()) } else { "inherit" }
+    rt.str(match s { "" | "true" => "true", "false" => "false", "plaintext-only" => "plaintext-only", _ => "inherit" })
+}
+fn set_editable(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let k: u32 = rt.page.doc.atoms.intern("contenteditable")
+    match std.text.ascii_lower_str(s) {
+        "inherit" => drop_attr(mut rt, n, k)
+        "true" | "false" | "plaintext-only" => put_attr(mut rt, n, k, std.text.ascii_lower_str(s))
+        _ => return throw_dom(mut rt, "SyntaxError", "Failed to set the 'contentEditable' property on 'HTMLElement': The value provided ('$s') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.")
+    }
+    UNDEF
+}
+fn is_editable(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { js.bool(editing_host(rt.page.doc, n) != 0) } }
+
+/// `innerText`: what is shown, with lines where blocks and `<br>` break them.
+pub fn inner_text(mut rt: js.Rt, n: u32) -> str {
+    rt.page.refresh_styles()
+    if !rt.page.doc.has_flag(n, dom.CONNECTED) || !rt.page.styles.has(n) { return rt.page.doc.text_content(n) }
+    let t: Shown = Shown {}
+    push_shown(rt, n, mut t)
+    let out: str = t.out
+    while out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+    out
+}
+/// Text so far, line breaks owed before the next text, and whether a space is pending.
+priv struct Shown { out: str = "", breaks: u32 = 0, space: bool = false, fresh: bool = true }
+priv fn put_shown(mut t: Shown, s: str) {
+    if s == "" { return }
+    if t.breaks > 0 && t.out != "" { for _ in 0..t.breaks { t.out.push("\n") }; t.space = false; t.fresh = true }
+    t.breaks = 0
+    if t.space && !t.fresh { t.out.push(" ") }
+    t.space = false
+    t.fresh = false
+    t.out.push(s)
+}
+priv fn push_shown(rt: js.Rt, n: u32, mut t: Shown) {
+    let d: view dom.Doc = rt.page.doc
+    if d.kind(n) is .Text {
+        let up: u32 = d.flat_parent(n)
+        if up == 0 || !rt.page.styles.has(up) { return }
+        let c: view css.Computed = rt.page.styles.get(up)
+        if !(c.inh.visibility is .Visible) { return }
+        let s: str = d.data(n).to_owned()
+        let up_case: bool = c.inh.text_transform is .Uppercase
+        let low_case: bool = c.inh.text_transform is .Lowercase
+        if up_case { s = std.text.upper(s) } else if low_case { s = std.text.lower(s) }
+        if c.inh.white_space is .Pre | .PreWrap | .PreLine | .BreakSpaces {
+            put_shown(mut t, s)
+            t.fresh = s.ends_with("\n")
+            return
+        }
+        let i: u64 = 0
+        while i < s.len() {
+            if dom.is_space(s.byte(i)) { t.space = true; i += 1; continue }
+            let from: u64 = i
+            while i < s.len() && !dom.is_space(s.byte(i)) { i += 1 }
+            put_shown(mut t, s[from..i])
+        }
+        return
+    }
+    if !d.is_element(n) || !rt.page.styles.has(n) { return }
+    if d.is_html(n, dom.names.BR) { t.space = false; t.out.push("\n"); t.fresh = true; return }
+    match d.nodes[n].name { dom.names.SCRIPT | dom.names.STYLE | dom.names.TEXTAREA | dom.names.SELECT | dom.names.VIDEO | dom.names.AUDIO | dom.names.CANVAS | dom.names.IFRAME => if d.nodes[n].ns is .Html { return }, _ => {} }
+    let c: view css.Computed = rt.page.styles.get(n)
+    let block: bool = !(c.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .Contents | .TableCell | .TableRow | .InlineTable)
+    let need: u32 = if d.is_html(n, dom.names.P) { 2 } else if block { 1 } else { 0 }
+    if need > t.breaks { t.breaks = need }
+    let at: u32 = d.flat_first(n)
+    while at != 0 {
+        push_shown(rt, at, mut t)
+        if d.is_element(at) && rt.page.styles.has(at) {
+            let k: view css.Computed = rt.page.styles.get(at)
+            if k.display is .TableCell && d.flat_next(at) != 0 { t.out.push("\t"); t.fresh = true; t.space = false }
+            if k.display is .TableRow && t.breaks < 1 { t.breaks = 1 }
+        }
+        at = d.flat_next(at)
+    }
+    if need > t.breaks { t.breaks = need }
+}
+fn get_inner_text(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = inner_text(mut rt, n); rt.str(s) }
+fn set_inner_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = text_or_empty(mut rt, rt.arg(a, 0)) else { return EXC }
+    let f: u32 = rt.page.doc.new_fragment()
+    let first: bool = true
+    for l in s.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !first { let b: u32 = rt.page.doc.new_element(dom.names.BR, .Html); rt.page.doc.append(f, b) }
+        first = false
+        if l != "" { let t: u32 = rt.page.doc.new_text(l.clone()); rt.page.doc.append(f, t) }
+    }
+    rt.page.doc.replace_children(n, f)
+    touched(mut rt)
+    UNDEF
+}
+
+// ---- Elements with a little more
+
+fn body_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; add_handlers(mut rt, p, WINDOW_HANDLERS); rt.tag(p, "HTMLBodyElement") }
+/// The parts of a link's address: `a.host`, `a.hash`.
+fn link_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    for (name, part) in [("href", 0u32), ("origin", 1), ("protocol", 2), ("username", 3), ("password", 4), ("host", 5), ("hostname", 6), ("port", 7), ("pathname", 8), ("search", 9), ("hash", 10)] {
+        add_meta(mut rt, p, name, link_part, G, 0, part)
+        if part != 1 { add_meta(mut rt, p, name, link_set_part, S, 1, part) }
+    }
+    rt.members(p, [.{ name: "toString", f: link_string, kind: M }, .{ name: "relList", f: rel_list, kind: G }, .{ name: "text", f: node_text, kind: G }, .{ name: "text", f: node_set_text, len: 1, kind: S }])
+}
+fn part_number(i: u32) -> net.UrlPart {
+    match i { 0 => .Href, 1 => .Origin, 2 => .Protocol, 3 => .Username, 4 => .Password, 5 => .Host, 6 => .Hostname, 7 => .Port, 8 => .Pathname, 9 => .Search, _ => .Hash }
+}
+fn link_url(rt: js.Rt, n: u32) -> Option<std.url.Url> {
+    let .Some(h) = rt.page.doc.attr(n, dom.names.HREF) else { return .None }
+    let .Some(s) = rt.page.resolve(h.to_owned()) else { return .None }
+    net.url_parse(s)
+}
+fn link_text_of(rt: js.Rt, n: u32, i: u32) -> str {
+    if link_url(rt, n) is .Some(u) { return net.url_get(u, part_number(i)) }
+    if i == 0 { rt.page.doc.attr_or_empty(n, dom.names.HREF).to_owned() } else if i == 2 { ":" } else { "" }
+}
+fn link_part(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = link_text_of(rt, n, meta_of(rt, a)); rt.str(s) }
+fn link_string(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = link_text_of(rt, n, 0); rt.str(s) }
+fn link_set_part(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let i: u32 = meta_of(rt, a)
+    if i == 0 { put_attr(mut rt, n, dom.names.HREF, s); return UNDEF }
+    let .Some(u) = link_url(rt, n) else { return UNDEF }
+    let _: bool = net.url_set(mut u, part_number(i), s)
+    put_attr(mut rt, n, dom.names.HREF, net.url_get(u, .Href))
+    UNDEF
+}
+fn rel_list(mut rt: js.Rt, a: js.Args) -> u64 { if this_elem(mut rt, a) == 0 { EXC } else { token_list(mut rt, a.this, H_TOKENS, dom.names.REL) } }
+
+fn template_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "content", f: template_content, kind: G }]) }
+fn template_content(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let f: u32 = rt.page.doc.elem(n).content; wrap(mut rt, f) }
+fn title_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "text", f: child_text, kind: G }, .{ name: "text", f: node_set_text, len: 1, kind: S }]); rt.tag(p, "HTMLTitleElement") }
+fn child_text(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.child_text(n); rt.str(s) }
+fn script_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [.{ name: "text", f: child_text, kind: G }, .{ name: "text", f: node_set_text, len: 1, kind: S }, .{ name: "async", f: get_async, kind: G }, .{ name: "async", f: set_async, len: 1, kind: S }])
+    rt.method(c, "supports", 1, script_supports)
+}
+fn script_supports(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(rt.arg(a, 0)) else { return EXC }; js.bool(match s { "classic" | "module" | "importmap" => true, _ => false }) }
+/// Scripts made by scripts are async until told otherwise.
+fn get_async(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    js.bool(rt.page.doc.has_attr(n, dom.names.ASYNC) || !rt.page.doc.has_flag(n, dom.PARSER_INSERTED) && !rt.page.web.not_async.contains(n))
+}
+fn set_async(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.web.not_async.contains(n) { rt.page.web.not_async.push(n) }
+    if rt.truthy(rt.arg(a, 0)) { put_attr(mut rt, n, dom.names.ASYNC, "") } else { drop_attr(mut rt, n, dom.names.ASYNC) }
+    UNDEF
+}
+fn slot_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "assignedNodes", f: assigned_nodes, kind: M }, .{ name: "assignedElements", f: assigned_elements, kind: M }]) }
+fn assigned(mut rt: js.Rt, a: js.Args, only_elements: bool) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(flat) = flag(mut rt, rt.arg(a, 0), "flatten") else { return EXC }
+    let out: Vec<u32> = []
+    let at: u32 = if rt.page.doc.is_slot(n) { rt.page.doc.first_assigned(n) } else { 0 }
+    while at != 0 { if !only_elements || rt.page.doc.is_element(at) { out.push(at) }; at = rt.page.doc.next_assigned(at) }
+    if out.len() == 0 && flat { at = rt.page.doc.nodes[n].first; while at != 0 { if !only_elements || rt.page.doc.is_element(at) { out.push(at) }; at = rt.page.doc.nodes[at].next } }
+    js_array(mut rt, out)
+}
+fn assigned_nodes(mut rt: js.Rt, a: js.Args) -> u64 { assigned(mut rt, a, false) }
+fn assigned_elements(mut rt: js.Rt, a: js.Args) -> u64 { assigned(mut rt, a, true) }
+
+// Tables
+fn row_list(mut rt: js.Rt, a: js.Args, kind: u32) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { kept_list(mut rt, n, H_LIST, W_H_COLLECTION, kind) } }
+fn table_rows(mut rt: js.Rt, a: js.Args) -> u64 { row_list(mut rt, a, L_ROWS) }
+fn row_cells(mut rt: js.Rt, a: js.Args) -> u64 { row_list(mut rt, a, L_CELLS) }
+fn table_bodies(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { EXC } else { new_list(mut rt, W_H_COLLECTION, L_BODIES, n, UNDEF) } }
+fn table_part(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let want: u32 = meta_of(rt, a)
+    let at: u32 = rt.page.doc.first_elem(n)
+    while at != 0 && !rt.page.doc.is_html(at, want) { at = rt.page.doc.next_elem(at) }
+    wrap(mut rt, at)
+}
+fn table_create(mut rt: js.Rt, a: js.Args) -> u64 {
+    let have: u64 = table_part(mut rt, a)
+    if have != NULL { return have }
+    let n: u32 = node_of(rt, a.this)
+    let want: u32 = meta_of(rt, a)
+    let e: u32 = rt.page.doc.new_element(want, .Html)
+    let before: u32 = 0
+    if want == dom.names.CAPTION { before = rt.page.doc.nodes[n].first }
+    if want == dom.names.THEAD { before = rt.page.doc.first_elem(n); while before != 0 && (rt.page.doc.is_html(before, dom.names.CAPTION) || rt.page.doc.is_html(before, dom.names.COLGROUP)) { before = rt.page.doc.next_elem(before) } }
+    rt.page.doc.insert_before(n, e, before)
+    touched(mut rt)
+    wrap(mut rt, e)
+}
+fn table_drop(mut rt: js.Rt, a: js.Args) -> u64 { let have: u64 = table_part(mut rt, a); if have == EXC { return EXC }; if have != NULL { let n: u32 = node_of(rt, have); rt.page.doc.remove(n); touched(mut rt) }; UNDEF }
+fn table_init(mut rt: js.Rt, c: u64, p: u64) {
+    reflect_init(mut rt, c, p)
+    rt.members(p, [.{ name: "rows", f: table_rows, kind: G }, .{ name: "tBodies", f: table_bodies, kind: G }, .{ name: "insertRow", f: insert_row, kind: M }, .{ name: "deleteRow", f: delete_row, len: 1, kind: M }, .{ name: "createTBody", f: create_body, kind: M }])
+    for (n, k) in [("Caption", dom.names.CAPTION), ("THead", dom.names.THEAD), ("TFoot", dom.names.TFOOT)] {
+        add_meta(mut rt, p, match n { "Caption" => "caption", "THead" => "tHead", _ => "tFoot" }, table_part, G, 0, k)
+        add_meta(mut rt, p, "create$n", table_create, M, 0, k)
+        add_meta(mut rt, p, "delete$n", table_drop, M, 0, k)
+    }
+}
+fn create_body(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let e: u32 = rt.page.doc.new_element(dom.names.TBODY, .Html); rt.page.doc.append(n, e); touched(mut rt); wrap(mut rt, e) }
+fn section_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "rows", f: table_rows, kind: G }, .{ name: "insertRow", f: insert_row, kind: M }, .{ name: "deleteRow", f: delete_row, len: 1, kind: M }]); rt.tag(p, "HTMLTableSectionElement") }
+fn row_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "cells", f: row_cells, kind: G }, .{ name: "rowIndex", f: row_index, kind: G }, .{ name: "sectionRowIndex", f: section_row_index, kind: G }, .{ name: "insertCell", f: insert_cell, kind: M }, .{ name: "deleteCell", f: delete_cell, len: 1, kind: M }])
+    rt.tag(p, "HTMLTableRowElement")
+}
+fn cell_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "cellIndex", f: cell_index, kind: G }]) }
+fn place_in(mut rt: js.Rt, home: u32, kind: u32, n: u32) -> u64 { if home != 0 { let l: Vec<u32> = collect_nodes(mut rt, kind, home, ""); for i in 0..l.len() { if l[i] == n { return js.uint(i) } } }; js.int(-1) }
+fn row_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = rt.page.doc.parent_elem(n); if t != 0 && is_section(rt.page.doc, t) { t = rt.page.doc.parent_elem(t) }; if t != 0 && !rt.page.doc.is_html(t, dom.names.TABLE) { t = 0 }; place_in(mut rt, t, L_ROWS, n) }
+fn section_row_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = rt.page.doc.parent_elem(n); place_in(mut rt, t, L_ROWS, n) }
+fn cell_index(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = rt.page.doc.parent_elem(n); place_in(mut rt, t, L_CELLS, n) }
+fn put_at(mut rt: js.Rt, a: js.Args, kind: u32, name: u32) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let i: i32 = -1
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; i = x }
+    let l: Vec<u32> = collect_nodes(mut rt, kind, n, "")
+    if i < -1 || i > l.len().to_i32() { return throw_dom(mut rt, "IndexSizeError", "The index provided ($i) is outside the range [-1, ${l.len()}].") }
+    let e: u32 = rt.page.doc.new_element(name, .Html)
+    if i >= 0 && i < l.len().to_i32() { let b: u32 = l[i.to_u64()]; let up: u32 = rt.page.doc.nodes[b].parent; rt.page.doc.insert_before(up, e, b) }
+    else {
+        let home: u32 = n
+        if kind == L_ROWS && rt.page.doc.is_html(n, dom.names.TABLE) {
+            if l.len() > 0 { home = rt.page.doc.nodes[l[l.len() - 1]].parent } else {
+                home = rt.page.doc.last_elem(n)
+                while home != 0 && !rt.page.doc.is_html(home, dom.names.TBODY) { home = rt.page.doc.prev_elem(home) }
+                if home == 0 { home = rt.page.doc.new_element(dom.names.TBODY, .Html); rt.page.doc.append(n, home) }
+            }
+        }
+        rt.page.doc.append(home, e)
+    }
+    touched(mut rt)
+    wrap(mut rt, e)
+}
+fn take_at(mut rt: js.Rt, a: js.Args, kind: u32) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let l: Vec<u32> = collect_nodes(mut rt, kind, n, "")
+    if i < -1 || i >= l.len().to_i32() { return throw_dom(mut rt, "IndexSizeError", "The index provided ($i) is outside the range [0, ${l.len()}).") }
+    if l.len() == 0 { return UNDEF }
+    rt.page.doc.remove(l[if i == -1 { l.len() - 1 } else { i.to_u64() }])
+    touched(mut rt)
+    UNDEF
+}
+fn insert_row(mut rt: js.Rt, a: js.Args) -> u64 { put_at(mut rt, a, L_ROWS, dom.names.TR) }
+fn insert_cell(mut rt: js.Rt, a: js.Args) -> u64 { put_at(mut rt, a, L_CELLS, dom.names.TD) }
+fn delete_row(mut rt: js.Rt, a: js.Args) -> u64 { take_at(mut rt, a, L_ROWS) }
+fn delete_cell(mut rt: js.Rt, a: js.Args) -> u64 { take_at(mut rt, a, L_CELLS) }
+fn split_owned(s: str, sep: str) -> Vec<str> { let out: Vec<str> = []; for x in s.split(sep) { out.push(x.clone()) }; out }

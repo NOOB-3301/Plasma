@@ -1,0 +1,297 @@
+/// Live and fixed lists of nodes.
+///
+/// A list object keeps an array: [0] owner's wrapper, [1] what to look for, [2] the stamp it was filled at, [3] the
+/// items. Live lists hold node ids there and are filled again when the document changed; fixed ones hold wrappers.
+namespace web
+
+const L_FIXED: u32 = 0
+const L_CHILD_NODES: u32 = 1
+const L_CHILDREN: u32 = 2
+const L_TAG: u32 = 3
+const L_CLASS: u32 = 4
+const L_NAME: u32 = 5
+const L_ELEMENTS: u32 = 6      // of a form or fieldset
+const L_OPTIONS: u32 = 7
+const L_SELECTED: u32 = 8
+const L_ROWS: u32 = 9
+const L_CELLS: u32 = 10
+const L_BODIES: u32 = 11
+const L_LINKS: u32 = 12
+const L_IMAGES: u32 = 13
+const L_FORMS: u32 = 14
+const L_SCRIPTS: u32 = 15
+const L_LABELS: u32 = 16
+const L_RADIOS: u32 = 17       // controls of one name
+const L_LIST_OPTIONS: u32 = 18 // of a datalist
+
+fn new_list(mut rt: js.Rt, class: u32, kind: u32, owner: u32, what: u64) -> u64 {
+    rt.root(what)
+    let w: u64 = wrap(mut rt, owner)
+    let items: u64 = rt.new_array([])
+    let s: u64 = rt.new_array([w, what, js.num(-1.0), items])
+    let l: u64 = rt.new_host(class, TAG_LIST, kind)
+    rt.set_host_value(l, s)
+    l
+}
+/// A NodeList that doesn't change, as `querySelectorAll` gives.
+fn fixed_list(mut rt: js.Rt, nodes: Vec<u32>) -> u64 {
+    let items: u64 = js_array(mut rt, nodes)
+    let s: u64 = rt.new_array([NULL, UNDEF, js.int(0), items])
+    let l: u64 = rt.new_host(W_NODE_LIST, TAG_LIST, L_FIXED)
+    rt.set_host_value(l, s)
+    l
+}
+/// A list an object always answers with the same one: `childNodes`.
+fn kept_list(mut rt: js.Rt, n: u32, which: u64, class: u32, kind: u32) -> u64 {
+    let w: u64 = wrap(mut rt, n)
+    let l: u64 = hidden(rt, w, which)
+    if l != UNDEF { return l }
+    l = new_list(mut rt, class, kind, n, UNDEF)
+    set_hidden(mut rt, w, which, l)
+    l
+}
+
+/// The items array, filled when the document changed since.
+fn list_items(mut rt: js.Rt, l: u64) -> u64 {
+    let s: u64 = js.ref_of(rt.host_value(l))
+    let kind: u32 = rt.host_payload(l)
+    let items: u64 = rt.elem_raw(s, 3)
+    if kind == L_FIXED { return js.ref_of(items) }
+    let now: f64 = stamp(rt).to_f64()
+    if js.f64_of(rt.elem_raw(s, 2)) == now { return js.ref_of(items) }
+    let what: str = if js.is_str(rt.elem_raw(s, 1)) { rt.to_utf8(rt.elem_raw(s, 1)) } else { "" }
+    let nodes: Vec<u32> = collect_nodes(mut rt, kind, node_of(rt, rt.elem_raw(s, 0)), what)
+    let fresh: u64 = rt.array_with(nodes.len())
+    for n in nodes { rt.array_push(fresh, js.int(n.to_i32())) }
+    rt.put_elem(s, 2, js.num(now))
+    rt.put_elem(s, 3, fresh)
+    js.ref_of(fresh)
+}
+fn list_len(mut rt: js.Rt, l: u64) -> u64 { let o: u64 = list_items(mut rt, l); rt.array_len(o) }
+fn list_at(mut rt: js.Rt, l: u64, i: u64) -> u64 {
+    let o: u64 = list_items(mut rt, l)
+    if i >= rt.array_len(o) { return UNDEF }
+    let v: u64 = rt.elem_raw(o, i)
+    if js.is_int(v) { wrap(mut rt, js.as_int(v).to_u32()) } else { v }
+}
+
+fn below(d: dom.Doc, top: u32, mut out: Vec<u32>, want: u32 -> bool) {
+    let at: u32 = d.next_elem_in(top, top)
+    while at != 0 {
+        if want(at) { out.push(at) }
+        at = d.next_elem_in(at, top)
+    }
+}
+fn kids(d: dom.Doc, top: u32, mut out: Vec<u32>, want: u32 -> bool) {
+    let at: u32 = d.first_elem(top)
+    while at != 0 {
+        if want(at) { out.push(at) }
+        at = d.next_elem(at)
+    }
+}
+fn is_section(d: dom.Doc, n: u32) -> bool { d.is_html(n, dom.names.THEAD) || d.is_html(n, dom.names.TBODY) || d.is_html(n, dom.names.TFOOT) }
+
+fn collect_nodes(mut rt: js.Rt, kind: u32, n: u32, what: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if n == 0 { return out }
+    if kind == L_CLASS {
+        let want: Vec<u32> = []
+        dom.split_words(mut rt.page.doc.atoms, what, mut want)
+        if want.len() == 0 { return out }
+        let d: view dom.Doc = rt.page.doc
+        below(d, n, mut out) { x => let all: bool = true; for c in want { if !d.has_class(x, c) { all = false } }; all }
+        return out
+    }
+    if kind == L_TAG {
+        let d: view dom.Doc = rt.page.doc
+        if what == "*" { below(d, n, mut out) { _ => true }; return out }
+        let low: u32 = d.atoms.lookup(std.text.ascii_lower_str(what)) ?? 0
+        let exact: u32 = d.atoms.lookup(what) ?? 0
+        below(d, n, mut out) { x => let k: u32 = d.nodes[x].name; if d.nodes[x].ns is .Html { low != 0 && k == low } else { exact != 0 && k == exact } }
+        return out
+    }
+    let d: view dom.Doc = rt.page.doc
+    match kind {
+        L_CHILD_NODES => d.push_children(n, mut out)
+        L_CHILDREN => kids(d, n, mut out) { _ => true }
+        L_NAME => below(d, n, mut out) { x => d.nodes[x].ns is .Html && d.attr_or_empty(x, dom.names.NAME) == what }
+        L_ELEMENTS => {
+            if d.is_html(n, dom.names.FORM) { return d.form_elements(n) }
+            below(d, n, mut out) { x => d.is_listed(x) }
+        }
+        L_OPTIONS => { let o: u32 = d.next_option(n, 0); while o != 0 { out.push(o); o = d.next_option(n, o) } }
+        L_SELECTED => { let o: u32 = d.next_option(n, 0); while o != 0 { if d.is_selected(o) { out.push(o) }; o = d.next_option(n, o) } }
+        L_LIST_OPTIONS => below(d, n, mut out) { x => d.is_html(x, dom.names.OPTION) }
+        L_ROWS => {
+            if !d.is_html(n, dom.names.TABLE) { kids(d, n, mut out) { x => d.is_html(x, dom.names.TR) }; return out }
+            for want in [dom.names.THEAD, 0u32, dom.names.TFOOT] {
+                let at: u32 = d.first_elem(n)
+                while at != 0 {
+                    if want == 0 && d.is_html(at, dom.names.TR) { out.push(at) }
+                    else if want == 0 && d.is_html(at, dom.names.TBODY) || want != 0 && d.is_html(at, want) { kids(d, at, mut out) { x => d.is_html(x, dom.names.TR) } }
+                    at = d.next_elem(at)
+                }
+            }
+        }
+        L_CELLS => kids(d, n, mut out) { x => d.is_html(x, dom.names.TD) || d.is_html(x, dom.names.TH) }
+        L_BODIES => kids(d, n, mut out) { x => d.is_html(x, dom.names.TBODY) }
+        L_LINKS => below(d, n, mut out) { x => (d.is_html(x, dom.names.A) || d.is_html(x, dom.names.AREA)) && d.has_attr(x, dom.names.HREF) }
+        L_IMAGES => below(d, n, mut out) { x => d.is_html(x, dom.names.IMG) }
+        L_FORMS => below(d, n, mut out) { x => d.is_html(x, dom.names.FORM) }
+        L_SCRIPTS => below(d, n, mut out) { x => d.is_html(x, dom.names.SCRIPT) }
+        L_LABELS => { return d.labels_of(n) }
+        L_RADIOS => { for x in d.form_elements(n) { if named(d, x, what) { out.push(x) } } }
+        _ => {}
+    }
+    out
+}
+fn named(d: dom.Doc, x: u32, name: str) -> bool { name != "" && (d.attr_or_empty(x, dom.names.ID) == name || d.nodes[x].ns is .Html && d.attr_or_empty(x, dom.names.NAME) == name) }
+
+fn is_list(mut rt: js.Rt, a: js.Args) -> bool { if rt.host_tag(a.this) == TAG_LIST { return true }; rt.throw_type("Illegal invocation"); false }
+fn list_length(mut rt: js.Rt, a: js.Args) -> u64 { if !is_list(mut rt, a) { return EXC }; js.uint(list_len(mut rt, a.this)) }
+fn list_item(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_list(mut rt, a) { return EXC }
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let v: u64 = if i < 0 { UNDEF } else { list_at(mut rt, a.this, i.to_u64()) }
+    if v == UNDEF { NULL } else { v }
+}
+fn nodelist_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "item", f: list_item, len: 1, kind: M }, .{ name: "length", f: list_length, kind: G }])
+    borrow_from_array(mut rt, p, ["entries", "forEach", "keys", "values"])
+    let f: u64 = rt.get_named(js.OBJ0 | p, "values")
+    rt.def(p, js.SYM_iterator, f, js.WC)
+    rt.tag(p, "NodeList")
+}
+fn collection_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "item", f: list_item, len: 1, kind: M }, .{ name: "length", f: list_length, kind: G }, .{ name: "namedItem", f: list_named, len: 1, kind: M }])
+    let ap: u64 = rt.proto(js.C_ARRAY)
+    let f: u64 = rt.get_named(js.OBJ0 | ap, "values")
+    rt.def(p, js.SYM_iterator, f, js.WC)
+    rt.tag(p, "HTMLCollection")
+}
+fn list_find(mut rt: js.Rt, l: u64, name: str) -> u64 {
+    if name == "" { return NULL }
+    let o: u64 = list_items(mut rt, l)
+    let hits: Vec<u32> = []
+    for i in 0..rt.array_len(o) {
+        let v: u64 = rt.elem_raw(o, i)
+        let n: u32 = if js.is_int(v) { js.as_int(v).to_u32() } else { node_of(rt, v) }
+        if named(rt.page.doc, n, name) { hits.push(n) }
+    }
+    if hits.len() == 0 { return NULL }
+    if hits.len() > 1 && rt.host_payload(l) == L_ELEMENTS {
+        let what: u64 = rt.str(name)
+        let owner: u32 = node_of(rt, rt.elem_raw(js.ref_of(rt.host_value(l)), 0))
+        return new_list(mut rt, W_RADIO_NODE_LIST, L_RADIOS, owner, what)
+    }
+    wrap(mut rt, hits[0])
+}
+fn list_named(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_list(mut rt, a) { return EXC }
+    let .Some(name) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    list_find(mut rt, a.this, name)
+}
+fn radiolist_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "value", f: radios_value, kind: G }, .{ name: "value", f: radios_set, len: 1, kind: S }])
+    rt.tag(p, "RadioNodeList")
+}
+fn list_ids(mut rt: js.Rt, l: u64) -> Vec<u32> {
+    let o: u64 = list_items(mut rt, l)
+    let out: Vec<u32> = []
+    for i in 0..rt.array_len(o) { let v: u64 = rt.elem_raw(o, i); out.push(if js.is_int(v) { js.as_int(v).to_u32() } else { node_of(rt, v) }) }
+    out
+}
+fn radios_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_list(mut rt, a) { return EXC }
+    for n in list_ids(mut rt, a.this) { if rt.page.doc.is_input(n, .Radio) && rt.page.doc.is_checked(n) { let s: str = rt.page.doc.value(n); return rt.str(s) } }
+    rt.empty_str
+}
+fn radios_set(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_list(mut rt, a) { return EXC }
+    let .Some(want) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    for n in list_ids(mut rt, a.this) { if rt.page.doc.is_input(n, .Radio) && rt.page.doc.value(n) == want { rt.page.doc.set_checked(n, true); touched(mut rt); break } }
+    UNDEF
+}
+
+// `list[0]` and, for collections, `list.name`
+fn list_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    let l: u64 = js.OBJ0 | o
+    if js.is_index(k) {
+        let v: u64 = list_at(mut rt, l, js.index_of(k))
+        return if v == UNDEF { js.Desc {} } else { js.data_desc(v, if rt.host_payload(l) == L_OPTIONS { js.WEC } else { js.E | js.C }) }
+    }
+    if rt.is_symbol_key(k) || rt.proto_of(o) == rt.protos[W_NODE_LIST] { return js.Desc {} }
+    let p: u64 = rt.proto_of(o)
+    if rt.has(p, k) == TRUE { return js.Desc {} }
+    let name: str = rt.key_text(k)
+    let v: u64 = list_find(mut rt, l, name)
+    if v == NULL { js.Desc {} } else { js.data_desc(v, js.C) }
+}
+fn list_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
+    if !js.is_index(k) { return ABSENT }
+    let l: u64 = js.OBJ0 | o
+    if rt.host_payload(l) != L_OPTIONS { return FALSE }
+    // `select.options[i] = option` replaces or adds; null removes.
+    let owner: u32 = node_of(rt, rt.elem_raw(js.ref_of(rt.host_value(l)), 0))
+    let old: u32 = node_of(rt, list_at(mut rt, l, js.index_of(k)))
+    let new: u32 = node_of(rt, v)
+    if new == 0 { if old != 0 { rt.page.doc.remove(old); touched(mut rt) }; return TRUE }
+    if old != 0 { let up: u32 = rt.page.doc.nodes[old].parent; rt.page.doc.replace(up, new, old) } else { rt.page.doc.append(owner, new) }
+    touched(mut rt)
+    TRUE
+}
+fn list_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { if js.is_index(k) && js.index_of(k) < list_len(mut rt, js.OBJ0 | o) { FALSE } else { ABSENT } }
+fn list_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { for i in 0..list_len(mut rt, js.OBJ0 | o) { out.push(js.index_key(i)) } }
+fn install_lists(mut rt: js.Rt) { rt.hook_host(TAG_LIST, js.HostHooks { own: list_own, set: list_set, delete: list_delete, keys: list_keys }) }
+
+fn options_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "add", f: options_add, len: 1, kind: M }, .{ name: "remove", f: options_remove, len: 1, kind: M },
+        .{ name: "selectedIndex", f: options_index, kind: G }, .{ name: "selectedIndex", f: options_set_index, len: 1, kind: S },
+        .{ name: "length", f: list_length, kind: G }, .{ name: "length", f: options_set_length, len: 1, kind: S },
+    ])
+    rt.tag(p, "HTMLOptionsCollection")
+}
+fn list_owner(rt: js.Rt, l: u64) -> u32 { node_of(rt, rt.elem_raw(js.ref_of(rt.host_value(l)), 0)) }
+fn options_add(mut rt: js.Rt, a: js.Args) -> u64 { if !is_list(mut rt, a) { return EXC }; let n: u32 = list_owner(rt, a.this); add_option(mut rt, n, rt.arg(a, 0), rt.arg(a, 1)) }
+fn options_remove(mut rt: js.Rt, a: js.Args) -> u64 { if !is_list(mut rt, a) { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; let n: u32 = list_owner(rt, a.this); remove_option(mut rt, n, i); UNDEF }
+fn options_index(mut rt: js.Rt, a: js.Args) -> u64 { if !is_list(mut rt, a) { return EXC }; js.int(rt.page.doc.selected_index(list_owner(rt, a.this))) }
+fn options_set_index(mut rt: js.Rt, a: js.Args) -> u64 { if !is_list(mut rt, a) { return EXC }; let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return EXC }; let n: u32 = list_owner(rt, a.this); rt.page.doc.set_selected_index(n, i); touched(mut rt); UNDEF }
+fn options_set_length(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_list(mut rt, a) { return EXC }
+    let .Some(want) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let n: u32 = list_owner(rt, a.this)
+    set_option_count(mut rt, n, want)
+    UNDEF
+}
+fn set_option_count(mut rt: js.Rt, select: u32, want: i32) {
+    let all: Vec<u32> = collect_nodes(mut rt, L_OPTIONS, select, "")
+    let i: i32 = all.len().to_i32()
+    while i > want && i > 0 { i -= 1; rt.page.doc.remove(all[i.to_u64()]) }
+    while i < want && i < 100000 { let o: u32 = rt.page.doc.new_element(dom.names.OPTION, .Html); rt.page.doc.append(select, o); i += 1 }
+    touched(mut rt)
+}
+fn remove_option(mut rt: js.Rt, select: u32, i: i32) {
+    let all: Vec<u32> = collect_nodes(mut rt, L_OPTIONS, select, "")
+    if i >= 0 && i.to_u64() < all.len() { rt.page.doc.remove(all[i.to_u64()]); touched(mut rt) }
+}
+/// `select.add(option, before)`: `before` is an option or a position.
+fn add_option(mut rt: js.Rt, select: u32, option: u64, before: u64) -> u64 {
+    let o: u32 = node_of(rt, option)
+    if o == 0 { return rt.throw_type("Failed to execute 'add' on 'HTMLSelectElement': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.") }
+    let at: u32 = node_of(rt, before)
+    if at == 0 && js.is_num(before) {
+        let i: f64 = js.f64_of(before)
+        let all: Vec<u32> = collect_nodes(mut rt, L_OPTIONS, select, "")
+        if i >= 0.0 && i.to_u64() < all.len() { at = all[i.to_u64()] }
+    }
+    let parent: u32 = if at == 0 { select } else { rt.page.doc.nodes[at].parent }
+    if rt.page.doc.check_insert(parent, o, at, 0) is .Some(e) { return throw_edit(mut rt, e, "add") }
+    rt.page.doc.insert_before(parent, o, at)
+    touched(mut rt)
+    UNDEF
+}
