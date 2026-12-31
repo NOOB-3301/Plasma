@@ -333,5 +333,5 @@ fn grid_line(mut c: Cur) -> Option<Val> {
     if n.is_none() && name.is_none() { return .None }
     if span && (n ?? 1) < 1 { return .None }
     let k: LineKind = if name.is_some() { if span { .NamedSpan } else { .Named } } else if span { .Span } else { .Line }
-    .Some(.Line(Box.new(GridLine { kind: k, n: n ?? (if span || k is .Named { 1 } else { 0 }), name: name ?? "" })))
+    .Some(.Line(Box.new(GridLine { kind: k, n: n ?? (if span { 1 } else { 0 }), name: name ?? "" })))
 }

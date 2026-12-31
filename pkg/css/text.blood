@@ -375,7 +375,7 @@ fn push_line(mut out: str, l: GridLine) {
         .Line => { out.push_i64(l.n.to_i64()) }
         .Span => { out.push("span ${l.n}") }
         .Named => {
-            if l.n != 1 {
+            if l.n != 0 {
                 out.push_i64(l.n.to_i64())
                 out.push(" ")
             }

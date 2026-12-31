@@ -290,6 +290,8 @@ pub struct Tree {
     pub font_index: Map<FontKey, u32> = Map.new()
     priv last_font: u32 = 0
     priv last_key: FontKey = FontKey { font: 0, size: 0, weight: 0, slant: 0, features: 0, variant: 0, letter: 0, word: 0, line: 0 }
+    pub shown: Paint = Paint {}      // paint order for hit tests
+    pub shown_ok: bool = false       // `shown` is still right but for scrolling
     pub counted: Map<u64, str> = Map.new() // text of pseudo-elements that show counters
     pub counting: bool = false       // some text shows a counter
     pub gen: Vec<str> = [""]         // generated text of pseudo-elements, markers and form controls

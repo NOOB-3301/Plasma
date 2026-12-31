@@ -38,6 +38,7 @@ pub struct Paint {
     pub items: Vec<PaintItem> = []
     pub clips: Vec<Clip> = []
     pub xfs: Vec<raster.Mat> = []
+    pub scrolled: Vec<(u32, f32, f32)> = [] // scroll containers and the offsets this is for
 }
 
 /// Where a box and its content are painted.
@@ -67,6 +68,7 @@ priv struct Painter {
 pub fn Tree.paint(mut t: Tree, e: Env) -> Paint {
     let p = Painter { out: Paint { clips: [Clip { parent: 0, xf: 0, r: Rect {}, b: 0 }], xfs: [raster.Mat {}] }, at: Vec.filled(t.b.len(), Place {}) }
     let (sx, sy) = t.scroll_of(e, 1)
+    note_scroll(t, e, mut p.out, 1)
     p.at[1] = Place { cx: -sx, cy: -sy }
     let r = t.b[1].first
     if r != 0 {
@@ -82,6 +84,23 @@ pub fn Tree.paint(mut t: Tree, e: Env) -> Paint {
         }
     }
     std.mem.replace(mut p.out, Paint {})
+}
+
+priv fn note_scroll(t: Tree, e: Env, mut p: Paint, b: u32) {
+    let (x, y) = asked_scroll(t, e, b)
+    p.scrolled.push((b, x, y))
+}
+
+/// Makes `t.shown` the paint order of right now. Kept between hit tests until something changes: `update` and
+/// `restyled` drop it, and scroll offsets are compared.
+priv fn show_now(mut t: Tree, e: Env) {
+    if t.shown_ok {
+        let same = true
+        for q in t.shown.scrolled { if asked_scroll(t, e, q.0) != (q.1, q.2) { same = false } }
+        if same { return }
+    }
+    t.shown = t.paint(e)
+    t.shown_ok = true
 }
 
 /// Owner of the layers above everything.
@@ -142,6 +161,7 @@ priv fn place(mut t: Tree, e: Env, mut p: Painter, b: u32, ctx: u32) {
         p.out.clips.push(Clip { parent: me.clip, xf: me.xf, r, b })
         me.cclip = (p.out.clips.len() - 1).to_u32()
         let (sx, sy) = t.scroll_of(e, b)
+        note_scroll(t, e, mut p.out, b)
         me.cx -= sx
         me.cy -= sy
     }
@@ -391,13 +411,22 @@ pub fn radii(e: Env, x: Bx) -> [f32; 8] {
 
 /// The frontmost item under a viewport point.
 fn hit_item(mut t: Tree, e: Env, x: f32, y: f32, text_only: bool) -> Option<PaintItem> {
-    let p = t.paint(e)
+    show_now(mut t, e)
+    let p: view Paint = t.shown
     let i = p.items.len()
     while i > 0 {
         i -= 1
         let q = p.items[i]
         if q.kind is .Push | .Pop | .Outline | .Marker | .Content { continue }
-        let .Some((lx, ly)) = unmap(p.xfs[q.xf], x, y) else { continue }
+        let lx = x
+        let ly = y
+        if q.xf != 0 {
+            let .Some(at) = unmap(p.xfs[q.xf], x, y) else { continue }
+            lx = at.0
+            ly = at.1
+        }
+        // Most items are somewhere else: no closer look at those.
+        if q.kind == .Box && (lx < q.x || ly < q.y || lx >= q.x + t.b[q.b].w || ly >= q.y + t.b[q.b].h) { continue }
         let target = q.b
         let inside = false
         if q.kind == .Frag {

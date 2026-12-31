@@ -110,7 +110,7 @@ fn expand(t: Props, p: P, mut c: Cur, imp: bool, mut out: Vec<Decl>) -> bool {
                 let v = if i < vs.len() { vs[i].clone() } else {
                     // What is left out repeats a named start, else is `auto`.
                     let from: u64 = if i == 1 { 0 } else { i - 2 }
-                    if from < vs.len() && vs[from] is .Line(l) && l.view().kind is .Named && l.view().n == 1 { vs[from].clone() } else if i == 3 && vs.len() == 1 && vs[0] is .Line(l) && l.view().kind is .Named { vs[0].clone() } else { auto.clone() }
+                    if from < vs.len() && vs[from] is .Line(l) && l.view().kind is .Named && l.view().n == 0 { vs[from].clone() } else if i == 3 && vs.len() == 1 && vs[0] is .Line(l) && l.view().kind is .Named && l.view().n == 0 { vs[0].clone() } else { auto.clone() }
                 }
                 put_decl(mut out, ls[i], imp, move v)
             }

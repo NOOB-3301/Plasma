@@ -91,3 +91,37 @@ test "columns have the rectangle of their cells" {
     assert p.at("b") == "24,2 10x10"
     assert p.at("g") == "2,2 32x10"
 }
+
+test "fonts are asked for by lower case names" {
+    let f = raster.Fonts.new(raster.Settings {})
+    let pool = css.Pool.new()
+    let c = css.Computed.initial()
+    c.inh.font = pool.add_font(["Liberation Sans", "Arial"])
+    let n = Shaper.font(mut f, c.inh, pool)
+    assert f.desc(n).families == ["liberation sans", "arial"]
+}
+
+test "grid-area by name, from the grid-template shorthand" {
+    let p = styled_page(
+        "<div class=g><i id=h>1</i><i id=s>2</i><i id=b>3</i></div>",
+        ".g { display: grid; grid-template: 'head head' 20px 'side body' 30px / 40px 1fr; width: 100px } #h { grid-area: head } #s { grid-area: side } #b { grid-area: body }"
+    )
+    assert "${p.at("h")} ${p.at("s")} ${p.at("b")}" == "0,0 100x20 0,20 40x30 40,20 60x30"
+}
+
+test "hits follow styles that only repaint, and scrolling" {
+    let p = styled_page(
+        "<div id=s><div id=a></div><div id=b></div></div><div id=c></div>",
+        "#s { height: 40px; overflow: auto } #a, #b { height: 40px } #c { position: absolute; top: 0; width: 50px; height: 10px } .off { pointer-events: none }"
+    )
+    let ids: Vec<u32> = []
+    for i in ["s", "a", "b", "c"] { ids.push(p.d.peek_id(p.d.atoms.intern(i))) }
+    let init = css.Computed.initial()
+    assert p.t.hit(env(p.d, p.s, init), 5.0, 5.0) == ids[3]
+    p.d.set_attr(ids[3], dom.names.CLASS, "off")
+    p.up()
+    assert p.t.hit(env(p.d, p.s, init), 5.0, 5.0) == ids[1]
+    let k = p.d.nodes[ids[0]].data
+    p.d.elems[k].scroll_y = 40.0
+    assert p.t.hit(env(p.d, p.s, init), 5.0, 5.0) == ids[2]
+}

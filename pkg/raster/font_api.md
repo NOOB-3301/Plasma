@@ -18,7 +18,7 @@ let w = f.shape(id, text, mut glyphs)      // adds Glyph { id, face, at, x, y, a
 f.advances(id, text, mut xs)               // xs[i] = x before byte i, xs[len] = width: line breaking, carets, hit tests
 ```
 
-- `families` are lower case, exactly `Inherited.font_family`. Generic names work.
+- `families` are lower case; styles keep names as written, so lower them first (`layout.Shaper` does). Generic names work.
 - `letter_spacing` and `word_spacing` may be part of the font, and then widths and `adv` include them
   (letter spacing after every character, the last one too, as browsers do). If you add spacing yourself,
   use `font_with(.. ligatures: false ..)` for spaced text, because browsers drop ligatures there.

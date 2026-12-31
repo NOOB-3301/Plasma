@@ -3,6 +3,7 @@ namespace layout
 
 /// Turns the style changes of the last `Styles.update` into layout work. Call it after every one.
 pub fn Tree.restyled(mut t: Tree, mut doc: dom.Doc, s: css.Styles) {
+    if s.changes.len() > 0 { t.shown_ok = false }
     for c in s.changes {
         if c.what & (css.LAYOUT | css.BOXES) == 0 { continue }
         doc.mark_layout(c.node)
@@ -27,6 +28,7 @@ pub fn Tree.is_stale(t: Tree, doc: dom.Doc, vw: f32, vh: f32) -> bool {
 pub fn Tree.update<F: Shaper>(mut t: Tree, mut doc: dom.Doc, s: css.Styles, mut f: F, vw: f32, vh: f32) {
     if !t.is_stale(doc, vw, vh) { return }
     t.epoch += 1
+    t.shown_ok = false
     let whole = vw != t.vw || vh != t.vh
     t.vw = vw
     t.vh = vh

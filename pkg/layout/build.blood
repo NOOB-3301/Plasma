@@ -316,6 +316,7 @@ fn styled(c: css.Computed, item: bool, root: bool) -> Bx {
 fn fill<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
     let x = t.b[b]
     let inh = elem_inh(s, x)
+    if inh.vertical { t.report("vertical writing mode") }
     if x.kind == .Replaced {
         measure_control(mut t, doc, s, mut f, b)
         return

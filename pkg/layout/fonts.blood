@@ -11,8 +11,11 @@ pub trait Shaper {
 
 impl Shaper for raster.Fonts {
     fn font(mut f: Self, inh: css.Inherited, pool: css.Pool) -> u32 {
+        // Styles keep names as written; fonts are found by lower case names.
+        let families: Vec<str> = []
+        for n in pool.font_list(inh.font) { families.push(std.text.lower(n)) }
         f.font_with(raster.FontDesc {
-            families: pool.font_list(inh.font).to_owned(), size: inh.font_size, weight: inh.font_weight, italic: inh.font_style != .Normal
+            families: move families, size: inh.font_size, weight: inh.font_weight, italic: inh.font_style != .Normal
             letter_spacing: inh.letter_spacing, word_spacing: inh.word_spacing, features: pool.text(inh.font_features).to_owned()
         })
     }

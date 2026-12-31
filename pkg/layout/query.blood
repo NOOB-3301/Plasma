@@ -66,6 +66,14 @@ fn scroller(t: Tree, e: Env, b: u32) -> u32 {
     if has(x.flags, SCROLLS) && !has(x.flags, ANON) && x.pseudo == .None { x.node } else { 0 }
 }
 
+/// The scroll offset set on box `b`, whether or not it can be scrolled that far.
+fn asked_scroll(t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let n = scroller(t, e, b)
+    if n == 0 { return (0.0, 0.0) }
+    let q = e.doc.elem(n)
+    (q.scroll_x, q.scroll_y)
+}
+
 /// How far the content of box `b` is scrolled, held to what can be scrolled.
 pub fn Tree.scroll_of(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
     let n = scroller(t, e, b)

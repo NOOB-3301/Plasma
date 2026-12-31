@@ -100,7 +100,7 @@ pub enum LineKind { Auto, Line, Span, Named, NamedSpan }
 @derive(Eq)
 pub struct GridLine {
     pub kind: LineKind = .Auto
-    pub n: i32 = 0
+    pub n: i32 = 0             // 0 for a name alone, which also finds the edges of a grid area
     pub name: str = ""
 }
 
