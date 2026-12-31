@@ -134,9 +134,9 @@ fn effect(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) {
     let nd: js.ast.Node = node_of(u, n)
     match nd.kind {
         .Update => { gen_update(mut c, mut rt, mut u, nd, NOREG, false) }
-        .Logical if !(nd.a.to_u8() == js.ast.Op.Nullish.tag()) => {
+        .Logical if !(op_of(nd.a) is .Nullish) => {
             let end: Vec<u64> = []
-            cond(mut c, mut rt, mut u, nd.b, nd.a.to_u8() == js.ast.Op.Or.tag(), mut end)
+            cond(mut c, mut rt, mut u, nd.b, op_of(nd.a) is .Or, mut end)
             c.next = save
             effect(mut c, mut rt, mut u, nd.c)
             land_all(mut rt, end)

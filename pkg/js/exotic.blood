@@ -178,17 +178,17 @@ fn Rt.exotic_delete(mut rt: Rt, o: u64, k: u32) -> u64 {
 
 /// Keys of the exotic part, which come before the ordinary ones.
 fn Rt.exotic_keys(mut rt: Rt, o: u64) -> Vec<u32> {
-    let out: Vec<u32> = []
-    match rt.kind(o) {
-        K_PRIM => { let s: u64 = rt.heap[o + 2]; if is_str(s) { for i in 0..rt.str_len(s) { out.push(index_key(i)) }; out.push(A_length) } }
-        K_TYPED => { for i in 0..rt.typed_len(o) { out.push(index_key(i)) } }
-        K_MODNS => { out = rt.modns_keys(o) }
-        K_HOST => {
-            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
-            if rt.host_hooks[t] is .Some(h) { let f = h.keys; out = f(mut rt, o) }
-        }
-        _ => {}
+    let kind: u64 = rt.kind(o)
+    if kind == K_MODNS { return rt.modns_keys(o) }
+    if kind == K_HOST {
+        let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+        let found: Vec<u32> = []
+        if rt.host_hooks[t] is .Some(h) { let f = h.keys; f(mut rt, o, mut found) }
+        return found
     }
+    let out: Vec<u32> = []
+    if kind == K_PRIM { let s: u64 = rt.heap[o + 2]; if is_str(s) { for i in 0..rt.str_len(s) { out.push(index_key(i)) }; out.push(A_length) } }
+    if kind == K_TYPED { for i in 0..rt.typed_len(o) { out.push(index_key(i)) } }
     out
 }
 

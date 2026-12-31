@@ -1,0 +1,49 @@
+/// Runs JavaScript files, with `print`, `console.log`, timers and `performance.now`.
+///
+///     blood run --release jstools.run.main -- [--time] [-e CODE] file.js file.mjs ...
+namespace jstools.run
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.perf.now_ns()
+    let rt: js.Rt = jstools.host.new_rt()
+    let t1 = std.perf.now_ns()
+    let args = std.os.args()
+    let timed: bool = false
+    let failed: bool = false
+    let timers: u64 = rt.run_script(jstools.host.TIMERS, "timers")
+    if timers == js.EXC { rt.log.push("timers: ${take(mut rt)}") } else { let _h: u32 = rt.persist(timers) }
+    let i: u64 = 0
+    while i < args.len() && !failed {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "--time" { timed = true; continue }
+        let is_code: bool = a == "-e" && i < args.len()
+        let src: str = if is_code { args[i].clone() } else { std.sys.Fs.read_text(a)? }
+        if is_code { i += 1 }
+        let r: u64 = js.UNDEF
+        if a.ends_with(".mjs") {
+            let m: u32 = rt.add_module(std.path.normalize(a), src)
+            r = if m == 0 || !jstools.host.load_graph(mut rt, m) { js.EXC } else { rt.evaluate_module(m) }
+        } else { r = rt.run_script(src, if is_code { "code" } else { a.clone() }) }
+        if r == js.EXC { failed = true; let e: str = take(mut rt); rt.log.push("Uncaught $e") }
+        while true {
+            for e in jstools.host.settle(mut rt) { failed = true; rt.log.push("Uncaught $e") }
+            for l in rt.log { std.sys.Stdio.write_out("$l\n")? }
+            rt.log.clear()
+            if timers == js.EXC || rt.stopped { break }
+            let more: u64 = rt.call(timers, js.UNDEF, [])
+            if more == js.EXC { failed = true; let e: str = take(mut rt); rt.log.push("Uncaught $e"); continue }
+            if more != js.TRUE { break }
+        }
+    }
+    if timed { std.sys.Stdio.write_err_bytes("start ${(t1 - t0) / 1000} us, all ${(std.perf.now_ns() - t0) / 1000} us, ${rt.gc.collections} collections\n")? }
+    if failed { 1 } else { 0 }
+}
+
+fn take(mut rt: js.Rt) -> str {
+    if rt.stopped { return "stopped: too many steps" }
+    let e: u64 = rt.take_exc()
+    let s: str = rt.error_text(e)
+    if rt.syntax_at != "" { s = "$s (${rt.syntax_at})"; rt.syntax_at = "" }
+    s
+}

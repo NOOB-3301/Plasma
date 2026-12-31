@@ -191,6 +191,7 @@ pub struct Rt {
     pub job_head: u64 = 0
     pub rejected: Vec<u64> = []    // promises rejected without a handler this turn
     pub events: Vec<HostEvent> = []
+    pub log: Vec<str> = []         // lines a tool's `print` left for the host to write
     pub syntax_at: str = ""        // url:line:column of the last SyntaxError from loading a source
     pub var_names: Set<u32> = Set.new() // global names declared with var or function
     pub modules: Vec<Module> = []

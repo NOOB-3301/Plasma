@@ -78,7 +78,7 @@ pub fn Rt.proto(mut rt: Rt, class: u32) -> u64 {
 /// The constructor (heap index) of a class.
 @inline
 pub fn Rt.ctor(mut rt: Rt, class: u32) -> u64 {
-    if rt.protos[class] == 0 { rt.init_class(class) }
+    if rt.ctors[class] == 0 { rt.init_class(class) }
     rt.ctors[class].to_u64()
 }
 
@@ -88,8 +88,9 @@ fn Rt.init_class(mut rt: Rt, class: u32) {
     let parent: u32 = rt.classes[class].parent
     let kind: u64 = rt.classes[class].proto_kind
     let pp: u64 = if parent != 0 { rt.proto(parent) } else { ref_of(rt.intrinsics[I_OBJECT_PROTO]) }
-    let proto: u64 = rt.new_kind(kind, pp, 0)
-    if kind == K_ARRAY { rt.heap[proto + 2] = 0 }
+    // Object.prototype and Function.prototype exist from the start.
+    let proto: u64 = rt.protos[class].to_u64()
+    if proto == 0 { proto = rt.new_kind(kind, pp, 0); if kind == K_ARRAY { rt.heap[proto + 2] = 0 } }
     rt.protos[class] = proto.to_u32()
     let f = rt.classes[class].ctor
     let len: u32 = rt.classes[class].len
@@ -258,7 +259,7 @@ pub struct HostHooks {
     pub own: fn(mut Rt, u64, u32) -> Desc
     pub set: fn(mut Rt, u64, u32, u64) -> u64
     pub delete: fn(mut Rt, u64, u32) -> u64
-    pub keys: fn(mut Rt, u64) -> Vec<u32>
+    pub keys: fn(mut Rt, u64, mut Vec<u32>) -> ()
 }
 
 /// A wrapper object: `class` picks the prototype, `tag` (up to 16 bits) and `payload` are yours to read back

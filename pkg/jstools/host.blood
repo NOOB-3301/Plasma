@@ -1,0 +1,114 @@
+/// What the command-line tools give a script: print, timers, a clock and modules from files.
+namespace jstools.host
+
+pub fn new_rt() -> js.Rt {
+    let rt: js.Rt = js.Rt.new(move page.Page { doc: dom.Doc.new() })
+    let g: u64 = rt.global
+    rt.method(g, "print", 1, print)
+    rt.method(g, "queueMicrotask", 1, queue)
+    let c: u64 = rt.new_object()
+    let co: u64 = js.ref_of(c)
+    for n in ["log", "info", "warn", "error", "debug"] { rt.method(co, n, 0, print) }
+    let _c: u64 = rt.set_named(js.OBJ0 | g, "console", c)
+    let p: u64 = rt.new_object()
+    rt.method(js.ref_of(p), "now", 0, now)
+    let _p: u64 = rt.set_named(js.OBJ0 | g, "performance", p)
+    rt
+}
+
+fn print(mut rt: js.Rt, a: js.Args) -> u64 {
+    let line: str = ""
+    for i in 0..a.n {
+        let v: u64 = rt.arg(a, i)
+        let part: str = if js.is_obj(v) { rt.error_text(v) } else if js.is_sym(v) { rt.describe(v) } else {
+            let s: u64 = rt.to_str(v)
+            if s == js.EXC { return js.EXC }
+            rt.to_utf8(s)
+        }
+        line = if i == 0 { part } else { "$line $part" }
+    }
+    rt.log.push(line)
+    js.UNDEF
+}
+
+fn now(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num((std.perf.now_ns() / 1000).to_f64() / 1000.0) }
+
+fn queue(mut rt: js.Rt, a: js.Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_type("The callback must be a function") }
+    rt.queue_call(f, js.UNDEF)
+    js.UNDEF
+}
+
+/// Timers kept by a small script: `runTimers()` runs the earliest and answers whether there was one.
+pub const TIMERS: str = "(() => { let id = 0, seq = 0, q = [];
+globalThis.setTimeout = (f, ms = 0, ...a) => { q.push({ id: ++id, at: performance.now() + (+ms || 0), n: seq++, f, a }); return id; };
+globalThis.setInterval = (f, ms, ...a) => { const me = ++id; const go = () => { q.push({ id: me, at: performance.now() + (+ms || 0), n: seq++, f: () => { go(); f(...a); }, a: [] }); }; go(); return me; };
+globalThis.setImmediate = (f, ...a) => setTimeout(f, 0, ...a);
+globalThis.clearTimeout = globalThis.clearInterval = globalThis.clearImmediate = (i) => { q = q.filter((t) => t.id !== i); };
+return () => { if (!q.length) return false; let b = q[0]; for (const t of q) if (t.at < b.at || t.at === b.at && t.n < b.n) b = t; q.splice(q.indexOf(b), 1); b.f(...b.a); return true; }; })()"
+
+/// Loads what a module graph still lacks, from files. False when something threw.
+pub fn load_graph(mut rt: js.Rt, m: u32) -> bool needs { std.sys.Fs } {
+    while true {
+        let miss: Vec<(u32, u32, str)> = rt.missing_requests(m)
+        if miss.len() == 0 { return true }
+        for (x, i, spec) in miss {
+            let from: str = rt.modules[x].url.clone()
+            let kind: str = rt.request_type(x, i)
+            let t: u32 = load_module(mut rt, from, spec, kind)
+            if t == 0 { return false }
+            rt.link_request(x, i, t)
+        }
+    }
+    true
+}
+
+/// The module a specifier names, loaded when needed. 0 when that threw.
+pub fn load_module(mut rt: js.Rt, from: str, spec: str, kind: str) -> u32 needs { std.sys.Fs } {
+    if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with("/") {
+        rt.throw_type("Failed to resolve module specifier '$spec'")
+        return 0
+    }
+    let path: str = std.path.normalize(std.path.join(std.path.parent(from) ?? ".", spec))
+    let url: str = if kind == "" { path.clone() } else { "$path#$kind" }
+    let known: u32 = rt.find_module(url)
+    if known != 0 { return known }
+    let bad: bool = false
+    let src: str = std.sys.Fs.read_text(path) catch { _ => { bad = true; "" } }
+    if bad { rt.throw_type("Cannot load module '$path'"); return 0 }
+    if kind == "" { return rt.add_module(url, src) }
+    let s: u64 = rt.str(src)
+    if kind == "text" { return rt.add_value_module(url, s) }
+    let g: u64 = js.OBJ0 | rt.global
+    let j: u64 = rt.get_named(g, "JSON")
+    let v: u64 = if js.is_obj(j) { { let f: u64 = rt.get_named(j, "parse"); rt.call(f, j, [s]) } } else { rt.throw_type("unsupported: JSON modules") }
+    if v == js.EXC { return 0 }
+    rt.add_value_module(url, v)
+}
+
+/// Runs jobs and answers imports until nothing is left to do. Uncaught errors come back as text.
+pub fn settle(mut rt: js.Rt) -> Vec<str> needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    let waiting: Vec<u64> = []
+    while !rt.stopped {
+        rt.run_jobs()
+        if rt.events.len() == 0 { break }
+        let evs: Vec<js.HostEvent> = std.mem.take(mut rt.events)
+        for e in evs {
+            match e {
+                .Import { specifier, referrer, kind, ticket } => {
+                    let m: u32 = load_module(mut rt, referrer, specifier, kind)
+                    if m == 0 || !load_graph(mut rt, m) { let x: u64 = rt.take_exc(); rt.fail_import(ticket, x) }
+                    else { rt.finish_import(ticket, m) }
+                }
+                .Unhandled { promise, reason } => { waiting.push(promise); bad.push("(in promise) ${rt.error_text(reason)}") }
+                .Handled(p) => { for i in 0..waiting.len() { if waiting[i] == p { bad[i] = "" } } }
+                .Uncaught(x) => { waiting.push(0); bad.push(rt.error_text(x)) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for b in bad { if b != "" { out.push(b.clone()) } }
+    out
+}
