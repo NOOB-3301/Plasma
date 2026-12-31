@@ -38,7 +38,9 @@ fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
     if e.shape == s && e.key == k && (e.holder == 0 || e.epoch == rt.epoch) {
         let h: u64 = if e.holder == 0 { o } else { e.holder.to_u64() }
         let x: u64 = rt.heap[if e.at < IC_FAR { h + e.at.to_u64() } else { (rt.heap[h + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
-        rt.fill_get(ip, s, e.at, e.holder, method, x)
+        // A site that sees several shapes in turn would only rewrite itself each time.
+        rt.misses += 1
+        if (rt.misses & 7) == 0 || rt.code[ip + 2] == 0 { rt.fill_get(ip, s, e.at, e.holder, method, x) }
         if x < LAZY0 { return x }
         if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
     }

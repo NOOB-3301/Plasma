@@ -486,6 +486,11 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     let v: u64 = if (w & 0xFF) == B_RET { rt.stack[a] } else { UNDEF }
                     let s: u64 = rt.stack[base - 3]
                     if (s & FR_ANY) != 0 {
+                        if (s & FR_ANY) == FR_ENTRY {
+                            rt.base = rt.stack[base - 4] >> 32
+                            rt.top = s & 0xFFFF_FFFF
+                            return v
+                        }
                         rt.pc = pc
                         v = rt.leave_special(s, v)
                         if (s & FR_ENTRY) != 0 { return v }

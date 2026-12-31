@@ -340,14 +340,32 @@ fn Rt.concat_all(mut rt: Rt, from: u64, n: u64) -> u64 {
 fn Rt.make_arguments(mut rt: Rt, base: u64, mapped: bool, penv: u64, pc: u64, n: u32) -> u64 {
     let k: u64 = ref_of(rt.stack[rt.top - 1])
     let argc: u64 = rt.heap[k] & 0xFFFF_FFFF
-    let o: u64 = rt.new_kind(K_ARGS, ref_of(rt.intrinsics[I_OBJECT_PROTO]), 3)
-    if argc > 0 { let e: u64 = rt.reserve_elems(o, argc); for i in 0..argc { rt.heap[e + 1 + i] = rt.heap[k + 1 + i] } }
     let f: u64 = rt.stack[base - 1]
-    rt.def(o, A_length, uint(argc), WC)
-    if (rt.fns[rt.fn_of(ref_of(f))].flags & FN_STRICT) == 0 && !mapped || mapped { rt.def(o, A_callee, f, WC) }
-    else { let t: u64 = rt.intrinsic(I_THROWER); rt.def_accessor(o, A_callee, t, t, 0) }
-    let vals: u64 = rt.intrinsic(I_ARRAY_VALUES)
-    rt.def(o, SYM_iterator, vals, WC)
+    let which: u64 = if mapped || (rt.fns[rt.fn_of(ref_of(f))].flags & FN_STRICT) == 0 { 0 } else { 1 }
+    let like: ArgsLike = rt.args_like[which]
+    let first: u64 = kind_base(K_ARGS)
+    let o: u64 = 0
+    if like.head != 0 {
+        let vals: u64 = rt.intrinsics[I_ARRAY_VALUES]
+        o = rt.alloc(like.words)
+        rt.heap[o] = like.head
+        rt.heap[o + 1] = 0
+        for i in 2..first { rt.heap[o + i] = UNDEF }
+        rt.heap[o + first] = uint(argc)
+        rt.heap[o + first + 1] = if which == 0 { f } else { like.thrower }
+        rt.heap[o + first + 2] = vals
+    } else {
+        o = rt.new_kind(K_ARGS, ref_of(rt.intrinsics[I_OBJECT_PROTO]), 3)
+        rt.def(o, A_length, uint(argc), WC)
+        if which == 0 { rt.def(o, A_callee, f, WC) }
+        else { let t: u64 = rt.intrinsic(I_THROWER); rt.def_accessor(o, A_callee, t, t, 0) }
+        let vals: u64 = rt.intrinsic(I_ARRAY_VALUES)
+        rt.def(o, SYM_iterator, vals, WC)
+        let thrower: u64 = if which == 0 { 0 } else { rt.heap[o + first + 1] }
+        if which == 1 { rt.persist_value(thrower) }
+        rt.args_like[which] = ArgsLike { head: rt.heap[o], words: rt.cell_words(first + 3), thrower }
+    }
+    if argc > 0 { let e: u64 = rt.reserve_elems(o, argc); for i in 0..argc { rt.heap[e + 1 + i] = rt.heap[k + 1 + i] } }
     if mapped {
         let m: u64 = if argc < n.to_u64() { argc } else { n.to_u64() }
         let c: u64 = rt.alloc_exact((m + 2) | (K_VALUES << 32), m + 2, 0)

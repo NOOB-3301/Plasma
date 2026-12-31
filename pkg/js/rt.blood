@@ -56,6 +56,14 @@ pub const FN_FIELDS: u32 = 1024   // synthetic class field initializer
 pub const FN_ARGS: u32 = 4096     // entry keeps all arguments: `arguments`, rest parameters
 pub const FN_DYNENV: u32 = 8192   // a sloppy direct eval can add names
 
+/// What an `arguments` object looks like, taken from the first one made: sloppy, strict.
+@derive(Copy)
+pub struct ArgsLike {
+    pub head: u64 = 0
+    pub words: u64 = 0
+    pub thrower: u64 = 0   // the strict kind's accessor `callee`
+}
+
 @derive(Copy)
 pub struct Handler {
     pub start: u32
@@ -208,6 +216,8 @@ pub struct Rt {
     pub last_move: u64 = 0         // while compiling: the end of the code when a MOV was last and may take another
     pub quiet_proto: u64 = 0       // a prototype with nothing for `for in`, as of `quiet_epoch`
     pub quiet_epoch: u64 = std.u64.MAX
+    pub misses: u64 = 0
+    pub args_like: [ArgsLike; 2] = [.{}, .{}]
     // Limits
     pub depth: u64 = 0             // nested `run` calls on the machine stack
     pub steps: u64 = 0             // safepoints passed, in units of POLL
