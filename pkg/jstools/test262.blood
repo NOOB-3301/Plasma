@@ -1,0 +1,295 @@
+/// Runs the test262 suite and prints the pass rate per directory and why tests failed.
+///
+///     blood run --release jstools.test262.main -- CHECKOUT PATH... [--width N] [--not PATH]... [--all-features]
+///
+/// A PATH is below `test/`, like `language/statements`. Tests run in child processes, so that one that
+/// crashes the engine counts as one failure. Every failure is listed in `/tmp/test262-failures.txt`.
+namespace jstools.test262
+
+/// Features the engine leaves out by design; their tests don't count.
+const SKIPPED: [str; 17] = [
+    "decorators", "source-phase-imports", "source-phase-imports-module-source", "import-defer",
+    "explicit-resource-management", "import-text", "import-bytes", "Temporal", "ShadowRealm", "Atomics",
+    "SharedArrayBuffer", "IsHTMLDDA", "cross-realm", "tail-call-optimization", "Atomics.waitAsync", "immutable-arraybuffer",
+    "nonextensible-applies-to-private",
+]
+const CHUNK: u64 = 400
+
+struct Meta {
+    module: bool = false
+    only_strict: bool = false
+    no_strict: bool = false
+    raw: bool = false
+    is_async: bool = false
+    phase: str = ""       // of an expected error
+    error: str = ""
+    includes: Vec<str> = []
+    features: Vec<str> = []
+}
+
+fn read_meta(src: str) -> Meta {
+    let m: Meta = Meta {}
+    let a: u64 = src.find("/*---") ?? src.len()
+    let b: u64 = src.find("---*/") ?? src.len()
+    if a >= b { return m }
+    let part: str = ""
+    for line in src[a + 5..b].lines() {
+        let t: str = line.trim().clone()
+        let top: bool = !line.starts_with(" ") && t.contains(":")
+        if top { part = t[0..t.find(":") ?? 0].clone() }
+        let rest: str = if top { t[(t.find(":") ?? 0) + 1..].trim().clone() } else { t.clone() }
+        match part {
+            "negative" => {
+                if rest.starts_with("phase:") { m.phase = rest[6..].trim().clone() }
+                if rest.starts_with("type:") { m.error = rest[5..].trim().clone() }
+            }
+            "flags" => { for w in words(rest) { match w {
+                "module" => { m.module = true }
+                "onlyStrict" => { m.only_strict = true }
+                "noStrict" => { m.no_strict = true }
+                "raw" => { m.raw = true }
+                "async" => { m.is_async = true }
+                _ => {}
+            } } }
+            "includes" => { for w in words(rest) { m.includes.push(w.clone()) } }
+            "features" => { for w in words(rest) { m.features.push(w.clone()) } }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// The items of `[a, b]` or `- a`.
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("[", "").replace("]", "").split(",") {
+        let t: str = w.trim().clone()
+        if t.starts_with("- ") { t = t[2..].trim().clone() }
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+fn first_line(s: str) -> str { for l in s.lines() { return l.clone() }; "" }
+
+// ---- One test
+
+fn harness(root: str, name: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+    if cache.get_view(name) is .Some(s) { return s.to_owned() }
+    let s: str = std.sys.Fs.read_text("$root/harness/$name") catch { _ => "throw new Error('no harness file $name')" }
+    cache.insert(name.clone(), s.clone())
+    s
+}
+
+fn eval_script(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == js.EXC { return js.EXC }
+    let t: str = rt.to_utf8(s)
+    rt.run_script(t, "evalScript")
+}
+fn collect(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.want_gc = true; js.UNDEF }
+fn detach(mut rt: js.Rt, a: js.Args) -> u64 { let b: u64 = rt.arg(a, 0); let _data: Vec<u8> = rt.detach_buffer(b); js.NULL }
+
+fn thrown(mut rt: js.Rt) -> (str, str) {
+    if rt.stopped { return ("Stopped", "ran too long") }
+    let e: u64 = rt.take_exc()
+    let name: str = "?"
+    if js.is_obj(e) {
+        let c: u64 = rt.get_named(e, "constructor")
+        if js.is_obj(c) { let n: u64 = rt.get_named(c, "name"); if js.is_str(n) { name = rt.to_utf8(n) } }
+    }
+    let text: str = rt.error_text(e)
+    (name, first_line(text))
+}
+
+/// "" when it passed, else why not.
+fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+    let rt: js.Rt = jstools.host.new_rt()
+    jstools.host.add_shim(mut rt)
+    rt.max_steps = 400
+    let h: u64 = rt.new_object()
+    let ho: u64 = js.ref_of(h)
+    let g: u64 = js.OBJ0 | rt.global
+    let _g: u64 = rt.set_named(h, "global", g)
+    rt.method(ho, "evalScript", 1, eval_script)
+    rt.method(ho, "gc", 0, collect)
+    rt.method(ho, "detachArrayBuffer", 1, detach)
+    let _h: u64 = rt.set_named(g, "$$262", h)
+    if !m.raw {
+        let need: Vec<str> = ["assert.js", "sta.js"]
+        if m.is_async { need.push("doneprintHandle.js") }
+        for i in m.includes { need.push(i.clone()) }
+        for n in need {
+            let s: str = harness(root, n, mut cache)
+            if rt.run_script(s, n) == js.EXC { let (_, t): (str, str) = thrown(mut rt); return "harness $n: $t" }
+        }
+    }
+    let phase: str = "parse"
+    let r: u64 = js.UNDEF
+    if m.module {
+        let id: u32 = rt.add_module(path, src)
+        if id == 0 { r = js.EXC } else {
+            phase = "resolution"
+            if !jstools.host.load_graph(mut rt, id) || !rt.link_module(id) { r = js.EXC } else {
+                phase = "runtime"
+                let p: u64 = rt.evaluate_module(id)
+                let bad: Vec<str> = jstools.host.settle(mut rt)
+                if p == js.EXC { r = js.EXC }
+                else if rt.promise_state(p) == 2 { rt.exc = rt.promise_value(p); r = js.EXC }
+                else if bad.len() > 0 && !m.is_async { return "uncaught ${bad[0]}" }
+            }
+        }
+    } else {
+        let text: str = if strict { "\"use strict\";$src" } else { src.clone() }
+        rt.syntax_at = ""
+        r = rt.run_script(text, path)
+        if r != js.EXC || rt.syntax_at == "" { phase = "runtime" }
+    }
+    if r == js.EXC {
+        let (name, text): (str, str) = thrown(mut rt)
+        if m.phase == "" { return "$phase: $text" }
+        if m.error != name { return "expected ${m.error}, got $text" }
+        if m.phase != phase && !(m.phase == "resolution" || phase == "resolution") { return "expected an error at ${m.phase}, got one at $phase" }
+        return ""
+    }
+    if m.phase != "" { return "expected ${m.error} at ${m.phase}, got none" }
+    if !m.module { for b in jstools.host.settle(mut rt) { if !m.is_async { return "uncaught ${first_line(b)}" } } }
+    if rt.stopped { return "ran too long" }
+    if m.is_async {
+        for l in rt.log {
+            if l == "Test262:AsyncTestComplete" { return "" }
+            if l.starts_with("Test262:AsyncTestFailure") { return l.clone() }
+        }
+        return "never called $$DONE"
+    }
+    ""
+}
+
+fn worker(root: str, list: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let cache: Map<str, str> = Map.new()
+    let i: u64 = 0
+    let all: str = std.sys.Fs.read_text(list)?
+    for path in all.lines() {
+        i += 1
+        if i <= from { continue }
+        if i > to { break }
+        let src: str = std.sys.Fs.read_text("$root/test/$path")?
+        let m: Meta = read_meta(src)
+        let why: str = ""
+        for f in m.features { for s in SKIPPED { if f == s { why = "skip $f" } } }
+        if why == "" {
+            let full: str = "$root/test/$path"
+            if m.module || m.raw || !m.only_strict { let w: str = run_one(root, full, src, m, false, mut cache); if w != "" { why = "fail $w" } }
+            if why == "" && !m.module && !m.raw && !m.no_strict { let w: str = run_one(root, full, src, m, true, mut cache); if w != "" { why = "fail strict: $w" } }
+        }
+        let out: str = if why == "" { "ok" } else { why.replace("\n", " ") }
+        std.sys.Stdio.write_out("${i - 1} $out\n")?
+    }
+}
+
+// ---- All tests
+
+fn lines(v: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for s in v { b.push_str(s); b.push_byte('\n') }
+    std.text.from_utf8_lossy(b)
+}
+
+fn walk(root: str, dir: str, not: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in not { if dir == n || dir.starts_with("$n/") { return } }
+    let entries = std.sys.Fs.list("$root/test/$dir")?
+    let names: Vec<(str, bool)> = []
+    for e in entries { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort()
+    for (n, is_dir) in names {
+        let p: str = "$dir/$n"
+        if is_dir { walk(root, p, not, mut out)?; continue }
+        if n.ends_with(".js") && !n.contains("_FIXTURE") { out.push(p) }
+    }
+}
+
+@derive(Copy)
+struct Tally { ok: u64 = 0, bad: u64 = 0, skip: u64 = 0 }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 5 && args[0] == "--worker" {
+        worker(args[1], args[2], args[3].parse_u64() ?? 0, args[4].parse_u64() ?? 0)?
+        return 0
+    }
+    if args.len() < 2 { std.sys.Stdio.write_out("usage: test262 CHECKOUT PATH... [--width N] [--not PATH]...\n")?; return 2 }
+    let root: str = args[0].clone()
+    let width: u64 = 2
+    let not: Vec<str> = []
+    let dirs: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--width" { width = args[i + 1].parse_u64() ?? 2; i += 2; continue }
+        if args[i] == "--not" { not.push(args[i + 1].clone()); i += 2; continue }
+        dirs.push(args[i].clone())
+        i += 1
+    }
+    let tests: Vec<str> = []
+    for d in dirs { if d.ends_with(".js") { tests.push(d.clone()) } else { walk(root, d, not, mut tests)? } }
+    let list: str = "/tmp/test262-list-${std.sys.Process.pid()}.txt"
+    std.sys.write_text(list, lines(tests))?
+    let results: Vec<str> = Vec.filled(tests.len(), "")
+    let me: str = std.sys.Process.self_path()?
+    let todo: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < tests.len() { let to: u64 = std.num.min(at + CHUNK, tests.len()); todo.push((at, to)); at = to }
+    while todo.len() > 0 {
+        let cmds: Vec<std.sys.Command> = []
+        for (a, b) in todo {
+            let c: std.sys.Command = std.sys.command(me)
+            c.args = ["--worker", root.clone(), list.clone(), "$a", "$b"]
+            c.timeout_ns = 100_000_000_000
+            cmds.push(c)
+        }
+        let outs: Vec<std.sys.Output> = std.sys.run_batch(cmds, width)?
+        let next: Vec<(u64, u64)> = []
+        for n in 0..outs.len() {
+            let (a, b): (u64, u64) = todo[n]
+            let done: u64 = a
+            for l in outs[n].stdout.lines() {
+                let sp: u64 = l.find(" ") ?? 0
+                let k: u64 = l[0..sp].parse_u64() ?? 0
+                if k < results.len() { results[k] = l[sp + 1..].clone(); done = k + 1 }
+            }
+            if done < b {
+                let why: str = first_line(outs[n].stderr)
+                results[done] = "fail CRASH $why"
+                if done + 1 < b { next.push((done + 1, b)) }
+            }
+        }
+        todo = next
+    }
+    std.sys.Fs.remove(list)?
+    let groups: Map<str, Tally> = Map.new()
+    let names: Vec<str> = []
+    let all: Tally = Tally {}
+    let failures: Vec<str> = []
+    for i in 0..tests.len() {
+        let parts: Vec<str> = []
+        for p in tests[i].split("/") { parts.push(p.clone()) }
+        let depth: u64 = std.num.min(3, parts.len() - 1)
+        let g: str = parts[0].clone()
+        for d in 1..depth { g = "$g/${parts[d]}" }
+        let t: Tally = Tally {}
+        if groups.get_view(g) is .Some(x) { t = x } else { names.push(g.clone()) }
+        if results[i] == "ok" { t.ok += 1; all.ok += 1 }
+        else if results[i].starts_with("skip") { t.skip += 1; all.skip += 1 }
+        else { t.bad += 1; all.bad += 1; failures.push("${tests[i]}: ${results[i]}") }
+        groups.insert(g, t)
+    }
+    std.sys.write_text("/tmp/test262-failures.txt", lines(failures))?
+    for n in names { let t: Tally = groups.get(n) ?? Tally {}; std.sys.Stdio.write_out("${line(t)}  $n\n")? }
+    std.sys.Stdio.write_out("${line(all)}  all\n")?
+    if all.bad == 0 { 0 } else { 1 }
+}
+
+fn line(t: Tally) -> str {
+    let n: u64 = t.ok + t.bad
+    let p: u64 = if n == 0 { 0 } else { t.ok * 1000 / n }
+    "${p / 10}.${p % 10}%\t${t.ok}/$n\tskipped ${t.skip}"
+}

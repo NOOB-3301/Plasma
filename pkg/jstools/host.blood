@@ -16,6 +16,50 @@ pub fn new_rt() -> js.Rt {
     rt
 }
 
+/// Defines the library functions the engine doesn't have yet, written in JavaScript.
+pub fn add_shim(mut rt: js.Rt) {
+    let f: u64 = rt.run_script(jstools.shim.SOURCE, "shim.js")
+    if f == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t"); return }
+    rt.root(f)
+    let at: u64 = js.ref_of(f)
+    rt.method(at, "unit", 0, shim_unit)
+    rt.method(at, "make", 0, shim_make)
+    rt.method(at, "cut", 0, shim_cut)
+    rt.method(at, "imul", 0, shim_imul)
+    rt.method(at, "floor", 0, shim_floor)
+    let a: u64 = rt.get_named(f, "unit")
+    let b: u64 = rt.get_named(f, "make")
+    let c: u64 = rt.get_named(f, "cut")
+    let d: u64 = rt.get_named(f, "imul")
+    let e: u64 = rt.get_named(f, "floor")
+    if rt.call(f, js.UNDEF, [a, b, c, d, e]) == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t") }
+    rt.unroot_to(rt.root_mark() - 1)
+}
+fn shim_unit(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.arg(a, 0)
+    let i: f64 = js.f64_of(rt.arg(a, 1))
+    if i < 0.0 || i >= rt.str_len(s).to_f64() { return js.num(std.f64.NAN) }
+    { let t: js.Text = rt.text(s); js.int(rt.unit(t, i.to_u64()).to_i32()) }
+}
+fn shim_make(mut rt: js.Rt, a: js.Args) -> u64 {
+    let u: Vec<u16> = []
+    for i in 0..a.n { let .Some(x) = rt.to_i32(rt.arg(a, i)) else { return js.EXC }; u.push(x.to_u32().to_u16()) }
+    rt.str_utf16(u)
+}
+fn shim_cut(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.arg(a, 0)
+    let n: f64 = rt.str_len(s).to_f64()
+    let x: f64 = std.f64.clamp(js.f64_of(rt.arg(a, 1)), 0.0, n)
+    let y: f64 = std.f64.clamp(js.f64_of(rt.arg(a, 2)), x, n)
+    rt.substring(s, x.to_u64(), y.to_u64())
+}
+fn shim_imul(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(y) = rt.to_i32(rt.arg(a, 1)) else { return js.EXC }
+    js.int(x.wrapping_mul(y))
+}
+fn shim_floor(mut rt: js.Rt, a: js.Args) -> u64 { js.num(js.f64_of(rt.arg(a, 0)).floor()) }
+
 fn print(mut rt: js.Rt, a: js.Args) -> u64 {
     let line: str = ""
     for i in 0..a.n {

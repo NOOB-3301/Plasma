@@ -1,0 +1,44 @@
+/// Library functions that test harnesses and benchmarks need while the engine has none.
+namespace jstools.shim
+
+pub const SOURCE: str = r#"// Library functions that test harnesses and benchmarks need while the engine has none. Defines only what is missing.
+((unit, make, cut, imul, floor) => {
+  const add = (o, m) => { for (const k of Object.getOwnPropertyNames(m)) if (!Object.hasOwn(o, k)) Object.defineProperty(o, k, { value: m[k], writable: true, configurable: true, enumerable: false }); };
+  const S = String.prototype, g = globalThis, T = Object.getPrototypeOf(Uint8Array.prototype);
+  if (!Object.hasOwn(T, "byteLength")) Object.defineProperty(T, "byteLength", { get() { throw new TypeError("unsupported: typed arrays"); }, configurable: true });
+  if (!g.Math) add(g, { Math: Object.create(Object.prototype, { [Symbol.toStringTag]: { value: "Math", configurable: true } }) });
+  let seed = 1;
+  add(Math, {
+    max(...a) { let r = -Infinity; for (let i = 0; i < a.length; i++) { const x = +a[i]; if (x !== x) r = NaN; else if (x > r || x === 0 && r === 0 && 1 / r < 0) r = x; } return r; },
+    min(...a) { let r = Infinity; for (let i = 0; i < a.length; i++) { const x = +a[i]; if (x !== x) r = NaN; else if (x < r || x === 0 && r === 0 && 1 / x < 0) r = x; } return r; },
+    floor(x) { return floor(+x); }, ceil(x) { return -floor(-x); }, trunc(x) { x = +x; return x < 0 ? -floor(-x) : floor(x); }, round(x) { return floor(+x + 0.5); },
+    abs(x) { x = +x; return x < 0 ? -x : x === 0 ? 0 : x; }, sign(x) { x = +x; return x > 0 ? 1 : x < 0 ? -1 : x; }, pow(a, b) { return a ** b; }, sqrt(x) { return x ** 0.5; },
+    imul, clz32(x) { x >>>= 0; let n = 0; if (!x) return 32; while (!(x & 0x80000000)) { x = x << 1 >>> 0; n++; } return n; },
+    random() { seed = imul(seed, 48271) & 0x7fffffff; return seed / 0x80000000; },
+    log(x) { x = +x; if (x <= 0) return x === 0 ? -Infinity : NaN; let k = 0; while (x > 1.5) { x /= 2; k++; } while (x < 0.75) { x *= 2; k--; } const y = (x - 1) / (x + 1); let s = 0, t = y; for (let i = 1; i < 60; i += 2) { s += t / i; t *= y * y; } return 2 * s + k * 0.6931471805599453; },
+    LN2: 0.6931471805599453, PI: 3.141592653589793, E: 2.718281828459045,
+  });
+  add(g, { isNaN(x) { x = +x; return x !== x; }, isFinite(x) { x = +x; return x - x === 0; }, parseInt(s, r) { s = String(s).trim(); let m = 1; if (s[0] === "-") { m = -1; s = s.slice(1); } r = r || 10; if (s.startsWith("0x")) { r = 16; s = s.slice(2); } let v = NaN; for (const c of s) { const d = "0123456789abcdefghijklmnopqrstuvwxyz".indexOf(c.toLowerCase()); if (d < 0 || d >= r) break; v = (v !== v ? 0 : v) * r + d; } return m * v; }, parseFloat(s) { return +s; } });
+  add(Number, { MAX_VALUE: 1.7976931348623157e308, MIN_VALUE: 5e-324, POSITIVE_INFINITY: Infinity, NEGATIVE_INFINITY: -Infinity, NaN: NaN, MAX_SAFE_INTEGER: 9007199254740991, MIN_SAFE_INTEGER: -9007199254740991, EPSILON: 2 ** -52,
+    isNaN(x) { return x !== x; }, isFinite(x) { return typeof x === "number" && x - x === 0; }, isInteger(x) { return typeof x === "number" && x - x === 0 && floor(x) === x; }, isSafeInteger(x) { return Number.isInteger(x) && x <= 9007199254740991 && x >= -9007199254740991; } });
+  add(Number.prototype, { toFixed(n = 0) { const x = floor(this * 10 ** n + 0.5) / 10 ** n; let s = String(x); if (n > 0) { let i = s.indexOf("."); if (i < 0) { i = s.length; s += "."; } while (s.length - i - 1 < n) s += "0"; } return s; } });
+  add(String, { fromCharCode: make, raw(t, ...v) { const r = t.raw; let s = ""; for (let i = 0; i < r.length; i++) s += r[i] + (i < v.length && i + 1 < r.length ? v[i] : ""); return s; } });
+  const int = (x, d) => x === undefined ? d : Math.trunc(x) || 0;
+  add(S, {
+    charCodeAt(i) { return unit(String(this), int(i, 0)); }, charAt(i) { return cut(String(this), int(i, 0), int(i, 0) + 1); }, at(i) { const s = String(this); i = int(i, 0); return s[i < 0 ? i + s.length : i]; },
+    codePointAt(i) { const s = String(this); i = int(i, 0); const a = unit(s, i), b = unit(s, i + 1); if (a !== a) return undefined; return a >= 0xD800 && a < 0xDC00 && b >= 0xDC00 && b < 0xE000 ? (a - 0xD800) * 1024 + b - 0xDC00 + 0x10000 : a; },
+    slice(a, b) { const s = String(this), n = s.length; a = int(a, 0); b = int(b, n); if (a < 0) a = Math.max(0, a + n); if (b < 0) b += n; return cut(s, a, Math.min(b, n)); },
+    substring(a, b) { const s = String(this), n = s.length; a = Math.min(n, Math.max(0, int(a, 0))); b = Math.min(n, Math.max(0, int(b, n))); return a < b ? cut(s, a, b) : cut(s, b, a); },
+    substr(a, l) { const s = String(this); a = int(a, 0); if (a < 0) a = Math.max(0, a + s.length); return s.slice(a, l === undefined ? s.length : a + l); },
+    indexOf(x, i = 0) { const s = String(this); x = String(x); const n = x.length; for (i = Math.max(0, i); i + n <= s.length; i++) if (cut(s, i, i + n) === x) return i; return -1; },
+    lastIndexOf(x, i) { const s = String(this); x = String(x); const n = x.length; for (i = Math.min(int(i, s.length), s.length - n); i >= 0; i--) if (cut(s, i, i + n) === x) return i; return -1; },
+    includes(x, i) { return this.indexOf(x, i) >= 0; }, startsWith(x, i = 0) { x = String(x); return cut(String(this), i, i + x.length) === x; }, endsWith(x) { x = String(x); const s = String(this); return s.length >= x.length && cut(s, s.length - x.length, s.length) === x; },
+    split(d, m) { const s = String(this), r = []; if (d === undefined) return [s]; d = String(d); if (d === "") { for (let i = 0; i < s.length; i++) r.push(s[i]); return r; } let i = 0; for (;;) { const j = s.indexOf(d, i); if (j < 0) break; r.push(cut(s, i, j)); i = j + d.length; } r.push(cut(s, i, s.length)); return r; },
+    replace(a, b) { const s = String(this); a = String(a); const i = s.indexOf(a); if (i < 0) return s; return cut(s, 0, i) + (typeof b === "function" ? b(a, i, s) : b) + cut(s, i + a.length, s.length); },
+    replaceAll(a, b) { return this.split(a).join(b); }, concat(...a) { let s = String(this); for (const x of a) s += x; return s; },
+    toUpperCase() { let r = ""; const s = String(this); for (let i = 0; i < s.length; i++) { const c = unit(s, i); r += c > 96 && c < 123 ? make(c - 32) : s[i]; } return r; }, toLowerCase() { let r = ""; const s = String(this); for (let i = 0; i < s.length; i++) { const c = unit(s, i); r += c > 64 && c < 91 ? make(c + 32) : s[i]; } return r; },
+    trim() { const s = String(this); let a = 0, b = s.length; while (a < b && " \n\t\r\u00a0\ufeff\v\f".indexOf(s[a]) >= 0) a++; while (b > a && " \n\t\r\u00a0\ufeff\v\f".indexOf(s[b - 1]) >= 0) b--; return cut(s, a, b); },
+    repeat(n) { let r = ""; const s = String(this); while (n-- > 0) r += s; return r; }, padStart(n, f = " ") { let s = String(this); while (s.length < n) s = f + s; return s; }, padEnd(n, f = " ") { let s = String(this); while (s.length < n) s += f; return s; },
+    localeCompare(b) { const a = String(this); return a < b ? -1 : a > b ? 1 : 0; },
+  });
+})"#
