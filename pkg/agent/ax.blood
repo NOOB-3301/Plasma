@@ -1,0 +1,352 @@
+/// The accessibility tree: what a page says to someone who can't see it, which is also what an agent needs.
+///
+/// Built from the document and its styles; no layout is needed. Elements without meaning are left out and
+/// their children move up. `Node.brk` keeps what the eye would see: whether a thing starts a new line.
+namespace agent.ax
+
+// Node.flags
+pub const CHECKED: u32 = 1
+pub const UNCHECKED: u32 = 2
+pub const MIXED: u32 = 4
+pub const EXPANDED: u32 = 8
+pub const COLLAPSED: u32 = 0x10
+pub const SELECTED: u32 = 0x20
+pub const DISABLED: u32 = 0x40
+pub const PRESSED: u32 = 0x80
+pub const UNPRESSED: u32 = 0x100
+pub const INVALID: u32 = 0x200
+pub const REQUIRED: u32 = 0x400
+pub const CURRENT: u32 = 0x800
+pub const FOCUSED: u32 = 0x1000
+pub const READONLY: u32 = 0x2000
+pub const BUSY: u32 = 0x4000
+pub const MODAL: u32 = 0x8000
+pub const POPUP: u32 = 0x1_0000
+pub const LIVE: u32 = 0x2_0000
+pub const MULTI: u32 = 0x4_0000
+pub const SPACE: u32 = 0x8_0000      // white space lies between this and what comes before it on the line
+pub const PASSWORD: u32 = 0x10_0000
+
+// Node.brk
+pub const FLOW: u8 = 0               // goes on in the same line of text
+pub const BESIDE: u8 = 1             // next to the one before, as in a toolbar
+pub const LINE: u8 = 2               // starts a new line
+
+pub struct Node {
+    pub node: u32 = 0                // DOM node: an element, or the first text node of a run
+    pub gen: u16 = 0
+    pub role: u8 = 0
+    pub level: u8 = 0
+    pub brk: u8 = 0
+    pub flags: u32 = 0
+    /// Accessible name; for text, the text.
+    pub name: str = ""
+    pub value: str = ""
+    pub desc: str = ""
+    pub parent: u32 = 0
+    pub first: u32 = 0
+    pub last: u32 = 0
+    pub next: u32 = 0
+}
+
+pub struct Tree {
+    pub n: Vec<Node> = []            // entry 0 is the document
+    pub of: Map<u32, u32> = Map.new()   // by DOM node
+    /// The open modal dialog everything else is inert behind, 0 = none.
+    pub modal: u32 = 0
+}
+
+pub fn Tree.has(t: Tree, i: u32, flag: u32) -> bool { t.n[i].flags & flag != 0 }
+
+/// The next entry in tree order below `within`, 0 at the end.
+pub fn Tree.next_in(t: Tree, i: u32, within: u32) -> u32 {
+    if t.n[i].first != 0 { return t.n[i].first }
+    t.skip_in(i, within)
+}
+
+/// The next entry after everything inside `i`.
+pub fn Tree.skip_in(t: Tree, i: u32, within: u32) -> u32 {
+    let x = i
+    while x != within {
+        if t.n[x].next != 0 { return t.n[x].next }
+        if x == 0 { return 0 }
+        x = t.n[x].parent
+    }
+    0
+}
+
+/// The entry for a DOM node, or for the nearest element around it that has one.
+pub fn Tree.around(t: Tree, d: dom.Doc, node: u32) -> u32 {
+    let n = node
+    while n != 0 {
+        if t.of.lookup(n) is .Some(i) { return i }
+        n = d.flat_parent(n)
+    }
+    0
+}
+
+struct Build {
+    t: Tree = Tree {}
+    pend: u8 = LINE
+    lead: bool = false
+    space: bool = false
+    lines: u32 = 0                   // hard breaks met, to tell a one-line item from a block of text
+    emitted: u32 = 0
+}
+
+/// The tree of a page whose styles are up to date.
+pub fn build(d: dom.Doc, s: css.Styles) -> Tree {
+    let b = Build {}
+    b.t.n.push(Node { node: d.root, role: agent.role.DOCUMENT_ROOT })
+    let modal = open_modal(d, s)
+    let body = d.body()
+    if modal != 0 {
+        walk(mut b, d, s, modal, 0, false, false)
+        b.t.modal = b.t.of.lookup(modal) ?? 0
+    } else if body != 0 { walk(mut b, d, s, body, 0, false, false) }
+    move b.t
+}
+
+/// The `<dialog>` opened last with `showModal`.
+pub fn open_modal(d: dom.Doc, s: css.Styles) -> u32 {
+    let found: u32 = 0
+    let n = d.body()
+    if n == 0 { return 0 }
+    let top = n
+    while n != 0 {
+        if d.is_html(n, dom.names.DIALOG) && s.has(n) { if d.elem(n).form is .Some(f) { if f.view().modal { found = n } } }
+        n = d.next_elem_in(n, top)
+    }
+    found
+}
+
+fn add(mut b: Build, d: dom.Doc, move x: Node, parent: u32) -> u32 {
+    let i = b.t.n.len().to_u32()
+    x.brk = b.pend
+    if b.space { x.flags |= SPACE }
+    if b.pend == LINE { b.lines += 1 }
+    b.pend = FLOW
+    b.lead = false
+    b.space = false
+    b.emitted += 1
+    x.parent = parent
+    x.gen = d.nodes[x.node].gen
+    let node = x.node
+    b.t.n.push(move x)
+    let last = b.t.n[parent].last
+    if last == 0 { b.t.n[parent].first = i } else { b.t.n[last].next = i }
+    b.t.n[parent].last = i
+    b.t.of.insert(node, i)
+    i
+}
+
+fn want(mut b: Build, brk: u8) { if brk > b.pend { b.pend = brk } }
+
+/// Whether children of this box sit beside each other.
+fn is_rowish(c: css.Computed) -> bool {
+    match c.display {
+        .Flex | .InlineFlex => c.flex_direction is .Row | .RowReverse
+        .Grid | .InlineGrid => true
+        _ => false
+    }
+}
+fn is_inline(c: css.Computed) -> bool { c.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents }
+
+fn text(mut b: Build, d: dom.Doc, node: u32, raw: str, parent: u32) {
+    let t = agent.names.squash(raw)
+    let blank = t.is_empty()
+    if raw.len() > 0 && (blank || dom.is_space(raw.byte(0))) { b.space = true }
+    if blank { return }
+    // Text that goes on in the same run joins it: "Total: " and "3" are one thing to read.
+    let last = b.t.n[parent].last
+    if b.pend == FLOW && last != 0 && b.t.n[last].role == agent.role.TEXT {
+        if b.space { b.t.n[last].name.push(" ") }
+        b.t.n[last].name.push(t)
+        b.space = false
+    } else { let _ = add(mut b, d, Node { node: node, role: agent.role.TEXT, name: t }, parent) }
+    if dom.is_space(raw.byte(raw.len() - 1)) { b.space = true }
+}
+
+fn generated(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, before: bool, parent: u32) {
+    let t = agent.names.generated(d, s, n, before)
+    if t.len() > 0 {
+        let last = b.t.n[parent].last
+        if b.pend == FLOW && last != 0 && b.t.n[last].role == agent.role.TEXT { b.t.n[last].name.push(t) }
+        else { let _ = add(mut b, d, Node { node: n, role: agent.role.TEXT, name: agent.names.squash(t) }, parent) }
+    }
+}
+
+fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool, in_click: bool) {
+    if d.kind(n) == dom.Kind.Text {
+        let p = d.flat_parent(n)
+        if s.has(p) && s.get(p).inh.visibility == css.Visibility.Visible { text(mut b, d, n, d.data(n), parent) }
+        return
+    }
+    if !d.is_element(n) || !s.has(n) { return }
+    if d.attr_is(n, dom.names.ARIA_HIDDEN, "true") || d.has_attr(n, dom.names.INERT) { return }
+    let c = s.get(n)
+    if d.is_html(n, dom.names.BR) { want(mut b, LINE); return }
+    let inline = is_inline(c)
+    let rowish = is_rowish(c)
+    if item { want(mut b, BESIDE); b.lead = true }
+    else if !inline && !b.lead { want(mut b, LINE) }
+    else if c.display is .InlineBlock | .InlineFlex { b.space = true }
+    let lines = b.lines
+    let emitted = b.emitted
+    let visible = c.inh.visibility == css.Visibility.Visible
+    let role = if visible { agent.names.role_of(d, s, n) } else { agent.role.NONE }
+    let at = parent
+    let clicks = in_click
+    if role == agent.role.GENERIC || role == agent.role.NONE || role == agent.role.PARAGRAPH {
+        if visible && !in_click && role != agent.role.NONE && reacts(d, s, n) {
+            let nm = agent.names.of(d, s, n, agent.role.CLICKABLE)
+            if nm.len() > 0 && nm.len() <= 200 && !holds_controls(d, s, n) {
+                at = add(mut b, d, Node { node: n, role: agent.role.CLICKABLE, name: nm, flags: states(d, s, n, agent.role.CLICKABLE) }, parent)
+                clicks = true
+            }
+        }
+    } else if !(role == agent.role.IMG && agent.names.of(d, s, n, role).is_empty()) {
+        let x = Node { node: n, role: role, name: agent.names.of(d, s, n, role), level: level_of(d, n, role), flags: states(d, s, n, role) }
+        x.value = value_of(d, n, role)
+        x.desc = agent.names.description(d, s, n, x.name)
+        at = add(mut b, d, move x, parent)
+        clicks = agent.role.is_control(role)
+    }
+    let own = at != parent
+    if own { b.pend = FLOW; b.space = false; b.lead = true }
+    let leaf = agent.role.is_leaf(role) || d.nodes[n].ns != dom.Ns.Html || d.is_text_control(n) || (role is agent.role.TEXTBOX | agent.role.SEARCHBOX)
+    if d.is_html(n, dom.names.SELECT) { options(mut b, d, n, n, at) }
+    else if !leaf {
+        generated(mut b, d, s, n, true, at)
+        let closed = d.is_html(n, dom.names.DETAILS) && !d.has_attr(n, dom.names.OPEN)
+        let k = d.flat_first(n)
+        while k != 0 {
+            if !closed || d.is_html(k, dom.names.SUMMARY) { walk(mut b, d, s, k, at, rowish, clicks) }
+            k = d.flat_next(k)
+        }
+        generated(mut b, d, s, n, false, at)
+    }
+    if own { b.pend = FLOW; b.space = false; b.lead = false }
+    if b.emitted > emitted {
+        if item { want(mut b, if b.lines > lines + 1 { LINE } else { BESIDE }) }
+        else if !inline { want(mut b, LINE) }
+        else if c.display is .InlineBlock | .InlineFlex { b.space = true }
+    }
+}
+
+fn options(mut b: Build, d: dom.Doc, select: u32, from: u32, at: u32) {
+    let o = d.next_option(select, 0)
+    while o != 0 {
+        let f: u32 = if d.is_selected(o) { SELECTED } else { 0 }
+        if d.is_disabled(o) { f |= DISABLED }
+        b.pend = LINE
+        let _ = add(mut b, d, Node { node: o, role: agent.role.OPTION, name: agent.names.squash(d.option_text(o)), flags: f }, at)
+        o = d.next_option(select, o)
+    }
+}
+
+/// Something without a role that a user would click: it takes focus, or shows the hand where its parent doesn't.
+fn reacts(d: dom.Doc, s: css.Styles, n: u32) -> bool {
+    if d.is_html(n, dom.names.LABEL) || d.is_html(n, dom.names.BODY) { return false }
+    if d.attr(n, dom.names.TABINDEX) is .Some(t) { if !t.starts_with("-") { return true } }
+    let own = s.get(n).inh.cursor
+    if own == 0 || s.pool.text(own) != "pointer" { return false }
+    let p = d.flat_parent(n)
+    if p == 0 || !s.has(p) { return true }
+    let up = s.get(p).inh.cursor
+    if d.is_html(p, dom.names.LABEL) { return false }
+    up == 0 || s.pool.text(up) != "pointer"
+}
+
+fn holds_controls(d: dom.Doc, s: css.Styles, n: u32) -> bool {
+    let k = d.next_elem_in(n, n)
+    while k != 0 {
+        if s.has(k) && agent.role.is_control(agent.names.role_of(d, s, k)) { return true }
+        k = d.next_elem_in(k, n)
+    }
+    false
+}
+
+fn level_of(d: dom.Doc, n: u32, role: u8) -> u8 {
+    if !(role is agent.role.HEADING | agent.role.TREEITEM | agent.role.ROW | agent.role.LISTITEM) { return 0 }
+    if d.attr(n, dom.names.ARIA_LEVEL) is .Some(v) { return (std.num.parse_u64(v.trim()) ?? 2).to_u8() }
+    if role != agent.role.HEADING { return 0 }
+    let t = d.tag(n)
+    if t.len() == 2 && t.byte(0) == 'h' && t.byte(1) >= '1' && t.byte(1) <= '6' { t.byte(1) - '0' } else { 2 }
+}
+
+fn tri(d: dom.Doc, n: u32, name: u32, yes: u32, no: u32, mixed: u32) -> u32 {
+    let .Some(v) = d.attr(n, name) else { return 0 }
+    match v.trim() { "true" => yes, "false" => no, "mixed" => mixed, _ => 0 }
+}
+
+fn states(d: dom.Doc, s: css.Styles, n: u32, role: u8) -> u32 {
+    let f: u32 = 0
+    if d.focus == n { f |= FOCUSED }
+    if d.is_disabled(n) || d.attr_is(n, dom.names.ARIA_DISABLED, "true") { f |= DISABLED }
+    if role is agent.role.CHECKBOX | agent.role.RADIO | agent.role.SWITCH | agent.role.MENUITEMCHECKBOX | agent.role.MENUITEMRADIO | agent.role.OPTION | agent.role.TREEITEM {
+        let t = d.input_type(n)
+        if d.is_html(n, dom.names.INPUT) && t is .Checkbox | .Radio {
+            let mixed = if d.elem(n).form is .Some(q) { q.view().indeterminate } else { false }
+            f |= if mixed && t is .Checkbox { MIXED } else if d.is_checked(n) { CHECKED } else { UNCHECKED }
+        } else {
+            let c = tri(d, n, dom.names.ARIA_CHECKED, CHECKED, UNCHECKED, MIXED)
+            f |= if c == 0 && !(role is agent.role.OPTION | agent.role.TREEITEM) { UNCHECKED } else { c }
+        }
+    }
+    if role == agent.role.BUTTON { f |= tri(d, n, dom.names.ARIA_PRESSED, PRESSED, UNPRESSED, MIXED) }
+    f |= tri(d, n, dom.names.ARIA_EXPANDED, EXPANDED, COLLAPSED, 0)
+    if d.is_html(n, dom.names.SUMMARY) {
+        let p = d.parent_elem(n)
+        if d.is_html(p, dom.names.DETAILS) { f |= if d.has_attr(p, dom.names.OPEN) { EXPANDED } else { COLLAPSED } }
+    }
+    if d.attr(n, dom.names.ARIA_HASPOPUP) is .Some(v) { if v != "false" && v != "" { f |= POPUP } }
+    if d.attr_is(n, dom.names.ARIA_SELECTED, "true") { f |= SELECTED }
+    if d.attr(n, dom.names.ARIA_CURRENT) is .Some(v) { if v != "false" && v != "" { f |= CURRENT } }
+    if d.attr(n, dom.names.ARIA_INVALID) is .Some(v) { if v != "false" && v != "" { f |= INVALID } }
+    if agent.role.is_field(role) || role is agent.role.CHECKBOX | agent.role.RADIO | agent.role.RADIOGROUP {
+        if d.attr_is(n, dom.names.ARIA_REQUIRED, "true") || (d.has_attr(n, dom.names.REQUIRED) && d.is_labelable(n)) { f |= REQUIRED }
+        if d.attr_is(n, dom.names.ARIA_READONLY, "true") || (d.has_attr(n, dom.names.READONLY) && d.takes_readonly(n)) { f |= READONLY }
+        if d.is_input(n, .Password) { f |= PASSWORD }
+    }
+    if d.attr_is(n, dom.names.ARIA_BUSY, "true") { f |= BUSY }
+    if d.attr_is(n, dom.names.ARIA_MODAL, "true") { f |= MODAL }
+    if role is agent.role.DIALOG | agent.role.ALERTDIALOG { if d.elem(n).form is .Some(q) { if q.view().modal { f |= MODAL } } }
+    if d.attr(n, dom.names.ARIA_LIVE) is .Some(v) { if v != "off" { f |= LIVE } }
+    else if role is agent.role.ALERT | agent.role.STATUS | agent.role.LOG { f |= LIVE }
+    f
+}
+
+fn value_of(d: dom.Doc, n: u32, role: u8) -> str {
+    if d.is_html(n, dom.names.SELECT) {
+        let out = ""
+        let o = d.next_option(n, 0)
+        while o != 0 {
+            if d.is_selected(o) { if out.len() > 0 { out.push(", ") }; out.push(agent.names.squash(d.option_text(o))) }
+            o = d.next_option(n, o)
+        }
+        return out
+    }
+    if d.is_html(n, dom.names.TEXTAREA) { return d.value(n) }
+    if d.is_html(n, dom.names.INPUT) {
+        if d.input_type(n) is .File {
+            let out = ""
+            if d.elem(n).form is .Some(q) { for f in q.view().files { if out.len() > 0 { out.push(", ") }; out.push(f.name) } }
+            return out
+        }
+        if agent.role.is_field(role) { return d.value(n) }
+        return ""
+    }
+    if role is agent.role.METER | agent.role.PROGRESSBAR | agent.role.SLIDER | agent.role.SPINBUTTON | agent.role.SCROLLBAR | agent.role.SEPARATOR {
+        if d.attr(n, dom.names.ARIA_VALUETEXT) is .Some(v) { return v.to_owned() }
+        if d.attr(n, dom.names.ARIA_VALUENOW) is .Some(v) { return v.to_owned() }
+        if d.is_html(n, dom.names.PROGRESS) || d.is_html(n, dom.names.METER) {
+            let .Some(v) = d.attr(n, dom.names.VALUE) else { return "" }
+            let .Some(m) = d.attr(n, dom.names.MAX) else { return v.to_owned() }
+            return "$v of $m"
+        }
+        return ""
+    }
+    if role is agent.role.TEXTBOX | agent.role.SEARCHBOX | agent.role.COMBOBOX { return agent.names.squash(d.text_content(n)) }
+    ""
+}

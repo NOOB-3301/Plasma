@@ -1,0 +1,130 @@
+/// ARIA roles as small numbers. `TEXT`, `CLICKABLE` (something without a role that reacts to clicks) and
+/// `DOCUMENT_ROOT` are ours.
+namespace agent.role
+
+pub const NONE: u8 = 0
+pub const TEXT: u8 = 1
+pub const GENERIC: u8 = 2
+pub const ALERT: u8 = 3
+pub const ALERTDIALOG: u8 = 4
+pub const APPLICATION: u8 = 5
+pub const ARTICLE: u8 = 6
+pub const BANNER: u8 = 7
+pub const BLOCKQUOTE: u8 = 8
+pub const BUTTON: u8 = 9
+pub const CAPTION: u8 = 10
+pub const CELL: u8 = 11
+pub const CHECKBOX: u8 = 12
+pub const COLUMNHEADER: u8 = 13
+pub const COMBOBOX: u8 = 14
+pub const COMPLEMENTARY: u8 = 15
+pub const CONTENTINFO: u8 = 16
+pub const DEFINITION: u8 = 17
+pub const DIALOG: u8 = 18
+pub const DIRECTORY: u8 = 19
+pub const DOCUMENT: u8 = 20
+pub const FEED: u8 = 21
+pub const FIGURE: u8 = 22
+pub const FORM: u8 = 23
+pub const GRID: u8 = 24
+pub const GRIDCELL: u8 = 25
+pub const GROUP: u8 = 26
+pub const HEADING: u8 = 27
+pub const IMG: u8 = 28
+pub const IFRAME: u8 = 29
+pub const LINK: u8 = 30
+pub const LIST: u8 = 31
+pub const LISTBOX: u8 = 32
+pub const LISTITEM: u8 = 33
+pub const LOG: u8 = 34
+pub const MAIN: u8 = 35
+pub const MARK: u8 = 36
+pub const MARQUEE: u8 = 37
+pub const MATH: u8 = 38
+pub const MENU: u8 = 39
+pub const MENUBAR: u8 = 40
+pub const MENUITEM: u8 = 41
+pub const MENUITEMCHECKBOX: u8 = 42
+pub const MENUITEMRADIO: u8 = 43
+pub const METER: u8 = 44
+pub const NAVIGATION: u8 = 45
+pub const NOTE: u8 = 46
+pub const OPTION: u8 = 47
+pub const PARAGRAPH: u8 = 48
+pub const PROGRESSBAR: u8 = 49
+pub const RADIO: u8 = 50
+pub const RADIOGROUP: u8 = 51
+pub const REGION: u8 = 52
+pub const ROW: u8 = 53
+pub const ROWGROUP: u8 = 54
+pub const ROWHEADER: u8 = 55
+pub const SCROLLBAR: u8 = 56
+pub const SEARCH: u8 = 57
+pub const SEARCHBOX: u8 = 58
+pub const SEPARATOR: u8 = 59
+pub const SLIDER: u8 = 60
+pub const SPINBUTTON: u8 = 61
+pub const STATUS: u8 = 62
+pub const SWITCH: u8 = 63
+pub const TAB: u8 = 64
+pub const TABLE: u8 = 65
+pub const TABLIST: u8 = 66
+pub const TABPANEL: u8 = 67
+pub const TERM: u8 = 68
+pub const TEXTBOX: u8 = 69
+pub const TIMER: u8 = 70
+pub const TOOLBAR: u8 = 71
+pub const TOOLTIP: u8 = 72
+pub const TREE: u8 = 73
+pub const TREEGRID: u8 = 74
+pub const TREEITEM: u8 = 75
+pub const CLICKABLE: u8 = 76
+pub const DOCUMENT_ROOT: u8 = 77
+
+priv const NAMES: [str; 78] = [
+    "none", "text", "generic", "alert", "alertdialog", "application", "article", "banner",
+    "blockquote", "button", "caption", "cell", "checkbox", "columnheader", "combobox", "complementary",
+    "contentinfo", "definition", "dialog", "directory", "document", "feed", "figure", "form",
+    "grid", "gridcell", "group", "heading", "img", "iframe", "link", "list",
+    "listbox", "listitem", "log", "main", "mark", "marquee", "math", "menu",
+    "menubar", "menuitem", "menuitemcheckbox", "menuitemradio", "meter", "navigation", "note", "option",
+    "paragraph", "progressbar", "radio", "radiogroup", "region", "row", "rowgroup", "rowheader",
+    "scrollbar", "search", "searchbox", "separator", "slider", "spinbutton", "status", "switch",
+    "tab", "table", "tablist", "tabpanel", "term", "textbox", "timer", "toolbar",
+    "tooltip", "tree", "treegrid", "treeitem", "clickable", "document_root",
+]
+
+pub fn name(r: u8) -> str { NAMES[r.to_u64()].clone() }
+
+/// The role a word names, `NONE` for `none` and `presentation`, or nothing for an unknown word.
+pub fn of(word: str) -> Option<u8> {
+    if word == "presentation" { return .Some(NONE) }
+    if word == "image" { return .Some(IMG) }
+    for i in 0..NAMES.len() {
+        if NAMES[i] == word && i != TEXT.to_u64() && i < CLICKABLE.to_u64() { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Roles whose name comes from what is inside them when nothing else names them.
+pub fn named_by_content(r: u8) -> bool {
+    r is BUTTON | CELL | CHECKBOX | COLUMNHEADER | GRIDCELL | HEADING | LINK | MENUITEM | MENUITEMCHECKBOX | MENUITEMRADIO | OPTION
+        | RADIO | ROW | ROWHEADER | SWITCH | TAB | TOOLTIP | TREEITEM | CLICKABLE
+}
+
+/// Roles whose insides assistive technology doesn't see.
+pub fn is_leaf(r: u8) -> bool {
+    r is BUTTON | CHECKBOX | IMG | MENUITEMCHECKBOX | MENUITEMRADIO | METER | OPTION | PROGRESSBAR | RADIO | SCROLLBAR | SEPARATOR | SLIDER
+        | SWITCH | TAB
+}
+
+/// Things a user can operate.
+pub fn is_control(r: u8) -> bool {
+    r is BUTTON | CHECKBOX | COMBOBOX | LINK | LISTBOX | MENUITEM | MENUITEMCHECKBOX | MENUITEMRADIO | OPTION | RADIO | SEARCHBOX | SLIDER
+        | SPINBUTTON | SWITCH | TAB | TEXTBOX | TREEITEM | CLICKABLE
+}
+
+/// Controls that hold a value to fill in.
+pub fn is_field(r: u8) -> bool { r is COMBOBOX | LISTBOX | SEARCHBOX | SLIDER | SPINBUTTON | TEXTBOX }
+
+pub fn is_landmark(r: u8) -> bool { r is BANNER | COMPLEMENTARY | CONTENTINFO | FORM | MAIN | NAVIGATION | REGION | SEARCH }

@@ -1,3 +1,4 @@
 Package {
     name: "agent"
+    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "page" }]
 }

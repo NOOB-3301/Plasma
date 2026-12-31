@@ -1,0 +1,325 @@
+/// Roles and accessible names, by ARIA, HTML-AAM and the accessible name computation.
+namespace agent.names
+
+/// White space runs become one space, ends are trimmed, and characters that print nothing or could
+/// steer a terminal are dropped.
+pub fn squash(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c <= ' ' || c == 0x7F {
+            if c is ' ' | '\n' | '\t' | '\r' | '\x0C' { gap = true }
+            i += 1
+            continue
+        }
+        let n: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if n == 2 && c == 0xC2 && s.byte(i + 1) < 0xA1 { gap = gap || s.byte(i + 1) == 0xA0; i += 2; continue }
+        if n == 3 && is_blank3(c, s.byte(i + 1), s.byte(i + 2)) { i += 3; continue }
+        if gap && out.len() > 0 { out.push_byte(' ') }
+        gap = false
+        for k in 0..n { out.push_byte(s.byte(i + k)) }
+        i += n
+    }
+    out.to_str() ?? ""
+}
+
+/// Zero width characters, direction marks, and the private use area icon fonts live in.
+fn is_blank3(a: u8, b: u8, c: u8) -> bool {
+    (a == 0xE2 && b == 0x80 && (c >= 0x8B && c <= 0x8F || c >= 0xA8 && c <= 0xAE)) || (a == 0xE2 && b == 0x81 && c >= 0xA0 && c <= 0xAF)
+        || a == 0xEE || (a == 0xEF && b < 0xA4) || (a == 0xEF && b == 0xBB && c == 0xBF)
+}
+
+/// Text that `::before` or `::after` adds.
+pub fn generated(d: dom.Doc, s: css.Styles, n: u32, before: bool) -> str {
+    let out = ""
+    if if before { !s.has_before(n) } else { !s.has_after(n) } { return out }
+    let c = if before { s.get_before(n) } else { s.get_after(n) }
+    if c.content == 0 || c.inh.visibility != css.Visibility.Visible { return out }
+    for x in s.pool.content(c.content) {
+        match x {
+            .Text(t) => out.push(t)
+            .Attr(a) => { if d.attr_named(n, a) is .Some(v) { out.push(v) } }
+            .OpenQuote | .CloseQuote => out.push("\"")
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_focusable(d: dom.Doc, n: u32) -> bool {
+    if d.has_attr(n, dom.names.TABINDEX) { return true }
+    let t = d.nodes[n].name
+    (t is dom.names.BUTTON | dom.names.INPUT | dom.names.SELECT | dom.names.TEXTAREA && !d.is_disabled(n)) || (t == dom.names.A && d.has_attr(n, dom.names.HREF))
+}
+
+fn has_global_aria(d: dom.Doc, n: u32) -> bool {
+    for a in [dom.names.ARIA_LABEL, dom.names.ARIA_LABELLEDBY, dom.names.ARIA_DESCRIBEDBY, dom.names.ARIA_LIVE, dom.names.ARIA_CONTROLS, dom.names.ARIA_CURRENT, dom.names.ARIA_OWNS] {
+        if d.has_attr(n, a) { return true }
+    }
+    false
+}
+
+/// The element's role; `GENERIC` when it has none of its own.
+pub fn role_of(d: dom.Doc, s: css.Styles, n: u32) -> u8 {
+    if d.attr(n, dom.names.ROLE) is .Some(list) {
+        let words: str = list.to_owned()
+        for w in words.split(" ") {
+            let w2 = std.text.ascii_lower_str(w.trim())
+            if agent.role.of(w2) is .Some(r) {
+                if r == agent.role.NONE && (is_focusable(d, n) || has_global_aria(d, n)) { break }
+                if r is agent.role.FORM | agent.role.REGION && !has_label(d, n) { break }
+                return r
+            }
+        }
+    }
+    native_role(d, s, n)
+}
+
+fn has_label(d: dom.Doc, n: u32) -> bool {
+    d.attr_or_empty(n, dom.names.ARIA_LABEL).trim().len() > 0 || d.has_attr(n, dom.names.ARIA_LABELLEDBY) || d.attr_or_empty(n, dom.names.TITLE).trim().len() > 0
+}
+
+/// Whether a `<header>` or `<footer>` belongs to a part of the page rather than the page.
+fn in_section(d: dom.Doc, n: u32) -> bool {
+    let p = d.parent_elem(n)
+    while p != 0 {
+        if d.nodes[p].name is dom.names.ARTICLE | dom.names.ASIDE | dom.names.MAIN | dom.names.NAV | dom.names.SECTION { return true }
+        if d.attr(p, dom.names.ROLE) is .Some(r) { if r is "article" | "complementary" | "main" | "navigation" | "region" { return true } }
+        p = d.parent_elem(p)
+    }
+    false
+}
+
+fn role_above(d: dom.Doc, n: u32, tag: u32) -> view str {
+    let p = d.parent_elem(n)
+    while p != 0 {
+        if d.nodes[p].name == tag { return d.attr_or_empty(p, dom.names.ROLE) }
+        p = d.parent_elem(p)
+    }
+    ""
+}
+
+fn table_part(d: dom.Doc, n: u32, r: u8) -> u8 {
+    match role_above(d, n, dom.names.TABLE) {
+        "presentation" | "none" => agent.role.GENERIC
+        "grid" | "treegrid" => if r == agent.role.CELL { agent.role.GRIDCELL } else { r }
+        _ => r
+    }
+}
+
+fn header_role(d: dom.Doc, n: u32) -> u8 {
+    match d.attr_or_empty(n, dom.names.SCOPE) {
+        "row" | "rowgroup" => return agent.role.ROWHEADER
+        "col" | "colgroup" => return agent.role.COLUMNHEADER
+        _ => {}
+    }
+    // Without a scope: a header beside data cells heads the row, others the column.
+    let tr = d.parent_elem(n)
+    let k = d.first_elem(tr)
+    while k != 0 {
+        if d.is_html(k, dom.names.TD) { return if d.is_html(d.parent_elem(tr), dom.names.THEAD) { agent.role.COLUMNHEADER } else { agent.role.ROWHEADER } }
+        k = d.next_elem(k)
+    }
+    agent.role.COLUMNHEADER
+}
+
+fn native_role(d: dom.Doc, s: css.Styles, n: u32) -> u8 {
+    if d.nodes[n].ns == dom.Ns.Svg { return if d.nodes[n].name == dom.names.SVG { agent.role.IMG } else { agent.role.NONE } }
+    if d.nodes[n].ns != dom.Ns.Html { return agent.role.MATH }
+    if d.has_attr(n, dom.names.CONTENTEDITABLE) && !d.attr_is(n, dom.names.CONTENTEDITABLE, "false") { return agent.role.TEXTBOX }
+    match d.nodes[n].name {
+        dom.names.A | dom.names.AREA => if d.has_attr(n, dom.names.HREF) { agent.role.LINK } else { agent.role.GENERIC }
+        dom.names.ARTICLE => agent.role.ARTICLE
+        dom.names.ASIDE => if !in_section(d, n) || has_label(d, n) { agent.role.COMPLEMENTARY } else { agent.role.GENERIC }
+        dom.names.BLOCKQUOTE => agent.role.BLOCKQUOTE
+        dom.names.BUTTON => agent.role.BUTTON
+        dom.names.CAPTION => agent.role.CAPTION
+        dom.names.DATALIST => agent.role.NONE
+        dom.names.DD => agent.role.DEFINITION
+        dom.names.DETAILS | dom.names.FIELDSET | dom.names.OPTGROUP | dom.names.ADDRESS | dom.names.HGROUP => agent.role.GROUP
+        dom.names.DIALOG => agent.role.DIALOG
+        dom.names.DFN | dom.names.DT => agent.role.TERM
+        dom.names.FIGURE => agent.role.FIGURE
+        dom.names.FOOTER => if in_section(d, n) { agent.role.GENERIC } else { agent.role.CONTENTINFO }
+        dom.names.HEADER => if in_section(d, n) { agent.role.GENERIC } else { agent.role.BANNER }
+        dom.names.FORM => if has_label(d, n) { agent.role.FORM } else { agent.role.GENERIC }
+        dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 => agent.role.HEADING
+        dom.names.HR => agent.role.SEPARATOR
+        dom.names.IFRAME => agent.role.IFRAME
+        dom.names.IMG => if d.attr(n, dom.names.ALT) is .Some(a) && a.is_empty() && !has_label(d, n) { agent.role.NONE } else { agent.role.IMG }
+        dom.names.INPUT => match d.input_type(n) {
+            .Checkbox => if d.attr_or_empty(n, dom.names.ROLE) == "switch" { agent.role.SWITCH } else { agent.role.CHECKBOX }
+            .Radio => agent.role.RADIO
+            .Button | .Submit | .Reset | .Image | .File | .Color => agent.role.BUTTON
+            .Range => agent.role.SLIDER
+            .Number => agent.role.SPINBUTTON
+            .Search => if d.has_attr(n, dom.names.LIST) { agent.role.COMBOBOX } else { agent.role.SEARCHBOX }
+            .Hidden => agent.role.NONE
+            .Text | .Email | .Tel | .Url => if d.has_attr(n, dom.names.LIST) { agent.role.COMBOBOX } else { agent.role.TEXTBOX }
+            _ => agent.role.TEXTBOX
+        }
+        dom.names.LI => if d.parent_elem(n) != 0 && d.nodes[d.parent_elem(n)].name is dom.names.UL | dom.names.OL | dom.names.MENU { agent.role.LISTITEM } else { agent.role.GENERIC }
+        dom.names.MAIN => agent.role.MAIN
+        dom.names.METER => agent.role.METER
+        dom.names.NAV => agent.role.NAVIGATION
+        dom.names.OL | dom.names.UL | dom.names.MENU => agent.role.LIST
+        dom.names.OPTION => agent.role.OPTION
+        dom.names.OUTPUT => agent.role.STATUS
+        dom.names.P => agent.role.PARAGRAPH
+        dom.names.PROGRESS => agent.role.PROGRESSBAR
+        dom.names.SEARCH => agent.role.SEARCH
+        dom.names.SECTION => if has_label(d, n) { agent.role.REGION } else { agent.role.GENERIC }
+        dom.names.SELECT => if d.is_dropdown(n) { agent.role.COMBOBOX } else { agent.role.LISTBOX }
+        dom.names.SUMMARY => if d.is_html(d.parent_elem(n), dom.names.DETAILS) { agent.role.BUTTON } else { agent.role.GENERIC }
+        dom.names.TABLE => agent.role.TABLE
+        dom.names.TBODY | dom.names.THEAD | dom.names.TFOOT => table_part(d, n, agent.role.ROWGROUP)
+        dom.names.TR => table_part(d, n, agent.role.ROW)
+        dom.names.TD => table_part(d, n, agent.role.CELL)
+        dom.names.TH => table_part(d, n, header_role(d, n))
+        dom.names.TEXTAREA => agent.role.TEXTBOX
+        _ => agent.role.GENERIC
+    }
+}
+
+/// Text of the elements an attribute lists by id. Hidden ones count.
+fn by_ids(d: dom.Doc, s: css.Styles, n: u32, ids: str) -> str {
+    let out = ""
+    for w in ids.replace("\n", " ").replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        let .Some(a) = d.atoms.lookup(w) else { continue }
+        let t = d.id_in_tree(n, a)
+        if t == 0 { continue }
+        let x = inner(d, s, t, true, !s.has(t), n)
+        if x.len() > 0 { if out.len() > 0 { out.push(" ") }; out.push(x) }
+    }
+    out
+}
+
+/// The accessible name of element `n` in the role `role_of` gave it.
+pub fn of(d: dom.Doc, s: css.Styles, n: u32, role: u8) -> str {
+    if role is agent.role.GENERIC | agent.role.NONE | agent.role.PARAGRAPH | agent.role.CAPTION { return "" }
+    if d.attr(n, dom.names.ARIA_LABELLEDBY) is .Some(ids) {
+        let t = by_ids(d, s, n, ids)
+        if t.len() > 0 { return t }
+    }
+    if d.attr(n, dom.names.ARIA_LABEL) is .Some(v) { { let t = squash(v); if t.len() > 0 { return t } } }
+    let own = native(d, s, n)
+    if own.len() > 0 { return own }
+    if agent.role.named_by_content(role) && !d.is_html(n, dom.names.INPUT) {
+        let t = content(d, s, n, false, 0)
+        if t.len() > 0 { return t }
+    }
+    let t = squash(d.attr_or_empty(n, dom.names.TITLE))
+    if t.len() > 0 { return t }
+    if role is agent.role.TEXTBOX | agent.role.SEARCHBOX | agent.role.COMBOBOX | agent.role.SPINBUTTON {
+        return squash(if d.has_attr(n, dom.names.PLACEHOLDER) { d.attr_or_empty(n, dom.names.PLACEHOLDER) } else { d.attr_or_empty(n, dom.names.ARIA_PLACEHOLDER) })
+    }
+    ""
+}
+
+fn child_named(d: dom.Doc, n: u32, tag: u32) -> u32 {
+    let k = d.first_elem(n)
+    while k != 0 {
+        if d.nodes[k].name == tag { return k }
+        k = d.next_elem(k)
+    }
+    0
+}
+
+/// What the markup itself offers as a name: labels, `alt`, captions, button values.
+fn native(d: dom.Doc, s: css.Styles, n: u32) -> str {
+    if d.nodes[n].ns == dom.Ns.Svg {
+        let t = child_named(d, n, dom.names.TITLE)
+        return if t != 0 { squash(d.text_content(t)) } else { "" }
+    }
+    if d.is_labelable(n) {
+        let out = ""
+        for l in d.labels_of(n) {
+            let t = content(d, s, l, false, n)
+            if t.len() > 0 { if out.len() > 0 { out.push(" ") }; out.push(t) }
+        }
+        if out.len() > 0 { return out }
+    }
+    match d.nodes[n].name {
+        dom.names.INPUT => match d.input_type(n) {
+            .Submit => if d.has_attr(n, dom.names.VALUE) { squash(d.value(n)) } else { "Submit" }
+            .Reset => if d.has_attr(n, dom.names.VALUE) { squash(d.value(n)) } else { "Reset" }
+            .Button => squash(d.value(n))
+            .Image => {
+                let a = squash(d.attr_or_empty(n, dom.names.ALT))
+                if a.len() > 0 { a } else if d.has_attr(n, dom.names.TITLE) { "" } else { "Submit" }
+            }
+            _ => ""
+        }
+        dom.names.IMG | dom.names.AREA => squash(d.attr_or_empty(n, dom.names.ALT))
+        dom.names.FIELDSET => named_child(d, s, n, dom.names.LEGEND)
+        dom.names.TABLE => named_child(d, s, n, dom.names.CAPTION)
+        dom.names.FIGURE => named_child(d, s, n, dom.names.FIGCAPTION)
+        dom.names.OPTION => squash(d.option_text(n))
+        dom.names.OPTGROUP => squash(d.attr_or_empty(n, dom.names.LABEL))
+        _ => ""
+    }
+}
+
+fn named_child(d: dom.Doc, s: css.Styles, n: u32, tag: u32) -> str {
+    let k = child_named(d, n, tag)
+    if k == 0 { "" } else { content(d, s, k, false, 0) }
+}
+
+/// One element as part of another's name. `skip` is the control being named, which doesn't name itself.
+fn inner(d: dom.Doc, s: css.Styles, n: u32, top: bool, hidden_ok: bool, skip: u32) -> str {
+    if !hidden_ok {
+        if !s.has(n) || d.attr_is(n, dom.names.ARIA_HIDDEN, "true") { return "" }
+    }
+    if d.attr(n, dom.names.ARIA_LABEL) is .Some(v) { { let t = squash(v); if t.len() > 0 && !(n == skip && !top) { return t } } }
+    if n == skip && !top { return "" }
+    let r = role_of(d, s, n)
+    if !top || agent.role.is_field(r) {
+        if d.is_html(n, dom.names.SELECT) { return squash(d.option_text(d.selected_option(n))) }
+        if d.is_text_control(n) { return squash(d.value(n)) }
+        if r == agent.role.SLIDER { return squash(if d.has_attr(n, dom.names.ARIA_VALUETEXT) { d.attr_or_empty(n, dom.names.ARIA_VALUETEXT).to_owned() } else { d.value(n) }) }
+    }
+    let own = native(d, s, n)
+    if own.len() > 0 { return own }
+    let t = content(d, s, n, hidden_ok, skip)
+    if t.len() > 0 { return t }
+    squash(d.attr_or_empty(n, dom.names.TITLE))
+}
+
+/// Everything an element says, on one line.
+pub fn content(d: dom.Doc, s: css.Styles, n: u32, hidden_ok: bool, skip: u32) -> str {
+    let out = ""
+    gather(d, s, n, hidden_ok, skip, mut out)
+    squash(out)
+}
+
+fn gather(d: dom.Doc, s: css.Styles, n: u32, hidden_ok: bool, skip: u32, mut out: str) {
+    if !hidden_ok { out.push(generated(d, s, n, true)) }
+    let k = d.flat_first(n)
+    let shown = hidden_ok || (s.has(n) && s.get(n).inh.visibility == css.Visibility.Visible)
+    while k != 0 {
+        if d.kind(k) == dom.Kind.Text { if shown { out.push(d.data(k)) } }
+        else if d.is_element(k) {
+            let block = !s.has(k) || !(s.get(k).display is .Inline | .Contents) || d.is_html(k, dom.names.BR)
+            if block { out.push(" ") }
+            let plain = d.nodes[k].ns == dom.Ns.Html && d.nodes[k].name is dom.names.SPAN | dom.names.DIV | dom.names.B | dom.names.STRONG | dom.names.EM | dom.names.I | dom.names.P
+            if plain && !d.has_attr(k, dom.names.ARIA_LABEL) && !d.has_attr(k, dom.names.ROLE) && !d.has_attr(k, dom.names.TITLE) {
+                if hidden_ok || (s.has(k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true")) { gather(d, s, k, hidden_ok, skip, mut out) }
+            } else if !(hidden_ok && d.nodes[k].name is dom.names.SCRIPT | dom.names.STYLE) { out.push(inner(d, s, k, false, hidden_ok, skip)) }
+            if block { out.push(" ") }
+        }
+        k = d.flat_next(k)
+    }
+    if !hidden_ok { out.push(generated(d, s, n, false)) }
+}
+
+/// The accessible description, `""` when it only repeats the name.
+pub fn description(d: dom.Doc, s: css.Styles, n: u32, name: str) -> str {
+    let out = ""
+    if d.attr(n, dom.names.ARIA_DESCRIBEDBY) is .Some(ids) { out = by_ids(d, s, n, ids) }
+    if out.is_empty() { out = squash(d.attr_or_empty(n, dom.names.ARIA_DESCRIPTION)) }
+    if out.is_empty() { out = squash(d.attr_or_empty(n, dom.names.TITLE)) }
+    if out == name { "" } else { out }
+}
