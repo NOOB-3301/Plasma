@@ -63,7 +63,7 @@ fn lex(args: Vec<str>) -> Vec<Tok> {
     out
 }
 
-fn is_ref(w: str) -> bool {
+pub fn is_ref(w: str) -> bool {
     if w.len() < 2 || !(w.byte(0) is 'e' | 'r') { return false }
     let i: u64 = 1
     while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }

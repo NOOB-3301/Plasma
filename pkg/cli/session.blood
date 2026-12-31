@@ -303,7 +303,8 @@ fn Session.eval(mut s: Session, l: Line) -> Answer needs { Io } {
     let _ = s.b.settle()
     let out = match r { .Ok(t) => "$t\n", .Err(e) => "error: $e\n" }
     out.push(s.report(true))
-    Answer { text: out, code: if r is .Err(_) { 1 } else { 0 } }
+    let lacks = !s.allow_unsupported && s.page_missing().len() > 0
+    Answer { text: out, code: if r is .Err(_) { 1 } else if lacks { 3 } else { 0 } }
 }
 
 fn Session.tabs(mut s: Session, l: Line) -> Answer needs { Io } {

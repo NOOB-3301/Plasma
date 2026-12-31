@@ -34,3 +34,36 @@ test "plasma.Session: what Plasma lacks fails a check" {
         assert got.starts_with("3 fail: text Hi: the page needs what Plasma lacks: canvas")
     }
 }
+
+/// Exit codes of checks written every way a shell may pass them, on a page that says "Refunds are open".
+fn codes(statements: Vec<Vec<str>>) -> str needs { std.sys.Host } {
+    let s = Session.open() catch { std.sys.IoError { .. } => return "can't start" }
+    let _ = s.exec(["open", "data:text/html,<title>Shop</title><p>Refunds are open</p><button>Save it</button><input aria-label=Name value=Ada>"])
+    let out = ""
+    for w in statements {
+        let line: Vec<str> = ["check"]
+        for x in w { line.push(x.clone()) }
+        line.push("--timeout")
+        line.push("50")
+        out.push("${s.exec(line).code}")
+    }
+    Session.close(move s)
+    out
+}
+
+test "plasma.check: quotes mean the same however the shell passed them" {
+    provide { std.sys.Host } {
+        // There: each form must pass, and its `no` must fail.
+        assert codes([["text", "Refunds are"], ["text", "\"Refunds are\""], ["text \"Refunds are\""], ["title", "\"Shop\""], ["value", "Name", "\"Ada\""], ["button", "\"Save it\""]]) == "000000"
+        assert codes([["no", "text", "Refunds are"], ["no", "text", "\"Refunds are\""], ["no text \"Refunds are\""], ["no", "text \"Refunds are\""], ["no", "title", "\"Shop\""], ["no", "value", "Name", "\"Ada\""], ["no", "button", "\"Save it\""], ["no button \"Save it\""]]) == "11111111"
+        // Not there: the other way round.
+        assert codes([["text", "\"Paid\""], ["text \"Paid\""], ["button", "\"Paid\""]]) == "111"
+        assert codes([["no", "text", "\"Paid\""], ["no text \"Paid\""], ["no", "button", "\"Paid\""], ["no", "Paid"]]) == "0000"
+    }
+}
+
+test "plasma.check: words that would be judged wrongly are refused" {
+    provide { std.sys.Host } {
+        assert codes([["text", "Refunds", "are", "shut"], ["no", "text", "Paid", "today"], ["no", "txet", "Refunds"], ["title", "Shop", "two"]]) == "2222"
+    }
+}

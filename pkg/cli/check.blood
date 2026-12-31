@@ -34,21 +34,44 @@ const STATES: [(str, u32, bool); 14] = [
 
 fn flip(v: Verdict, no: bool) -> Verdict { if no { Verdict { ok: !v.ok, say: v.say.clone() } } else { Verdict { ok: v.ok, say: v.say.clone() } } }
 
-fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
-    let words = words0.clone()
-    // One quoted argument is a whole statement.
-    if words.len() == 1 && words[0].contains(" ") {
-        let q = words[0].find("\"") ?? words[0].len()
-        let head = words[0][..q].trim().split(" ")
-        let more: Vec<str> = []
-        for h in head { if h.len() > 0 { more.push(h.clone()) } }
-        let parts = words[0].split("\"")
-        for k in 1..parts.len() { if k % 2 == 1 { more.push(parts[k].clone()) } else { for h in parts[k].trim().split(" ") { if h.len() > 0 { more.push(h.clone()) } } } }
-        words = more
+fn bare(w: str) -> str { if w.len() >= 2 && w.starts_with("\"") && w.ends_with("\"") { w[1..w.len() - 1].clone() } else { w.clone() } }
+
+/// The words of a statement, however the shell passed them: `text "A b"` as one argument, or `text` and `A b`, or
+/// `text` and `"A b"` with the quotes still on. A quoted target keeps its quotes, because `"button"` there is a name.
+fn statement(args: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = []
+    let opening = true
+    for a in args {
+        if opening && a.contains(" ") && !a.starts_with("\"") {
+            let parts = a.split("\"")
+            for k in 0..parts.len() {
+                if k % 2 == 1 { words.push("\"${parts[k]}\"") } else { for h in parts[k].trim().split(" ") { if h.len() > 0 { words.push(h.clone()) } } }
+            }
+        } else { words.push(a.clone()) }
+        opening = words.len() == 0 || (words.len() == 1 && words[0] is "no" | "not")
     }
+    let k: u64 = if words.len() > 0 && words[0] is "no" | "not" { 1 } else { 0 }
+    if k >= words.len() { return words }
+    let n = words.len()
+    match words[k] {
+        "text" => { if k + 1 < n { words[k + 1] = bare(words[k + 1]) } }
+        "url" | "title" | "request" => { for j in k + 1..n { words[j] = bare(words[j]) } }
+        "value" | "count" => { for j in (if words[k] == "count" { k + 1 } else { n - 1 })..n { if j > k { words[j] = bare(words[j]) } } }
+        _ => {}
+    }
+    words
+}
+
+fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
+    let words = statement(words0)
+    if words.len() == 0 { return Verdict { ok: false, say: "usage: ${help("check")}" } }
     let no = words[0] is "no" | "not"
     if no { words = words.slice(1, words.len()) }
     if words.len() == 0 { return Verdict { ok: false, say: "usage: ${help("check")}" } }
+    // Words left over would be judged silently wrong, above all after `no`.
+    if words[0] is "text" && words.len() > 2 && (words[2] != "in" || words.len() == 3) || words[0] is "url" | "title" && words.len() > 2 {
+        return Verdict { ok: false, say: "usage: put the whole ${words[0]} in one pair of quotes: check ${words[0]} \"${std.text.join(words.slice(1, words.len()), " ")}\"" }
+    }
     let i = s.i()
     let last = words[words.len() - 1].clone()
     match words[0] {
@@ -131,6 +154,9 @@ fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
     let known = state is "visible" | "hidden" | "empty"
     for (nm, _, _) in STATES { if nm == state { known = true } }
     let target = if known { words.slice(0, words.len() - 1) } else { words }
+    if no && target.len() > 1 && !target[0].contains("\"") && !target[0].starts_with("css=") && !target[0].starts_with("text=") && !agent.is_ref(target[0]) && agent.role_word(target[0]).is_none() {
+        return Verdict { ok: false, say: "usage: \"${target[0]}\" is not a role; put a name in one pair of quotes, or write no text \"..\"" }
+    }
     let r = s.resolve(t, target, .Any)
     if !known || state is "visible" | "hidden" {
         let there = match r {
