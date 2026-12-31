@@ -1,0 +1,425 @@
+/// The collector: mark, settle the weak parts, sweep lazily. Runs only from `Rt.safepoint`.
+namespace js
+
+/// Collects now. Only where every live value is reachable from registers, roots or the heap: the
+/// interpreter calls it at safepoints; the host may between turns.
+pub fn Rt.collect(mut rt: Rt) {
+    rt.want_gc = false
+    rt.gc.collections += 1
+    std.slice.fill(mut rt.gc.marks.items.slice_mut(0, rt.gc.marks.len()), 0)
+    rt.shape_marks = Vec.filled(rt.shapes.len(), 0)
+    rt.buffer_marks = Vec.filled(rt.buffers.len(), 0)
+    rt.gc.live = 0
+    rt.weak_seen.clear()
+    rt.mark_roots()
+    rt.drain_marks()
+    rt.settle_dom()
+    rt.settle_weak()
+    rt.finish_marks()
+    rt.start_sweep()
+    rt.compact_bytes()
+}
+
+@inline
+fn Rt.mark(mut rt: Rt, v: u64) {
+    if v < OBJ0 { return }
+    let t: u64 = v >> 48
+    if t == TAG_SPEC { return }
+    if t == TAG_SYM { rt.mark_atom(v.to_u32()); return }
+    rt.mark_cell(v & 0xFFFF_FFFF)
+}
+
+@inline
+@overflow(wrap)
+fn Rt.mark_cell(mut rt: Rt, i: u64) {
+    let w: u64 = rt.gc.marks[i >> 6]
+    let b: u64 = 1 << (i & 63)
+    if (w & b) != 0 { return }
+    rt.gc.marks[i >> 6] = w | b
+    rt.mark_stack.push(i.to_u32())
+}
+
+fn Rt.mark_atom(mut rt: Rt, k: u32) {
+    if is_index(k) || (rt.atoms[k].flags & A_MARK) != 0 { return }
+    rt.atoms[k].flags = rt.atoms[k].flags | A_MARK
+    if rt.atoms[k].s != 0 { rt.mark_cell(rt.atoms[k].s.to_u64()) }
+}
+
+fn Rt.mark_shape(mut rt: Rt, s: u32) {
+    if rt.shape_marks[s] != 0 { return }
+    rt.shape_marks[s] = 1
+    let sh: Shape = rt.shapes[s]
+    if sh.proto != 0 { rt.mark_cell(sh.proto.to_u64()) }
+    for i in 0..sh.count {
+        let k: u32 = rt.lists[sh.list].keys[i].to_u32()
+        if k != 0 { rt.mark_atom(k) }
+    }
+}
+
+fn Rt.mark_roots(mut rt: Rt) {
+    for i in 1..rt.atoms.len() { if (rt.atoms[i].flags & A_PERM) != 0 { rt.mark_atom(i.to_u32()) } }
+    for i in 0..rt.top { let v: u64 = rt.stack[i]; rt.mark(v) }
+    for i in 0..rt.roots.len() { let v: u64 = rt.roots[i]; rt.mark(v) }
+    for i in 0..rt.held.len() { let v: u64 = rt.held[i]; rt.mark(v) }
+    for i in 0..rt.consts.len() { let v: u64 = rt.consts[i]; rt.mark(v) }
+    for i in 0..rt.lexicals.len() { let v: u64 = rt.lexicals[i]; rt.mark(v) }
+    for i in 0..rt.intrinsics.len() { let v: u64 = rt.intrinsics[i]; rt.mark(v) }
+    for i in 0..rt.protos.len() { if rt.protos[i] != 0 { rt.mark_cell(rt.protos[i].to_u64()) } }
+    for i in 0..rt.ctors.len() { if rt.ctors[i] != 0 { rt.mark_cell(rt.ctors[i].to_u64()) } }
+    for i in 0..rt.char_strs.len() { rt.mark_cell(rt.char_strs[i].to_u64()) }
+    for i in 0..rt.obj_shapes.len() { if rt.obj_shapes[i] != 0 { rt.mark_shape(rt.obj_shapes[i]) } }
+    rt.mark_shape(rt.array_shape)
+    rt.mark_shape(rt.fn_shape)
+    rt.mark(rt.empty_str)
+    rt.mark(rt.exc)
+    rt.mark_cell(rt.global)
+    for i in 0..rt.registry.len() { rt.mark_atom(rt.registry[i]) }
+    for i in rt.job_head..rt.jobs.len() {
+        let j: Job = rt.jobs[i]
+        rt.mark(j.a)
+        rt.mark(j.b)
+        rt.mark(j.c)
+        rt.mark(j.d)
+    }
+    for i in 0..rt.rejected.len() { let v: u64 = rt.rejected[i]; rt.mark(v) }
+    for i in 0..rt.events.len() {
+        let (a, b): (u64, u64) = match rt.events[i] {
+            .Unhandled { promise, reason } => (promise, reason)
+            .Handled(promise) => (promise, UNDEF)
+            .LoadModule { .. } => (UNDEF, UNDEF)
+        }
+        rt.mark(a)
+        rt.mark(b)
+    }
+    for i in 0..rt.modules.len() { for k in 0..MODULE_VALUES { let v: u64 = rt.modules[i].values[k]; rt.mark(v) } }
+    for i in 0..rt.page.doc.nodes.len() {
+        let w: u32 = rt.page.doc.nodes[i].wrapper
+        if w != 0 && (rt.page.doc.nodes[i].flags & dom.CONNECTED) != 0 { rt.mark_cell(w.to_u64()) }
+    }
+}
+
+@overflow(wrap)
+fn Rt.mark_words(mut rt: Rt, from: u64, to: u64) {
+    for i in from..to {
+        let v: u64 = rt.heap[i]
+        if v >= OBJ0 { rt.mark(v) }
+    }
+}
+
+@overflow(wrap)
+fn Rt.drain_marks(mut rt: Rt) {
+    while rt.mark_stack.len() > 0 {
+        let i: u64 = rt.mark_stack[rt.mark_stack.len() - 1].to_u64()
+        rt.mark_stack.truncate(rt.mark_stack.len() - 1)
+        let w: u64 = rt.heap[i]
+        let kind: u64 = (w >> 32) & 0xFF
+        let n: u64 = w & 0xFFFF_FFFF
+        if kind >= K_OBJECT {
+            rt.mark_shape(w.to_u32())
+            let s: Shape = rt.shapes[w.to_u32()]
+            let d: u64 = rt.heap[i + 1]
+            let used: u64 = s.count.to_u64()
+            let inl: u64 = if s.count < s.ninline { used } else { s.ninline.to_u64() }
+            rt.gc.live += (s.base + s.ninline).to_u64()
+            if (d & 0xFFFF_FFFF) != 0 {
+                rt.mark_cell(d & 0xFFFF_FFFF)
+            }
+            if (d >> 32) != 0 { rt.mark_cell(d >> 32) }
+            if kind >= K_WEAKMAP && kind <= K_FINREG {
+                rt.weak_seen.push(i.to_u32())
+                if kind == K_FINREG { rt.mark(rt.heap[i + 2]); rt.mark(rt.heap[i + 3]) }
+                rt.mark_words(i + s.base.to_u64(), i + s.base.to_u64() + inl)
+                continue
+            }
+            if kind == K_BUFFER { rt.buffer_marks[rt.heap[i + 2]] = 1 }
+            rt.mark_words(i + 2, i + s.base.to_u64() + inl)
+            continue
+        }
+        match kind {
+            K_STR => {
+                rt.gc.live += 3
+                let d: u64 = rt.heap[i + 1]
+                if (w & S_ROPE) != 0 { rt.mark_cell(d & 0xFFFF_FFFF); rt.mark_cell(d >> 32) }
+                else if (w & S_SLICE) != 0 { rt.mark_cell(d & 0xFFFF_FFFF) }
+                let a: u32 = rt.heap[i + 2].to_u32()
+                if a != 0 { rt.mark_atom(a) }
+            }
+            K_SLOTS | K_ELEMS | K_VALUES | K_TABLE => { rt.gc.live += n + 1; rt.mark_words(i + 1, i + 1 + n) }
+            K_SPARSE => { rt.gc.live += n + 1; rt.mark_words(i + 1, i + 1 + n) }
+            K_ENV => {
+                rt.gc.live += (w >> 40) + 1
+                if n != 0 { rt.mark_cell(n) }
+                rt.mark_words(i + 1, i + 1 + (w >> 40))
+            }
+            K_ACCESSOR => { rt.gc.live += 3; rt.mark_words(i + 1, i + 3) }
+            K_THIS => { rt.gc.live += 4; rt.mark_words(i + 1, i + 4) }
+            _ => { rt.gc.live += n + 1 }
+        }
+    }
+}
+
+/// Wrappers of detached trees: the whole tree stays while any wrapper in it is alive.
+fn Rt.settle_dom(mut rt: Rt) {
+    let detached: Vec<(u32, u32)> = []   // (tree root, wrapper)
+    for i in 1..rt.page.doc.nodes.len() {
+        let n: dom.Node = rt.page.doc.nodes[i]
+        if n.wrapper == 0 || (n.flags & dom.CONNECTED) != 0 || n.kind == .Free { continue }
+        let r: u32 = i.to_u32()
+        while rt.page.doc.nodes[r].parent != 0 { r = rt.page.doc.nodes[r].parent }
+        detached.push((r, n.wrapper))
+    }
+    if detached.len() == 0 { return }
+    detached.sort_by { a, b => a.0.cmp(b.0) }
+    let changed: bool = true
+    while changed {
+        changed = false
+        let i: u64 = 0
+        while i < detached.len() {
+            let j: u64 = i
+            let live: bool = false
+            let all: bool = true
+            while j < detached.len() && detached[j].0 == detached[i].0 {
+                if rt.is_marked(detached[j].1.to_u64()) { live = true } else { all = false }
+                j += 1
+            }
+            if live && !all {
+                for k in i..j { rt.mark_cell(detached[k].1.to_u64()) }
+                rt.drain_marks()
+                changed = true
+            }
+            i = j
+        }
+    }
+}
+
+fn Rt.alive(rt: Rt, v: u64) -> bool {
+    if is_sym(v) { return (rt.atoms[v.to_u32()].flags & (A_MARK | A_PERM)) != 0 }
+    if v < OBJ0 || (v >> 48) == TAG_SPEC { return true }
+    rt.is_marked(ref_of(v))
+}
+
+fn Rt.settle_weak(mut rt: Rt) {
+    // Ephemerons: a value lives while its key and its map do.
+    let changed: bool = true
+    while changed {
+        changed = false
+        let k: u64 = 0
+        while k < rt.weak_seen.len() {
+            let m: u64 = rt.weak_seen[k].to_u64()
+            k += 1
+            if rt.kind(m) != K_WEAKMAP { continue }
+            let t: u64 = ref_of(rt.heap[m + 2])
+            for e in 0..rt.table_used(t) {
+                let at: u64 = rt.table_entry(t, e)
+                let key: u64 = rt.heap[at]
+                let v: u64 = rt.heap[at + 1]
+                if key != HOLE && rt.alive(key) && !rt.alive(v) { rt.mark(v); rt.drain_marks(); changed = true }
+            }
+        }
+        // A tree kept by a value found just now.
+        if changed { rt.settle_dom() }
+    }
+    for k in 0..rt.weak_seen.len() {
+        let m: u64 = rt.weak_seen[k].to_u64()
+        let kind: u64 = rt.kind(m)
+        if kind == K_WEAKREF {
+            if !rt.alive(rt.heap[m + 2]) { rt.heap[m + 2] = UNDEF }
+        } else if kind == K_FINREG {
+            rt.sweep_registry(m)
+        } else {
+            let t: u64 = ref_of(rt.heap[m + 2])
+            rt.mark_table_only(t)
+            for e in 0..rt.table_used(t) {
+                let at: u64 = rt.table_entry(t, e)
+                let key: u64 = rt.heap[at]
+                if key != HOLE && !rt.alive(key) { rt.table_drop_entry(t, e) }
+            }
+        }
+    }
+    rt.drain_marks()
+}
+
+/// Marks a weak table's own cell without its entries.
+fn Rt.mark_table_only(mut rt: Rt, t: u64) {
+    rt.gc.marks[t >> 6] = rt.gc.marks[t >> 6] | (1 << (t & 63))
+    rt.gc.live += rt.heap[t] & 0xFFFF_FFFF
+}
+
+/// Queues the cleanup of dead targets. Cells are triples: target, held value, token.
+fn Rt.sweep_registry(mut rt: Rt, m: u64) {
+    let c: u64 = ref_of(rt.heap[m + 3])
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    let i: u64 = 0
+    while i + 2 < n {
+        let at: u64 = c + 1 + i
+        if rt.heap[at] != HOLE {
+            let target: u64 = CELL_WEAK_OUT(rt.heap[at])
+            if !rt.alive(target) {
+                let held: u64 = rt.heap[at + 1]
+                rt.heap[at] = HOLE
+                rt.heap[at + 1] = UNDEF
+                rt.heap[at + 2] = UNDEF
+                rt.mark(held)
+                rt.jobs.push(Job { kind: JOB_FINALIZE, a: rt.heap[m + 2], b: held })
+            } else if !rt.alive(CELL_WEAK_OUT(rt.heap[at + 2])) { rt.heap[at + 2] = UNDEF }
+        }
+        i += 3
+    }
+}
+
+/// Weak references inside a cell the collector scans are stored below the tag range.
+@overflow(wrap)
+fn CELL_WEAK_IN(v: u64) -> u64 { if is_obj(v) { ref_of(v) | (1 << 40) } else { if is_sym(v) { ref_of(v) | (2 << 40) } else { v } } }
+fn CELL_WEAK_OUT(v: u64) -> u64 {
+    if (v >> 40) == 1 { OBJ0 | ref_of(v) } else { if (v >> 40) == 2 { SYM0 | ref_of(v) } else { v } }
+}
+
+fn Rt.finish_marks(mut rt: Rt) {
+    // DOM nodes whose wrapper died get a new one when next asked.
+    for i in 0..rt.page.doc.nodes.len() {
+        let w: u32 = rt.page.doc.nodes[i].wrapper
+        if w != 0 && !rt.is_marked(w.to_u64()) { rt.page.doc.nodes[i].wrapper = 0 }
+    }
+    // A shape dies with its prototype, or when it was replaced; the rest are kept while there are few.
+    let strict: bool = rt.shapes.len() - rt.free_shapes.len() > 20_000
+    let freed: bool = false
+    for i in 1..rt.shapes.len() {
+        let s: Shape = rt.shapes[i]
+        if rt.shape_marks[i] != 0 || (s.flags & SH_FREE) != 0 { continue }
+        let dead_proto: bool = s.proto != 0 && !rt.is_marked(s.proto.to_u64())
+        if strict || dead_proto || (s.flags & SH_DICT) != 0 {
+            rt.shapes[i] = Shape { flags: SH_FREE }
+            rt.free_shapes.push(i.to_u32())
+            freed = true
+        } else {
+            for k in 0..s.count {
+                let key: u32 = rt.lists[s.list].keys[k].to_u32()
+                if key != 0 { rt.mark_atom(key) }
+            }
+        }
+    }
+    rt.drain_marks()
+    if freed {
+        let used: Vec<u8> = Vec.filled(rt.lists.len(), 0)
+        used[0] = 1
+        for s in rt.shapes { used[s.list] = 1 }
+        for i in 1..rt.lists.len() {
+            if used[i] == 0 && rt.lists[i].dead != NONE {
+                rt.lists[i] = PropList { dead: NONE }
+                rt.free_lists.push(i.to_u32())
+            }
+        }
+        rt.rehash_transitions(rt.trans_keys.len())
+    }
+    for i in 0..rt.stubs.len() { rt.stubs[i] = Stub {} }
+    rt.sweep_caches()
+    for i in 1..rt.fns.len() {
+        if rt.fns[i].ctor_proto != 0 && (!rt.is_marked(rt.fns[i].ctor_proto.to_u64()) || (rt.shapes[rt.fns[i].ctor_shape].flags & SH_FREE) != 0) {
+            rt.fns[i].ctor_proto = 0
+        }
+    }
+    let atoms_freed: bool = false
+    for i in 1..rt.atoms.len() {
+        let f: u32 = rt.atoms[i].flags
+        if (f & A_MARK) != 0 { rt.atoms[i].flags = f & ~A_MARK; continue }
+        if (f & (A_FREE | A_PERM)) != 0 { continue }
+        rt.atoms[i] = Atom { flags: A_FREE }
+        rt.free_atoms.push(i.to_u32())
+        atoms_freed = true
+    }
+    if atoms_freed { rt.rehash_atoms(rt.atom_tab.len()) }
+    for i in 0..rt.buffers.len() {
+        if rt.buffer_marks[i] == 0 && rt.buffers[i].cap() > 0 { rt.free_buffer(i.to_u32()) }
+    }
+}
+
+/// Returns empty pages to the pool and leaves the rest to be swept as allocation needs them.
+@overflow(wrap)
+fn Rt.start_sweep(mut rt: Rt) {
+    for c in 0..CLASSES {
+        rt.gc.bump[c] = 0
+        rt.gc.next_run[c] = 0
+        rt.gc.sweep[c].clear()
+    }
+    let p: u64 = rt.gc.page_class.len()
+    while p > 1 {
+        p -= 1
+        let c: u8 = rt.gc.page_class[p]
+        if c == PG_FREE || c == PG_LARGE_MORE { continue }
+        if c == PG_LARGE {
+            if rt.is_marked(p * PAGE) { continue }
+            let q: u64 = p
+            while q < rt.gc.page_class.len() && (q == p || rt.gc.page_class[q] == PG_LARGE_MORE) {
+                rt.gc.page_class[q] = PG_FREE
+                rt.gc.free_pages.push(q.to_u32())
+                q += 1
+            }
+            continue
+        }
+        let empty: bool = true
+        for i in 0..PAGE / 64 { if rt.gc.marks[p * (PAGE / 64) + i] != 0 { empty = false; break } }
+        if empty {
+            rt.gc.page_class[p] = PG_FREE
+            rt.gc.free_pages.push(p.to_u32())
+        } else { rt.gc.sweep[c].push(p.to_u32()) }
+    }
+    rt.gc.since_gc = 0
+    rt.gc.next_gc = if rt.gc.live > GC_MIN { rt.gc.live } else { GC_MIN }
+}
+
+/// Copies live text to a new buffer when at least half of the old one is garbage. Strings that share
+/// text still do afterwards.
+fn Rt.compact_bytes(mut rt: Rt) {
+    let spans: Vec<u64> = []       // offset << 32 | cell, of live flat strings
+    let p: u64 = 1
+    while p < rt.gc.page_class.len() {
+        let c: u8 = rt.gc.page_class[p]
+        if c == 1 {
+            // Three-word cells: strings and a few others.
+            let at: u64 = p * PAGE
+            for k in 0..PAGE / 3 {
+                let i: u64 = at + k * 3
+                if rt.is_marked(i) && rt.kind(i) == K_STR && (rt.heap[i] & (S_ROPE | S_SLICE)) == 0 && rt.str_len(i) > 0 {
+                    spans.push((rt.heap[i + 1] << 32) | i)
+                }
+            }
+        }
+        p += 1
+    }
+    spans.sort()
+    let live: u64 = 0
+    let end: u64 = 0
+    for s in spans {
+        let i: u64 = s & 0xFFFF_FFFF
+        let from: u64 = s >> 32
+        let to: u64 = from + rt.byte_len(i)
+        if from >= end { live += to - from; end = to } else if to > end { live += to - end; end = to }
+    }
+    let have: u64 = rt.bytes.len()
+    if live * 2 < have {
+        let out: Vec<u8> = Vec.with_capacity(std.num.max(live * 2, 1_048_576))
+        end = 0
+        let shift: u64 = 0     // old offset - new offset for the run being copied
+        for s in spans {
+            let i: u64 = s & 0xFFFF_FFFF
+            let from: u64 = s >> 32
+            let to: u64 = from + rt.byte_len(i)
+            if from >= end { shift = from - out.len(); out.append_bytes(rt.bytes.view_of()[from..to]); end = to }
+            else if to > end { out.append_bytes(rt.bytes.view_of()[end..to]); end = to }
+            rt.heap[i + 1] = from - shift
+        }
+        rt.bytes = out
+    }
+    rt.bytes_gc_at = std.num.max(rt.bytes.len() * 2, 8_388_608)
+}
+
+fn std.Vec.append_bytes(mut v: Vec<u8>, s: [u8]) {
+    let n: u64 = v.len()
+    v.resize_u8(n + s.len(), 0)
+    v.copy_from_slice(n, s, 0, s.len())
+}
+
+fn Rt.byte_len(rt: Rt, i: u64) -> u64 {
+    let w: u64 = rt.heap[i]
+    if (w & S_WIDE) != 0 { (w & 0xFFFF_FFFF) * 2 } else { w & 0xFFFF_FFFF }
+}

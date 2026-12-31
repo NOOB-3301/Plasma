@@ -1,0 +1,180 @@
+/// Insertion-ordered hash tables for Map, Set and the weak collections.
+///
+/// A K_TABLE cell has `4 * cap + 2` words after the header: [1] entries used, deleted ones included,
+/// [2] live entries, `cap` buckets (entry + 1), then `cap` entries of key, value, next (entry + 1).
+/// A deleted entry's key is HOLE. When a table is rebuilt the old cell points at the new one ([1] =
+/// MOVED | cell), so an iterator that holds it can work out where it is.
+namespace js
+
+const MOVED: u64 = 0x1_0000_0000_0000
+const CLEARED: u64 = 0x2_0000_0000_0000
+
+fn Rt.new_table(mut rt: Rt, cap: u64) -> u64 {
+    let n: u64 = cap * 4 + 2
+    rt.alloc_exact(n | (K_TABLE << 32), n, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+fn Rt.table_cap(rt: Rt, t: u64) -> u64 { ((rt.heap[t] & 0xFFFF_FFFF) - 2) >> 2 }
+@inline(always)
+fn Rt.table_used(rt: Rt, t: u64) -> u64 { rt.heap[t + 1] }
+@inline(always)
+@overflow(wrap)
+fn Rt.table_entry(rt: Rt, t: u64, e: u64) -> u64 { t + 3 + rt.table_cap(t) + e * 3 }
+
+/// A key in the form it is stored: `-0` as `0`, integral doubles as `i32`.
+@inline
+fn norm_key(v: u64) -> u64 { if is_double(v) { if v == 0x8000_0000_0000_0000 { ZERO } else { num(std.f64.from_bits(v)) } } else { v } }
+
+@inline
+@overflow(wrap)
+fn Rt.hash_value(mut rt: Rt, v: u64) -> u64 {
+    if is_str(v) { return rt.str_hash(v).to_u64() }
+    if is_big(v) { return rt.big_hash(v) }
+    let h: u64 = v * 0x9E37_79B9_7F4A_7C15
+    h ^ (h >> 32)
+}
+
+/// The heap place of the entry for `key`, 0 when absent.
+@inline
+@overflow(wrap)
+fn Rt.table_find(mut rt: Rt, t: u64, key: u64) -> u64 {
+    let cap: u64 = rt.table_cap(t)
+    let h: u64 = rt.hash_value(key)
+    let e: u64 = rt.heap[t + 3 + (h & (cap - 1))]
+    let base: u64 = t + 3 + cap
+    while e != 0 {
+        let at: u64 = base + (e - 1) * 3
+        let k: u64 = rt.heap[at]
+        if k == key { return at }
+        if is_str(k) && is_str(key) && rt.str_eq(k, key) { return at }
+        if is_big(k) && is_big(key) && rt.big_cmp(k, key) == 0 { return at }
+        e = rt.heap[at + 2]
+    }
+    0
+}
+
+/// Map or Set lookup by object index: the entry's place or 0.
+pub fn Rt.map_find(mut rt: Rt, m: u64, key: u64) -> u64 { rt.table_find(ref_of(rt.heap[m + 2]), norm_key(key)) }
+
+/// Adds or replaces an entry of a Map, Set or weak collection.
+@overflow(wrap)
+pub fn Rt.map_put(mut rt: Rt, m: u64, key0: u64, v: u64) {
+    let key: u64 = norm_key(key0)
+    let t: u64 = ref_of(rt.heap[m + 2])
+    let have: u64 = rt.table_find(t, key)
+    if have != 0 { rt.heap[have + 1] = v; return }
+    let cap: u64 = rt.table_cap(t)
+    if rt.table_used(t) == cap { t = rt.rebuild_table(m, t); cap = rt.table_cap(t) }
+    let e: u64 = rt.table_used(t)
+    let at: u64 = rt.table_entry(t, e)
+    let b: u64 = t + 3 + (rt.hash_value(key) & (cap - 1))
+    rt.heap[at] = key
+    rt.heap[at + 1] = v
+    rt.heap[at + 2] = rt.heap[b]
+    rt.heap[b] = e + 1
+    rt.heap[t + 1] = e + 1
+    rt.heap[t + 2] = rt.heap[t + 2] + 1
+}
+
+@overflow(wrap)
+fn Rt.rebuild_table(mut rt: Rt, m: u64, t: u64) -> u64 {
+    let live: u64 = rt.heap[t + 2]
+    let cap: u64 = 4
+    while cap < live * 2 { cap *= 2 }
+    let n: u64 = rt.new_table(cap)
+    let used: u64 = rt.table_used(t)
+    let j: u64 = 0
+    for e in 0..used {
+        let at: u64 = rt.table_entry(t, e)
+        let k: u64 = rt.heap[at]
+        if k == HOLE { continue }
+        let to: u64 = rt.table_entry(n, j)
+        let b: u64 = n + 3 + (rt.hash_value(k) & (cap - 1))
+        rt.heap[to] = k
+        rt.heap[to + 1] = rt.heap[at + 1]
+        rt.heap[to + 2] = rt.heap[b]
+        j += 1
+        rt.heap[b] = j
+    }
+    rt.heap[n + 1] = j
+    rt.heap[n + 2] = j
+    rt.heap[t + 1] = MOVED | n
+    // The bucket area of the old cell remembers how many entries it had.
+    rt.heap[t + 2] = used
+    rt.heap[m + 2] = CELL0 | n
+    n
+}
+
+/// Removes a key; was it there?
+@overflow(wrap)
+pub fn Rt.map_delete(mut rt: Rt, m: u64, key: u64) -> bool {
+    let t: u64 = ref_of(rt.heap[m + 2])
+    let at: u64 = rt.table_find(t, norm_key(key))
+    if at == 0 { return false }
+    rt.table_drop_entry(t, (at - rt.table_entry(t, 0)) / 3)
+    true
+}
+
+/// Unlinks entry `e`. The key may already be dead, so it is found by walking the chains.
+@overflow(wrap)
+fn Rt.table_drop_entry(mut rt: Rt, t: u64, e: u64) {
+    let at: u64 = rt.table_entry(t, e)
+    let cap: u64 = rt.table_cap(t)
+    let b: u64 = t + 3 + (rt.hash_value(rt.heap[at]) & (cap - 1))
+    let p: u64 = b
+    while rt.heap[p] != 0 {
+        let q: u64 = rt.table_entry(t, rt.heap[p] - 1)
+        if q == at { rt.heap[p] = rt.heap[at + 2]; break }
+        p = q + 2
+    }
+    rt.heap[at] = HOLE
+    rt.heap[at + 1] = UNDEF
+    rt.heap[t + 2] = rt.heap[t + 2] - 1
+}
+
+pub fn Rt.map_clear(mut rt: Rt, m: u64) {
+    let t: u64 = ref_of(rt.heap[m + 2])
+    let n: u64 = rt.new_table(4)
+    rt.heap[t + 1] = MOVED | CLEARED | n
+    rt.heap[m + 2] = CELL0 | n
+}
+
+pub fn Rt.map_size(rt: Rt, m: u64) -> u64 { rt.heap[ref_of(rt.heap[m + 2]) + 2] }
+
+/// A place in an iteration over a table that may change meanwhile.
+@derive(Copy)
+pub struct Cursor {
+    pub table: u64
+    pub e: u64 = 0
+}
+
+/// The heap place of the next live entry, 0 at the end. Advances the cursor.
+@overflow(wrap)
+pub fn Rt.map_next(rt: Rt, mut c: Cursor) -> u64 {
+    while (rt.heap[c.table + 1] & MOVED) != 0 {
+        let w: u64 = rt.heap[c.table + 1]
+        if (w & CLEARED) != 0 { c.e = 0 } else {
+            let gone: u64 = 0
+            for i in 0..c.e { if rt.heap[rt.table_entry(c.table, i)] == HOLE { gone += 1 } }
+            c.e -= gone
+        }
+        c.table = w & 0xFFFF_FFFF
+    }
+    while c.e < rt.table_used(c.table) {
+        let at: u64 = rt.table_entry(c.table, c.e)
+        c.e += 1
+        if rt.heap[at] != HOLE { return at }
+    }
+    0
+}
+pub fn Rt.map_cursor(rt: Rt, m: u64) -> Cursor { Cursor { table: ref_of(rt.heap[m + 2]) } }
+
+/// An empty collection object of kind K_MAP, K_SET, K_WEAKMAP or K_WEAKSET.
+pub fn Rt.new_table_object(mut rt: Rt, kind: u64, proto: u64) -> u64 {
+    let o: u64 = rt.new_kind(kind, proto, 0)
+    let t: u64 = rt.new_table(4)
+    rt.heap[o + 2] = CELL0 | t
+    OBJ0 | o
+}

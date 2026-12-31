@@ -1,0 +1,258 @@
+/// Integer-keyed properties: a dense K_ELEMS cell, or a K_SPARSE hash table once an object has large
+/// gaps, indexed accessors or odd attributes.
+///
+/// K_SPARSE: [1] entries in use (raw, deleted ones included), then pairs `key + 1 | attributes << 32`
+/// (raw; 0 = empty, SPARSE_DEAD = deleted) and value. The pair count is a power of two.
+namespace js
+
+const SPARSE_DEAD: u64 = 0xFFFF_FFFF
+/// Gaps up to this index stay dense whatever the array's size.
+const DENSE_FREE: u64 = 4096
+/// The largest index kept as an INDEX key plus one.
+pub const MAX_INDEX: u64 = 0x7FFF_FFFF
+
+@inline(always)
+pub fn Rt.elems(rt: Rt, o: u64) -> u64 { rt.heap[o + 1] >> 32 }
+@inline(always)
+fn Rt.set_elems(mut rt: Rt, o: u64, cell: u64) { rt.heap[o + 1] = (rt.heap[o + 1] & 0xFFFF_FFFF) | (cell << 32) }
+
+/// Own element `i`: a value, an accessor cell, or HOLE.
+@inline
+@overflow(wrap)
+pub fn Rt.elem_raw(rt: Rt, o: u64, i: u64) -> u64 {
+    let c: u64 = rt.elems(o)
+    if c == 0 { return HOLE }
+    if !rt.has_flag(o, F_SPARSE) {
+        return if i < (rt.heap[c] & 0xFFFF_FFFF) { rt.heap[c + 1 + i] } else { HOLE }
+    }
+    let at: u64 = rt.sparse_find(c, i)
+    if at == 0 { HOLE } else { rt.heap[at + 1] }
+}
+
+/// Attributes of an existing element.
+pub fn Rt.elem_attrs(rt: Rt, o: u64, i: u64) -> u32 {
+    if rt.has_flag(o, F_SPARSE) {
+        let at: u64 = rt.sparse_find(rt.elems(o), i)
+        return if at == 0 { 0 } else { (rt.heap[at] >> 32).to_u32() }
+    }
+    if rt.has_flag(o, F_FROZEN_ELEMS) { return E }
+    if rt.has_flag(o, F_SEALED_ELEMS) { return W | E }
+    WEC
+}
+
+@overflow(wrap)
+fn Rt.sparse_find(rt: Rt, c: u64, i: u64) -> u64 {
+    let pairs: u64 = ((rt.heap[c] & 0xFFFF_FFFF) - 1) / 2
+    let at: u64 = key_hash(i.to_u32()) & (pairs - 1)
+    while true {
+        let p: u64 = c + 2 + at * 2
+        let w: u64 = rt.heap[p] & 0xFFFF_FFFF
+        if w == 0 { return 0 }
+        if w == i + 1 { return p }
+        at = (at + 1) & (pairs - 1)
+    }
+    0
+}
+
+fn Rt.new_sparse(mut rt: Rt, pairs: u64) -> u64 {
+    let n: u64 = pairs * 2 + 1
+    rt.alloc_exact(n | (K_SPARSE << 32), n, 0)
+}
+
+/// Adds or replaces an element of a sparse object.
+@overflow(wrap)
+fn Rt.sparse_put(mut rt: Rt, o: u64, i: u64, v: u64, attrs: u32) {
+    let c: u64 = rt.elems(o)
+    let have: u64 = rt.sparse_find(c, i)
+    if have != 0 {
+        rt.heap[have] = (i + 1) | (attrs.to_u64() << 32)
+        rt.heap[have + 1] = v
+        return
+    }
+    let pairs: u64 = ((rt.heap[c] & 0xFFFF_FFFF) - 1) / 2
+    if (rt.heap[c + 1] + 1) * 2 > pairs {
+        let live: u64 = 0
+        for k in 0..pairs { let w: u64 = rt.heap[c + 2 + k * 2] & 0xFFFF_FFFF; if w != 0 && w != SPARSE_DEAD { live += 1 } }
+        let size: u64 = 8
+        while size < live * 4 + 4 { size *= 2 }
+        let n: u64 = rt.new_sparse(size)
+        for k in 0..pairs {
+            let w: u64 = rt.heap[c + 2 + k * 2]
+            if (w & 0xFFFF_FFFF) != 0 && (w & 0xFFFF_FFFF) != SPARSE_DEAD { let x: u64 = rt.heap[c + 3 + k * 2]; rt.sparse_insert(n, w, x) }
+        }
+        rt.set_elems(o, n)
+        c = n
+    }
+    rt.sparse_insert(c, (i + 1) | (attrs.to_u64() << 32), v)
+}
+
+@overflow(wrap)
+fn Rt.sparse_insert(mut rt: Rt, c: u64, w: u64, v: u64) {
+    let pairs: u64 = ((rt.heap[c] & 0xFFFF_FFFF) - 1) / 2
+    let at: u64 = key_hash(w.to_u32() - 1) & (pairs - 1)
+    while (rt.heap[c + 2 + at * 2] & 0xFFFF_FFFF) != 0 { at = (at + 1) & (pairs - 1) }
+    rt.heap[c + 2 + at * 2] = w
+    rt.heap[c + 3 + at * 2] = v
+    rt.heap[c + 1] = rt.heap[c + 1] + 1
+}
+
+/// Switches an object's elements to the sparse form.
+@overflow(wrap)
+pub fn Rt.make_sparse(mut rt: Rt, o: u64) {
+    if rt.has_flag(o, F_SPARSE) { return }
+    let c: u64 = rt.elems(o)
+    let cap: u64 = if c == 0 { 0 } else { rt.heap[c] & 0xFFFF_FFFF }
+    let attrs: u32 = rt.elem_attrs(o, 0)
+    let live: u64 = 0
+    for i in 0..cap { if rt.heap[c + 1 + i] != HOLE { live += 1 } }
+    let size: u64 = 8
+    while size < live * 4 { size *= 2 }
+    let n: u64 = rt.new_sparse(size)
+    for i in 0..cap {
+        let v: u64 = rt.heap[c + 1 + i]
+        if v != HOLE { rt.sparse_insert(n, (i + 1) | (attrs.to_u64() << 32), v) }
+    }
+    rt.set_elems(o, n)
+    rt.set_flag(o, F_SPARSE)
+    rt.clear_flag(o, F_FROZEN_ELEMS | F_SEALED_ELEMS)
+}
+
+/// Makes the dense cell hold at least `want` elements.
+@overflow(wrap)
+pub fn Rt.reserve_elems(mut rt: Rt, o: u64, want: u64) -> u64 {
+    let c: u64 = rt.elems(o)
+    let cap: u64 = if c == 0 { 0 } else { rt.heap[c] & 0xFFFF_FFFF }
+    if want <= cap { return c }
+    let n: u64 = rt.alloc_filled(K_ELEMS, want, HOLE)
+    if cap > 0 { rt.heap.copy_within(n + 1, c + 1, cap) }
+    rt.set_elems(o, n)
+    n
+}
+
+/// Writes element `i` with default attributes, growing or going sparse as needed. The caller checked
+/// that the object allows it; an array's length is updated.
+@overflow(wrap)
+pub fn Rt.put_elem(mut rt: Rt, o: u64, i: u64, v: u64) {
+    if rt.has_flag(o, F_SPARSE) { rt.sparse_put(o, i, v, WEC) } else {
+        let c: u64 = rt.elems(o)
+        let cap: u64 = if c == 0 { 0 } else { rt.heap[c] & 0xFFFF_FFFF }
+        if i < cap { rt.heap[c + 1 + i] = v }
+        else if i < DENSE_FREE || i < cap * 4 {
+            c = rt.reserve_elems(o, if i < cap * 2 { cap * 2 } else { i + (i >> 2) + 3 })
+            rt.heap[c + 1 + i] = v
+        } else { rt.make_sparse(o); rt.sparse_put(o, i, v, WEC) }
+    }
+    if rt.kind(o) == K_ARRAY && i >= rt.heap[o + 2] { rt.heap[o + 2] = i + 1 }
+    if rt.has_flag(o, F_PROTO) { rt.epoch += 1; rt.proto_elems = true }
+}
+
+@overflow(wrap)
+fn Rt.remove_elem(mut rt: Rt, o: u64, i: u64) {
+    let c: u64 = rt.elems(o)
+    if c == 0 { return }
+    if rt.has_flag(o, F_SPARSE) {
+        let at: u64 = rt.sparse_find(c, i)
+        if at != 0 { rt.heap[at] = SPARSE_DEAD; rt.heap[at + 1] = UNDEF }
+    } else if i < (rt.heap[c] & 0xFFFF_FFFF) { rt.heap[c + 1 + i] = HOLE }
+}
+
+/// The indexes an object has, ascending.
+@overflow(wrap)
+pub fn Rt.elem_keys(rt: Rt, o: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let c: u64 = rt.elems(o)
+    if c == 0 { return out }
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    if !rt.has_flag(o, F_SPARSE) {
+        for i in 0..n { if rt.heap[c + 1 + i] != HOLE { out.push(i.to_u32()) } }
+        return out
+    }
+    for k in 0..(n - 1) / 2 {
+        let w: u64 = rt.heap[c + 2 + k * 2] & 0xFFFF_FFFF
+        if w != 0 && w != SPARSE_DEAD { out.push(w.to_u32() - 1) }
+    }
+    out.sort()
+    out
+}
+
+@inline(always)
+pub fn Rt.array_len(rt: Rt, o: u64) -> u64 { rt.heap[o + 2] }
+
+/// ArraySetLength for a new length: false when an element in the way can't be deleted.
+@overflow(wrap)
+fn Rt.set_array_len(mut rt: Rt, o: u64, len: u64) -> bool {
+    let old: u64 = rt.array_len(o)
+    if len == old { return true }
+    if rt.has_flag(o, F_LEN_RO) { return false }
+    if len > old { rt.heap[o + 2] = len; return true }
+    let c: u64 = rt.elems(o)
+    if c != 0 {
+        if rt.has_flag(o, F_SPARSE) {
+            let ks: Vec<u32> = rt.elem_keys(o)
+            let i: u64 = ks.len()
+            while i > 0 && ks[i - 1].to_u64() >= len {
+                i -= 1
+                if (rt.elem_attrs(o, ks[i].to_u64()) & C) == 0 { rt.heap[o + 2] = ks[i].to_u64() + 1; return false }
+                rt.remove_elem(o, ks[i].to_u64())
+            }
+        } else {
+            let cap: u64 = rt.heap[c] & 0xFFFF_FFFF
+            let end: u64 = if old < cap { old } else { cap }
+            if rt.has_flag(o, F_SEALED_ELEMS | F_FROZEN_ELEMS) {
+                let i: u64 = end
+                while i > len { if rt.heap[c + i] != HOLE { rt.heap[o + 2] = i; return false } i -= 1 }
+            } else { for i in len..end { rt.heap[c + 1 + i] = HOLE } }
+        }
+    }
+    rt.heap[o + 2] = len
+    true
+}
+
+/// A new array holding `vals`.
+@overflow(wrap)
+pub fn Rt.new_array(mut rt: Rt, vals: [u64]) -> u64 {
+    let o: u64 = rt.array_with(vals.len())
+    let c: u64 = rt.elems(ref_of(o))
+    for i in 0..vals.len() { rt.heap[c + 1 + i] = vals[i] }
+    rt.heap[ref_of(o) + 2] = vals.len()
+    o
+}
+
+/// An empty array with room for `n` elements.
+@inline
+@overflow(wrap)
+pub fn Rt.array_with(mut rt: Rt, n: u64) -> u64 {
+    if rt.array_shape == 0 { let p: u64 = rt.proto(C_ARRAY); rt.array_shape = rt.root_shape(p, 3, 0) }
+    let o: u64 = rt.alloc(3)
+    rt.heap[o] = rt.array_shape.to_u64() | (K_ARRAY << 32)
+    rt.heap[o + 1] = 0
+    rt.heap[o + 2] = 0
+    if n > 0 { let c: u64 = rt.alloc_filled(K_ELEMS, n, HOLE); rt.heap[o + 1] = c << 32 }
+    OBJ0 | o
+}
+
+/// Appends to an array made by `new_array` or `array_with` that no script has seen.
+@inline
+@overflow(wrap)
+pub fn Rt.array_push(mut rt: Rt, a: u64, v: u64) {
+    let o: u64 = ref_of(a)
+    let n: u64 = rt.heap[o + 2]
+    let c: u64 = rt.elems(o)
+    if c == 0 || n >= (rt.heap[c] & 0xFFFF_FFFF) { c = rt.reserve_elems(o, n * 2 + 4) }
+    rt.heap[c + 1 + n] = v
+    rt.heap[o + 2] = n + 1
+}
+
+/// Is `v` an array whose elements can be read straight from `elems`: dense, with no holes up to its
+/// length and no odd attributes? Answers its element cell, else 0.
+@overflow(wrap)
+pub fn Rt.packed(rt: Rt, v: u64) -> u64 {
+    if !is_obj(v) { return 0 }
+    let o: u64 = ref_of(v)
+    if rt.kind(o) != K_ARRAY || rt.has_flag(o, F_SPARSE) { return 0 }
+    let c: u64 = rt.elems(o)
+    let n: u64 = rt.heap[o + 2]
+    if c == 0 || n > (rt.heap[c] & 0xFFFF_FFFF) { return 0 }
+    for i in 0..n { if rt.heap[c + 1 + i] == HOLE { return 0 } }
+    c
+}

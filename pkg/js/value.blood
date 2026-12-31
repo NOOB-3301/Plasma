@@ -1,0 +1,109 @@
+/// The JavaScript engine: values, heap, objects, compiler, interpreter and the core built-ins.
+///
+/// A value is a NaN-boxed `u64`. Numbers are plain doubles or tagged `i32`; everything else is a tag in
+/// the top 16 bits and a `u32` payload. A number may be in either form (`1` and `1.0` are the same
+/// value), so compare numbers with `strict_eq`, never by bits. `num` picks the `i32` form when it can.
+namespace js
+
+pub const TAG_INT: u64 = 0xFFF9
+pub const TAG_OBJ: u64 = 0xFFFA
+pub const TAG_STR: u64 = 0xFFFB
+pub const TAG_SYM: u64 = 0xFFFC
+pub const TAG_BIG: u64 = 0xFFFD
+pub const TAG_SPEC: u64 = 0xFFFE
+/// An engine cell that is not a JavaScript value (environment, saved frame). Never visible to scripts.
+pub const TAG_CELL: u64 = 0xFFFF
+
+pub const INT0: u64 = 0xFFF9_0000_0000_0000
+pub const OBJ0: u64 = 0xFFFA_0000_0000_0000
+pub const STR0: u64 = 0xFFFB_0000_0000_0000
+pub const SYM0: u64 = 0xFFFC_0000_0000_0000
+pub const BIG0: u64 = 0xFFFD_0000_0000_0000
+pub const CELL0: u64 = 0xFFFF_0000_0000_0000
+
+pub const UNDEF: u64 = 0xFFFE_0000_0000_0000
+pub const NULL: u64 = 0xFFFE_0000_0000_0001
+pub const FALSE: u64 = 0xFFFE_0000_0000_0002
+pub const TRUE: u64 = 0xFFFE_0000_0000_0003
+/// An absent array element.
+pub const HOLE: u64 = 0xFFFE_0000_0000_0004
+/// A `let` or `const` that is not initialized yet.
+pub const TDZ: u64 = 0xFFFE_0000_0000_0005
+/// What a native or helper returns when it threw. The thrown value is in `rt.exc`.
+pub const EXC: u64 = 0xFFFE_0000_0000_0006
+/// Marks "no such property" inside the engine.
+pub const ABSENT: u64 = 0xFFFE_0000_0000_0007
+/// A property value that is created on first use: the low 28 bits say which, see `lazy.blood`.
+pub const LAZY0: u64 = 0xFFFE_0000_1000_0000
+
+pub const NAN: u64 = 0x7FF8_0000_0000_0000
+pub const ZERO: u64 = 0xFFF9_0000_0000_0000
+const LOW32: u64 = 0xFFFF_FFFF
+
+@inline(always)
+pub fn is_int(v: u64) -> bool { (v >> 48) == TAG_INT }
+@inline(always)
+pub fn is_double(v: u64) -> bool { v < INT0 }
+@inline(always)
+pub fn is_num(v: u64) -> bool { v < OBJ0 }
+@inline(always)
+pub fn is_obj(v: u64) -> bool { (v >> 48) == TAG_OBJ }
+@inline(always)
+pub fn is_str(v: u64) -> bool { (v >> 48) == TAG_STR }
+@inline(always)
+pub fn is_sym(v: u64) -> bool { (v >> 48) == TAG_SYM }
+@inline(always)
+pub fn is_big(v: u64) -> bool { (v >> 48) == TAG_BIG }
+@inline(always)
+pub fn is_bool(v: u64) -> bool { (v | 1) == TRUE }
+/// `undefined` or `null`.
+@inline(always)
+pub fn is_nullish(v: u64) -> bool { (v | 1) == NULL }
+
+/// The heap index in an object, string, bigint or cell value; the atom in a symbol.
+@inline(always)
+pub fn ref_of(v: u64) -> u64 { v & 0xFFFF_FFFF }
+
+@inline(always)
+pub fn int(x: i32) -> u64 { INT0 | x.to_u32().to_u64() }
+@inline(always)
+pub fn bool(b: bool) -> u64 { if b { TRUE } else { FALSE } }
+@inline(always)
+pub fn obj(i: u64) -> u64 { OBJ0 | i }
+@inline(always)
+pub fn as_int(v: u64) -> i32 { v.to_i32() }
+
+/// A number value from a double.
+@inline
+pub fn num(x: f64) -> u64 {
+    let i: i32 = x.to_i32()
+    if i.to_f64() == x && (i != 0 || x.to_bits() == 0) { return INT0 | i.to_u32().to_u64() }
+    if x != x { return NAN }
+    x.to_bits()
+}
+
+/// A number value from an unsigned count or length.
+@inline
+pub fn uint(x: u64) -> u64 {
+    if x <= 0x7FFF_FFFF { INT0 | x } else { x.to_f64().to_bits() }
+}
+
+/// The double in a number value. Only for values where `is_num` holds.
+@inline(always)
+pub fn f64_of(v: u64) -> f64 {
+    if is_int(v) { v.to_i32().to_f64() } else { std.f64.from_bits(v) }
+}
+
+/// ToInt32 of a double.
+@overflow(wrap)
+pub fn f64_to_i32(x: f64) -> i32 {
+    let i: i64 = x.to_i64()
+    if i != std.i64.MAX && i != std.i64.MIN { return i.to_i32() }
+    // Out of the i64 range, infinite or NaN.
+    let b: u64 = x.to_bits()
+    let e: i64 = ((b >> 52) & 0x7FF).to_i64() - 1075
+    if e < 0 || e > 31 { return if e == 972 { 0 } else { if e < 0 { i.to_i32() } else { 0 } } }
+    let m: u64 = (b & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+    let r: i32 = (m << e.to_u64()).to_i32()
+    if (b >> 63) == 1 { 0 - r } else { r }
+}

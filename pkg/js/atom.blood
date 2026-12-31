@@ -1,0 +1,193 @@
+/// Property keys. A `Key` is a `u32`: `INDEX | n` for the integer index `n`, else an atom.
+///
+/// An atom is an interned string, a symbol or a private name. Two equal strings are one atom, so keys
+/// compare with `==`. A symbol value carries its atom.
+namespace js
+
+/// Key bit: the low 31 bits are an integer index.
+pub const INDEX: u32 = 0x8000_0000
+
+const A_SYMBOL: u32 = 1
+const A_PRIVATE: u32 = 2
+const A_PERM: u32 = 4       // named by code or built-ins: never freed
+const A_MARK: u32 = 8
+const A_FREE: u32 = 16
+const A_BIGINDEX: u32 = 32  // an array index too large for INDEX (2^31 to 2^32 - 2)
+const A_REGISTERED: u32 = 64 // Symbol.for
+
+@derive(Copy)
+pub struct Atom {
+    pub s: u32 = 0      // string cell; for a symbol its description, 0 = none
+    pub hash: u32 = 0
+    pub flags: u32 = 0
+}
+
+@inline(always)
+pub fn is_index(k: u32) -> bool { (k & INDEX) != 0 }
+@inline(always)
+pub fn index_of(k: u32) -> u64 { (k & 0x7FFF_FFFF).to_u64() }
+@inline(always)
+pub fn index_key(i: u64) -> u32 { i.to_u32() | INDEX }
+
+pub fn Rt.is_symbol_key(rt: Rt, k: u32) -> bool { !is_index(k) && (rt.atoms[k].flags & A_SYMBOL) != 0 }
+pub fn Rt.is_private_key(rt: Rt, k: u32) -> bool { !is_index(k) && (rt.atoms[k].flags & A_PRIVATE) != 0 }
+
+fn Rt.push_atom(mut rt: Rt, a: Atom) -> u32 {
+    let n: u64 = rt.free_atoms.len()
+    if n > 0 {
+        let k: u32 = rt.free_atoms[n - 1]
+        rt.free_atoms.truncate(n - 1)
+        rt.atoms[k] = a
+        return k
+    }
+    rt.atoms.push(a)
+    (rt.atoms.len() - 1).to_u32()
+}
+
+/// The atom of a string value, as a key: an integer index when the text is one ("7", not "07").
+@inline
+@overflow(wrap)
+pub fn Rt.key_of_str(mut rt: Rt, v: u64) -> u32 {
+    let a: u64 = rt.heap[ref_of(v) + 2] & 0xFFFF_FFFF
+    if a != 0 { return a.to_u32() }
+    rt.intern(v)
+}
+
+@inline(never)
+@overflow(wrap)
+fn Rt.intern(mut rt: Rt, v: u64) -> u32 {
+    let i: u64 = ref_of(v)
+    let t: Text = rt.text(v)
+    let big: u32 = 0
+    if t.len > 0 && t.len <= 10 && !t.wide && (rt.heap[i] & S_NOTINDEX) == 0 {
+        let s: [u8] = rt.latin1(t)
+        let n: u64 = 0
+        let ok: bool = s[0] != '0' || t.len == 1
+        for c in s { if c < '0' || c > '9' { ok = false; break } n = n * 10 + (c - '0').to_u64() }
+        if ok && n < 0x7FFF_FFFF { return n.to_u32() | INDEX }
+        if ok && n < 0xFFFF_FFFF { big = A_BIGINDEX }
+        rt.heap[i] = rt.heap[i] | S_NOTINDEX
+    }
+    let h: u32 = rt.str_hash(v)
+    let mask: u64 = rt.atom_tab.len() - 1
+    let at: u64 = h.to_u64() & mask
+    while true {
+        let k: u32 = rt.atom_tab[at]
+        if k == 0 { break }
+        let a: Atom = rt.atoms[k]
+        if a.hash == h && rt.str_eq(STR0 | a.s.to_u64(), v) {
+            rt.heap[i + 2] = rt.heap[i + 2] | k.to_u64()
+            return k
+        }
+        at = (at + 1) & mask
+    }
+    let cell: u64 = i
+    if (rt.heap[i] & S_SLICE) != 0 {
+        // Don't let a small name keep its large source alive.
+        let off: u64 = rt.bytes.len()
+        let n: u64 = if t.wide { t.len * 2 } else { t.len }
+        rt.grow_bytes(n)
+        rt.copy_text(t, off, t.wide)
+        cell = ref_of(rt.str_cell(t.len, if t.wide { S_WIDE } else { 0 }, off))
+        rt.heap[cell + 2] = h.to_u64() << 32
+    }
+    let k: u32 = rt.push_atom(Atom { s: cell.to_u32(), hash: h, flags: big })
+    rt.heap[cell + 2] = rt.heap[cell + 2] | k.to_u64()
+    rt.heap[i + 2] = rt.heap[i + 2] | k.to_u64()
+    rt.atom_tab[at] = k
+    rt.atom_count += 1
+    if rt.atom_count * 2 > rt.atom_tab.len() { rt.rehash_atoms(rt.atom_tab.len() * 2) }
+    k
+}
+
+@overflow(wrap)
+fn Rt.rehash_atoms(mut rt: Rt, size: u64) {
+    rt.atom_tab = Vec.filled(size, 0)
+    rt.atom_count = 0
+    for k in 1..rt.atoms.len() {
+        let a: Atom = rt.atoms[k]
+        if (a.flags & (A_SYMBOL | A_PRIVATE | A_FREE)) != 0 || a.s == 0 { continue }
+        let at: u64 = a.hash.to_u64() & (size - 1)
+        while rt.atom_tab[at] != 0 { at = (at + 1) & (size - 1) }
+        rt.atom_tab[at] = k.to_u32()
+        rt.atom_count += 1
+    }
+}
+
+/// The key for a name written in Blood code. It lives as long as the runtime.
+pub fn Rt.atom(mut rt: Rt, name: str) -> u32 {
+    let v: u64 = rt.str(name)
+    let k: u32 = rt.key_of_str(v)
+    if !is_index(k) { rt.atoms[k].flags = rt.atoms[k].flags | A_PERM }
+    k
+}
+
+/// The string of a string key ("5" for an index). For a symbol, its description or "".
+pub fn Rt.key_str(mut rt: Rt, k: u32) -> u64 {
+    if is_index(k) { return rt.num_str(index_of(k).to_f64()) }
+    let s: u32 = rt.atoms[k].s
+    if s == 0 { rt.empty_str } else { STR0 | s.to_u64() }
+}
+
+/// The property key as a value: a string or a symbol.
+pub fn Rt.key_value(mut rt: Rt, k: u32) -> u64 {
+    if rt.is_symbol_key(k) { SYM0 | k.to_u64() } else { rt.key_str(k) }
+}
+
+/// Text of a key for messages: `foo`, `Symbol(foo)`.
+pub fn Rt.key_text(mut rt: Rt, k: u32) -> str {
+    let v: u64 = rt.key_str(k)
+    let s: str = rt.to_utf8(v)
+    if rt.is_symbol_key(k) { "Symbol($s)" } else { s }
+}
+
+/// A new unique symbol. `desc` is a string value or UNDEF.
+pub fn Rt.new_symbol(mut rt: Rt, desc: u64) -> u64 {
+    let s: u32 = if is_str(desc) { ref_of(desc).to_u32() } else { 0 }
+    if s != 0 { let _t: Text = rt.text(desc) }
+    rt.sym_seq = rt.sym_seq.wrapping_add(0x9E37_79B9)
+    SYM0 | rt.push_atom(Atom { s, hash: rt.sym_seq, flags: A_SYMBOL }).to_u64()
+}
+
+/// A new private name (`#x`): a key only its class can name.
+fn Rt.new_private(mut rt: Rt, name: u32) -> u64 {
+    rt.sym_seq = rt.sym_seq.wrapping_add(0x9E37_79B9)
+    SYM0 | rt.push_atom(Atom { s: rt.atoms[name].s, hash: rt.sym_seq, flags: A_SYMBOL | A_PRIVATE }).to_u64()
+}
+
+/// A number's string, as `String(x)`.
+pub fn Rt.num_str(mut rt: Rt, x: f64) -> u64 {
+    let i: i64 = x.to_i64()
+    if i >= 0 && i < 10 && i.to_f64() == x { return STR0 | rt.char_strs[48 + i.to_u64()].to_u64() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    jslib.num.push(mut b, x)
+    rt.str_latin1(b)
+}
+
+/// ToPropertyKey for a value that is already primitive.
+@inline
+pub fn Rt.key_of_prim(mut rt: Rt, v: u64) -> u32 {
+    if is_int(v) {
+        let i: i32 = as_int(v)
+        if i >= 0 && i != std.i32.MAX { return i.to_u32() | INDEX }
+    }
+    if is_str(v) { return rt.key_of_str(v) }
+    if is_sym(v) { return v.to_u32() }
+    let s: u64 = rt.prim_str(v)
+    rt.key_of_str(s)
+}
+
+/// ToString for a primitive other than a symbol.
+pub fn Rt.prim_str(mut rt: Rt, v: u64) -> u64 {
+    if is_str(v) { return v }
+    if is_int(v) { return rt.num_str(as_int(v).to_f64()) }
+    if is_double(v) { return rt.num_str(f64_of(v)) }
+    if is_big(v) { return rt.big_str(v, 10) }
+    let k: u32 = match v {
+        TRUE => A_true
+        FALSE => A_false
+        NULL => A_null
+        _ => A_undefined
+    }
+    rt.key_str(k)
+}

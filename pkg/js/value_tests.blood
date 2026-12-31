@@ -1,0 +1,18 @@
+namespace js
+
+test "numbers choose one form and convert back" {
+    assert num(1.0) == int(1)
+    assert is_double(num(-0.0)) && num(0.0) == ZERO
+    assert num(std.f64.NAN) == NAN && is_num(NAN)
+    assert f64_of(num(1e300)) == 1e300 && f64_of(int(-5)) == -5.0
+    assert uint(4294967295) == num(4294967295.0)
+}
+
+test "ToInt32 wraps like the spec" {
+    assert f64_to_i32(4294967296.0 + 5.0) == 5
+    assert f64_to_i32(-2147483649.0) == 2147483647
+    assert f64_to_i32(std.f64.INFINITY) == 0 && f64_to_i32(std.f64.NAN) == 0
+    assert f64_to_i32(1e20) == 1661992960
+    assert f64_to_i32(-1e20) == -1661992960
+    assert f64_to_i32(9223372036854775808.0) == 0
+}

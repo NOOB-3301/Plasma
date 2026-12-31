@@ -1,0 +1,24 @@
+/// BigInt values. Only the hooks the core calls exist so far; every operation reports itself as missing.
+namespace js
+
+const EXC_ORDER: i32 = 7
+const UNORDERED: i32 = 9
+
+fn Rt.no_big(mut rt: Rt) -> u64 { rt.throw_type("unsupported: BigInt") }
+fn Rt.big_str(mut rt: Rt, v: u64, radix: u32) -> u64 { let _: (u64, u32) = (v, radix); rt.str("0") }
+/// Orders two bigints: negative, zero, positive.
+fn Rt.big_cmp(mut rt: Rt, a: u64, b: u64) -> i32 { let _: u64 = rt.top; if a == b { 0 } else { 1 } }
+/// `big == other` for a number, string or boolean.
+fn Rt.big_eq_other(mut rt: Rt, a: u64, b: u64) -> bool { let _: (u64, u64, u64) = (a, b, rt.top); false }
+/// Orders a bigint and any primitive; EXC_ORDER when that threw, UNORDERED for NaN.
+fn Rt.big_compare(mut rt: Rt, a: u64, b: u64) -> i32 { let _: (u64, u64, u64) = (a, b, rt.no_big()); EXC_ORDER }
+/// A binary operator on two bigints, `op` as in `arith`.
+fn Rt.big_op(mut rt: Rt, op: u32, a: u64, b: u64) -> u64 { let _: (u32, u64, u64) = (op, a, b); rt.no_big() }
+/// Neg, BitNot, Inc, Dec by syntax tree operator tag.
+fn Rt.big_unary(mut rt: Rt, op: u32, a: u64) -> u64 { let _: (u32, u64) = (op, a); rt.no_big() }
+fn Rt.big_hash(mut rt: Rt, a: u64) -> u64 { let _: u64 = rt.top; a & 0xFFFF_FFFF }
+fn Rt.big_from_i64(mut rt: Rt, x: i64) -> u64 { let _: i64 = x; rt.no_big() }
+fn Rt.big_from_u64(mut rt: Rt, x: u64) -> u64 { let _: u64 = x; rt.no_big() }
+fn Rt.big_to_bits(mut rt: Rt, v: u64) -> Option<u64> { let _: (u64, u64) = (v, rt.no_big()); .None }
+/// A bigint literal from its decimal digits.
+fn Rt.big_literal(mut rt: Rt, digits: str) -> u64 { let _: str = digits; rt.no_big() }

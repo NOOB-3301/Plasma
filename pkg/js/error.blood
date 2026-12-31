@@ -1,0 +1,195 @@
+/// Throwing, error objects and stack text.
+namespace js
+
+/// Throws a value: stores it and returns EXC.
+@inline
+pub fn Rt.throw(mut rt: Rt, v: u64) -> u64 { rt.exc = v; EXC }
+pub fn Rt.throw_type(mut rt: Rt, msg: str) -> u64 { rt.throw_new(C_TYPE_ERROR, msg) }
+pub fn Rt.throw_range(mut rt: Rt, msg: str) -> u64 { rt.throw_new(C_RANGE_ERROR, msg) }
+pub fn Rt.throw_reference(mut rt: Rt, msg: str) -> u64 { rt.throw_new(C_REFERENCE_ERROR, msg) }
+pub fn Rt.throw_syntax(mut rt: Rt, msg: str) -> u64 { rt.throw_new(C_SYNTAX_ERROR, msg) }
+
+/// Throws a new error of an error class.
+@inline(never)
+pub fn Rt.throw_new(mut rt: Rt, class: u32, msg: str) -> u64 {
+    if rt.stopped { return EXC }
+    let e: u64 = rt.new_error(class, msg)
+    rt.throw(e)
+}
+
+/// An error object of a class, with `message` and `stack`.
+pub fn Rt.new_error(mut rt: Rt, class: u32, msg: str) -> u64 {
+    let p: u64 = rt.proto(class)
+    let m: u64 = rt.str(msg)
+    let o: u64 = rt.new_kind(K_ERROR, p, 3)
+    rt.capture_stack(o, m, 0)
+    rt.def(o, A_message, m, WC)
+    OBJ0 | o
+}
+
+/// Takes the pending error, clearing it.
+pub fn Rt.take_exc(mut rt: Rt) -> u64 { std.mem.replace(mut rt.exc, UNDEF) }
+
+fn Rt.throw_not_callable(mut rt: Rt, v: u64) -> u64 { let s: str = rt.describe(v); rt.throw_type("$s is not a function") }
+
+/// Records where we are and gives `o` a `stack` property, its text made when first read. `skip` leaves out
+/// that many of the innermost frames.
+fn Rt.capture_stack(mut rt: Rt, o: u64, msg: u64, skip: u32) {
+    let frames: Vec<u64> = rt.stack_frames(rt.stack_limit, skip)
+    let c: u64 = rt.alloc_exact((frames.len() + 2) | (K_VALUES << 32), frames.len() + 2, UNDEF)
+    rt.heap[c + 1] = msg
+    for i in 0..frames.len() { rt.heap[c + 3 + i] = frames[i] }
+    if rt.kind(o) == K_ERROR {
+        rt.heap[o + 2] = CELL0 | c
+        let n: u64 = rt.error_name(o)
+        rt.heap[c + 2] = n
+        rt.def(o, A_stack, LAZY0 | LAZY_STACK, WC)
+    } else {
+        rt.heap[c + 2] = UNDEF
+        let s: u64 = rt.frames_text(c, "Error")
+        rt.def(o, A_stack, s, WC)
+    }
+}
+
+/// `name` as the stack's first line shows it, without running scripts.
+fn Rt.error_name(mut rt: Rt, start: u64) -> u64 {
+    let o: u64 = start
+    while o != 0 && rt.kind(o) != K_PROXY {
+        let i: u32 = rt.find(rt.shape_of(o), A_name)
+        if i != NONE { let v: u64 = rt.heap[rt.slot_at(o, i)]; return if is_str(v) { v } else { UNDEF } }
+        o = rt.proto_of(o)
+    }
+    UNDEF
+}
+
+/// The innermost frames, as `function id | source position << 32`; a native is its number with bit 31 set.
+fn Rt.stack_frames(rt: Rt, max: u64, skip: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let base: u64 = rt.base
+    let pc: u64 = rt.pc
+    let left: u32 = skip
+    while base != 0 && out.len() < max {
+        let f: u64 = rt.stack[base - 2]
+        if rt.is_kind(f, K_FUNC) {
+            let id: u64 = rt.heap[ref_of(f) + 2]
+            if left > 0 { left -= 1 } else { out.push(id | (rt.position_at(id.to_u32(), pc).to_u64() << 32)) }
+        }
+        let r: u64 = rt.stack[base - 5]
+        pc = r & 0xFFFF_FFFF
+        base = (r >> 32) & 0xFFFF_FFFF
+    }
+    out
+}
+
+/// The source position of an instruction.
+fn Rt.position_at(rt: Rt, id: u32, pc: u64) -> u32 {
+    let f: FnInfo = rt.fns[id]
+    let lo: u64 = f.positions.to_u64()
+    let hi: u64 = lo + f.npositions.to_u64()
+    // Last entry at or before the instruction; pc already points past its first word.
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if (rt.positions[mid] & 0xFFFF_FFFF) < pc { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == f.positions.to_u64() { return rt.units[f.unit].ast.fns[f.node].start }
+    (rt.positions[lo - 1] >> 32).to_u32()
+}
+
+/// Line and column, both from 1, of a byte offset in a unit.
+pub fn Rt.line_col(rt: Rt, unit: u32, pos: u32) -> (u32, u32) {
+    let ls: [u32] = rt.units[unit].ast.line_starts
+    let lo: u64 = 0
+    let hi: u64 = ls.len()
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if ls[mid] <= pos { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { return (1, pos + 1) }
+    let line: u32 = lo.to_u32()
+    let base: u32 = rt.units[unit].line_base
+    (if line > base { line - base } else { 1 }, pos - ls[lo - 1] + 1)
+}
+
+/// An error's `stack` text from what `capture_stack` recorded.
+fn Rt.stack_text(mut rt: Rt, o: u64) -> u64 {
+    let c: u64 = ref_of(rt.heap[o + 2])
+    let n: u64 = rt.heap[c + 2]
+    let m: u64 = rt.heap[c + 1]
+    let name: str = if is_str(n) { rt.to_utf8(n) } else { "Error" }
+    let msg: str = if is_str(m) { rt.to_utf8(m) } else { "" }
+    let head: str = if msg.len() == 0 { name } else { if name.len() == 0 { msg } else { "$name: $msg" } }
+    rt.frames_text(c, head)
+}
+
+fn Rt.frames_text(mut rt: Rt, c: u64, head: str) -> u64 {
+    let out: str = head.clone()
+    let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+    for i in 2..n {
+        let w: u64 = rt.heap[c + 1 + i]
+        out.push(rt.frame_text(w))
+    }
+    rt.str(out)
+}
+
+fn Rt.frame_text(mut rt: Rt, w: u64) -> str {
+    let f: FnInfo = rt.fns[w & 0xFFFF_FFFF]
+    let (line, col): (u32, u32) = rt.line_col(f.unit, (w >> 32).to_u32())
+    let url: str = rt.units[f.unit].url.clone()
+    let v: u64 = rt.key_str(f.name)
+    let name: str = rt.to_utf8(v)
+    if f.node == 1 && (f.flags & FN_EVAL) == 0 || name.len() == 0 { return "\n    at $url:$line:$col" }
+    let pre: str = if (f.flags & FN_CTOR) != 0 { "new " } else { if (f.flags & FN_ASYNC) != 0 { "async " } else { "" } }
+    "\n    at $pre$name ($url:$line:$col)"
+}
+
+/// A value in an error message: `#<Foo>`, `"text"`, `undefined`.
+pub fn Rt.describe(mut rt: Rt, v: u64) -> str {
+    if is_str(v) { let s: str = rt.to_utf8(v); return if s.len() > 60 { "\"${s[0..s.floor_char_boundary(57)]}...\"" } else { "\"$s\"" } }
+    if is_sym(v) { return rt.key_text(v.to_u32()) }
+    if !is_obj(v) { let s: u64 = rt.prim_str(v); return rt.to_utf8(s) }
+    let o: u64 = ref_of(v)
+    if rt.kind(o) == K_ARRAY { return "[object Array]" }
+    if rt.has_flag(o, F_CALLABLE) {
+        if rt.kind(o) == K_FUNC {
+            let f: FnInfo = rt.fns[rt.heap[o + 2]]
+            let n: u64 = rt.key_str(f.name)
+            let name: str = rt.to_utf8(n)
+            if name.len() > 0 { return if (f.flags & FN_CTOR) != 0 { "class $name" } else { name } }
+        }
+        return "function"
+    }
+    // The constructor's name, found without running scripts.
+    let p: u64 = o
+    while p != 0 && rt.kind(p) != K_PROXY {
+        let i: u32 = rt.find(rt.shape_of(p), A_constructor)
+        if i != NONE {
+            let c: u64 = rt.heap[rt.slot_at(p, i)]
+            if rt.is_kind(c, K_FUNC) {
+                let n: u64 = rt.key_str(rt.fns[rt.heap[ref_of(c) + 2]].name)
+                return "#<${rt.to_utf8(n)}>"
+            }
+            if rt.is_kind(c, K_NATIVE) {
+                let n: u64 = rt.key_str(rt.natives[rt.heap[ref_of(c) + 2]].name)
+                return "#<${rt.to_utf8(n)}>"
+            }
+            break
+        }
+        p = rt.proto_of(p)
+    }
+    "#<Object>"
+}
+
+/// An uncaught error as a console shows it: the stack when there is one, else the value.
+pub fn Rt.error_text(mut rt: Rt, e: u64) -> str {
+    if is_obj(e) {
+        let o: u64 = ref_of(e)
+        if rt.kind(o) == K_ERROR {
+            let s: u64 = rt.get(e, A_stack)
+            if is_str(s) { return rt.to_utf8(s) }
+        }
+        let t: u64 = rt.to_str(e)
+        if t != EXC { return rt.to_utf8(t) }
+        rt.exc = UNDEF
+        return rt.describe(e)
+    }
+    if is_sym(e) { return rt.describe(e) }
+    let s: u64 = rt.prim_str(e)
+    rt.to_utf8(s)
+}

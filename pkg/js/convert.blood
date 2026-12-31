@@ -1,0 +1,380 @@
+/// Conversions and comparisons between values.
+namespace js
+
+pub const HINT_DEFAULT: u32 = 0
+pub const HINT_NUMBER: u32 = 1
+pub const HINT_STRING: u32 = 2
+
+/// ToPrimitive, or EXC.
+pub fn Rt.to_primitive(mut rt: Rt, v: u64, hint: u32) -> u64 {
+    if !is_obj(v) { return v }
+    let f: u64 = rt.get(v, SYM_toPrimitive)
+    if f == EXC { return EXC }
+    if !is_nullish(f) {
+        if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+        let h: u64 = rt.key_str(if hint == HINT_STRING { A_string } else { if hint == HINT_NUMBER { A_number } else { A_default } })
+        let r: u64 = rt.call(f, v, [h])
+        if r == EXC || !is_obj(r) { return r }
+        return rt.throw_type("Cannot convert object to primitive value")
+    }
+    for i in 0u32..2 {
+        let k: u32 = if (hint == HINT_STRING) == (i == 0) { A_toString } else { A_valueOf }
+        let m: u64 = rt.get(v, k)
+        if m == EXC { return EXC }
+        if rt.is_callable(m) {
+            let r: u64 = rt.call(m, v, [])
+            if r == EXC || !is_obj(r) { return r }
+        }
+    }
+    rt.throw_type("Cannot convert object to primitive value")
+}
+
+/// ToNumber as a number value, or EXC.
+@inline
+pub fn Rt.to_number(mut rt: Rt, v: u64) -> u64 {
+    if is_num(v) { return v }
+    rt.to_number_slow(v)
+}
+
+fn Rt.to_number_slow(mut rt: Rt, v: u64) -> u64 {
+    if is_str(v) { return num(rt.str_number(v)) }
+    if is_obj(v) {
+        let p: u64 = rt.to_primitive(v, HINT_NUMBER)
+        if p == EXC { return EXC }
+        return rt.to_number(p)
+    }
+    if is_sym(v) { return rt.throw_type("Cannot convert a Symbol value to a number") }
+    if is_big(v) { return rt.throw_type("Cannot convert a BigInt value to a number") }
+    match v {
+        TRUE => int(1)
+        UNDEF => NAN
+        _ => ZERO
+    }
+}
+
+/// ToNumeric: a number or bigint value, or EXC.
+pub fn Rt.to_numeric(mut rt: Rt, v: u64) -> u64 {
+    let p: u64 = rt.to_primitive(v, HINT_NUMBER)
+    if p == EXC || is_big(p) { return p }
+    rt.to_number(p)
+}
+
+/// The number a string denotes, NaN when it doesn't.
+pub fn Rt.str_number(mut rt: Rt, v: u64) -> f64 {
+    let t: Text = rt.text(v)
+    if t.wide { let u: Vec<u16> = rt.units(t); return jslib.num.from_utf16(u) }
+    jslib.num.from_latin1(rt.latin1(t))
+}
+
+/// ToIntegerOrInfinity as a double. `.None` when it threw.
+pub fn Rt.to_integer(mut rt: Rt, v: u64) -> Option<f64> {
+    if is_int(v) { return .Some(as_int(v).to_f64()) }
+    let n: u64 = rt.to_number(v)
+    if n == EXC { return .None }
+    let x: f64 = f64_of(n)
+    if x != x { return .Some(0.0) }
+    .Some(x.trunc() + 0.0)
+}
+
+/// A relative index argument, as `slice` takes: clamped to `0..len`, negative counts from the end.
+/// `dflt` stands for `undefined`.
+pub fn Rt.rel_index(mut rt: Rt, v: u64, len: u64, dflt: u64) -> Option<u64> {
+    if v == UNDEF { return .Some(dflt) }
+    let x: f64 = rt.to_integer(v)?
+    let n: f64 = len.to_f64()
+    if x < 0.0 { return .Some(if x + n < 0.0 { 0 } else { (x + n).to_u64() }) }
+    .Some(if x > n { len } else { x.to_u64() })
+}
+
+/// ToInt32. `.None` when it threw.
+pub fn Rt.to_i32(mut rt: Rt, v: u64) -> Option<i32> {
+    if is_int(v) { return .Some(as_int(v)) }
+    let n: u64 = rt.to_number(v)
+    if n == EXC { return .None }
+    .Some(f64_to_i32(f64_of(n)))
+}
+
+/// ToNumber as a double. `.None` when it threw.
+pub fn Rt.to_f64(mut rt: Rt, v: u64) -> Option<f64> {
+    let n: u64 = rt.to_number(v)
+    if n == EXC { return .None }
+    .Some(f64_of(n))
+}
+
+/// ToLength.
+pub fn Rt.to_length(mut rt: Rt, v: u64) -> Option<u64> {
+    if is_int(v) { let i: i32 = as_int(v); return .Some(if i < 0 { 0 } else { i.to_u64() }) }
+    let x: f64 = rt.to_integer(v)?
+    .Some(if x <= 0.0 { 0 } else { if x > 9007199254740991.0 { 9007199254740991 } else { x.to_u64() } })
+}
+
+/// LengthOfArrayLike.
+pub fn Rt.length_of(mut rt: Rt, v: u64) -> Option<u64> {
+    if rt.is_kind(v, K_ARRAY) { return .Some(rt.array_len(ref_of(v))) }
+    let n: u64 = rt.get(v, A_length)
+    if n == EXC { return .None }
+    rt.to_length(n)
+}
+
+/// ToString as a string value, or EXC.
+@inline
+pub fn Rt.to_str(mut rt: Rt, v: u64) -> u64 {
+    if is_str(v) { return v }
+    if is_obj(v) {
+        let p: u64 = rt.to_primitive(v, HINT_STRING)
+        if p == EXC { return EXC }
+        return rt.to_str(p)
+    }
+    if is_sym(v) { return rt.throw_type("Cannot convert a Symbol value to a string") }
+    rt.prim_str(v)
+}
+
+/// ToString as Blood text; `.None` when it threw.
+pub fn Rt.to_text(mut rt: Rt, v: u64) -> Option<str> {
+    let s: u64 = rt.to_str(v)
+    if s == EXC { return .None }
+    .Some(rt.to_utf8(s))
+}
+
+/// ToBoolean.
+@inline
+pub fn Rt.truthy(rt: Rt, v: u64) -> bool {
+    if is_bool(v) { return v == TRUE }
+    if is_int(v) { return v != ZERO }
+    if is_obj(v) { return !rt.has_flag(ref_of(v), F_ISHTMLDDA) }
+    if is_nullish(v) { return false }
+    if is_str(v) { return rt.str_len(v) != 0 }
+    if is_double(v) { let x: f64 = std.f64.from_bits(v); return x == x && x != 0.0 }
+    if is_big(v) { return (rt.heap[ref_of(v)] & 0xFFFF_FFFF) != 0 }
+    v != TDZ
+}
+
+/// ToObject as an object value, or EXC.
+pub fn Rt.to_object(mut rt: Rt, v: u64) -> u64 {
+    if is_obj(v) { return v }
+    if is_nullish(v) { return rt.throw_type("Cannot convert undefined or null to object") }
+    let p: u64 = rt.proto_of_prim(v)
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = v
+    if is_str(v) { rt.set_flag(o, F_EXOTIC) }
+    OBJ0 | o
+}
+
+/// `===`
+@inline
+pub fn Rt.strict_eq(mut rt: Rt, a: u64, b: u64) -> bool {
+    if a == b { return a != NAN }
+    if is_num(a) { return is_num(b) && f64_of(a) == f64_of(b) }
+    if is_str(a) && is_str(b) { return rt.str_eq(a, b) }
+    if is_big(a) && is_big(b) { return rt.big_cmp(a, b) == 0 }
+    false
+}
+
+/// `==`: TRUE, FALSE or EXC.
+pub fn Rt.loose_eq(mut rt: Rt, a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while true {
+        if x == y { return bool(x != NAN) }
+        if is_num(x) && is_num(y) { return bool(f64_of(x) == f64_of(y)) }
+        if is_str(x) && is_str(y) { return bool(rt.str_eq(x, y)) }
+        if is_nullish(x) || is_nullish(y) {
+            if is_nullish(x) && is_nullish(y) { return TRUE }
+            let o: u64 = if is_nullish(x) { y } else { x }
+            return bool(is_obj(o) && rt.has_flag(ref_of(o), F_ISHTMLDDA))
+        }
+        if is_obj(x) && is_obj(y) { return FALSE }
+        if is_bool(x) { x = int(if x == TRUE { 1 } else { 0 }); continue }
+        if is_bool(y) { y = int(if y == TRUE { 1 } else { 0 }); continue }
+        if is_obj(x) { x = rt.to_primitive(x, HINT_DEFAULT); if x == EXC { return EXC } continue }
+        if is_obj(y) { y = rt.to_primitive(y, HINT_DEFAULT); if y == EXC { return EXC } continue }
+        if is_sym(x) || is_sym(y) { return FALSE }
+        if is_big(x) || is_big(y) {
+            if is_big(x) && is_big(y) { return bool(rt.big_cmp(x, y) == 0) }
+            return bool(rt.big_eq_other(if is_big(x) { x } else { y }, if is_big(x) { y } else { x }))
+        }
+        x = rt.to_number(x)
+        y = rt.to_number(y)
+        return bool(f64_of(x) == f64_of(y))
+    }
+    FALSE
+}
+
+/// SameValue.
+pub fn Rt.same_value(mut rt: Rt, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if is_num(a) && is_num(b) {
+        let x: f64 = f64_of(a)
+        let y: f64 = f64_of(b)
+        return x.to_bits() == y.to_bits()
+    }
+    rt.strict_eq(a, b)
+}
+
+/// SameValueZero.
+pub fn Rt.same_value_zero(mut rt: Rt, a: u64, b: u64) -> bool { a == b || rt.strict_eq(a, b) }
+
+/// The `typeof` string.
+pub fn Rt.type_of(mut rt: Rt, v: u64) -> u64 {
+    let k: u32 = if is_num(v) { A_number }
+        else if is_str(v) { A_string }
+        else if is_obj(v) {
+            if rt.has_flag(ref_of(v), F_ISHTMLDDA) { A_undefined } else { if rt.has_flag(ref_of(v), F_CALLABLE) { A_function } else { A_object } }
+        }
+        else if is_bool(v) { A_boolean }
+        else if v == NULL { A_object }
+        else if is_sym(v) { A_symbol }
+        else if is_big(v) { A_bigint }
+        else { A_undefined }
+    STR0 | rt.atoms[k].s.to_u64()
+}
+
+/// `typeof` for messages.
+fn Rt.type_name(mut rt: Rt, v: u64) -> str { let t: u64 = rt.type_of(v); rt.to_utf8(t) }
+
+@inline
+pub fn Rt.is_callable(rt: Rt, v: u64) -> bool { is_obj(v) && rt.has_flag(ref_of(v), F_CALLABLE) }
+@inline
+pub fn Rt.is_constructor(rt: Rt, v: u64) -> bool { is_obj(v) && rt.has_flag(ref_of(v), F_CTOR) }
+
+/// `v instanceof c`: TRUE, FALSE or EXC.
+pub fn Rt.instance_of(mut rt: Rt, v: u64, c: u64) -> u64 {
+    if !is_obj(c) { return rt.throw_type("Right-hand side of 'instanceof' is not an object") }
+    let h: u64 = rt.get(c, SYM_hasInstance)
+    if h == EXC { return EXC }
+    if !is_nullish(h) && h != rt.intrinsics[I_HAS_INSTANCE] {
+        if !rt.is_callable(h) { return rt.throw_not_callable(h) }
+        let r: u64 = rt.call(h, c, [v])
+        return if r == EXC { EXC } else { bool(rt.truthy(r)) }
+    }
+    if !rt.is_callable(c) { return rt.throw_type("Right-hand side of 'instanceof' is not callable") }
+    rt.ordinary_has_instance(c, v)
+}
+
+pub fn Rt.ordinary_has_instance(mut rt: Rt, c: u64, v: u64) -> u64 {
+    if !rt.is_callable(c) { return FALSE }
+    if rt.kind(ref_of(c)) == K_BOUND { let t: u64 = rt.heap[ref_of(c) + 2]; return rt.instance_of(v, t) }
+    if !is_obj(v) { return FALSE }
+    let p: u64 = rt.get(c, A_prototype)
+    if p == EXC { return EXC }
+    if !is_obj(p) { return rt.throw_type("Function has non-object prototype '${rt.describe(p)}' in instanceof check") }
+    let o: u64 = ref_of(v)
+    while true {
+        let q: u64 = rt.get_proto(o)
+        if q == EXC { return EXC }
+        if q == NULL { return FALSE }
+        if q == p { return TRUE }
+        o = ref_of(q)
+    }
+    FALSE
+}
+
+/// `a + b` past the interpreter's fast paths.
+@inline(never)
+pub fn Rt.add_values(mut rt: Rt, a: u64, b: u64) -> u64 {
+    if is_num(a) && is_num(b) { return num(f64_of(a) + f64_of(b)) }
+    if is_str(a) && is_str(b) { return rt.concat(a, b) }
+    let x: u64 = rt.to_primitive(a, HINT_DEFAULT)
+    if x == EXC { return EXC }
+    let y: u64 = rt.to_primitive(b, HINT_DEFAULT)
+    if y == EXC { return EXC }
+    if is_str(x) || is_str(y) {
+        let s: u64 = rt.to_str(x)
+        if s == EXC { return EXC }
+        let t: u64 = rt.to_str(y)
+        if t == EXC { return EXC }
+        return rt.concat(s, t)
+    }
+    rt.arith(OP_ADD, x, y)
+}
+
+// Operation numbers of `arith`.
+pub const OP_ADD: u32 = 1
+pub const OP_SUB: u32 = 2
+pub const OP_MUL: u32 = 3
+pub const OP_DIV: u32 = 4
+pub const OP_MOD: u32 = 5
+pub const OP_POW: u32 = 6
+pub const OP_SHL: u32 = 7
+pub const OP_SHR: u32 = 8
+pub const OP_USHR: u32 = 9
+pub const OP_AND: u32 = 10
+pub const OP_OR: u32 = 11
+pub const OP_XOR: u32 = 12
+
+/// A binary arithmetic operator on any values.
+@inline(never)
+@overflow(wrap)
+pub fn Rt.arith(mut rt: Rt, op: u32, a: u64, b: u64) -> u64 {
+    let x: u64 = rt.to_numeric(a)
+    if x == EXC { return EXC }
+    let y: u64 = rt.to_numeric(b)
+    if y == EXC { return EXC }
+    if is_big(x) || is_big(y) {
+        if !is_big(x) || !is_big(y) { return rt.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+        return rt.big_op(op, x, y)
+    }
+    let p: f64 = f64_of(x)
+    let q: f64 = f64_of(y)
+    match op {
+        OP_ADD => num(p + q)
+        OP_SUB => num(p - q)
+        OP_MUL => num(p * q)
+        OP_DIV => num(p / q)
+        OP_MOD => num(fmod(p, q))
+        OP_POW => num(pow(p, q))
+        OP_SHL => int(f64_to_i32(p) << (f64_to_i32(q) & 31))
+        OP_SHR => int(f64_to_i32(p) >> (f64_to_i32(q) & 31))
+        OP_USHR => uint((f64_to_i32(p).to_u32() >> (f64_to_i32(q) & 31).to_u32()).to_u64())
+        OP_AND => int(f64_to_i32(p) & f64_to_i32(q))
+        OP_OR => int(f64_to_i32(p) | f64_to_i32(q))
+        _ => int(f64_to_i32(p) ^ f64_to_i32(q))
+    }
+}
+
+pub fn fmod(a: f64, b: f64) -> f64 {
+    if b.is_infinite() && a.is_finite() { return a }
+    let r: f64 = a % b
+    if r == 0.0 { r.copysign(a) } else { r }
+}
+
+pub fn pow(a: f64, b: f64) -> f64 {
+    if b != b { return std.f64.NAN }
+    if b == 0.0 { return 1.0 }
+    if (a == 1.0 || a == -1.0) && b.is_infinite() { return std.f64.NAN }
+    a.pow(b)
+}
+
+/// `a < b` and friends past the fast paths: TRUE, FALSE or EXC. `op` is 0 `<`, 1 `<=`, 2 `>`, 3 `>=`.
+@inline(never)
+pub fn Rt.compare(mut rt: Rt, op: u32, a: u64, b: u64) -> u64 {
+    let x: u64 = rt.to_primitive(a, HINT_NUMBER)
+    if x == EXC { return EXC }
+    let y: u64 = rt.to_primitive(b, HINT_NUMBER)
+    if y == EXC { return EXC }
+    if is_str(x) && is_str(y) {
+        let c: i32 = rt.str_cmp(x, y)
+        return bool(match op { 0 => c < 0, 1 => c <= 0, 2 => c > 0, _ => c >= 0 })
+    }
+    if is_big(x) || is_big(y) {
+        let c: i32 = rt.big_compare(x, y)
+        if c == EXC_ORDER { return EXC }
+        if c == UNORDERED { return FALSE }
+        return bool(match op { 0 => c < 0, 1 => c <= 0, 2 => c > 0, _ => c >= 0 })
+    }
+    let p: u64 = rt.to_number(x)
+    if p == EXC { return EXC }
+    let q: u64 = rt.to_number(y)
+    if q == EXC { return EXC }
+    let u: f64 = f64_of(p)
+    let v: f64 = f64_of(q)
+    bool(match op { 0 => u < v, 1 => u <= v, 2 => u > v, _ => u >= v })
+}
+
+/// `k in o`: TRUE, FALSE or EXC.
+pub fn Rt.has_value(mut rt: Rt, key: u64, o: u64) -> u64 {
+    if !is_obj(o) { return rt.throw_type("Cannot use 'in' operator to search for '${rt.describe(key)}' in ${rt.describe(o)}") }
+    let k: u32 = rt.to_key(key)
+    if k == KEY_EXC { return EXC }
+    rt.has(ref_of(o), k)
+}

@@ -1,0 +1,235 @@
+/// The runtime: everything one page's JavaScript needs.
+namespace js
+
+/// What a native function gets. Read arguments with `rt.arg(a, i)`.
+@derive(Copy)
+pub struct Args {
+    pub base: u32          // index of the first argument in rt.stack
+    pub n: u32             // how many were passed
+    pub this: u64
+    pub nt: u64 = UNDEF    // new.target: UNDEF when called without `new`
+    pub callee: u32 = 0    // the native function object, for its data values
+}
+
+/// A native: returns a value, or EXC after storing the error (`rt.throw_*` do both).
+pub type Native = fn(mut Rt, Args) -> u64
+
+pub struct NativeInfo {
+    pub f: fn(mut Rt, Args) -> u64
+    pub name: u32 = 0      // atom, or a symbol for `[Symbol.x]`
+    pub len: u32 = 0
+    pub prefix: u8 = 0     // 1: name reads "get x", 2: "set x"
+    pub ctor: bool = false
+}
+
+/// A compiled or not yet compiled function; closures point at it by number.
+@derive(Copy)
+pub struct FnInfo {
+    pub unit: u32 = 0
+    pub node: u32 = 0         // index into the unit's Ast.fns
+    pub code: u32 = 0         // start in rt.code, 0 = not compiled
+    pub nregs: u32 = 0
+    pub nparams: u32 = 0
+    pub flags: u32 = 0
+    pub name: u32 = 0
+    pub length: u32 = 0
+    pub handlers: u32 = 0     // start in rt.handlers
+    pub nhandlers: u32 = 0
+    pub positions: u32 = 0    // start in rt.positions
+    pub npositions: u32 = 0
+    pub ctor_proto: u32 = 0   // shape cache for `new`
+    pub ctor_shape: u32 = 0
+    pub ctor_hint: u32 = 4    // inline slots for its instances
+    pub class_scope: u32 = 0  // class constructors: scope whose range is the class's text
+}
+
+pub const FN_ARROW: u32 = 1
+pub const FN_ASYNC: u32 = 2
+pub const FN_GEN: u32 = 4
+pub const FN_STRICT: u32 = 8
+pub const FN_CTOR: u32 = 16       // class constructor
+pub const FN_DERIVED: u32 = 32
+pub const FN_METHOD: u32 = 64     // no [[Construct]]
+pub const FN_NOPROTO: u32 = 128   // no `prototype` property
+pub const FN_THISCELL: u32 = 256  // an inner arrow needs this
+pub const FN_EVAL: u32 = 512      // code of an eval
+pub const FN_FIELDS: u32 = 1024   // synthetic class field initializer
+pub const FN_SIMPLE: u32 = 2048   // simple parameter list
+
+@derive(Copy)
+pub struct Handler {
+    pub start: u32
+    pub end: u32
+    pub target: u32
+    pub reg: u32        // receives the error
+}
+
+/// A parsed source. Kept as long as the runtime, for lazy compilation, `toString` and error positions.
+pub struct Unit {
+    pub ast: js.ast.Ast
+    pub src: str
+    pub url: str
+    pub atoms: Vec<u32> = []       // Ast.names index -> atom, 0 = not interned yet
+    pub outer_unit: u32 = 0        // direct eval: where its free names continue
+    pub outer_scope: u32 = 0
+    pub module: u32 = 0
+    pub fn_ids: Vec<u32> = []      // Ast.fns index -> rt.fns index, 0 = none yet
+    pub line_base: u32 = 0         // lines to subtract (new Function wraps the source)
+}
+
+/// Lookup cache shared by all property sites that saw many shapes.
+@derive(Copy)
+pub struct Stub {
+    pub shape: u32 = 0
+    pub key: u32 = 0
+    pub at: u32 = 0
+    pub holder: u32 = 0
+    pub epoch: u64 = 0
+}
+
+@derive(Copy)
+pub struct Job {
+    pub kind: u32
+    pub a: u64 = UNDEF
+    pub b: u64 = UNDEF
+    pub c: u64 = UNDEF
+    pub d: u64 = UNDEF
+}
+
+/// Something the host must do or show after a turn.
+pub enum HostEvent {
+    /// `import()` or a module graph needs this source: answer with `rt.module_loaded` or `rt.module_failed`.
+    LoadModule { url: str, module: u32 }
+    /// A promise was rejected and nobody handled it by the end of the turn.
+    Unhandled { promise: u64, reason: u64 }
+    /// ... and was handled after all.
+    Handled { promise: u64 }
+}
+
+pub struct Rt {
+    // Hot
+    pub heap: Vec<u64> = []
+    pub stack: Vec<u64> = []
+    pub code: Vec<u64> = []
+    pub top: u64 = 0             // first free register; a nested call's window starts here
+    pub poll: u64 = 0            // counts down at safepoints, 0 = look at want_gc and the budget
+    pub epoch: u64 = 1           // see shape.blood
+    pub exc: u64 = UNDEF
+    pub gc: Heap
+    pub want_gc: bool = false
+    pub bytes: Vec<u8> = []
+    pub bytes_gc_at: u64 = 8_388_608
+    // Tables
+    pub atoms: Vec<Atom> = []
+    pub atom_tab: Vec<u32> = []
+    pub atom_count: u64 = 0
+    pub free_atoms: Vec<u32> = []
+    pub sym_seq: u32 = 1
+    pub registry: Vec<u32> = []  // Symbol.for: pairs string atom key, symbol atom
+    pub char_strs: Vec<u32> = []
+    pub empty_str: u64 = 0
+    pub shapes: Vec<Shape> = []
+    pub free_shapes: Vec<u32> = []
+    pub lists: Vec<PropList> = []
+    pub free_lists: Vec<u32> = []
+    pub trans_keys: Vec<u64> = []
+    pub trans_vals: Vec<u64> = []
+    pub trans_count: u64 = 0
+    pub stubs: Vec<Stub> = []
+    pub obj_shapes: Vec<u32> = []  // root shapes of plain objects by inline slot count
+    pub array_shape: u32 = 0
+    pub fn_shape: u32 = 0
+    // Code
+    pub fns: Vec<FnInfo> = []
+    pub units: Vec<Unit> = []
+    pub handlers: Vec<Handler> = []
+    pub positions: Vec<u64> = []   // pc | source position << 32, ascending within a function
+    pub ic_sites: Vec<u32> = []    // where inline caches sit in rt.code
+    pub consts: Vec<u64> = []      // heap values that rt.code refers to
+    pub natives: Vec<NativeInfo> = []
+    pub native_ids: Map<str, u32> = Map.new()
+    // Globals and classes
+    pub global: u64 = 0            // object index
+    pub lexicals: Vec<u64> = []    // global let, const and class values
+    pub lexical_ids: Map<u32, u32> = Map.new()  // atom -> index | 1 << 31 when const
+    pub classes: Vec<Class> = []
+    pub protos: Vec<u32> = []      // class id -> prototype object, 0 = not made yet
+    pub ctors: Vec<u32> = []       // class id -> constructor
+    pub intrinsics: Vec<u64> = []
+    // Roots
+    pub roots: Vec<u64> = []
+    pub held: Vec<u64> = []
+    pub held_free: Vec<u32> = []
+    // Weak bookkeeping, filled while marking
+    pub weak_seen: Vec<u32> = []
+    pub mark_stack: Vec<u32> = []
+    pub shape_marks: Vec<u8> = []
+    // Buffers
+    pub buffers: Vec<Vec<u8>> = []
+    pub free_buffers: Vec<u32> = []
+    pub buffer_marks: Vec<u8> = []
+    pub buffer_bytes: u64 = 0
+    // Jobs and modules
+    pub jobs: Vec<Job> = []
+    pub job_head: u64 = 0
+    pub rejected: Vec<u64> = []    // promises rejected without a handler this turn
+    pub events: Vec<HostEvent> = []
+    pub modules: Vec<Module> = []
+    pub module_ids: Map<str, u32> = Map.new()
+    // Limits
+    pub depth: u64 = 0             // nested `run` calls on the machine stack
+    pub steps: u64 = 0             // safepoints passed, in units of POLL
+    pub max_steps: u64 = std.u64.MAX // stop with an uncatchable error after this many
+    pub stopped: bool = false
+    pub stack_limit: u64 = 10      // Error.stackTraceLimit
+    pub argc: u32 = 0
+    pub yielded: u32 = 0
+    /// The tab this engine belongs to. The engine only reads it to keep DOM wrappers alive.
+    pub page: page.Page
+}
+
+/// Registers available to JavaScript; past this a call throws a RangeError.
+const STACK_WORDS: u64 = 1_048_576
+pub const POLL: u64 = 65_536
+
+/// A runtime with the standard global object. `page` is the tab it runs for.
+pub fn Rt.new(move page: page.Page) -> Rt {
+    let rt: Rt = Rt { gc: Heap.new(), page }
+    rt.heap = Vec.with_capacity(16_777_216)
+    rt.stack = Vec.with_capacity(STACK_WORDS)
+    rt.code = Vec.with_capacity(2_097_152)
+    rt.bytes = Vec.with_capacity(16_777_216)
+    for i in 0..PAGE { rt.heap.push(0) }
+    for i in 0..PAGE / 64 { rt.gc.marks.push(0) }
+    for i in 0..1024u64 { rt.stack.push(UNDEF) }
+    rt.code.push(0)
+    rt.poll = POLL
+    rt.atom_tab = Vec.filled(4096, 0)
+    rt.atoms.push(Atom {})
+    rt.shapes.push(Shape {})
+    rt.lists.push(PropList {})
+    rt.trans_keys = Vec.filled(2048, 0)
+    rt.trans_vals = Vec.filled(2048, 0)
+    rt.stubs = Vec.filled(1024, Stub {})
+    rt.fns.push(FnInfo {})
+    rt.modules.push(Module {})
+    rt.units.push(Unit { ast: js.ast.Ast {}, src: "", url: "" })
+    rt.empty_str = rt.str_cell(0, 0, 0)
+    for c in 0u64..256 {
+        rt.bytes.push(c.to_u8())
+        let s: u64 = rt.str_cell(1, 0, c)
+        rt.char_strs.push(ref_of(s).to_u32())
+    }
+    for n in NAMES { let _k: u32 = rt.atom(n) }
+    for n in SYMBOL_NAMES {
+        let d: u64 = rt.str(n)
+        let _t: Text = rt.text(d)
+        let k: u32 = rt.push_atom(Atom { s: ref_of(d).to_u32(), hash: rt.atoms.len().to_u32().wrapping_mul(0x9E37_79B9), flags: A_SYMBOL | A_PERM })
+    }
+    rt.setup_globals()
+    rt
+}
+
+/// Argument `i`, or `undefined` when fewer were passed.
+@inline(always)
+pub fn Rt.arg(rt: Rt, a: Args, i: u32) -> u64 { if i < a.n { rt.stack[a.base + i] } else { UNDEF } }

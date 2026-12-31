@@ -1,0 +1,311 @@
+/// Defining classes and functions in Blood. See docs/natives.md for worked examples.
+///
+/// Nothing here creates function objects up front: a method is a LAZY marker in its slot until a
+/// script reads it, and a class is a LAZY marker on the global object until someone names it.
+namespace js
+
+pub const METHOD: u8 = 0
+pub const GETTER: u8 = 1
+pub const SETTER: u8 = 2
+/// Enumerable versions, which WebIDL attributes and operations are.
+pub const E_METHOD: u8 = 4
+pub const E_GETTER: u8 = 5
+pub const E_SETTER: u8 = 6
+
+/// One method or accessor half. A name starting with `@@` is a well-known symbol: `@@iterator`.
+pub struct Member {
+    pub name: str
+    pub f: fn(mut Rt, Args) -> u64
+    pub len: u32 = 0
+    pub kind: u8 = 0
+}
+
+/// A class the runtime can make when first needed.
+pub struct Class {
+    pub name: str
+    pub parent: u32 = 0                                   // class to extend, 0 = none
+    pub ctor: fn(mut Rt, Args) -> u64 = illegal_constructor
+    pub len: u32 = 0
+    /// Adds members: called once with the constructor and the prototype (object indexes).
+    pub init: fn(mut Rt, u64, u64) -> () = no_members
+    pub hidden: bool = false                              // not a global name
+    pub proto_kind: u64 = K_OBJECT
+}
+
+fn no_members(mut rt: Rt, ctor: u64, proto: u64) { let _: (u64, u64) = (ctor, proto) }
+
+pub fn illegal_constructor(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    rt.throw_type("Illegal constructor")
+}
+
+// LAZY markers: a kind in bits 24..28 and a number below.
+const LAZY_MASK: u64 = 0xFF_FFFF
+const LAZY_FN: u64 = 0x0100_0000    // make the function object of native n
+const LAZY_CLASS: u64 = 0x0200_0000 // make class n
+const LAZY_CALL: u64 = 0x0300_0000  // call native n once for the value
+const LAZY_STACK: u64 = 0x0400_0000 // an error's `stack` text
+
+/// Registers a class and puts its name on the global object. Costs almost nothing until used.
+pub fn Rt.add_class(mut rt: Rt, move c: Class) -> u32 {
+    let id: u32 = rt.classes.len().to_u32()
+    if !c.hidden && rt.global != 0 {
+        let k: u32 = rt.atom(c.name)
+        let g: u64 = rt.global
+        rt.def(g, k, LAZY0 | LAZY_CLASS | id.to_u64(), WC)
+    }
+    rt.classes.push(c)
+    rt.protos.push(0)
+    rt.ctors.push(0)
+    id
+}
+
+/// The prototype object (heap index) of a class.
+@inline
+pub fn Rt.proto(mut rt: Rt, class: u32) -> u64 {
+    let p: u32 = rt.protos[class]
+    if p != 0 { return p.to_u64() }
+    rt.init_class(class)
+    rt.protos[class].to_u64()
+}
+
+/// The constructor (heap index) of a class.
+@inline
+pub fn Rt.ctor(mut rt: Rt, class: u32) -> u64 {
+    if rt.protos[class] == 0 { rt.init_class(class) }
+    rt.ctors[class].to_u64()
+}
+
+@inline(never)
+fn Rt.init_class(mut rt: Rt, class: u32) {
+    let name: str = rt.classes[class].name.clone()
+    let parent: u32 = rt.classes[class].parent
+    let kind: u64 = rt.classes[class].proto_kind
+    let pp: u64 = if parent != 0 { rt.proto(parent) } else { ref_of(rt.intrinsics[I_OBJECT_PROTO]) }
+    let proto: u64 = rt.new_kind(kind, pp, 0)
+    if kind == K_ARRAY { rt.heap[proto + 2] = 0 }
+    rt.protos[class] = proto.to_u32()
+    let f = rt.classes[class].ctor
+    let len: u32 = rt.classes[class].len
+    let k: u32 = rt.atom(name)
+    rt.natives.push(NativeInfo { f, name: k, len, ctor: true })
+    let c: u64 = ref_of(rt.native_object((rt.natives.len() - 1).to_u32()))
+    if parent != 0 { let pc: u64 = rt.ctor(parent); rt.set_proto_raw(c, pc) }
+    rt.ctors[class] = c.to_u32()
+    rt.materialize_fn(c)
+    rt.def(c, A_prototype, OBJ0 | proto, 0)
+    rt.def(proto, A_constructor, OBJ0 | c, WC)
+    let init = rt.classes[class].init
+    init(mut rt, c, proto)
+}
+
+/// Adds methods and accessors to an object.
+pub fn Rt.members(mut rt: Rt, o: u64, list: [Member]) {
+    for m in list {
+        let k: u32 = rt.member_key(m.name)
+        let kind: u8 = m.kind & 3
+        rt.natives.push(NativeInfo { f: m.f, name: k, len: m.len, prefix: kind })
+        let mark: u64 = LAZY0 | LAZY_FN | (rt.natives.len() - 1)
+        let e: u32 = if m.kind >= 4 { E } else { 0 }
+        if kind == METHOD { rt.def(o, k, mark, WC | e); continue }
+        let i: u32 = if is_index(k) { NONE } else { rt.find(rt.shape_of(o), k) }
+        if i != NONE {
+            let acc: u64 = rt.heap[rt.slot_at(o, i)]
+            if acc >= CELL0 { rt.heap[ref_of(acc) + kind.to_u64()] = mark; continue }
+        }
+        if kind == GETTER { rt.def_accessor(o, k, mark, UNDEF, C | e) } else { rt.def_accessor(o, k, UNDEF, mark, C | e) }
+    }
+}
+
+fn Rt.member_key(mut rt: Rt, name: str) -> u32 {
+    if name.starts_with("@@") {
+        let want: str = "Symbol.${name[2..]}"
+        for i in 0..SYMBOL_NAMES.len() { if SYMBOL_NAMES[i] == want { return SYM_iterator + i.to_u32() } }
+    }
+    rt.atom(name)
+}
+
+/// Adds one method to an object.
+pub fn Rt.method(mut rt: Rt, o: u64, name: str, len: u32, f: fn(mut Rt, Args) -> u64) {
+    let k: u32 = rt.member_key(name)
+    rt.natives.push(NativeInfo { f, name: k, len })
+    rt.def(o, k, LAZY0 | LAZY_FN | (rt.natives.len() - 1), WC)
+}
+
+/// A property whose value `f` computes when first read.
+pub fn Rt.lazy_value(mut rt: Rt, o: u64, name: str, f: fn(mut Rt, Args) -> u64, attrs: u32) {
+    let k: u32 = rt.member_key(name)
+    rt.natives.push(NativeInfo { f, name: k })
+    rt.def(o, k, LAZY0 | LAZY_CALL | (rt.natives.len() - 1), attrs)
+}
+
+/// Sets `o[Symbol.toStringTag]`.
+pub fn Rt.tag(mut rt: Rt, o: u64, name: str) { let v: u64 = rt.str(name); rt.def(o, SYM_toStringTag, v, C) }
+
+/// Replaces a LAZY marker in slot `i` by its value.
+@inline(never)
+fn Rt.materialize(mut rt: Rt, o: u64, i: u32) -> u64 {
+    let m: u64 = rt.heap[rt.slot_at(o, i)]
+    let n: u32 = (m & LAZY_MASK).to_u32()
+    let v: u64 = match m & 0x0F00_0000 {
+        LAZY_FN => rt.native_object(n)
+        LAZY_CLASS => { let c: u64 = rt.ctor(n); OBJ0 | c }
+        LAZY_STACK => rt.stack_text(o)
+        _ => {
+            let f = rt.natives[n].f
+            f(mut rt, Args { base: rt.top.to_u32(), n: 0, this: OBJ0 | o })
+        }
+    }
+    let at: u64 = rt.slot_at(o, i)
+    rt.heap[at] = v
+    v
+}
+
+/// The function object of native `n`, made once.
+fn Rt.native_object(mut rt: Rt, n: u32) -> u64 { rt.new_native(n, UNDEF, UNDEF) }
+
+/// A function object for native number `n` that carries two values (`rt.data(a, 0)`, `rt.data(a, 1)`).
+fn Rt.new_native(mut rt: Rt, n: u32, d0: u64, d1: u64) -> u64 {
+    let p: u64 = ref_of(rt.intrinsics[I_FUNCTION_PROTO])
+    let o: u64 = rt.new_kind(K_NATIVE, p, 0)
+    let c: u64 = if rt.natives[n].ctor { F_CTOR } else { 0 }
+    rt.heap[o] = rt.heap[o] | F_CALLABLE | F_LAZYFN | c
+    rt.heap[o + 2] = n.to_u64()
+    rt.heap[o + 3] = d0
+    rt.heap[o + 4] = d1
+    OBJ0 | o
+}
+
+/// A function made while running, with two captured values. `name` identifies the native, so give
+/// each `f` its own name.
+pub fn Rt.closure(mut rt: Rt, name: str, len: u32, f: fn(mut Rt, Args) -> u64, d0: u64, d1: u64) -> u64 {
+    let n: u32 = 0
+    if rt.native_ids.get_view_str(name) is .Some(i) { n = i } else {
+        let shown: str = if name.starts_with("%") { "" } else { name.clone() }
+        let k: u32 = rt.atom(shown)
+        rt.natives.push(NativeInfo { f, name: k, len })
+        n = (rt.natives.len() - 1).to_u32()
+        rt.native_ids.insert(name.clone(), n)
+    }
+    rt.new_native(n, d0, d1)
+}
+
+/// Captured value 0 or 1 of the running native.
+@inline
+pub fn Rt.data(rt: Rt, a: Args, i: u64) -> u64 { rt.heap[a.callee.to_u64() + 3 + i] }
+@inline
+pub fn Rt.set_data(mut rt: Rt, a: Args, i: u64, v: u64) { rt.heap[a.callee.to_u64() + 3 + i] = v }
+
+/// Creates `length`, `name` and `prototype` of a function.
+@inline(never)
+fn Rt.materialize_fn(mut rt: Rt, o: u64) {
+    if !rt.has_flag(o, F_LAZYFN) { return }
+    rt.clear_flag(o, F_LAZYFN)
+    if rt.kind(o) == K_NATIVE {
+        let n: u64 = rt.heap[o + 2]
+        let len: u32 = rt.natives[n].len
+        let k: u32 = rt.natives[n].name
+        let prefix: u8 = rt.natives[n].prefix
+        rt.add_prop(o, A_length, uint(len.to_u64()), C)
+        let s: u64 = rt.fn_name_of(k, if prefix == 1 { "get " } else { if prefix == 2 { "set " } else { "" } })
+        rt.add_prop(o, A_name, s, C)
+        return
+    }
+    let f: FnInfo = rt.fns[rt.heap[o + 2]]
+    rt.add_prop(o, A_length, uint(f.length.to_u64()), C)
+    // An anonymous class has no own name unless one was inferred.
+    let s: u64 = rt.key_str(f.name)
+    if (f.flags & FN_CTOR) == 0 || f.name != 0 { rt.add_prop(o, A_name, s, C) }
+    if (f.flags & (FN_NOPROTO | FN_CTOR)) != 0 { return }
+    if (f.flags & FN_GEN) != 0 {
+        let pp: u64 = rt.intrinsic(if (f.flags & FN_ASYNC) != 0 { I_ASYNCGEN_PROTO } else { I_GEN_PROTO })
+        let p: u64 = rt.new_kind(K_OBJECT, ref_of(pp), 0)
+        rt.add_prop(o, A_prototype, OBJ0 | p, W)
+        return
+    }
+    let p: u64 = rt.object_with(4)
+    rt.def(ref_of(p), A_constructor, OBJ0 | o, WC)
+    rt.add_prop(o, A_prototype, p, W)
+}
+
+/// A function's `name` for a key: `foo`, `[desc]` for a symbol, with an optional prefix.
+fn Rt.fn_name_of(mut rt: Rt, k: u32, prefix: str) -> u64 {
+    let v: u64 = rt.key_str(k)
+    if rt.is_symbol_key(k) && !rt.is_private_key(k) {
+        if rt.atoms[k].s != 0 {
+            let a: u64 = rt.str("$prefix[")
+            let b: u64 = rt.concat(a, v)
+            let c: u64 = rt.str("]")
+            return rt.concat(b, c)
+        }
+    }
+    if prefix.len() == 0 { return v }
+    let p: u64 = rt.str(prefix)
+    rt.concat(p, v)
+}
+
+// ---- Objects that stand for something in the host
+
+/// Extra properties of a host class (a `NodeList`'s items, a `DOMStringMap`'s names). Return a `Desc`
+/// with `has == 0`, or ABSENT, to fall through to ordinary properties.
+pub struct HostHooks {
+    pub own: fn(mut Rt, u64, u32) -> Desc
+    pub set: fn(mut Rt, u64, u32, u64) -> u64
+    pub delete: fn(mut Rt, u64, u32) -> u64
+    pub keys: fn(mut Rt, u64) -> Vec<u32>
+}
+
+/// A wrapper object: `class` picks the prototype, `tag` (up to 16 bits) and `payload` are yours to read back
+/// with `host_tag` and `host_payload`.
+pub fn Rt.new_host(mut rt: Rt, class: u32, tag: u32, payload: u32) -> u64 {
+    let p: u64 = rt.proto(class)
+    rt.new_host_from(p, tag, payload)
+}
+
+/// `new_host` with the prototype given as an object index, for `new.target` subclasses.
+pub fn Rt.new_host_from(mut rt: Rt, proto: u64, tag: u32, payload: u32) -> u64 {
+    let o: u64 = rt.new_kind(K_HOST, proto, 0)
+    rt.heap[o + 2] = payload.to_u64() | ((tag & 0x7FFF).to_u64() << 32)
+    if tag < rt.host_hooks.len() && rt.host_hooks[tag].is_some() { rt.set_flag(o, F_EXOTIC) }
+    OBJ0 | o
+}
+
+/// The tag of a host object, or NONE for anything else.
+@inline
+pub fn Rt.host_tag(rt: Rt, v: u64) -> u32 { if rt.is_kind(v, K_HOST) { (rt.heap[ref_of(v) + 2] >> 32).to_u32() } else { NONE } }
+@inline
+pub fn Rt.host_payload(rt: Rt, v: u64) -> u32 { rt.heap[ref_of(v) + 2].to_u32() }
+/// One value the host keeps on the wrapper; the collector follows it.
+@inline
+pub fn Rt.host_value(rt: Rt, v: u64) -> u64 { rt.heap[ref_of(v) + 3] }
+@inline
+pub fn Rt.set_host_value(mut rt: Rt, v: u64, x: u64) { rt.heap[ref_of(v) + 3] = x }
+
+/// Installs hooks for a host tag. Wrappers made afterwards use them.
+pub fn Rt.hook_host(mut rt: Rt, tag: u32, move h: HostHooks) {
+    while rt.host_hooks.len() <= tag { rt.host_hooks.push(.None) }
+    rt.host_hooks[tag] = .Some(h)
+}
+
+// ---- Arguments
+
+/// The object to build in a constructor: the prototype comes from `new.target`. Throws when the
+/// constructor was called without `new`, or reading `prototype` threw; check for 0.
+pub fn Rt.ctor_proto(mut rt: Rt, a: Args, class: u32) -> u64 {
+    if a.nt == UNDEF {
+        let name: str = rt.classes[class].name.clone()
+        let _: u64 = rt.throw_type("Constructor $name requires 'new'")
+        return 0
+    }
+    rt.proto_from(a.nt, class)
+}
+
+/// GetPrototypeFromConstructor: 0 when it threw.
+pub fn Rt.proto_from(mut rt: Rt, nt: u64, class: u32) -> u64 {
+    if is_obj(nt) && ref_of(nt) != rt.ctors[class].to_u64() {
+        let p: u64 = rt.get(nt, A_prototype)
+        if p == EXC { return 0 }
+        if is_obj(p) { return ref_of(p) }
+    }
+    rt.proto(class)
+}

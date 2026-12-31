@@ -1,0 +1,313 @@
+/// The object heap: one `Vec<u64>` cut into 4096-word pages, each page holding cells of one size.
+///
+/// A cell's first word is `payload:32 | kind:8 | flags:24` (low bits first). For an object the payload is
+/// its shape. Allocation never collects, so a `u64` index stays good until the next safepoint.
+namespace js
+
+pub const PAGE: u64 = 4096
+const CLASSES: u64 = 27
+const CLASS_WORDS: [u16; 27] = [2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96, 128, 192, 256, 384, 512, 1024, 2048]
+const PG_FREE: u8 = 255
+const PG_LARGE: u8 = 254       // first page of a cell bigger than any class
+const PG_LARGE_MORE: u8 = 253
+const PG_RESERVED: u8 = 252
+/// The first collection waits until this many words were allocated.
+const GC_MIN: u64 = 4_194_304
+
+// Cell kinds that are not objects.
+pub const K_STR: u64 = 1       // payload = length in UTF-16 units, see string.blood
+pub const K_SLOTS: u64 = 2     // property values past the inline ones; payload = capacity
+pub const K_ELEMS: u64 = 3     // array elements; payload = capacity, unused ones are HOLE
+pub const K_SPARSE: u64 = 4    // elements as a hash table, see elements.blood
+pub const K_ENV: u64 = 5       // payload = parent environment, flags = slot count
+pub const K_ACCESSOR: u64 = 6  // [1] getter, [2] setter (UNDEF when absent)
+pub const K_THIS: u64 = 7      // what arrows see: [1] this, [2] new.target, [3] the function
+pub const K_BIG: u64 = 8       // payload = limb count, flags bit 0 = negative, then raw limbs
+pub const K_VALUES: u64 = 9    // payload = count, then values
+pub const K_TABLE: u64 = 10    // Map and Set storage, see table.blood
+pub const K_RAW: u64 = 11      // payload = count, then words the collector must not read
+
+// Objects. `[2..]` are internal words, scanned as values: raw data must stay below 2^63.
+pub const K_OBJECT: u64 = 32
+pub const K_ARRAY: u64 = 33    // [2] length (raw)
+pub const K_ARGS: u64 = 34     // [2] mapped environment info or UNDEF
+pub const K_FUNC: u64 = 35     // [2] function id (raw) [3] environment cell [4] K_THIS cell, home object or UNDEF [5] class fields
+pub const K_NATIVE: u64 = 36   // [2] native id (raw) [3] [4] data values
+pub const K_BOUND: u64 = 37    // [2] target [3] this [4] K_VALUES of arguments
+pub const K_PROXY: u64 = 38    // [2] target or NULL when revoked [3] handler [4] raw: 1 callable, 2 constructor
+pub const K_PRIM: u64 = 39     // [2] wrapped primitive (Boolean, Number, String, Symbol, BigInt objects)
+pub const K_ERROR: u64 = 40    // [2] captured stack positions or UNDEF
+pub const K_PROMISE: u64 = 41  // [2] state (raw) [3] result [4] reactions
+pub const K_GEN: u64 = 42      // see generator.blood
+pub const K_MAP: u64 = 43      // [2] K_TABLE
+pub const K_SET: u64 = 44
+pub const K_WEAKMAP: u64 = 45
+pub const K_WEAKSET: u64 = 46
+pub const K_WEAKREF: u64 = 47  // [2] target
+pub const K_FINREG: u64 = 48   // [2] cleanup callback [3] K_VALUES of cells
+pub const K_ITER: u64 = 49     // [2] class (raw) [3] [4] [5] state: built-in iterators
+pub const K_MODNS: u64 = 50    // [2] module id (raw)
+pub const K_REGEXP: u64 = 51   // [2] program id (raw) [3] source [4] flags
+pub const K_DATE: u64 = 52     // [2] time value (a number)
+pub const K_BUFFER: u64 = 53   // [2] index into rt.buffers (raw)
+pub const K_TYPED: u64 = 54    // [2] buffer object [3] byte offset (raw) [4] length (raw; LEN_TRACK) [5] element type (raw)
+pub const K_DATAVIEW: u64 = 55 // as K_TYPED
+pub const K_HOST: u64 = 56     // [2] class:16 | payload:32 (raw) [3] a value the host attaches
+pub const K_GLOBAL: u64 = 57
+pub const K_OTHER: u64 = 58    // [2] [3] [4] free for built-ins
+
+// Object flags, shifted into place in word 0.
+pub const F_NOEXT: u64 = 0x100_0000_0000        // not extensible
+pub const F_PROTO: u64 = 0x200_0000_0000        // is some object's prototype: changes bump the epoch
+pub const F_CALLABLE: u64 = 0x400_0000_0000
+pub const F_CTOR: u64 = 0x800_0000_0000         // has [[Construct]]
+pub const F_LAZYFN: u64 = 0x1000_0000_0000      // `length`, `name`, `prototype` not created yet
+pub const F_SPARSE: u64 = 0x2000_0000_0000      // elements are a K_SPARSE cell
+pub const F_EXOTIC: u64 = 0x4000_0000_0000      // named or indexed access needs the slow path
+pub const F_FROZEN_ELEMS: u64 = 0x8000_0000_0000  // dense elements are not writable or configurable
+pub const F_SEALED_ELEMS: u64 = 0x1_0000_0000_0000 // dense elements are not configurable
+pub const F_LEN_RO: u64 = 0x2_0000_0000_0000    // array length is not writable
+pub const F_ISHTMLDDA: u64 = 0x4_0000_0000_0000
+pub const F_CLASS: u64 = 0x8_0000_0000_0000     // class constructor: can't be called without new
+pub const F_HTRACE: u64 = 0x10_0000_0000_0000
+
+/// Words before the inline property slots, by object kind.
+const BASES: [u8; 27] = [2, 3, 3, 6, 5, 5, 5, 3, 3, 5, 9, 3, 3, 3, 3, 3, 4, 6, 3, 5, 3, 3, 6, 6, 4, 2, 5]
+
+@inline(always)
+pub fn kind_base(kind: u64) -> u64 { BASES[kind - K_OBJECT].to_u64() }
+
+pub struct Heap {
+    pub page_class: Vec<u8> = []
+    pub marks: Vec<u64> = []
+    pub bump: Vec<u64> = []       // per class: next free word | end << 32
+    pub next_run: Vec<u64> = []   // per class: the free run after this one, 0 = none
+    pub sweep: Vec<Vec<u32>> = [] // per class: pages not swept since the last mark
+    pub free_pages: Vec<u32> = []
+    pub since_gc: u64 = 0         // words handed to allocation since the last collection
+    pub next_gc: u64 = GC_MIN
+    pub live: u64 = 0             // words that survived the last collection
+    pub collections: u64 = 0
+    pub class_of: Vec<u8> = []    // size in words (up to 256) -> class
+}
+
+@overflow(wrap)
+pub fn Heap.new() -> Heap {
+    let h: Heap = Heap {}
+    for i in 0..CLASSES {
+        h.bump.push(0)
+        h.next_run.push(0)
+        h.sweep.push([])
+    }
+    let c: u64 = 0
+    for n in 0u64..257 {
+        while CLASS_WORDS[c] < n { c += 1 }
+        h.class_of.push(c.to_u8())
+    }
+    h.page_class.push(PG_RESERVED)
+    h
+}
+
+/// Words in a cell of the class that fits `n` words.
+@inline
+pub fn Rt.cell_words(rt: Rt, n: u64) -> u64 {
+    if n <= 256 { return CLASS_WORDS[rt.gc.class_of[n]].to_u64() }
+    for c in 23u64..CLASSES { if CLASS_WORDS[c] >= n { return CLASS_WORDS[c].to_u64() } }
+    (n + PAGE - 1) / PAGE * PAGE
+}
+
+/// A cell of at least `n` words with unspecified contents: write every word the collector will read
+/// before the next safepoint.
+@inline
+@overflow(wrap)
+pub fn Rt.alloc(mut rt: Rt, n: u64) -> u64 {
+    if n <= 256 {
+        let c: u64 = rt.gc.class_of[n].to_u64()
+        let b: u64 = rt.gc.bump[c]
+        let size: u64 = CLASS_WORDS[c].to_u64()
+        if (b & 0xFFFF_FFFF) + size <= (b >> 32) {
+            rt.gc.bump[c] = b + size
+            return b & 0xFFFF_FFFF
+        }
+        return rt.alloc_slow(c)
+    }
+    rt.alloc_big(n)
+}
+
+@inline(never)
+@overflow(wrap)
+fn Rt.alloc_slow(mut rt: Rt, c: u64) -> u64 {
+    let size: u64 = CLASS_WORDS[c].to_u64()
+    while true {
+        let r: u64 = rt.gc.next_run[c]
+        if r != 0 {
+            let w: u64 = rt.heap[r]
+            rt.gc.next_run[c] = w & 0xFFFF_FFFF
+            let end: u64 = w >> 32
+            rt.note_alloc(end - r)
+            rt.gc.bump[c] = (r + size) | (end << 32)
+            return r
+        }
+        let n: u64 = rt.gc.sweep[c].len()
+        if n > 0 {
+            let p: u64 = rt.gc.sweep[c][n - 1].to_u64()
+            rt.gc.sweep[c].truncate(n - 1)
+            rt.sweep_page(p, c)
+        } else {
+            let p: u64 = rt.new_page()
+            rt.gc.page_class[p] = c.to_u8()
+            let at: u64 = p * PAGE
+            rt.heap[at] = (at + PAGE / size * size) << 32
+            rt.gc.next_run[c] = at
+        }
+    }
+    0
+}
+
+@inline
+@overflow(wrap)
+fn Rt.note_alloc(mut rt: Rt, words: u64) {
+    rt.gc.since_gc += words
+    if rt.gc.since_gc >= rt.gc.next_gc { rt.want_gc = true; rt.poll = 1 }
+}
+
+/// Threads the dead cells of a page into runs.
+@overflow(wrap)
+fn Rt.sweep_page(mut rt: Rt, p: u64, c: u64) {
+    let size: u64 = CLASS_WORDS[c].to_u64()
+    let at: u64 = p * PAGE
+    let end: u64 = at + PAGE / size * size
+    let empty: bool = true
+    for i in 0..PAGE / 64 { if rt.gc.marks[p * (PAGE / 64) + i] != 0 { empty = false; break } }
+    if empty {
+        rt.heap[at] = end << 32
+        rt.gc.next_run[c] = at
+        return
+    }
+    let head: u64 = 0
+    let prev: u64 = 0
+    let i: u64 = at
+    while i < end {
+        if rt.is_marked(i) { i += size; continue }
+        let start: u64 = i
+        i += size
+        while i < end && !rt.is_marked(i) { i += size }
+        rt.heap[start] = i << 32
+        if prev == 0 { head = start } else { rt.heap[prev] = rt.heap[prev] | start }
+        prev = start
+    }
+    rt.gc.next_run[c] = head
+}
+
+@inline(always)
+@overflow(wrap)
+fn Rt.is_marked(rt: Rt, i: u64) -> bool { (rt.gc.marks[i >> 6] >> (i & 63)) & 1 != 0 }
+
+fn Rt.new_page(mut rt: Rt) -> u64 {
+    let n: u64 = rt.gc.free_pages.len()
+    if n > 0 {
+        let p: u64 = rt.gc.free_pages[n - 1].to_u64()
+        rt.gc.free_pages.truncate(n - 1)
+        return p
+    }
+    rt.extend(1)
+}
+
+/// Adds `n` fresh pages, returns the first. They are not marked and read as zero.
+fn Rt.extend(mut rt: Rt, n: u64) -> u64 {
+    let p: u64 = rt.gc.page_class.len()
+    for i in 0..n * PAGE { rt.heap.push(0) }
+    for i in 0..n * (PAGE / 64) { rt.gc.marks.push(0) }
+    for i in 0..n { rt.gc.page_class.push(PG_FREE) }
+    p
+}
+
+@inline(never)
+fn Rt.alloc_big(mut rt: Rt, n: u64) -> u64 {
+    for c in 23u64..CLASSES {
+        if CLASS_WORDS[c] >= n {
+            let b: u64 = rt.gc.bump[c]
+            let size: u64 = CLASS_WORDS[c].to_u64()
+            if (b & 0xFFFF_FFFF) + size <= (b >> 32) { rt.gc.bump[c] = b + size; return b & 0xFFFF_FFFF }
+            return rt.alloc_slow(c)
+        }
+    }
+    let pages: u64 = (n + PAGE - 1) / PAGE
+    // First fit among free pages, else grow.
+    let start: u64 = 0
+    if rt.gc.free_pages.len() >= pages {
+        let run: u64 = 0
+        for p in 1..rt.gc.page_class.len() {
+            if rt.gc.page_class[p] == PG_FREE { run += 1 } else { run = 0 }
+            if run == pages { start = p + 1 - pages; break }
+        }
+    }
+    if start == 0 {
+        start = rt.extend(pages)
+    } else {
+        let s: u64 = start
+        rt.gc.free_pages.retain { p => p < s || p >= s + pages }
+    }
+    rt.gc.page_class[start] = PG_LARGE
+    for i in 1..pages { rt.gc.page_class[start + i] = PG_LARGE_MORE }
+    rt.note_alloc(pages * PAGE)
+    start * PAGE
+}
+
+/// A cell of kind `kind` with `n` value words after the first, all set to `fill`. Its real capacity
+/// (`cell_words(n + 1) - 1`) is the payload.
+@overflow(wrap)
+pub fn Rt.alloc_filled(mut rt: Rt, kind: u64, n: u64, fill: u64) -> u64 {
+    let words: u64 = rt.cell_words(n + 1)
+    let i: u64 = rt.alloc(words)
+    rt.heap[i] = (words - 1) | (kind << 32)
+    std.slice.fill(mut rt.heap.items.slice_mut(i + 1, i + words), fill)
+    i
+}
+
+/// A K_VALUES or K_ENV style cell with exactly `n` words, all `fill`; `payload` is the caller's.
+@overflow(wrap)
+pub fn Rt.alloc_exact(mut rt: Rt, w0: u64, n: u64, fill: u64) -> u64 {
+    let i: u64 = rt.alloc(n + 1)
+    rt.heap[i] = w0
+    for k in 1..n + 1 { rt.heap[i + k] = fill }
+    i
+}
+
+@inline(always)
+pub fn Rt.kind(rt: Rt, i: u64) -> u64 { (rt.heap[i] >> 32) & 0xFF }
+@inline(always)
+pub fn Rt.has_flag(rt: Rt, i: u64, f: u64) -> bool { (rt.heap[i] & f) != 0 }
+@inline(always)
+pub fn Rt.set_flag(mut rt: Rt, i: u64, f: u64) { rt.heap[i] = rt.heap[i] | f }
+@inline(always)
+pub fn Rt.clear_flag(mut rt: Rt, i: u64, f: u64) { rt.heap[i] = rt.heap[i] & ~f }
+/// Is `v` an object of this kind?
+@inline(always)
+pub fn Rt.is_kind(rt: Rt, v: u64, kind: u64) -> bool { is_obj(v) && rt.kind(ref_of(v)) == kind }
+
+/// Keeps `v` alive for the collector until `unroot_to` with an earlier `root_mark`.
+@inline
+pub fn Rt.root(mut rt: Rt, v: u64) { rt.roots.push(v) }
+@inline
+pub fn Rt.root_mark(rt: Rt) -> u64 { rt.roots.len() }
+@inline
+pub fn Rt.unroot_to(mut rt: Rt, mark: u64) { rt.roots.truncate(mark) }
+
+/// Keeps a value alive until `release`; for values the host holds across turns (listeners, timers).
+pub fn Rt.persist(mut rt: Rt, v: u64) -> u32 {
+    let n: u64 = rt.held_free.len()
+    if n > 0 {
+        let h: u32 = rt.held_free[n - 1]
+        rt.held_free.truncate(n - 1)
+        rt.held[h] = v
+        return h
+    }
+    rt.held.push(v)
+    (rt.held.len() - 1).to_u32()
+}
+pub fn Rt.held_value(rt: Rt, h: u32) -> u64 { rt.held[h] }
+pub fn Rt.release(mut rt: Rt, h: u32) {
+    rt.held[h] = UNDEF
+    rt.held_free.push(h)
+}

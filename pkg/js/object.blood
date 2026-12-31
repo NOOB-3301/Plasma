@@ -1,0 +1,601 @@
+/// The object operations of the specification: get, set, has, define, delete, own keys.
+///
+/// Functions that can run scripts return EXC (or a `Desc`/list with `exc` set) when one threw.
+namespace js
+
+// Which fields a property descriptor has.
+pub const D_VALUE: u32 = 0x100
+pub const D_WRITABLE: u32 = 0x200
+pub const D_ENUM: u32 = 0x400
+pub const D_CONF: u32 = 0x800
+pub const D_GET: u32 = 0x1000
+pub const D_SET: u32 = 0x2000
+/// All fields of a data property.
+pub const D_DATA: u32 = 0xF00
+
+/// A property descriptor, or a property that was looked up.
+@derive(Copy)
+pub struct Desc {
+    pub has: u32 = 0         // D_* bits; 0 = no such property
+    pub attrs: u32 = 0       // W E C ACC
+    pub value: u64 = UNDEF
+    pub get: u64 = UNDEF
+    pub set: u64 = UNDEF
+    pub exc: bool = false    // a proxy trap threw
+}
+
+pub fn data_desc(v: u64, attrs: u32) -> Desc { Desc { has: D_DATA, attrs, value: v } }
+
+// ---- Reading
+
+/// `v[k]` for any value; throws for null and undefined.
+@inline
+pub fn Rt.get(mut rt: Rt, v: u64, k: u32) -> u64 {
+    if is_obj(v) { return rt.get_from(ref_of(v), k, v) }
+    rt.get_prim(v, k)
+}
+
+/// `v.name` for a name written in Blood.
+pub fn Rt.get_named(mut rt: Rt, v: u64, name: str) -> u64 { let k: u32 = rt.atom(name); rt.get(v, k) }
+
+fn Rt.get_prim(mut rt: Rt, v: u64, k: u32) -> u64 {
+    if is_str(v) {
+        if k == A_length { return uint(rt.str_len(v)) }
+        if is_index(k) && index_of(k) < rt.str_len(v) {
+            let t: Text = rt.text(v)
+            return rt.char_str(rt.unit(t, index_of(k)))
+        }
+    }
+    if is_nullish(v) {
+        let name: str = rt.key_text(k)
+        return rt.throw_type("Cannot read properties of ${if v == NULL { "null" } else { "undefined" }} (reading '$name')")
+    }
+    let p: u64 = rt.proto_of_prim(v)
+    rt.get_from(p, k, v)
+}
+
+/// The prototype object that property access on a primitive uses.
+pub fn Rt.proto_of_prim(mut rt: Rt, v: u64) -> u64 {
+    if is_str(v) { return rt.proto(C_STRING) }
+    if is_num(v) { return rt.proto(C_NUMBER) }
+    if is_bool(v) { return rt.proto(C_BOOLEAN) }
+    if is_sym(v) { return rt.proto(C_SYMBOL) }
+    rt.proto(C_BIGINT)
+}
+
+/// [[Get]] on object `start` with an explicit receiver.
+@overflow(wrap)
+pub fn Rt.get_from(mut rt: Rt, start: u64, k: u32, recv: u64) -> u64 {
+    let o: u64 = start
+    while o != 0 {
+        let w: u64 = rt.heap[o]
+        if (w & (F_EXOTIC | F_LAZYFN)) != 0 {
+            if (w & F_EXOTIC) != 0 {
+                let r: u64 = rt.exotic_get(o, k, recv)
+                if r != ABSENT { return r }
+            } else if k == A_length || k == A_name || k == A_prototype { rt.materialize_fn(o) }
+        }
+        let v: u64 = HOLE
+        if is_index(k) { v = rt.elem_raw(o, index_of(k)) }
+        else if k == A_length && ((w >> 32) & 0xFF) == K_ARRAY { return uint(rt.array_len(o)) }
+        else {
+            let i: u32 = rt.find(rt.heap[o].to_u32(), k)
+            if i != NONE { v = rt.heap[rt.slot_at(o, i)]; if v >= LAZY0 && v < CELL0 { v = rt.materialize(o, i) } }
+        }
+        if v != HOLE {
+            if v >= CELL0 {
+                let g: u64 = rt.heap[ref_of(v) + 1]
+                return rt.call_getter(g, recv)
+            }
+            return v
+        }
+        o = rt.proto_of(o)
+    }
+    UNDEF
+}
+
+/// Calls an accessor's getter; a lazy native one without making its function object.
+pub fn Rt.call_getter(mut rt: Rt, g: u64, recv: u64) -> u64 {
+    if g == UNDEF { return UNDEF }
+    if !is_obj(g) {
+        let f = rt.natives[g & LAZY_MASK].f
+        return f(mut rt, Args { base: rt.top.to_u32(), n: 0, this: recv })
+    }
+    rt.call(g, recv, [])
+}
+
+/// Reads `o[key]` for a computed key value.
+@inline
+pub fn Rt.get_value(mut rt: Rt, v: u64, key: u64) -> u64 {
+    if is_nullish(v) { return rt.throw_nullish_read(v, key) }
+    let k: u32 = rt.to_key(key)
+    if k == KEY_EXC { return EXC }
+    let r: u64 = rt.get(v, k)
+    r
+}
+
+fn Rt.throw_nullish_read(mut rt: Rt, v: u64, key: u64) -> u64 {
+    let what: str = if v == NULL { "null" } else { "undefined" }
+    if is_obj(key) { return rt.throw_type("Cannot read properties of $what") }
+    let k: u32 = rt.key_of_prim(key)
+    let name: str = rt.key_text(k)
+    rt.throw_type("Cannot read properties of $what (reading '$name')")
+}
+
+/// ToPropertyKey; KEY_EXC when it threw.
+pub const KEY_EXC: u32 = 0
+@inline
+pub fn Rt.to_key(mut rt: Rt, v: u64) -> u32 {
+    if !is_obj(v) { return rt.key_of_prim(v) }
+    let p: u64 = rt.to_primitive(v, HINT_STRING)
+    if p == EXC { return KEY_EXC }
+    rt.key_of_prim(p)
+}
+
+/// The own property `k`: `has == 0` when there is none.
+pub fn Rt.get_own(mut rt: Rt, o: u64, k: u32) -> Desc {
+    let w: u64 = rt.heap[o]
+    if (w & F_EXOTIC) != 0 {
+        let d: Desc = rt.exotic_own(o, k)
+        if d.has != 0 || d.exc { return d }
+        if rt.kind(o) == K_PROXY { return d }
+    }
+    if (w & F_LAZYFN) != 0 { rt.materialize_fn(o) }
+    if is_index(k) {
+        let v: u64 = rt.elem_raw(o, index_of(k))
+        if v == HOLE { return Desc {} }
+        return rt.desc_of(v, rt.elem_attrs(o, index_of(k)))
+    }
+    if k == A_length && rt.kind(o) == K_ARRAY {
+        return data_desc(uint(rt.array_len(o)), if (w & F_LEN_RO) != 0 { 0 } else { W })
+    }
+    let s: u32 = rt.shape_of(o)
+    let i: u32 = rt.find(s, k)
+    if i == NONE { return Desc {} }
+    let v: u64 = rt.heap[rt.slot_at(o, i)]
+    if v >= LAZY0 && v < CELL0 { v = rt.materialize(o, i) }
+    rt.desc_of(v, rt.attrs_at(s, i))
+}
+
+fn Rt.desc_of(mut rt: Rt, v: u64, attrs: u32) -> Desc {
+    if v < CELL0 { return data_desc(v, attrs) }
+    let c: u64 = ref_of(v)
+    for i in 1u64..3 {
+        let f: u64 = rt.heap[c + i]
+        if !is_obj(f) && f != UNDEF { let n: u64 = rt.native_object((f & LAZY_MASK).to_u32()); rt.heap[c + i] = n }
+    }
+    Desc { has: D_GET | D_SET | D_ENUM | D_CONF, attrs: attrs | ACC, get: rt.heap[c + 1], set: rt.heap[c + 2] }
+}
+
+/// HasProperty: TRUE, FALSE or EXC.
+pub fn Rt.has(mut rt: Rt, start: u64, k: u32) -> u64 {
+    let o: u64 = start
+    while o != 0 {
+        if rt.kind(o) == K_PROXY { return rt.proxy_has(o, k) }
+        let r: u64 = rt.has_own(o, k)
+        if r != FALSE { return r }
+        if rt.kind(o) == K_TYPED && rt.typed_owns_key(k) { return FALSE }
+        o = rt.proto_of(o)
+    }
+    FALSE
+}
+
+/// HasOwnProperty: TRUE, FALSE or EXC. Cheaper than `get_own` for ordinary objects.
+pub fn Rt.has_own(mut rt: Rt, o: u64, k: u32) -> u64 {
+    if rt.has_flag(o, F_EXOTIC | F_LAZYFN) || k == A_length {
+        let d: Desc = rt.get_own(o, k)
+        if d.exc { return EXC }
+        return bool(d.has != 0)
+    }
+    if is_index(k) { return bool(rt.elem_raw(o, index_of(k)) != HOLE) }
+    bool(rt.find(rt.shape_of(o), k) != NONE)
+}
+
+// ---- Writing
+
+/// `v[k] = x` for any value. In strict code a refused write throws.
+@inline
+pub fn Rt.set(mut rt: Rt, v: u64, k: u32, x: u64, strict: bool) -> u64 {
+    let r: u64 = if is_obj(v) { rt.set_on(ref_of(v), k, x, v) } else { rt.set_prim(v, k, x) }
+    if r == FALSE && strict { return rt.throw_readonly(v, k) }
+    r
+}
+
+pub fn Rt.set_named(mut rt: Rt, v: u64, name: str, x: u64) -> u64 { let k: u32 = rt.atom(name); rt.set(v, k, x, true) }
+
+fn Rt.set_prim(mut rt: Rt, v: u64, k: u32, x: u64) -> u64 {
+    if is_nullish(v) {
+        let name: str = rt.key_text(k)
+        return rt.throw_type("Cannot set properties of ${if v == NULL { "null" } else { "undefined" }} (setting '$name')")
+    }
+    if is_str(v) && (k == A_length || is_index(k) && index_of(k) < rt.str_len(v)) { return FALSE }
+    let p: u64 = rt.proto_of_prim(v)
+    rt.set_on(p, k, x, v)
+}
+
+fn Rt.throw_readonly(mut rt: Rt, v: u64, k: u32) -> u64 {
+    let name: str = rt.key_text(k)
+    let what: str = rt.describe(v)
+    if !is_obj(v) { return rt.throw_type("Cannot create property '$name' on ${rt.type_name(v)} '$what'") }
+    let o: u64 = ref_of(v)
+    let c: u64 = o
+    while c != 0 && rt.kind(c) != K_PROXY {
+        let d: Desc = rt.get_own(c, k)
+        if d.has != 0 {
+            if (d.attrs & ACC) != 0 { return rt.throw_type("Cannot set property $name of $what which has only a getter") }
+            return rt.throw_type("Cannot assign to read only property '$name' of object '$what'")
+        }
+        c = rt.proto_of(c)
+    }
+    if rt.kind(o) == K_PROXY { return rt.throw_type("'set' on proxy: trap returned falsish for property '$name'") }
+    rt.throw_type("Cannot add property $name, object is not extensible")
+}
+
+/// [[Set]]: TRUE, FALSE when refused, or EXC.
+@overflow(wrap)
+pub fn Rt.set_on(mut rt: Rt, start: u64, k: u32, x: u64, recv: u64) -> u64 {
+    let o: u64 = start
+    let same: bool = recv == (OBJ0 | start)
+    while o != 0 {
+        let w: u64 = rt.heap[o]
+        if (w & (F_EXOTIC | F_LAZYFN)) != 0 {
+            if (w & F_EXOTIC) != 0 {
+                let r: u64 = rt.exotic_set(o, k, x, recv)
+                if r != ABSENT { return r }
+            } else { rt.materialize_fn(o) }
+        }
+        if is_index(k) {
+            let i: u64 = index_of(k)
+            let v: u64 = rt.elem_raw(o, i)
+            if v != HOLE {
+                if v >= CELL0 { return rt.call_setter(v, recv, x) }
+                if (rt.elem_attrs(o, i) & W) == 0 { return FALSE }
+                if same && o == start {
+                    if rt.has_flag(o, F_SPARSE) { let a: u32 = rt.elem_attrs(o, i); rt.sparse_put(o, i, x, a) }
+                    else { let c: u64 = rt.elems(o); rt.heap[c + 1 + i] = x }
+                    return TRUE
+                }
+                break
+            }
+        } else if k == A_length && ((w >> 32) & 0xFF) == K_ARRAY {
+            if (w & F_LEN_RO) != 0 { return FALSE }
+            if same && o == start { return rt.define_length(o, Desc { has: D_VALUE, value: x }) }
+            break
+        } else {
+            let s: u32 = rt.heap[o].to_u32()
+            let i: u32 = rt.find(s, k)
+            if i != NONE {
+                let at: u64 = rt.slot_at(o, i)
+                let v: u64 = rt.heap[at]
+                if v >= CELL0 { return rt.call_setter(v, recv, x) }
+                if (rt.attrs_at(s, i) & W) == 0 { return FALSE }
+                if same && o == start { rt.heap[at] = x; return TRUE }
+                break
+            }
+        }
+        o = rt.proto_of(o)
+    }
+    // Create it on the receiver, or update the receiver's own.
+    if !is_obj(recv) { return FALSE }
+    let r: u64 = ref_of(recv)
+    if same && !rt.has_flag(r, F_EXOTIC) {
+        if !rt.is_extensible_raw(r) { return FALSE }
+        if is_index(k) {
+            if rt.kind(r) == K_ARRAY && index_of(k) >= rt.array_len(r) && rt.has_flag(r, F_LEN_RO) { return FALSE }
+            rt.put_elem(r, index_of(k), x)
+            return TRUE
+        }
+        if rt.atom_is_bigindex(k) && rt.kind(r) == K_ARRAY { return rt.define_own(r, k, data_desc(x, WEC)) }
+        rt.add_prop(r, k, x, WEC)
+        return TRUE
+    }
+    let d: Desc = rt.get_own(r, k)
+    if d.exc { return EXC }
+    if d.has != 0 {
+        if (d.attrs & ACC) != 0 || (d.attrs & W) == 0 { return FALSE }
+        return rt.define_own(r, k, Desc { has: D_VALUE, value: x })
+    }
+    rt.define_own(r, k, data_desc(x, WEC))
+}
+
+@inline
+fn Rt.atom_is_bigindex(rt: Rt, k: u32) -> bool { !is_index(k) && (rt.atoms[k].flags & A_BIGINDEX) != 0 }
+
+fn Rt.call_setter(mut rt: Rt, acc: u64, recv: u64, x: u64) -> u64 {
+    let f: u64 = rt.heap[ref_of(acc) + 2]
+    if f == UNDEF { return FALSE }
+    if !is_obj(f) { f = rt.native_object((f & LAZY_MASK).to_u32()); rt.heap[ref_of(acc) + 2] = f }
+    if rt.call(f, recv, [x]) == EXC { EXC } else { TRUE }
+}
+
+/// CreateDataProperty on an object the caller knows is ordinary and extensible (one it just made).
+@inline
+pub fn Rt.put(mut rt: Rt, o: u64, k: u32, v: u64) { rt.def(ref_of(o), k, v, WEC) }
+
+/// `put` for a name written in Blood.
+pub fn Rt.put_named(mut rt: Rt, o: u64, name: str, v: u64) { let k: u32 = rt.atom(name); rt.def(ref_of(o), k, v, WEC) }
+
+/// Creates or overwrites an own data property without any checks.
+pub fn Rt.def(mut rt: Rt, o: u64, k: u32, v: u64, attrs: u32) {
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    if is_index(k) {
+        if attrs == WEC { rt.put_elem(o, index_of(k), v) } else {
+            rt.make_sparse(o)
+            rt.sparse_put(o, index_of(k), v, attrs)
+            if rt.kind(o) == K_ARRAY && index_of(k) >= rt.array_len(o) { rt.heap[o + 2] = index_of(k) + 1 }
+        }
+        return
+    }
+    let i: u32 = rt.find(rt.shape_of(o), k)
+    if i == NONE { rt.add_prop(o, k, v, attrs); return }
+    rt.set_attrs(o, i, attrs)
+    let at: u64 = rt.slot_at(o, i)
+    rt.heap[at] = v
+}
+
+/// Creates or overwrites an accessor. `get` and `set` are function values, lazy natives or UNDEF.
+pub fn Rt.def_accessor(mut rt: Rt, o: u64, k: u32, get: u64, set: u64, attrs: u32) {
+    let c: u64 = rt.alloc(3)
+    rt.heap[c] = K_ACCESSOR << 32
+    rt.heap[c + 1] = get
+    rt.heap[c + 2] = set
+    rt.def(o, k, CELL0 | c, attrs & ~W | ACC)
+}
+
+/// Defines a getter or setter from an object literal or class, keeping its other half.
+fn Rt.def_half(mut rt: Rt, o: u64, k: u32, f: u64, setter: bool, attrs: u32) -> u64 {
+    let d: Desc = if setter { Desc { has: D_SET | D_ENUM | D_CONF, set: f, attrs: attrs | ACC } }
+        else { Desc { has: D_GET | D_ENUM | D_CONF, get: f, attrs: attrs | ACC } }
+    let r: u64 = rt.define_own(o, k, d)
+    if r == FALSE { return rt.throw_type("Cannot redefine property: ${rt.key_text(k)}") }
+    r
+}
+
+/// [[DefineOwnProperty]]: TRUE, FALSE when refused, or EXC.
+pub fn Rt.define_own(mut rt: Rt, o: u64, k: u32, d: Desc) -> u64 {
+    if rt.has_flag(o, F_EXOTIC) {
+        let r: u64 = rt.exotic_define(o, k, d)
+        if r != ABSENT { return r }
+    }
+    if rt.kind(o) == K_ARRAY {
+        if k == A_length { return rt.define_length(o, d) }
+        if rt.atom_is_bigindex(k) {
+            let s: u64 = rt.key_str(k)
+            let n: u64 = rt.str_number(s).to_u64()
+            if n >= rt.array_len(o) {
+                if rt.has_flag(o, F_LEN_RO) { return FALSE }
+                let r: u64 = rt.define_ordinary(o, k, d)
+                if r == TRUE { rt.heap[o + 2] = n + 1 }
+                return r
+            }
+        }
+        if is_index(k) && index_of(k) >= rt.array_len(o) && rt.has_flag(o, F_LEN_RO) { return FALSE }
+    }
+    rt.define_ordinary(o, k, d)
+}
+
+/// ValidateAndApplyPropertyDescriptor on the object's own storage.
+fn Rt.define_ordinary(mut rt: Rt, o: u64, k: u32, d: Desc) -> u64 {
+    let cur: Desc = if rt.has_flag(o, F_EXOTIC) { rt.own_storage(o, k) } else { rt.get_own(o, k) }
+    let acc: bool = (d.has & (D_GET | D_SET)) != 0
+    if cur.has == 0 {
+        if !rt.is_extensible_raw(o) { return FALSE }
+        let a: u32 = attrs_given(d)
+        if acc { rt.def_accessor(o, k, d.get, d.set, a) } else { rt.def(o, k, d.value, a) }
+        return TRUE
+    }
+    let cacc: bool = (cur.attrs & ACC) != 0
+    if (cur.attrs & C) == 0 {
+        if (d.has & D_CONF) != 0 && (d.attrs & C) != 0 { return FALSE }
+        if (d.has & D_ENUM) != 0 && (d.attrs & E) != (cur.attrs & E) { return FALSE }
+        if acc && !cacc || !acc && cacc && (d.has & (D_VALUE | D_WRITABLE)) != 0 { return FALSE }
+        if cacc {
+            if (d.has & D_GET) != 0 && d.get != cur.get { return FALSE }
+            if (d.has & D_SET) != 0 && d.set != cur.set { return FALSE }
+        } else if (cur.attrs & W) == 0 {
+            if (d.has & D_WRITABLE) != 0 && (d.attrs & W) != 0 { return FALSE }
+            if (d.has & D_VALUE) != 0 && !rt.same_value(d.value, cur.value) { return FALSE }
+        }
+    }
+    let a: u32 = cur.attrs & (E | C)
+    if (d.has & D_ENUM) != 0 { a = a & ~E | (d.attrs & E) }
+    if (d.has & D_CONF) != 0 { a = a & ~C | (d.attrs & C) }
+    if acc || cacc && (d.has & (D_VALUE | D_WRITABLE)) == 0 {
+        let g: u64 = if (d.has & D_GET) != 0 { d.get } else { cur.get }
+        let s: u64 = if (d.has & D_SET) != 0 { d.set } else { cur.set }
+        rt.def_accessor(o, k, g, s, a)
+        return TRUE
+    }
+    if (d.has & D_WRITABLE) != 0 { a = a | (d.attrs & W) } else if !cacc { a = a | (cur.attrs & W) }
+    rt.def(o, k, if (d.has & D_VALUE) != 0 { d.value } else { cur.value }, a)
+    TRUE
+}
+
+fn attrs_given(d: Desc) -> u32 {
+    let a: u32 = 0
+    if (d.has & D_WRITABLE) != 0 { a |= d.attrs & W }
+    if (d.has & D_ENUM) != 0 { a |= d.attrs & E }
+    if (d.has & D_CONF) != 0 { a |= d.attrs & C }
+    a
+}
+
+/// `length` of an array: ArraySetLength.
+fn Rt.define_length(mut rt: Rt, o: u64, d: Desc) -> u64 {
+    if (d.has & (D_GET | D_SET)) != 0 || (d.has & D_CONF) != 0 && (d.attrs & C) != 0 || (d.has & D_ENUM) != 0 && (d.attrs & E) != 0 { return FALSE }
+    if (d.has & D_VALUE) != 0 {
+        let n: u64 = 0
+        if is_int(d.value) && as_int(d.value) >= 0 { n = as_int(d.value).to_u64() } else {
+            let u: u64 = rt.to_number(d.value)
+            if u == EXC { return EXC }
+            n = f64_to_i32(f64_of(u)).to_u32().to_u64()
+            let f: u64 = rt.to_number(d.value)
+            if f == EXC { return EXC }
+            if n.to_f64() != f64_of(f) { return rt.throw_range("Invalid array length") }
+        }
+        if rt.has_flag(o, F_LEN_RO) && n != rt.array_len(o) { return FALSE }
+        if (d.has & D_WRITABLE) != 0 && (d.attrs & W) != 0 && rt.has_flag(o, F_LEN_RO) { return FALSE }
+        let ok: bool = rt.set_array_len(o, n)
+        if (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 { rt.set_flag(o, F_LEN_RO) }
+        return bool(ok)
+    }
+    if (d.has & D_WRITABLE) != 0 {
+        if (d.attrs & W) == 0 { rt.set_flag(o, F_LEN_RO) } else if rt.has_flag(o, F_LEN_RO) { return FALSE }
+    }
+    TRUE
+}
+
+/// CreateDataPropertyOrThrow.
+pub fn Rt.create_data(mut rt: Rt, o: u64, k: u32, v: u64) -> u64 {
+    if !rt.has_flag(o, F_EXOTIC | F_FROZEN_ELEMS) && is_index(k) && rt.kind(o) == K_ARRAY && rt.is_extensible_raw(o) && !rt.has_flag(o, F_LEN_RO | F_SPARSE | F_SEALED_ELEMS) {
+        rt.put_elem(o, index_of(k), v)
+        return TRUE
+    }
+    let r: u64 = rt.define_own(o, k, data_desc(v, WEC))
+    if r == FALSE { return rt.throw_type("Cannot add property ${rt.key_text(k)}, object is not extensible") }
+    r
+}
+
+/// DefinePropertyOrThrow.
+pub fn Rt.define_or_throw(mut rt: Rt, o: u64, k: u32, d: Desc) -> u64 {
+    let r: u64 = rt.define_own(o, k, d)
+    if r == FALSE {
+        let name: str = rt.key_text(k)
+        if !rt.is_extensible_raw(o) && rt.kind(o) != K_PROXY && rt.has_own(o, k) == FALSE { return rt.throw_type("Cannot define property $name, object is not extensible") }
+        return rt.throw_type("Cannot redefine property: $name")
+    }
+    r
+}
+
+/// [[Delete]]: TRUE, FALSE when refused, or EXC.
+pub fn Rt.delete(mut rt: Rt, o: u64, k: u32) -> u64 {
+    if rt.has_flag(o, F_EXOTIC) {
+        let r: u64 = rt.exotic_delete(o, k)
+        if r != ABSENT { return r }
+    }
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    if is_index(k) {
+        let i: u64 = index_of(k)
+        if rt.elem_raw(o, i) == HOLE { return TRUE }
+        if (rt.elem_attrs(o, i) & C) == 0 { return FALSE }
+        rt.remove_elem(o, i)
+        if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+        return TRUE
+    }
+    if k == A_length && rt.kind(o) == K_ARRAY { return FALSE }
+    let s: u32 = rt.shape_of(o)
+    let i: u32 = rt.find(s, k)
+    if i == NONE { return TRUE }
+    if (rt.attrs_at(s, i) & C) == 0 { return FALSE }
+    rt.remove_prop(o, i)
+    TRUE
+}
+
+/// [[OwnPropertyKeys]] in specification order. `rt.exc` is set and `.None` returned when a trap threw.
+pub fn Rt.own_keys(mut rt: Rt, o: u64) -> Option<Vec<u32>> {
+    if rt.kind(o) == K_PROXY { return rt.proxy_keys(o) }
+    let out: Vec<u32> = if rt.has_flag(o, F_EXOTIC) { rt.exotic_keys(o) } else { [] }
+    for i in rt.elem_keys(o) { out.push(i | INDEX) }
+    if rt.kind(o) == K_ARRAY { out.push(A_length) }
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    let s: Shape = rt.shapes[rt.shape_of(o)]
+    let odd: bool = false
+    for i in 0..s.count {
+        let k: u32 = rt.lists[s.list].keys[i].to_u32()
+        if k == 0 { continue }
+        if (rt.atoms[k].flags & (A_SYMBOL | A_BIGINDEX)) != 0 { odd = true; continue }
+        out.push(k)
+    }
+    if !odd { return .Some(out) }
+    let big: Vec<u32> = []
+    for i in 0..s.count {
+        let k: u32 = rt.lists[s.list].keys[i].to_u32()
+        if k == 0 { continue }
+        let f: u32 = rt.atoms[k].flags
+        if (f & A_BIGINDEX) != 0 { big.push(k) }
+        if (f & A_SYMBOL) != 0 && (f & A_PRIVATE) == 0 { out.push(k) }
+    }
+    if big.len() == 0 { return .Some(out) }
+    let order: Vec<(f64, u32)> = []
+    for k in big { let v: u64 = rt.key_str(k); order.push((rt.str_number(v), k)) }
+    order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else { Ordering.Greater } }
+    let at: u64 = 0
+    while at < out.len() && is_index(out[at]) { at += 1 }
+    let all: Vec<u32> = []
+    for i in 0..at { all.push(out[i]) }
+    for p in order { all.push(p.1) }
+    for i in at..out.len() { all.push(out[i]) }
+    .Some(all)
+}
+
+/// [[GetPrototypeOf]]: an object, NULL or EXC.
+pub fn Rt.get_proto(mut rt: Rt, o: u64) -> u64 {
+    if rt.kind(o) == K_PROXY { return rt.proxy_get_proto(o) }
+    let p: u64 = rt.proto_of(o)
+    if p == 0 { NULL } else { OBJ0 | p }
+}
+
+/// [[SetPrototypeOf]]: TRUE, FALSE when refused, or EXC. `p` is an object or NULL.
+pub fn Rt.set_proto(mut rt: Rt, o: u64, p: u64) -> u64 {
+    if rt.kind(o) == K_PROXY { return rt.proxy_set_proto(o, p) }
+    let new: u64 = if p == NULL { 0 } else { ref_of(p) }
+    if rt.proto_of(o) == new { return TRUE }
+    if !rt.is_extensible_raw(o) || rt.kind(o) == K_MODNS { return FALSE }
+    if o == ref_of(rt.intrinsics[I_OBJECT_PROTO]) { return FALSE }
+    let q: u64 = new
+    while q != 0 {
+        if q == o { return FALSE }
+        if rt.kind(q) == K_PROXY { break }
+        q = rt.proto_of(q)
+    }
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    rt.set_proto_raw(o, new)
+    TRUE
+}
+
+/// [[IsExtensible]]: TRUE, FALSE or EXC.
+pub fn Rt.is_extensible(mut rt: Rt, o: u64) -> u64 {
+    if rt.kind(o) == K_PROXY { return rt.proxy_is_extensible(o) }
+    bool(rt.is_extensible_raw(o))
+}
+
+/// [[PreventExtensions]]: TRUE, FALSE when refused, or EXC.
+pub fn Rt.prevent_extensions(mut rt: Rt, o: u64) -> u64 {
+    if rt.kind(o) == K_PROXY { return rt.proxy_prevent(o) }
+    if rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    if rt.is_extensible_raw(o) { rt.set_level(o, 1) }
+    TRUE
+}
+
+// ---- Making objects
+
+/// A new `{}` with room for `n` properties before it needs a second cell.
+@inline
+@overflow(wrap)
+pub fn Rt.object_with(mut rt: Rt, n: u64) -> u64 {
+    let c: u64 = if n < 62 { rt.cell_words(n + 2) - 2 } else { 62 }
+    let s: u32 = rt.obj_shapes[c]
+    if s == 0 {
+        s = rt.root_shape(ref_of(rt.intrinsics[I_OBJECT_PROTO]), 2, c)
+        rt.obj_shapes[c] = s
+    }
+    let o: u64 = rt.alloc(c + 2)
+    rt.heap[o] = s.to_u64() | (K_OBJECT << 32)
+    rt.heap[o + 1] = 0
+    OBJ0 | o
+}
+
+pub fn Rt.new_object(mut rt: Rt) -> u64 { rt.object_with(4) }
+
+/// A new object of `kind` with prototype object index `proto` (0 = null) and room for `ninline`
+/// properties. Its internal words start as UNDEF.
+@overflow(wrap)
+pub fn Rt.new_kind(mut rt: Rt, kind: u64, proto: u64, ninline: u64) -> u64 {
+    let base: u64 = kind_base(kind)
+    let room: u64 = rt.cell_words(base + ninline) - base
+    let s: u32 = rt.root_shape(proto, base, room)
+    let o: u64 = rt.alloc(base + room)
+    rt.heap[o] = s.to_u64() | (kind << 32)
+    rt.heap[o + 1] = 0
+    for i in 2..base { rt.heap[o + i] = UNDEF }
+    o
+}

@@ -1,0 +1,395 @@
+/// Shapes: which named properties an object has, in which slot, and what its prototype is.
+///
+/// Slot `i` of an object holds the `i`-th property of its shape's list. Shapes along one line of
+/// additions share a list and only differ in `count`. An object that is a prototype, has many
+/// properties or had one deleted gets a shape of its own (`SH_DICT`), edited in place.
+///
+/// Caches rest on these rules:
+/// - Same shape: same prototype, same slot for every property found, same attributes, same extensibility.
+/// - An absent property may appear on an SH_DICT object without a new shape, so absence is only cached
+///   for other shapes.
+/// - Any change to an object flagged F_PROTO bumps `rt.epoch`; a cache that looked past the receiver
+///   is good only for the epoch it was filled in.
+namespace js
+
+pub const W: u32 = 1    // writable
+pub const E: u32 = 2    // enumerable
+pub const C: u32 = 4    // configurable
+pub const ACC: u32 = 8  // the slot holds a K_ACCESSOR cell
+pub const WEC: u32 = 7
+pub const WC: u32 = 5   // built-in methods
+
+const SH_DICT: u32 = 1
+const SH_NOEXT: u32 = 2
+const SH_FREE: u32 = 4
+
+const T_PROTO: u32 = 0x8000_0000   // transition to another prototype
+const T_ATTRS: u32 = 0x4000_0000   // transition that changes a property's attributes
+const T_LEVEL: u32 = 0x2000_0000   // preventExtensions (key 1), seal (2), freeze (3)
+const T_ROOT: u32 = 0x1000_0000
+const DICT_AT: u32 = 128
+pub const NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct Shape {
+    pub list: u32 = 0
+    pub count: u32 = 0
+    pub proto: u32 = 0     // object index, 0 = null
+    pub flags: u32 = 0
+    pub base: u32 = 2      // first inline slot, from the start of the cell
+    pub ninline: u32 = 0
+}
+
+pub struct PropList {
+    pub keys: Vec<u64> = []   // key | attributes << 32; key 0 = deleted
+    pub hash: Vec<u32> = []   // open addressing, entry + 1; empty while the list is short
+    pub dead: u32 = 0         // deleted entries
+}
+
+@inline(always)
+pub fn Rt.shape_of(rt: Rt, o: u64) -> u32 { rt.heap[o].to_u32() }
+@inline(always)
+pub fn Rt.proto_of(rt: Rt, o: u64) -> u64 { rt.shapes[rt.heap[o].to_u32()].proto.to_u64() }
+@inline(always)
+fn Rt.set_shape(mut rt: Rt, o: u64, s: u32) { rt.heap[o] = (rt.heap[o] & 0xFFFF_FFFF_0000_0000) | s.to_u64() }
+
+fn Rt.push_shape(mut rt: Rt, s: Shape) -> u32 {
+    let n: u64 = rt.free_shapes.len()
+    if n > 0 {
+        let i: u32 = rt.free_shapes[n - 1]
+        rt.free_shapes.truncate(n - 1)
+        rt.shapes[i] = s
+        return i
+    }
+    rt.shapes.push(s)
+    (rt.shapes.len() - 1).to_u32()
+}
+
+fn Rt.push_list(mut rt: Rt, move l: PropList) -> u32 {
+    let n: u64 = rt.free_lists.len()
+    if n > 0 {
+        let i: u32 = rt.free_lists[n - 1]
+        rt.free_lists.truncate(n - 1)
+        rt.lists[i] = l
+        return i
+    }
+    rt.lists.push(l)
+    (rt.lists.len() - 1).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn key_hash(k: u32) -> u64 { ((k * 0x9E37_79B1) >> 7).to_u64() }
+
+/// The slot of `k` in shape `s`, or NONE.
+@inline
+@overflow(wrap)
+pub fn Rt.find(rt: Rt, s: u32, k: u32) -> u32 {
+    let sh: Shape = rt.shapes[s]
+    if sh.count == 0 { return NONE }
+    let l: view PropList = rt.lists[sh.list]
+    if l.hash.len() == 0 {
+        let ks: [u64] = l.keys.view_of()[0..sh.count.to_u64()]
+        for i in 0..ks.len() { if ks[i].to_u32() == k { return i.to_u32() } }
+        return NONE
+    }
+    let mask: u64 = l.hash.len() - 1
+    let at: u64 = key_hash(k) & mask
+    while true {
+        let e: u32 = l.hash[at]
+        if e == 0 { return NONE }
+        if l.keys[e - 1].to_u32() == k { return if e <= sh.count { e - 1 } else { NONE } }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+/// The key and attributes of slot `i`.
+@inline
+pub fn Rt.entry(rt: Rt, s: u32, i: u32) -> u64 { rt.lists[rt.shapes[s].list].keys[i] }
+@inline
+pub fn Rt.attrs_at(rt: Rt, s: u32, i: u32) -> u32 { (rt.entry(s, i) >> 32).to_u32() }
+
+@overflow(wrap)
+fn PropList.push(mut l: PropList, e: u64) {
+    l.keys.push(e)
+    let n: u64 = l.keys.len()
+    if n <= 8 { return }
+    if n * 2 > l.hash.len() { l.rebuild(); return }
+    let mask: u64 = l.hash.len() - 1
+    let at: u64 = key_hash(e.to_u32()) & mask
+    while l.hash[at] != 0 { at = (at + 1) & mask }
+    l.hash[at] = n.to_u32()
+}
+
+@overflow(wrap)
+fn PropList.rebuild(mut l: PropList) {
+    let size: u64 = 32
+    while size < l.keys.len() * 3 { size *= 2 }
+    l.hash = Vec.filled(size, 0)
+    for i in 0..l.keys.len() {
+        if l.keys[i].to_u32() == 0 { continue }
+        let at: u64 = key_hash(l.keys[i].to_u32()) & (size - 1)
+        while l.hash[at] != 0 { at = (at + 1) & (size - 1) }
+        l.hash[at] = (i + 1).to_u32()
+    }
+}
+
+fn Rt.list_prefix(rt: Rt, s: Shape) -> PropList {
+    let l: PropList = PropList {}
+    if s.count == 0 { return l }
+    for e in rt.lists[s.list].keys.view_of()[0..s.count.to_u64()] { l.keys.push(e) }
+    if l.keys.len() > 8 { l.rebuild() }
+    l
+}
+
+// Transitions: (shape, key, attributes) -> shape.
+
+@overflow(wrap)
+fn Rt.transition(rt: Rt, s: u32, k: u32, attrs: u32) -> u32 {
+    let mask: u64 = rt.trans_keys.len() - 1
+    let want: u64 = s.to_u64() | (k.to_u64() << 32)
+    let at: u64 = trans_hash(want, attrs) & mask
+    while true {
+        let v: u64 = rt.trans_vals[at]
+        if v == 0 { return 0 }
+        if rt.trans_keys[at] == want && (v >> 32) == attrs.to_u64() { return v.to_u32() }
+        at = (at + 1) & mask
+    }
+    0
+}
+
+@inline
+@overflow(wrap)
+fn trans_hash(k: u64, attrs: u32) -> u64 { ((k ^ attrs.to_u64()) * 0x9E37_79B9_7F4A_7C15) >> 29 }
+
+@overflow(wrap)
+fn Rt.add_transition(mut rt: Rt, s: u32, k: u32, attrs: u32, to: u32) {
+    if rt.trans_count * 2 >= rt.trans_keys.len() { rt.rehash_transitions(rt.trans_keys.len() * 2) }
+    let mask: u64 = rt.trans_keys.len() - 1
+    let want: u64 = s.to_u64() | (k.to_u64() << 32)
+    let at: u64 = trans_hash(want, attrs) & mask
+    while rt.trans_vals[at] != 0 { at = (at + 1) & mask }
+    rt.trans_keys[at] = want
+    rt.trans_vals[at] = to.to_u64() | (attrs.to_u64() << 32)
+    rt.trans_count += 1
+}
+
+/// Rebuilds the table, dropping transitions from or to a freed shape or for a freed prototype.
+fn Rt.rehash_transitions(mut rt: Rt, size: u64) {
+    let ks: Vec<u64> = std.mem.replace(mut rt.trans_keys, Vec.filled(size, 0))
+    let vs: Vec<u64> = std.mem.replace(mut rt.trans_vals, Vec.filled(size, 0))
+    rt.trans_count = 0
+    for i in 0..ks.len() {
+        if vs[i] == 0 { continue }
+        let from: u32 = ks[i].to_u32()
+        let to: u32 = vs[i].to_u32()
+        if (rt.shapes[from].flags & SH_FREE) != 0 || (rt.shapes[to].flags & SH_FREE) != 0 { continue }
+        rt.add_transition(from, (ks[i] >> 32).to_u32(), (vs[i] >> 32).to_u32(), to)
+    }
+}
+
+/// The empty shape for objects of a prototype and layout. `base` and `ninline` fix the cell's size.
+pub fn Rt.root_shape(mut rt: Rt, proto: u64, base: u64, ninline: u64) -> u32 {
+    let at: u32 = T_ROOT | base.to_u32() | (ninline.to_u32() << 8)
+    let k: u32 = proto.to_u32()
+    let s: u32 = rt.transition(0, k, at)
+    if s != 0 { return s }
+    if proto != 0 { rt.become_proto(proto) }
+    let n: u32 = rt.push_shape(Shape { proto: k, base: base.to_u32(), ninline: ninline.to_u32() })
+    rt.add_transition(0, k, at, n)
+    n
+}
+
+/// Flags an object as a prototype and gives it a shape of its own.
+pub fn Rt.become_proto(mut rt: Rt, o: u64) {
+    if rt.has_flag(o, F_PROTO) { return }
+    if rt.kind(o) == K_FUNC && rt.has_flag(o, F_LAZYFN) { rt.materialize_fn(o) }
+    rt.set_flag(o, F_PROTO)
+    rt.to_dict(o)
+    rt.epoch += 1
+}
+
+fn Rt.to_dict(mut rt: Rt, o: u64) {
+    let s: Shape = rt.shapes[rt.shape_of(o)]
+    if (s.flags & SH_DICT) != 0 { return }
+    let list: u32 = rt.push_list(rt.list_prefix(s))
+    let n: u32 = rt.push_shape(Shape { list, flags: s.flags | SH_DICT, ..s })
+    rt.set_shape(o, n)
+}
+
+/// Moves an SH_DICT object to a fresh shape number, so caches of the old one miss.
+fn Rt.refresh_dict(mut rt: Rt, o: u64) {
+    let i: u32 = rt.shape_of(o)
+    let s: Shape = rt.shapes[i]
+    let n: u32 = rt.push_shape(s)
+    // The old number is dead but may sit in caches until the next collection.
+    rt.shapes[i] = Shape { flags: SH_DICT, proto: 0, count: 0, list: 0, base: s.base, ninline: s.ninline }
+    rt.set_shape(o, n)
+}
+
+/// Where slot `i` of `o` is in the heap.
+@inline
+@overflow(wrap)
+pub fn Rt.slot_at(rt: Rt, o: u64, i: u32) -> u64 {
+    let s: Shape = rt.shapes[rt.heap[o].to_u32()]
+    if i < s.ninline { return o + s.base.to_u64() + i.to_u64() }
+    (rt.heap[o + 1] & 0xFFFF_FFFF) + 1 + (i - s.ninline).to_u64()
+}
+
+@inline
+@overflow(wrap)
+fn Rt.write_new_slot(mut rt: Rt, o: u64, s: u32, i: u32, v: u64) {
+    let ninline: u32 = rt.shapes[s].ninline
+    if i < ninline { rt.heap[o + rt.shapes[s].base.to_u64() + i.to_u64()] = v; return }
+    let j: u64 = (i - ninline).to_u64()
+    let cell: u64 = rt.heap[o + 1] & 0xFFFF_FFFF
+    if cell == 0 || j >= (rt.heap[cell] & 0xFFFF_FFFF) { cell = rt.grow_slots(o, j) }
+    rt.heap[cell + 1 + j] = v
+}
+
+@inline(never)
+@overflow(wrap)
+fn Rt.grow_slots(mut rt: Rt, o: u64, j: u64) -> u64 {
+    let old: u64 = rt.heap[o + 1] & 0xFFFF_FFFF
+    let n: u64 = if old == 0 { 0 } else { rt.heap[old] & 0xFFFF_FFFF }
+    let want: u64 = if n * 2 > j { n * 2 } else { j + 3 }
+    let cell: u64 = rt.alloc_filled(K_SLOTS, want, UNDEF)
+    for k in 1..n + 1 { rt.heap[cell + k] = rt.heap[old + k] }
+    rt.heap[o + 1] = (rt.heap[o + 1] & 0xFFFF_FFFF_0000_0000) | cell
+    cell
+}
+
+/// Adds a property that is not there yet. Doesn't check extensibility.
+@overflow(wrap)
+pub fn Rt.add_prop(mut rt: Rt, o: u64, k: u32, v: u64, attrs: u32) {
+    let si: u32 = rt.shape_of(o)
+    let s: Shape = rt.shapes[si]
+    if (s.flags & SH_DICT) == 0 && s.count < DICT_AT {
+        let to: u32 = rt.transition(si, k, attrs)
+        if to == 0 { to = rt.extend_shape(si, k, attrs) }
+        rt.write_new_slot(o, to, s.count, v)
+        rt.set_shape(o, to)
+        return
+    }
+    rt.to_dict(o)
+    if rt.lists[rt.shapes[rt.shape_of(o)].list].dead * 2 > s.count + 16 { rt.compact_dict(o) }
+    let di: u32 = rt.shape_of(o)
+    let list: u32 = rt.shapes[di].list
+    rt.lists[list].push(k.to_u64() | (attrs.to_u64() << 32))
+    let i: u32 = rt.shapes[di].count
+    rt.shapes[di].count = i + 1
+    rt.write_new_slot(o, di, i, v)
+    if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+}
+
+fn Rt.extend_shape(mut rt: Rt, si: u32, k: u32, attrs: u32) -> u32 {
+    let s: Shape = rt.shapes[si]
+    let list: u32 = s.list
+    if list == 0 || rt.lists[list].keys.len() != s.count.to_u64() { list = rt.push_list(rt.list_prefix(s)) }
+    rt.lists[list].push(k.to_u64() | (attrs.to_u64() << 32))
+    let n: u32 = rt.push_shape(Shape { list, count: s.count + 1, ..s })
+    rt.add_transition(si, k, attrs, n)
+    n
+}
+
+/// Drops deleted entries of an SH_DICT object and closes the gaps in its slots.
+fn Rt.compact_dict(mut rt: Rt, o: u64) {
+    let s: Shape = rt.shapes[rt.shape_of(o)]
+    let l: PropList = PropList {}
+    let to: u32 = 0
+    for i in 0..s.count {
+        let e: u64 = rt.lists[s.list].keys[i]
+        if e.to_u32() == 0 { continue }
+        rt.heap[rt.slot_at(o, to)] = rt.heap[rt.slot_at(o, i)]
+        l.keys.push(e)
+        to += 1
+    }
+    for i in to..s.count { rt.heap[rt.slot_at(o, i)] = UNDEF }
+    if l.keys.len() > 8 { l.rebuild() }
+    rt.lists[s.list] = l
+    rt.refresh_dict(o)
+    rt.shapes[rt.shape_of(o)].count = to
+}
+
+/// Removes the property in slot `i`.
+pub fn Rt.remove_prop(mut rt: Rt, o: u64, i: u32) {
+    rt.to_dict(o)
+    rt.refresh_dict(o)
+    let s: Shape = rt.shapes[rt.shape_of(o)]
+    rt.heap[rt.slot_at(o, i)] = UNDEF
+    rt.lists[s.list].keys[i] = 0
+    rt.lists[s.list].dead += 1
+    if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+}
+
+/// Changes a property's attributes (and between data and accessor).
+pub fn Rt.set_attrs(mut rt: Rt, o: u64, i: u32, attrs: u32) {
+    let si: u32 = rt.shape_of(o)
+    let s: Shape = rt.shapes[si]
+    let e: u64 = rt.lists[s.list].keys[i]
+    if (e >> 32) == attrs.to_u64() { return }
+    let ne: u64 = (e & 0xFFFF_FFFF) | (attrs.to_u64() << 32)
+    if (s.flags & SH_DICT) != 0 {
+        rt.refresh_dict(o)
+        rt.lists[s.list].keys[i] = ne
+        if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+        return
+    }
+    let to: u32 = rt.transition(si, e.to_u32(), attrs | T_ATTRS)
+    if to == 0 {
+        let l: PropList = rt.list_prefix(s)
+        l.keys[i] = ne
+        let list: u32 = rt.push_list(move l)
+        to = rt.push_shape(Shape { list, ..s })
+        rt.add_transition(si, e.to_u32(), attrs | T_ATTRS, to)
+    }
+    rt.set_shape(o, to)
+}
+
+/// Points an object at another prototype (0 = null). Doesn't check for cycles.
+pub fn Rt.set_proto_raw(mut rt: Rt, o: u64, proto: u64) {
+    if proto != 0 { rt.become_proto(proto) }
+    let si: u32 = rt.shape_of(o)
+    let s: Shape = rt.shapes[si]
+    if (s.flags & SH_DICT) != 0 {
+        rt.refresh_dict(o)
+        rt.shapes[rt.shape_of(o)].proto = proto.to_u32()
+        if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+        return
+    }
+    let to: u32 = rt.transition(si, proto.to_u32(), T_PROTO)
+    if to == 0 {
+        to = rt.push_shape(Shape { proto: proto.to_u32(), ..s })
+        rt.add_transition(si, proto.to_u32(), T_PROTO, to)
+    }
+    rt.set_shape(o, to)
+}
+
+@inline
+pub fn Rt.is_extensible_raw(rt: Rt, o: u64) -> bool { (rt.shapes[rt.shape_of(o)].flags & SH_NOEXT) == 0 }
+
+/// Level 1: no new properties. 2: and none configurable. 3: and data properties not writable.
+pub fn Rt.set_level(mut rt: Rt, o: u64, level: u32) {
+    let si: u32 = rt.shape_of(o)
+    let s: Shape = rt.shapes[si]
+    let drop: u64 = if level == 3 { (C | W).to_u64() << 32 } else { if level == 2 { C.to_u64() << 32 } else { 0 } }
+    let to: u32 = if (s.flags & SH_DICT) != 0 { 0 } else { rt.transition(si, level, T_LEVEL) }
+    if to == 0 {
+        let l: PropList = rt.list_prefix(s)
+        if drop != 0 {
+            for i in 0..l.keys.len() {
+                let e: u64 = l.keys[i]
+                let isacc: bool = ((e >> 32) & ACC.to_u64()) != 0
+                l.keys[i] = if isacc { e & ~(C.to_u64() << 32) } else { e & ~drop }
+            }
+        }
+        let dead: u32 = if s.count == 0 { 0 } else { rt.lists[s.list].dead }
+        l.dead = dead
+        let list: u32 = rt.push_list(move l)
+        to = rt.push_shape(Shape { list, flags: s.flags | SH_NOEXT, ..s })
+        if (s.flags & SH_DICT) == 0 { rt.add_transition(si, level, T_LEVEL, to) }
+    }
+    rt.set_shape(o, to)
+    if rt.has_flag(o, F_PROTO) { rt.epoch += 1 }
+}

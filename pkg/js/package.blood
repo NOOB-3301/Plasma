@@ -1,5 +1,5 @@
 Package {
     name: "js"
     caps: []
-    deps: [Dep { name: "page" }, Dep { name: "dom" }]
+    deps: [Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "jslib" }]
 }

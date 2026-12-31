@@ -1,0 +1,364 @@
+/// Proxy: every internal method through the handler, with the invariants checked.
+namespace js
+
+/// The trap named `k`: a function, UNDEF when the handler has none, or EXC.
+fn Rt.trap(mut rt: Rt, o: u64, k: u32) -> u64 {
+    if rt.heap[o + 2] == NULL { return rt.throw_type("Cannot perform '${rt.key_text(k)}' on a proxy that has been revoked") }
+    let h: u64 = rt.heap[o + 3]
+    let f: u64 = rt.get(h, k)
+    if f == EXC { return EXC }
+    if is_nullish(f) { return UNDEF }
+    if !rt.is_callable(f) { return rt.throw_type("${rt.describe(f)} returned for property '${rt.key_text(k)}' of object '#<Object>' is not a function") }
+    f
+}
+
+fn Rt.broken(mut rt: Rt, trap: str, k: u32, why: str) -> u64 { rt.throw_type("'$trap' on proxy: trap $why for property '${rt.key_text(k)}'") }
+
+fn Rt.proxy_get(mut rt: Rt, o: u64, k: u32, recv: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_get)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.get_from(ref_of(t), k, recv) } }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let v: u64 = rt.call(f, h, [t, kv, recv])
+    if v == EXC { return EXC }
+    let d: Desc = rt.get_own(ref_of(t), k)
+    if d.exc { return EXC }
+    if d.has != 0 && (d.attrs & C) == 0 {
+        if (d.attrs & (ACC | W)) == 0 && !rt.same_value(v, d.value) { return rt.broken("get", k, "returned a different value than the read-only, non-configurable one") }
+        if (d.attrs & ACC) != 0 && d.get == UNDEF && v != UNDEF { return rt.broken("get", k, "returned a value though the target's accessor has no getter") }
+    }
+    v
+}
+
+/// Runs an operation on a proxy's target, counting depth so that a cycle of proxies ends in a RangeError.
+fn Rt.nested(mut rt: Rt, f: (mut Rt) -> u64) -> u64 {
+    if rt.depth >= MAX_DEPTH { return rt.throw_range("Maximum call stack size exceeded") }
+    rt.depth += 1
+    let r: u64 = f(mut rt)
+    rt.depth -= 1
+    r
+}
+
+fn Rt.proxy_set(mut rt: Rt, o: u64, k: u32, x: u64, recv: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_set)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.set_on(ref_of(t), k, x, recv) } }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let r: u64 = rt.call(f, h, [t, kv, x, recv])
+    if r == EXC { return EXC }
+    if !rt.truthy(r) { return FALSE }
+    let d: Desc = rt.get_own(ref_of(t), k)
+    if d.exc { return EXC }
+    if d.has != 0 && (d.attrs & C) == 0 {
+        if (d.attrs & (ACC | W)) == 0 && !rt.same_value(x, d.value) { return rt.broken("set", k, "returned truish though the property is read-only and non-configurable") }
+        if (d.attrs & ACC) != 0 && d.set == UNDEF { return rt.broken("set", k, "returned truish though the target's accessor has no setter") }
+    }
+    TRUE
+}
+
+fn Rt.proxy_has(mut rt: Rt, o: u64, k: u32) -> u64 {
+    let f: u64 = rt.trap(o, A_has)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.has(ref_of(t), k) } }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let r: u64 = rt.call(f, h, [t, kv])
+    if r == EXC { return EXC }
+    if rt.truthy(r) { return TRUE }
+    let d: Desc = rt.get_own(ref_of(t), k)
+    if d.exc { return EXC }
+    if d.has != 0 {
+        if (d.attrs & C) == 0 { return rt.broken("has", k, "returned falsish though the property is non-configurable") }
+        let e: u64 = rt.is_extensible(ref_of(t))
+        if e == EXC { return EXC }
+        if e == FALSE { return rt.broken("has", k, "returned falsish though the target is not extensible") }
+    }
+    FALSE
+}
+
+fn Rt.proxy_delete(mut rt: Rt, o: u64, k: u32) -> u64 {
+    let f: u64 = rt.trap(o, A_deleteProperty)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.delete(ref_of(t), k) } }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let r: u64 = rt.call(f, h, [t, kv])
+    if r == EXC { return EXC }
+    if !rt.truthy(r) { return FALSE }
+    let d: Desc = rt.get_own(ref_of(t), k)
+    if d.exc { return EXC }
+    if d.has != 0 {
+        if (d.attrs & C) == 0 { return rt.broken("deleteProperty", k, "returned truish though the property is non-configurable") }
+        let e: u64 = rt.is_extensible(ref_of(t))
+        if e == EXC { return EXC }
+        if e == FALSE { return rt.broken("deleteProperty", k, "returned truish though the target is not extensible") }
+    }
+    TRUE
+}
+
+fn Rt.proxy_own(mut rt: Rt, o: u64, k: u32) -> Desc {
+    let bad: Desc = Desc { exc: true }
+    let f: u64 = rt.trap(o, A_getOwnPropertyDescriptor)
+    if f == EXC { return bad }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.get_own(ref_of(t), k) }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let r: u64 = rt.call(f, h, [t, kv])
+    if r == EXC { return bad }
+    if !is_obj(r) && r != UNDEF {
+        rt.broken("getOwnPropertyDescriptor", k, "returned neither object nor undefined")
+        return bad
+    }
+    let mark: u64 = rt.root_mark()
+    rt.root(r)
+    let d: Desc = rt.get_own(ref_of(t), k)
+    if d.exc { return bad }
+    let ext: u64 = rt.is_extensible(ref_of(t))
+    if ext == EXC { return bad }
+    if r == UNDEF {
+        rt.unroot_to(mark)
+        if d.has == 0 { return Desc {} }
+        if (d.attrs & C) == 0 || ext == FALSE {
+            rt.broken("getOwnPropertyDescriptor", k, "returned undefined though the target must report the property")
+            return bad
+        }
+        return Desc {}
+    }
+    let n: Desc = rt.to_desc(r)
+    rt.unroot_to(mark)
+    if n.exc { return bad }
+    let full: Desc = complete(n)
+    if !valid_against(mut rt, ext == TRUE, full, d) {
+        rt.broken("getOwnPropertyDescriptor", k, "returned a descriptor that is incompatible with the target's")
+        return bad
+    }
+    if (full.attrs & C) == 0 {
+        if d.has == 0 || (d.attrs & C) != 0 || (full.attrs & (ACC | W)) == 0 && (d.attrs & (ACC | W)) == W {
+            rt.broken("getOwnPropertyDescriptor", k, "reported non-configurability that the target doesn't have")
+            return bad
+        }
+    }
+    full
+}
+
+fn complete(d: Desc) -> Desc {
+    if (d.has & (D_GET | D_SET)) != 0 { return Desc { has: D_GET | D_SET | D_ENUM | D_CONF, attrs: attrs_given(d) | ACC, get: d.get, set: d.set } }
+    Desc { has: D_DATA, attrs: attrs_given(d), value: d.value }
+}
+
+/// IsCompatiblePropertyDescriptor.
+fn valid_against(mut rt: Rt, extensible: bool, d: Desc, cur: Desc) -> bool {
+    if cur.has == 0 { return extensible }
+    if (cur.attrs & C) != 0 { return true }
+    if (d.has & D_CONF) != 0 && (d.attrs & C) != 0 { return false }
+    if (d.has & D_ENUM) != 0 && (d.attrs & E) != (cur.attrs & E) { return false }
+    let acc: bool = (d.has & (D_GET | D_SET)) != 0
+    let cacc: bool = (cur.attrs & ACC) != 0
+    if (d.has & ~(D_CONF | D_ENUM)) == 0 { return true }
+    if acc != cacc { return false }
+    if acc { return ((d.has & D_GET) == 0 || d.get == cur.get) && ((d.has & D_SET) == 0 || d.set == cur.set) }
+    if (cur.attrs & W) != 0 { return true }
+    if (d.has & D_WRITABLE) != 0 && (d.attrs & W) != 0 { return false }
+    (d.has & D_VALUE) == 0 || rt.same_value(d.value, cur.value)
+}
+
+fn Rt.proxy_define(mut rt: Rt, o: u64, k: u32, d: Desc) -> u64 {
+    let f: u64 = rt.trap(o, A_defineProperty)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.define_own(ref_of(t), k, d) } }
+    let h: u64 = rt.heap[o + 3]
+    let kv: u64 = rt.key_value(k)
+    let dv: u64 = rt.from_desc(d)
+    let r: u64 = rt.call(f, h, [t, kv, dv])
+    if r == EXC { return EXC }
+    if !rt.truthy(r) { return FALSE }
+    let c: Desc = rt.get_own(ref_of(t), k)
+    if c.exc { return EXC }
+    let ext: u64 = rt.is_extensible(ref_of(t))
+    if ext == EXC { return EXC }
+    let fixed: bool = (d.has & D_CONF) != 0 && (d.attrs & C) == 0
+    if c.has == 0 {
+        if ext == FALSE { return rt.broken("defineProperty", k, "returned truish though the target is not extensible") }
+        if fixed { return rt.broken("defineProperty", k, "returned truish for a non-configurable property the target doesn't have") }
+        return TRUE
+    }
+    if !valid_against(mut rt, ext == TRUE, d, c) || fixed && (c.attrs & C) != 0 { return rt.broken("defineProperty", k, "returned truish for a descriptor incompatible with the target's") }
+    if (c.attrs & (ACC | C)) == 0 && (c.attrs & W) != 0 && (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 {
+        return rt.broken("defineProperty", k, "returned truish for a non-writable descriptor though the target's is writable")
+    }
+    TRUE
+}
+
+fn Rt.proxy_keys(mut rt: Rt, o: u64) -> Option<Vec<u32>> {
+    let f: u64 = rt.trap(o, A_ownKeys)
+    if f == EXC { return .None }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.own_keys(ref_of(t)) }
+    let h: u64 = rt.heap[o + 3]
+    let r: u64 = rt.call(f, h, [t])
+    if r == EXC { return .None }
+    if !is_obj(r) { rt.throw_type("CreateListFromArrayLike called on non-object"); return .None }
+    let mark: u64 = rt.root_mark()
+    rt.root(r)
+    let n: u64 = rt.length_of(r)?
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for i in 0..n {
+        let v: u64 = rt.get(r, index_key(i))
+        if v == EXC { return .None }
+        if !is_str(v) && !is_sym(v) { rt.throw_type("${rt.describe(v)} is not a valid property name"); return .None }
+        let k: u32 = rt.key_of_prim(v)
+        if !seen.insert(k) { rt.throw_type("'ownKeys' on proxy: trap returned duplicate entries"); return .None }
+        out.push(k)
+    }
+    rt.unroot_to(mark)
+    let ext: u64 = rt.is_extensible(ref_of(t))
+    if ext == EXC { return .None }
+    let own: Vec<u32> = rt.own_keys(ref_of(t))?
+    let missing: u64 = 0
+    let fixed: bool = false
+    for k in own {
+        let d: Desc = rt.get_own(ref_of(t), k)
+        if d.exc { return .None }
+        let there: bool = seen.contains(k)
+        if d.has != 0 && (d.attrs & C) == 0 {
+            fixed = true
+            if !there { rt.throw_type("'ownKeys' on proxy: trap result did not include '${rt.key_text(k)}'"); return .None }
+        }
+        if !there { missing += 1 }
+    }
+    if ext == TRUE { return .Some(out) }
+    if missing > 0 { rt.throw_type("'ownKeys' on proxy: trap result did not include all keys of a non-extensible target"); return .None }
+    if out.len() != own.len() { rt.throw_type("'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible"); return .None }
+    .Some(out)
+}
+
+fn Rt.proxy_get_proto(mut rt: Rt, o: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_getPrototypeOf)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.get_proto(ref_of(t)) } }
+    let h: u64 = rt.heap[o + 3]
+    let p: u64 = rt.call(f, h, [t])
+    if p == EXC { return EXC }
+    if !is_obj(p) && p != NULL { return rt.throw_type("'getPrototypeOf' on proxy: trap returned neither object nor null") }
+    let e: u64 = rt.is_extensible(ref_of(t))
+    if e != FALSE { return if e == EXC { EXC } else { p } }
+    let tp: u64 = rt.get_proto(ref_of(t))
+    if tp == EXC { return EXC }
+    if tp != p { return rt.throw_type("'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype") }
+    p
+}
+
+fn Rt.proxy_set_proto(mut rt: Rt, o: u64, p: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_setPrototypeOf)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.set_proto(ref_of(t), p) } }
+    let h: u64 = rt.heap[o + 3]
+    let r: u64 = rt.call(f, h, [t, p])
+    if r == EXC { return EXC }
+    if !rt.truthy(r) { return FALSE }
+    let e: u64 = rt.is_extensible(ref_of(t))
+    if e != FALSE { return if e == EXC { EXC } else { TRUE } }
+    let tp: u64 = rt.get_proto(ref_of(t))
+    if tp == EXC { return EXC }
+    if tp != p { return rt.throw_type("'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
+    TRUE
+}
+
+fn Rt.proxy_is_extensible(mut rt: Rt, o: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_isExtensible)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.is_extensible(ref_of(t)) } }
+    let h: u64 = rt.heap[o + 3]
+    let r: u64 = rt.call(f, h, [t])
+    if r == EXC { return EXC }
+    let e: u64 = rt.is_extensible(ref_of(t))
+    if e == EXC { return EXC }
+    if bool(rt.truthy(r)) != e { return rt.throw_type("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '${e == TRUE}')") }
+    e
+}
+
+fn Rt.proxy_prevent(mut rt: Rt, o: u64) -> u64 {
+    let f: u64 = rt.trap(o, A_preventExtensions)
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    if f == UNDEF { return rt.nested { rt => rt.prevent_extensions(ref_of(t)) } }
+    let h: u64 = rt.heap[o + 3]
+    let r: u64 = rt.call(f, h, [t])
+    if r == EXC { return EXC }
+    if !rt.truthy(r) { return FALSE }
+    let e: u64 = rt.is_extensible(ref_of(t))
+    if e == EXC { return EXC }
+    if e == TRUE { return rt.throw_type("'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
+    TRUE
+}
+
+/// Call or construct through a proxy.
+fn Rt.proxy_call(mut rt: Rt, o: u64, a: Args) -> u64 {
+    let f: u64 = rt.trap(o, if a.nt == UNDEF { A_apply } else { A_construct })
+    if f == EXC { return EXC }
+    let t: u64 = rt.heap[o + 2]
+    let args: Vec<u64> = rt.args_vec(a, 0)
+    if f == UNDEF { return if a.nt == UNDEF { rt.call(t, a.this, args) } else { rt.construct(t, args, if a.nt == (OBJ0 | o) { a.nt } else { a.nt }) } }
+    let h: u64 = rt.heap[o + 3]
+    let list: u64 = rt.new_array(args)
+    if a.nt == UNDEF { return rt.call(f, h, [t, a.this, list]) }
+    let r: u64 = rt.call(f, h, [t, list, a.nt])
+    if r != EXC && !is_obj(r) { return rt.throw_type("proxy [[Construct]] must return an object") }
+    r
+}
+
+/// ToPropertyDescriptor; `exc` when it threw.
+pub fn Rt.to_desc(mut rt: Rt, v: u64) -> Desc {
+    let d: Desc = Desc {}
+    let bad: Desc = Desc { exc: true }
+    if !is_obj(v) { rt.throw_type("Property description must be an object: ${rt.describe(v)}"); return bad }
+    let ks: [u32; 6] = [A_enumerable, A_configurable, A_value, A_writable, A_get, A_set]
+    for i in 0u64..6 {
+        let h: u64 = rt.has(ref_of(v), ks[i])
+        if h == EXC { return bad }
+        if h == FALSE { continue }
+        let x: u64 = rt.get(v, ks[i])
+        if x == EXC { return bad }
+        match i {
+            0 => { d.has |= D_ENUM; if rt.truthy(x) { d.attrs |= E } }
+            1 => { d.has |= D_CONF; if rt.truthy(x) { d.attrs |= C } }
+            2 => { d.has |= D_VALUE; d.value = x; rt.root(x) }
+            3 => { d.has |= D_WRITABLE; if rt.truthy(x) { d.attrs |= W } }
+            _ => {
+                if x != UNDEF && !rt.is_callable(x) { rt.throw_type("${if i == 4 { "Getter" } else { "Setter" }} must be a function: ${rt.describe(x)}"); return bad }
+                if i == 4 { d.has |= D_GET; d.get = x } else { d.has |= D_SET; d.set = x }
+                d.attrs |= ACC
+            }
+        }
+    }
+    if (d.has & (D_GET | D_SET)) != 0 && (d.has & (D_VALUE | D_WRITABLE)) != 0 {
+        rt.throw_type("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+        return bad
+    }
+    d
+}
+
+/// FromPropertyDescriptor.
+pub fn Rt.from_desc(mut rt: Rt, d: Desc) -> u64 {
+    if d.has == 0 { return UNDEF }
+    let o: u64 = rt.object_with(4)
+    if (d.has & D_VALUE) != 0 { rt.put(o, A_value, d.value) }
+    if (d.has & D_WRITABLE) != 0 { rt.put(o, A_writable, bool((d.attrs & W) != 0)) }
+    if (d.has & D_GET) != 0 { rt.put(o, A_get, d.get) }
+    if (d.has & D_SET) != 0 { rt.put(o, A_set, d.set) }
+    if (d.has & D_ENUM) != 0 { rt.put(o, A_enumerable, bool((d.attrs & E) != 0)) }
+    if (d.has & D_CONF) != 0 { rt.put(o, A_configurable, bool((d.attrs & C) != 0)) }
+    o
+}

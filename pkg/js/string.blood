@@ -1,0 +1,374 @@
+/// String cells. Text is Latin-1 or UTF-16 in `rt.bytes`; long concatenations stay ropes until read.
+///
+/// Word 0 payload is the length in UTF-16 units. Word 1 is a byte offset (flat), `parent | start << 32`
+/// (slice), or `left | right << 32` (rope). Word 2 is `atom | hash << 32`, both 0 until needed.
+namespace js
+
+const S_WIDE: u64 = 0x100_0000_0000     // UTF-16, two bytes per unit, little endian
+const S_ROPE: u64 = 0x200_0000_0000
+const S_SLICE: u64 = 0x400_0000_0000
+const S_NOTINDEX: u64 = 0x800_0000_0000 // known not to be an array index
+const STR_HEAD: u64 = 0x1_0000_0000     // K_STR << 32
+const ROPE_MIN: u64 = 32
+const SLICE_MIN: u64 = 32
+/// The longest string; longer ones throw a RangeError.
+pub const MAX_STR: u64 = 536_870_888
+
+/// Where a flat string's text is: `off..off + bytes` in `rt.bytes`.
+@derive(Copy)
+pub struct Text {
+    pub off: u64
+    pub len: u64      // UTF-16 units
+    pub wide: bool
+}
+
+@inline(always)
+pub fn Rt.str_len(rt: Rt, v: u64) -> u64 { rt.heap[ref_of(v)] & 0xFFFF_FFFF }
+
+fn Rt.str_cell(mut rt: Rt, len: u64, flags: u64, w1: u64) -> u64 {
+    let i: u64 = rt.alloc(3)
+    rt.heap[i] = len | STR_HEAD | flags
+    rt.heap[i + 1] = w1
+    rt.heap[i + 2] = 0
+    STR0 | i
+}
+
+/// The text of a string, flattening it first.
+@inline
+@overflow(wrap)
+pub fn Rt.text(mut rt: Rt, v: u64) -> Text {
+    let i: u64 = ref_of(v)
+    let w: u64 = rt.heap[i]
+    if (w & S_ROPE) != 0 { rt.flatten(i); return rt.flat_text(i) }
+    rt.flat_text(i)
+}
+
+/// The text of a string that is known to be flat (atoms are, and any string after `text`).
+@inline
+@overflow(wrap)
+pub fn Rt.flat_text(rt: Rt, i: u64) -> Text {
+    let w: u64 = rt.heap[i]
+    let wide: bool = (w & S_WIDE) != 0
+    let d: u64 = rt.heap[i + 1]
+    if (w & S_SLICE) != 0 {
+        let start: u64 = d >> 32
+        return Text { off: rt.heap[(d & 0xFFFF_FFFF) + 1] + (if wide { start * 2 } else { start }), len: w & 0xFFFF_FFFF, wide }
+    }
+    Text { off: d, len: w & 0xFFFF_FFFF, wide }
+}
+
+/// The UTF-16 unit at `i`, which must be in range.
+@inline
+@overflow(wrap)
+pub fn Rt.unit(rt: Rt, t: Text, i: u64) -> u32 {
+    if t.wide {
+        let at: u64 = t.off + i * 2
+        rt.bytes[at].to_u32() | (rt.bytes[at + 1].to_u32() << 8)
+    } else {
+        rt.bytes[t.off + i].to_u32()
+    }
+}
+
+/// The bytes of a Latin-1 text.
+@inline
+pub fn Rt.latin1(rt: Rt, t: Text) -> [u8] { rt.bytes.view_of()[t.off..t.off + t.len] }
+
+/// A flat string's units as UTF-16.
+pub fn Rt.units(rt: Rt, t: Text) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(t.len)
+    for i in 0..t.len { out.push(rt.unit(t, i).to_u16()) }
+    out
+}
+
+@overflow(wrap)
+fn Rt.flatten(mut rt: Rt, root: u64) {
+    // A rope is wide when either side is, so its own flag says how to write.
+    let w: u64 = rt.heap[root]
+    let len: u64 = w & 0xFFFF_FFFF
+    let wide: bool = (w & S_WIDE) != 0
+    let off: u64 = rt.bytes.len()
+    let unit: u64 = if wide { 2 } else { 1 }
+    rt.grow_bytes(len * unit)
+    let stack: Vec<u32> = [root.to_u32()]
+    let end: u64 = off + len * unit
+    while stack.len() > 0 {
+        let i: u64 = stack[stack.len() - 1].to_u64()
+        stack.truncate(stack.len() - 1)
+        if rt.has_flag(i, S_ROPE) {
+            let d: u64 = rt.heap[i + 1]
+            // The right side is written first, filling from the end: ropes lean left.
+            stack.push(d.to_u32())
+            stack.push((d >> 32).to_u32())
+        } else {
+            let t: Text = rt.flat_text(i)
+            end -= t.len * unit
+            rt.copy_text(t, end, wide)
+        }
+    }
+    rt.heap[root] = (w & ~S_ROPE)
+    rt.heap[root + 1] = off
+}
+
+/// Makes room for `n` more bytes of text at the end of `rt.bytes`.
+fn Rt.grow_bytes(mut rt: Rt, n: u64) {
+    let len: u64 = rt.bytes.len()
+    rt.bytes.resize_u8(len + n, 0)
+    if len + n > rt.bytes_gc_at { rt.want_gc = true; rt.poll = 1 }
+}
+
+/// Copies flat text to `at` in `rt.bytes`, widening when `wide`.
+@overflow(wrap)
+fn Rt.copy_text(mut rt: Rt, t: Text, at: u64, wide: bool) {
+    if t.wide == wide {
+        let n: u64 = if wide { t.len * 2 } else { t.len }
+        if n < 16 {
+            for k in 0..n { rt.bytes[at + k] = rt.bytes[t.off + k] }
+        } else {
+            rt.bytes.copy_within(at, t.off, n)
+        }
+    } else {
+        for k in 0..t.len { rt.bytes[at + k * 2] = rt.bytes[t.off + k]; rt.bytes[at + k * 2 + 1] = 0 }
+    }
+}
+
+/// `a + b` for two strings. Throws when the result is too long.
+@overflow(wrap)
+pub fn Rt.concat(mut rt: Rt, a: u64, b: u64) -> u64 {
+    let ai: u64 = ref_of(a)
+    let bi: u64 = ref_of(b)
+    let aw: u64 = rt.heap[ai]
+    let bw: u64 = rt.heap[bi]
+    let an: u64 = aw & 0xFFFF_FFFF
+    let bn: u64 = bw & 0xFFFF_FFFF
+    if an == 0 { return b }
+    if bn == 0 { return a }
+    let len: u64 = an + bn
+    if len > MAX_STR { return rt.throw_range("Invalid string length") }
+    let wide: u64 = (aw | bw) & S_WIDE
+    if (aw & S_ROPE) == 0 && (bw & S_ROPE) == 0 && (aw & S_WIDE) == wide {
+        let unit: u64 = if wide != 0 { 2 } else { 1 }
+        let at: Text = rt.flat_text(ai)
+        let end: u64 = at.off + an * unit
+        // The left text is the newest: grow it in place, both strings share the front.
+        if end == rt.bytes.len() && bn <= 4096 {
+            let bt: Text = rt.flat_text(bi)
+            rt.grow_bytes(bn * unit)
+            rt.copy_text(bt, end, wide != 0)
+            return rt.str_cell(len, wide, at.off)
+        }
+        if len < ROPE_MIN {
+            let bt: Text = rt.flat_text(bi)
+            let off: u64 = rt.bytes.len()
+            rt.grow_bytes(len * unit)
+            rt.copy_text(at, off, wide != 0)
+            rt.copy_text(bt, off + an * unit, wide != 0)
+            return rt.str_cell(len, wide, off)
+        }
+    }
+    rt.str_cell(len, wide | S_ROPE, ai | (bi << 32))
+}
+
+/// `s.substring(from, to)` for `from <= to <= length`.
+@overflow(wrap)
+pub fn Rt.substring(mut rt: Rt, s: u64, from: u64, to: u64) -> u64 {
+    let i: u64 = ref_of(s)
+    let len: u64 = to - from
+    if len == 0 { return rt.empty_str }
+    if len == rt.str_len(s) { return s }
+    let t: Text = rt.text(s)
+    if len == 1 { return rt.char_str(rt.unit(t, from)) }
+    let w: u64 = rt.heap[i]
+    if len >= SLICE_MIN {
+        if (w & S_SLICE) != 0 {
+            let d: u64 = rt.heap[i + 1]
+            return rt.str_cell(len, S_SLICE | (w & S_WIDE), (d & 0xFFFF_FFFF) | (((d >> 32) + from) << 32))
+        }
+        return rt.str_cell(len, S_SLICE | (w & S_WIDE), i | (from << 32))
+    }
+    let unit: u64 = if t.wide { 2 } else { 1 }
+    let off: u64 = rt.bytes.len()
+    rt.grow_bytes(len * unit)
+    rt.copy_text(Text { off: t.off + from * unit, len, wide: t.wide }, off, t.wide)
+    rt.str_cell(len, w & S_WIDE, off)
+}
+
+/// The one-unit string for a UTF-16 unit.
+@inline
+pub fn Rt.char_str(mut rt: Rt, u: u32) -> u64 {
+    if u < 256 { return STR0 | rt.char_strs[u].to_u64() }
+    let off: u64 = rt.bytes.len()
+    rt.bytes.push(u.to_u8())
+    rt.bytes.push((u >> 8).to_u8())
+    rt.str_cell(1, S_WIDE, off)
+}
+
+/// A string from Latin-1 bytes.
+pub fn Rt.str_latin1(mut rt: Rt, s: [u8]) -> u64 {
+    if s.len() == 0 { return rt.empty_str }
+    if s.len() == 1 && rt.char_strs.len() == 256 { return STR0 | rt.char_strs[s[0]].to_u64() }
+    let off: u64 = rt.bytes.len()
+    rt.grow_bytes(s.len())
+    rt.bytes.copy_from_slice(off, s, 0, s.len())
+    rt.str_cell(s.len(), 0, off)
+}
+
+/// A string from UTF-16 units, stored as Latin-1 when they all fit.
+pub fn Rt.str_utf16(mut rt: Rt, s: [u16]) -> u64 {
+    if s.len() == 0 { return rt.empty_str }
+    let wide: bool = false
+    for u in s { if u > 255 { wide = true; break } }
+    if s.len() == 1 { return rt.char_str(s[0].to_u32()) }
+    let off: u64 = rt.bytes.len()
+    if wide { for u in s { rt.bytes.push(u.to_u8()); rt.bytes.push((u >> 8).to_u8()) } }
+    else { for u in s { rt.bytes.push(u.to_u8()) } }
+    rt.grow_bytes(0)
+    rt.str_cell(s.len(), if wide { S_WIDE } else { 0 }, off)
+}
+
+/// A JavaScript string from Blood text.
+pub fn Rt.str(mut rt: Rt, s: str) -> u64 {
+    let b: [u8] = s
+    let top: u8 = 0
+    for c in b { top |= c }
+    if top < 128 { return rt.str_latin1(b) }
+    let units: Vec<u16> = utf16_of(s)
+    rt.str_utf16(units)
+}
+
+/// UTF-16 units of UTF-8 text.
+pub fn utf16_of(s: str) -> Vec<u16> {
+    let b: [u8] = s
+    let out: Vec<u16> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u32 = b[i].to_u32()
+        if c < 0x80 { out.push(c.to_u16()); i += 1; continue }
+        let n: u64 = if c >= 0xF0 { 4 } else { if c >= 0xE0 { 3 } else { 2 } }
+        let p: u32 = if n == 4 { c & 7 } else { if n == 3 { c & 15 } else { c & 31 } }
+        for k in 1..n { p = (p << 6) | (b[i + k].to_u32() & 63) }
+        i += n
+        if p >= 0x10000 {
+            out.push((0xD800 + ((p - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((p - 0x10000) & 0x3FF)).to_u16())
+        } else { out.push(p.to_u16()) }
+    }
+    out
+}
+
+/// Blood text of a string value; lone surrogates become U+FFFD.
+pub fn Rt.to_utf8(mut rt: Rt, v: u64) -> str {
+    let t: Text = rt.text(v)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len)
+    rt.push_text(mut out, t)
+    std.Vec.into_str_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Appends a flat text to `out` as UTF-8.
+pub fn Rt.push_text(rt: Rt, mut out: std.bytes.Bytes, t: Text) {
+    if !t.wide {
+        let s: [u8] = rt.latin1(t)
+        let from: u64 = 0
+        for i in 0..s.len() {
+            if s[i] >= 128 {
+                out.push_bytes(s[from..i])
+                out.push_byte(0xC0 | (s[i] >> 6))
+                out.push_byte(0x80 | (s[i] & 63))
+                from = i + 1
+            }
+        }
+        out.push_bytes(s[from..])
+        return
+    }
+    let i: u64 = 0
+    while i < t.len {
+        let c: u32 = rt.unit(t, i)
+        i += 1
+        if c >= 0xD800 && c < 0xE000 {
+            let d: u32 = if c < 0xDC00 && i < t.len { rt.unit(t, i) } else { 0 }
+            if d >= 0xDC00 && d < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i += 1 } else { c = 0xFFFD }
+        }
+        push_utf8(mut out, c)
+    }
+}
+
+pub fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xC0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Are two strings equal?
+@overflow(wrap)
+pub fn Rt.str_eq(mut rt: Rt, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let ai: u64 = ref_of(a)
+    let bi: u64 = ref_of(b)
+    if ((rt.heap[ai] ^ rt.heap[bi]) & 0xFFFF_FFFF) != 0 { return false }
+    let at: u64 = rt.heap[ai + 2] & 0xFFFF_FFFF
+    let bt: u64 = rt.heap[bi + 2] & 0xFFFF_FFFF
+    if at != 0 && bt != 0 { return at == bt }
+    let x: Text = rt.text(a)
+    let y: Text = rt.text(b)
+    if !x.wide && !y.wide {
+        let n: u64 = x.len
+        if n < 24 {
+            for i in 0..n { if rt.bytes[x.off + i] != rt.bytes[y.off + i] { return false } }
+            return true
+        }
+        return std.slice.eq(rt.latin1(x), rt.latin1(y))
+    }
+    for i in 0..x.len { if rt.unit(x, i) != rt.unit(y, i) { return false } }
+    true
+}
+
+/// Orders by UTF-16 units: negative, zero or positive.
+@overflow(wrap)
+pub fn Rt.str_cmp(mut rt: Rt, a: u64, b: u64) -> i32 {
+    if a == b { return 0 }
+    let x: Text = rt.text(a)
+    let y: Text = rt.text(b)
+    let n: u64 = if x.len < y.len { x.len } else { y.len }
+    for i in 0..n {
+        let c: u32 = rt.unit(x, i)
+        let d: u32 = rt.unit(y, i)
+        if c != d { return if c < d { -1 } else { 1 } }
+    }
+    if x.len == y.len { 0 } else { if x.len < y.len { -1 } else { 1 } }
+}
+
+/// Is the string exactly this ASCII text?
+pub fn Rt.str_is(mut rt: Rt, v: u64, s: str) -> bool {
+    if !is_str(v) || rt.str_len(v) != s.len() { return false }
+    let t: Text = rt.text(v)
+    if t.wide { return false }
+    std.slice.eq(rt.latin1(t), s)
+}
+
+@overflow(wrap)
+fn Rt.hash_text(rt: Rt, t: Text) -> u32 {
+    let h: u32 = 0x811C_9DC5
+    if t.wide { for i in 0..t.len { h = (h ^ rt.unit(t, i)) * 0x0100_0193 } }
+    else { for c in rt.latin1(t) { h = (h ^ c.to_u32()) * 0x0100_0193 } }
+    h ^ (h >> 15) | 1
+}
+
+/// The string's content hash, never 0.
+@inline
+pub fn Rt.str_hash(mut rt: Rt, v: u64) -> u32 {
+    let i: u64 = ref_of(v)
+    let h: u64 = rt.heap[i + 2] >> 32
+    if h != 0 { return h.to_u32() }
+    let t: Text = rt.text(v)
+    let n: u32 = rt.hash_text(t)
+    rt.heap[i + 2] = rt.heap[i + 2] | (n.to_u64() << 32)
+    n
+}

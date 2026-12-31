@@ -1,0 +1,376 @@
+/// Objects whose properties are not all in their own storage: String wrappers, mapped `arguments`,
+/// typed arrays, module namespaces, proxies and host objects with hooks. They carry F_EXOTIC.
+///
+/// Each function answers for the exotic part and returns ABSENT (or `has == 0`) to let the ordinary
+/// path continue on the same object.
+namespace js
+
+fn Rt.exotic_get(mut rt: Rt, o: u64, k: u32, recv: u64) -> u64 {
+    match rt.kind(o) {
+        K_PROXY => rt.proxy_get(o, k, recv)
+        K_TYPED => {
+            if !rt.typed_owns_key(k) { return ABSENT }
+            if is_index(k) { rt.typed_get(o, index_of(k)) } else { UNDEF }
+        }
+        K_ARGS => { let v: u64 = rt.args_mapped(o, k); if v == HOLE { ABSENT } else { v } }
+        _ => {
+            let d: Desc = rt.exotic_own(o, k)
+            if d.exc { EXC } else { if d.has == 0 { ABSENT } else { if (d.attrs & ACC) != 0 { rt.call_getter(d.get, recv) } else { d.value } } }
+        }
+    }
+}
+
+fn Rt.exotic_own(mut rt: Rt, o: u64, k: u32) -> Desc {
+    match rt.kind(o) {
+        K_PRIM => {
+            let s: u64 = rt.heap[o + 2]
+            if !is_str(s) { return Desc {} }
+            if k == A_length { return data_desc(uint(rt.str_len(s)), 0) }
+            if is_index(k) && index_of(k) < rt.str_len(s) {
+                let t: Text = rt.text(s)
+                return data_desc(rt.char_str(rt.unit(t, index_of(k))), E)
+            }
+            Desc {}
+        }
+        K_ARGS => {
+            let v: u64 = rt.args_mapped(o, k)
+            if v == HOLE { return Desc {} }
+            data_desc(v, rt.elem_attrs(o, index_of(k)))
+        }
+        K_TYPED => {
+            if !is_index(k) { return Desc {} }
+            let v: u64 = rt.typed_get(o, index_of(k))
+            if v == UNDEF { Desc {} } else { data_desc(v, WEC) }
+        }
+        K_MODNS => rt.modns_own(o, k)
+        K_PROXY => rt.proxy_own(o, k)
+        K_HOST => {
+            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+            if rt.host_hooks[t] is .Some(h) { let f = h.own; return f(mut rt, o, k) }
+            Desc {}
+        }
+        _ => Desc {}
+    }
+}
+
+/// [[Set]] on the exotic part: TRUE, FALSE, EXC, or ABSENT to go on.
+fn Rt.exotic_set(mut rt: Rt, o: u64, k: u32, x: u64, recv: u64) -> u64 {
+    match rt.kind(o) {
+        K_PROXY => rt.proxy_set(o, k, x, recv)
+        K_TYPED => {
+            if !rt.typed_owns_key(k) { return ABSENT }
+            if recv == (OBJ0 | o) { return if is_index(k) { rt.typed_set(o, index_of(k), x) } else { rt.typed_set(o, std.u64.MAX, x) } }
+            if !is_index(k) || index_of(k) >= rt.typed_len(o) { return TRUE }
+            if !is_obj(recv) { return FALSE }
+            let r: u64 = ref_of(recv)
+            let d: Desc = rt.get_own(r, k)
+            if d.exc { return EXC }
+            if d.has != 0 {
+                if (d.attrs & ACC) != 0 || (d.attrs & W) == 0 { return FALSE }
+                return rt.define_own(r, k, Desc { has: D_VALUE, value: x })
+            }
+            rt.define_own(r, k, data_desc(x, WEC))
+        }
+        K_ARGS => {
+            if recv == (OBJ0 | o) && rt.args_mapped(o, k) != HOLE {
+                if (rt.elem_attrs(o, index_of(k)) & W) == 0 { return FALSE }
+                rt.args_store(o, k, x)
+                rt.put_own_elem(o, index_of(k), x)
+                return TRUE
+            }
+            ABSENT
+        }
+        K_MODNS => FALSE
+        K_HOST => {
+            if recv != (OBJ0 | o) { return ABSENT }
+            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+            if rt.host_hooks[t] is .Some(h) { let f = h.set; return f(mut rt, o, k, x) }
+            ABSENT
+        }
+        _ => {
+            let d: Desc = rt.exotic_own(o, k)
+            if d.has != 0 { FALSE } else { ABSENT }
+        }
+    }
+}
+
+fn Rt.put_own_elem(mut rt: Rt, o: u64, i: u64, x: u64) {
+    if rt.has_flag(o, F_SPARSE) { let a: u32 = rt.elem_attrs(o, i); rt.sparse_put(o, i, x, a) }
+    else { let c: u64 = rt.elems(o); rt.heap[c + 1 + i] = x }
+}
+
+fn Rt.exotic_define(mut rt: Rt, o: u64, k: u32, d: Desc) -> u64 {
+    match rt.kind(o) {
+        K_PROXY => rt.proxy_define(o, k, d)
+        K_TYPED => {
+            if !rt.typed_owns_key(k) { return ABSENT }
+            if !is_index(k) || index_of(k) >= rt.typed_len(o) { return FALSE }
+            if (d.has & (D_GET | D_SET)) != 0 { return FALSE }
+            if (d.has & D_CONF) != 0 && (d.attrs & C) == 0 || (d.has & D_ENUM) != 0 && (d.attrs & E) == 0 || (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 { return FALSE }
+            if (d.has & D_VALUE) != 0 { return rt.typed_set(o, index_of(k), d.value) }
+            TRUE
+        }
+        K_ARGS => {
+            let cur: u64 = rt.args_mapped(o, k)
+            if cur == HOLE { return ABSENT }
+            rt.put_own_elem(o, index_of(k), cur)
+            let r: u64 = rt.define_ordinary(o, k, d)
+            if r != TRUE { return r }
+            if (d.has & (D_GET | D_SET)) != 0 { rt.args_unmap(o, k); return TRUE }
+            if (d.has & D_VALUE) != 0 { rt.args_store(o, k, d.value) }
+            if (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 { rt.args_unmap(o, k) }
+            TRUE
+        }
+        K_MODNS => {
+            let c: Desc = rt.modns_own(o, k)
+            if c.exc { return EXC }
+            if c.has == 0 { return if rt.is_symbol_key(k) { ABSENT } else { FALSE } }
+            if (d.has & D_CONF) != 0 && (d.attrs & C) != 0 || (d.has & D_ENUM) != 0 && (d.attrs & E) == 0 { return FALSE }
+            if (d.has & (D_GET | D_SET)) != 0 || (d.has & D_WRITABLE) != 0 && (d.attrs & W) == 0 { return FALSE }
+            bool((d.has & D_VALUE) == 0 || rt.same_value(d.value, c.value))
+        }
+        K_PRIM => {
+            let c: Desc = rt.exotic_own(o, k)
+            if c.has == 0 { return ABSENT }
+            if (d.has & (D_GET | D_SET)) != 0 || (d.has & D_CONF) != 0 && (d.attrs & C) != 0 { return FALSE }
+            if (d.has & D_ENUM) != 0 && (d.attrs & E) != (c.attrs & E) || (d.has & D_WRITABLE) != 0 && (d.attrs & W) != 0 { return FALSE }
+            bool((d.has & D_VALUE) == 0 || rt.same_value(d.value, c.value))
+        }
+        K_HOST => {
+            if (d.has & D_VALUE) == 0 { return ABSENT }
+            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+            if rt.host_hooks[t] is .Some(h) { let f = h.set; return f(mut rt, o, k, d.value) }
+            ABSENT
+        }
+        _ => ABSENT
+    }
+}
+
+/// The own property in ordinary storage, past the exotic part.
+fn Rt.own_storage(mut rt: Rt, o: u64, k: u32) -> Desc {
+    rt.clear_flag(o, F_EXOTIC)
+    let d: Desc = rt.get_own(o, k)
+    rt.set_flag(o, F_EXOTIC)
+    d
+}
+
+fn Rt.exotic_delete(mut rt: Rt, o: u64, k: u32) -> u64 {
+    match rt.kind(o) {
+        K_PROXY => rt.proxy_delete(o, k)
+        K_TYPED => {
+            if !rt.typed_owns_key(k) { return ABSENT }
+            bool(!is_index(k) || index_of(k) >= rt.typed_len(o))
+        }
+        K_ARGS => { if (rt.args_mapped(o, k) != HOLE) && (rt.elem_attrs(o, index_of(k)) & C) != 0 { rt.args_unmap(o, k) } ABSENT }
+        K_MODNS => {
+            if rt.is_symbol_key(k) { return ABSENT }
+            bool(!rt.modns_has(o, k))
+        }
+        K_PRIM => { let d: Desc = rt.exotic_own(o, k); if d.has != 0 { FALSE } else { ABSENT } }
+        K_HOST => {
+            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+            if rt.host_hooks[t] is .Some(h) { let f = h.delete; return f(mut rt, o, k) }
+            ABSENT
+        }
+        _ => ABSENT
+    }
+}
+
+/// Keys of the exotic part, which come before the ordinary ones.
+fn Rt.exotic_keys(mut rt: Rt, o: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match rt.kind(o) {
+        K_PRIM => { let s: u64 = rt.heap[o + 2]; if is_str(s) { for i in 0..rt.str_len(s) { out.push(index_key(i)) } out.push(A_length) } }
+        K_TYPED => { for i in 0..rt.typed_len(o) { out.push(index_key(i)) } }
+        K_MODNS => { out = rt.modns_keys(o) }
+        K_HOST => {
+            let t: u32 = (rt.heap[o + 2] >> 32).to_u32()
+            if rt.host_hooks[t] is .Some(h) { let f = h.keys; out = f(mut rt, o) }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---- Mapped arguments: [2] is a K_VALUES cell: two environments, then for each argument
+// `which environment << 32 | slot + 1`, or 0 once unmapped.
+
+fn Rt.args_place(rt: Rt, o: u64, k: u32) -> u64 {
+    let m: u64 = rt.heap[o + 2]
+    if m == UNDEF || !is_index(k) { return 0 }
+    let c: u64 = ref_of(m)
+    let i: u64 = index_of(k)
+    if i + 2 >= (rt.heap[c] & 0xFFFF_FFFF) { return 0 }
+    let w: u64 = rt.heap[c + 3 + i]
+    if w == 0 { return 0 }
+    ref_of(rt.heap[c + 1 + (w >> 32)]) + (w & 0xFFFF_FFFF)
+}
+
+fn Rt.args_mapped(rt: Rt, o: u64, k: u32) -> u64 { let p: u64 = rt.args_place(o, k); if p == 0 { HOLE } else { rt.heap[p] } }
+fn Rt.args_store(mut rt: Rt, o: u64, k: u32, x: u64) { let p: u64 = rt.args_place(o, k); if p != 0 { rt.heap[p] = x } }
+fn Rt.args_unmap(mut rt: Rt, o: u64, k: u32) {
+    if rt.args_place(o, k) == 0 { return }
+    let c: u64 = ref_of(rt.heap[o + 2])
+    rt.heap[c + 3 + index_of(k)] = 0
+}
+
+// ---- Typed arrays
+
+pub const T_I8: u64 = 0
+pub const T_U8: u64 = 1
+pub const T_U8C: u64 = 2
+pub const T_I16: u64 = 3
+pub const T_U16: u64 = 4
+pub const T_I32: u64 = 5
+pub const T_U32: u64 = 6
+pub const T_F32: u64 = 7
+pub const T_F64: u64 = 8
+pub const T_I64: u64 = 9
+pub const T_U64: u64 = 10
+pub const T_F16: u64 = 11
+/// `[4]` of a view whose length follows its resizable buffer.
+pub const LEN_TRACK: u64 = 0xFFFF_FFFF_FFFF
+const TYPE_BYTES: [u8; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 2]
+
+pub fn elem_bytes(t: u64) -> u64 { TYPE_BYTES[t].to_u64() }
+
+/// An ArrayBuffer object owning `data`.
+pub fn Rt.new_buffer(mut rt: Rt, move data: Vec<u8>) -> u64 {
+    let p: u64 = rt.proto(C_ARRAYBUFFER)
+    let o: u64 = rt.new_kind(K_BUFFER, p, 0)
+    let i: u32 = rt.add_buffer(move data)
+    rt.heap[o + 2] = i.to_u64()
+    OBJ0 | o
+}
+
+/// Stores bytes and returns their number. Buffer 0 stands for a detached one.
+pub fn Rt.add_buffer(mut rt: Rt, move data: Vec<u8>) -> u32 {
+    if rt.buffers.len() == 0 { rt.buffers.push([]) }
+    rt.buffer_bytes += data.len()
+    rt.note_alloc(data.len() / 8)
+    let n: u64 = rt.free_buffers.len()
+    if n > 0 {
+        let i: u32 = rt.free_buffers[n - 1]
+        rt.free_buffers.truncate(n - 1)
+        rt.buffers[i] = data
+        return i
+    }
+    rt.buffers.push(data)
+    (rt.buffers.len() - 1).to_u32()
+}
+
+fn Rt.free_buffer(mut rt: Rt, i: u32) {
+    if i == 0 { return }
+    rt.buffer_bytes = rt.buffer_bytes.saturating_sub(rt.buffers[i].len())
+    rt.buffers[i] = []
+    rt.free_buffers.push(i)
+}
+
+/// Number of the bytes behind a typed array or DataView; 0 = detached.
+@inline
+pub fn Rt.view_buffer(rt: Rt, o: u64) -> u64 { rt.heap[ref_of(rt.heap[o + 2]) + 2] }
+
+/// Current element count of a typed array: 0 when detached or out of bounds.
+@inline
+@overflow(wrap)
+pub fn Rt.typed_len(rt: Rt, o: u64) -> u64 {
+    let have: u64 = rt.buffers[rt.view_buffer(o)].len()
+    let off: u64 = rt.heap[o + 3]
+    let n: u64 = rt.heap[o + 4]
+    let size: u64 = elem_bytes(rt.heap[o + 5])
+    if n == LEN_TRACK { return if off > have { 0 } else { (have - off) / size } }
+    if off + n * size > have { 0 } else { n }
+}
+
+fn Rt.typed_owns_key(mut rt: Rt, k: u32) -> bool {
+    if is_index(k) { return true }
+    if (rt.atoms[k].flags & A_SYMBOL) != 0 { return false }
+    let v: u64 = rt.key_str(k)
+    let t: Text = rt.text(v)
+    if t.len == 0 || t.wide { return false }
+    let c: u32 = rt.unit(t, 0)
+    if !(c >= 48 && c <= 57 || c == 45 || c == 73 || c == 78) { return false }
+    if rt.str_is(v, "-0") { return true }
+    let n: f64 = rt.str_number(v)
+    let s: u64 = rt.num_str(n)
+    rt.str_eq(s, v)
+}
+
+/// Element `i`, UNDEF past the end.
+@overflow(wrap)
+pub fn Rt.typed_get(mut rt: Rt, o: u64, i: u64) -> u64 {
+    if i >= rt.typed_len(o) { return UNDEF }
+    let t: u64 = rt.heap[o + 5]
+    let at: u64 = rt.heap[o + 3] + i * elem_bytes(t)
+    let b: u64 = rt.view_buffer(o)
+    rt.read_elem(b, at, t)
+}
+
+@overflow(wrap)
+fn Rt.load_le(rt: Rt, b: u64, at: u64, n: u64) -> u64 {
+    let v: view Vec<u8> = rt.buffers[b]
+    let w: u64 = 0
+    for k in 0..n { w |= v[at + k].to_u64() << (k * 8) }
+    w
+}
+
+/// Reads one element of type `t` at a byte offset of buffer `b`, little endian.
+pub fn Rt.read_elem(mut rt: Rt, b: u64, at: u64, t: u64) -> u64 {
+    let w: u64 = rt.load_le(b, at, elem_bytes(t))
+    rt.elem_value(w, t)
+}
+
+/// The value of an element's raw bits.
+pub fn Rt.elem_value(mut rt: Rt, w: u64, t: u64) -> u64 {
+    match t {
+        T_I8 => int(w.to_i8().to_i32())
+        T_U8 | T_U8C | T_U16 => INT0 | w
+        T_I16 => int(w.to_i16().to_i32())
+        T_I32 => int(w.to_i32())
+        T_U32 => uint(w)
+        T_F32 => num(std.f32.from_bits(w.to_u32()).to_f64())
+        T_F64 => num(std.f64.from_bits(w))
+        T_F16 => num(f16_value(w.to_u32()))
+        T_I64 => rt.big_from_i64(w.to_i64())
+        _ => rt.big_from_u64(w)
+    }
+}
+
+fn f16_value(w: u32) -> f64 {
+    let e: u32 = (w >> 10) & 31
+    let m: f64 = (w & 1023).to_f64()
+    let x: f64 = if e == 0 { m / 16777216.0 } else { if e == 31 { if m == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else { (1.0 + m / 1024.0) * std.f64.exp2(e.to_f64() - 15.0) } }
+    if (w >> 15) != 0 { 0.0 - x } else { x }
+}
+
+/// The raw bits a value converts to for element type `t`; `.None` when conversion threw.
+pub fn Rt.elem_bits(mut rt: Rt, v: u64, t: u64) -> Option<u64> {
+    if t == T_I64 || t == T_U64 { return rt.big_to_bits(v) }
+    let x: f64 = rt.to_f64(v)?
+    .Some(match t {
+        T_F64 => x.to_bits()
+        T_F32 => x.to_f32().to_bits().to_u64()
+        T_F16 => x.to_f16().to_bits().to_u64()
+        T_U8C => if x != x || x <= 0.0 { 0 } else { if x >= 255.0 { 255 } else { x.round_ties_even().to_u64() } }
+        _ => f64_to_i32(x).to_u32().to_u64()
+    })
+}
+
+@overflow(wrap)
+pub fn Rt.write_bits(mut rt: Rt, b: u64, at: u64, w: u64, n: u64) {
+    for k in 0..n { rt.buffers[b][at + k] = (w >> (k * 8)).to_u8() }
+}
+
+/// Stores element `i`; writes past the end are ignored after the conversion. TRUE or EXC.
+@overflow(wrap)
+pub fn Rt.typed_set(mut rt: Rt, o: u64, i: u64, v: u64) -> u64 {
+    let t: u64 = rt.heap[o + 5]
+    let w: u64 = 0
+    if is_int(v) && t < T_F32 && t != T_U8C { w = as_int(v).to_i64().to_u64() }
+    else { let .Some(x) = rt.elem_bits(v, t) else { return EXC } w = x }
+    if i >= rt.typed_len(o) { return TRUE }
+    let size: u64 = elem_bytes(t)
+    let b: u64 = rt.view_buffer(o)
+    rt.write_bits(b, rt.heap[o + 3] + i * size, w, size)
+    TRUE
+}
