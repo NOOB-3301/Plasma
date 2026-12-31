@@ -40,16 +40,18 @@ fn Rt.enter(mut rt: Rt, o: u64, nb: u64, argc: u64, pc: u64, how: u64) -> u64 {
     let top: u64 = nb + (h & 0xFFFF)
     if top + 64 > rt.stack.len() { if !rt.grow_stack(top + 64) { return 0 } }
     let np: u64 = (h >> 16) & 0xFFFF
-    let from: u64 = if argc < np { argc } else { np }
     if (h & (FN_ARGS.to_u64() << 32)) != 0 { rt.keep_args(nb, argc, top) }
-    // Registers past the variables keep what an earlier call left; the collector knows (see `collect`).
-    let i: u64 = nb + 1 + from
-    let end: u64 = nb + rt.code[start - 2]
-    if i < end { std.slice.fill(mut rt.stack.items.slice_mut(i, end), UNDEF) }
-    rt.stack[nb - 4] = pc | (rt.base << 32)
-    rt.stack[nb - 3] = rt.top | how
+    let back: u64 = pc | (rt.base << 32)
+    let up: u64 = rt.top | how
     rt.base = nb
     rt.top = top
+    // Registers past the variables keep what an earlier call left; the collector knows (see `collect`).
+    let i: u64 = 5 + if argc < np { argc } else { np }
+    let end: u64 = 4 + (h >> 48)
+    let f: [u64] = rt.stack.items.slice_mut(nb - 4, top)
+    while i < end { f[i] = UNDEF; i += 1 }
+    f[0] = back
+    f[1] = up
     start
 }
 
@@ -86,6 +88,46 @@ pub fn Rt.call(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 {
     rt.call_at(nb, args.len(), UNDEF)
 }
 
+/// `call` with three arguments, the way array methods call back.
+pub fn Rt.call3(mut rt: Rt, f: u64, this: u64, x: u64, y: u64, z: u64) -> u64 {
+    let top: u64 = rt.top
+    let nb: u64 = top + 4
+    if nb + 96 > rt.stack.len() { if !rt.grow_stack(nb + 96) { return EXC } }
+    {
+        let s: [u64] = rt.stack.items.slice_mut(top + 2, top + 8)
+        s[0] = UNDEF
+        s[1] = f
+        s[2] = this
+        s[3] = x
+        s[4] = y
+        s[5] = z
+    }
+    if !is_obj(f) { return rt.call_at(nb, 3, UNDEF) }
+    let h: u64 = rt.heap[ref_of(f)]
+    if ((h >> 32) & 0xFF) != K_FUNC || (h & F_CLASS) != 0 || rt.depth >= MAX_DEPTH { return rt.call_at(nb, 3, UNDEF) }
+    if !rt.poll_call(nb + 4) { return EXC }
+    let pc: u64 = rt.pc
+    rt.depth += 1
+    let start: u64 = rt.enter(ref_of(f), nb, 3, pc, FR_ENTRY)
+    let r: u64 = if start != 0 { rt.run(start, false) } else { EXC }
+    rt.depth -= 1
+    rt.top = top
+    rt.pc = pc
+    r
+}
+
+/// A native that calls back many times must let the collector run. `end` is past the window of the call.
+@inline(always)
+fn Rt.poll_call(mut rt: Rt, end: u64) -> bool {
+    rt.poll -= 1
+    if rt.poll != 0 { return true }
+    let top: u64 = rt.top
+    rt.top = end
+    let ok: bool = rt.safepoint()
+    rt.top = top
+    ok
+}
+
 /// Calls the function at `nb - 1` with `this` at `nb` and `argc` arguments after it.
 @overflow(wrap)
 fn Rt.call_at(mut rt: Rt, nb: u64, argc: u64, nt: u64) -> u64 {
@@ -100,6 +142,7 @@ fn Rt.call_at(mut rt: Rt, nb: u64, argc: u64, nt: u64) -> u64 {
     if rt.kind(o) == K_FUNC {
         if rt.has_flag(o, F_CLASS) && nt == UNDEF { r = rt.throw_class_call(f) } else {
             rt.stack[nb - 2] = nt
+            if !rt.poll_call(nb + 1 + argc) { rt.depth -= 1; return EXC }
             let start: u64 = rt.enter(o, nb, argc, pc, FR_ENTRY | (if nt == UNDEF { 0 } else { FR_CTOR }))
             if start != 0 { r = rt.run(start, false) }
         }
