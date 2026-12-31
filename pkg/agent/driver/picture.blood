@@ -458,7 +458,7 @@ pub fn Tab.picture(mut t: Tab, area: layout.Rect, scale: f32) -> raster.Surface 
                 let pool: view css.Pool = t.rt.page.styles.pool
                 let fl: Vec<raster.Filter> = if s.filter != 0 { filters_of(pool.text(s.filter).to_owned()) } else { [] }
                 w.l.push_layer(s.opacity, fl)
-                if s.clip_path != 0 || s.mask != 0 { w.missing.push("clip-path and mask in pictures") }
+                if (s.clip_path != 0 || s.mask != 0) && tree.b[q.b].w > 1.5 && tree.b[q.b].h > 1.5 { w.missing.push("clip-path and mask in pictures") }
                 continue
             }
             w.place(e, tree, p, q.clip, q.xf)

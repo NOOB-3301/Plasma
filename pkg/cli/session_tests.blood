@@ -1,0 +1,36 @@
+/// The command line of a session, on pages made from `data:` addresses.
+namespace plasma
+
+test "plasma.split_line: quotes and escapes as in a shell" {
+    assert split_line("do fill \"First name\" 'a b' c\\ d \"\"") == ["do", "fill", "First name", "a b", "c d", ""]
+}
+
+fn run(page_: str, lines: Vec<str>) -> str needs { std.sys.Host } {
+    let s = Session.open() catch { std.sys.IoError { .. } => return "can't start" }
+    let _ = s.exec(["open", "data:text/html,<!doctype html><title>T</title>${net.percent_encode(page_, .Component)}"])
+    let out = ""
+    for l in lines { let a = s.exec(split_line(l)); out.push("${a.code} ${a.text}") }
+    Session.close(move s)
+    out
+}
+
+test "plasma.Session: a click, what it changed, and checks" {
+    provide { std.sys.Host } {
+        let got = run("<button onclick=\"document.querySelector('p').textContent='Saved'\">Save</button><p>Draft</p>", ["do click Save", "check text Saved", "check text Draft --timeout 50"])
+        assert got == "0 click \"Save\": ok\n~ \"Draft\" -> \"Saved\"\n0 pass: text Saved\n1 fail: text Draft: it is not on the page\n"
+    }
+}
+
+test "plasma.Session: a covered button is not clicked" {
+    provide { std.sys.Host } {
+        let got = run("<button onclick=\"document.title='hit'\">Save</button><div role=dialog aria-label=Confirm style='position:fixed;inset:0;background:white'>Wait</div>", ["do click Save", "check title T"])
+        assert got.starts_with("1 click \"Save\": failed: covered by dialog \"Confirm\"\n") && got.ends_with("0 pass: title T\n")
+    }
+}
+
+test "plasma.Session: what Plasma lacks fails a check" {
+    provide { std.sys.Host } {
+        let got = run("<script>document.createElement('canvas').getContext('2d')</script><p>Hi</p>", ["check text Hi"])
+        assert got.starts_with("3 fail: text Hi: the page needs what Plasma lacks: canvas")
+    }
+}

@@ -192,7 +192,7 @@ fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> need
             agent.driver.reveal(mut s.b.tabs[s.i()].rt, n)
             .Ok("")
         }
-        "upload" => { if rest.len() < 2 { return .Err("usage: do upload <field> <file>") }; let n = s.aim([rest[0].clone()], .Any)?; acted = n; no_note(s.b.upload(s.i(), n, rest.slice(1, rest.len()))) }
+        "upload" => { if rest.len() < 2 { return .Err("usage: do upload <field> <file>") }; let n = s.aim([rest[0].clone()], .Any)?; acted = n; let files = [if f.starts_with("/") || s.folder.is_empty() { f.clone() } else { std.path.join(s.folder, f) } for f in rest.slice(1, rest.len())]; no_note(s.b.upload(s.i(), n, files)) }
         "drag" => {
             let at = rest.len()
             for k in 0..rest.len() { if rest[k] == "to" { at = k } }
