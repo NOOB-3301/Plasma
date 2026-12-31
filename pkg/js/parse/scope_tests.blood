@@ -57,7 +57,7 @@ test "functions in blocks of sloppy code" {
 test "eval and with" {
     assert scopes("function f(a) { let b; eval('a'); return () => c + b }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 args this captured eval [a@E0.0] (let b@E0.1) (call eval@D \"a\") (return (arrow f3 s3 n0 [] => (+ c@D b@E0.1)))))\n1<0 f1 eval: f/Function/L-\n2<1 f2 env3 eval: a/Param/E0 b/Let/E1 arguments/Var/E2\n3<2 f3:"
     assert scopes("function f(a) { 'use strict'; let b; eval('a'); c }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 args this captured eval [a@E0.0] \"use strict\" (let b@E0.1) (call eval@G \"a\") c@G))\n1<0 f1 eval: f/Function/L-\n2<1 f2 env3 eval: a/Param/E0 b/Let/E1 arguments/Var/E2"
-    assert scopes("function f(a) { with (o) { a; let b; b } a }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [a@L0] (with s3 o@G (block s4 a@D (let b@L1) b@L1)) a@L0))\n1<0 f1: f/Function/L-\n2<1 f2: a/Param/L0\n3<2 f2 env1 with:\n4<3 f2: b/Let/L1"
+    assert scopes("function f(a) { with (o) { a; let b; b } a }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [a@E0.0] (with s3 o@G (block s4 a@D (let b@L1) b@L1)) a@E0.0))\n1<0 f1: f/Function/L-\n2<1 f2 env1: a/Param/E0\n3<2 f2 env1 with:\n4<3 f2: b/Let/L1"
     assert scopes("let a; eval(''); a; b", js.ast.ParseOptions { strict: false }) == "(let a@G) (call eval@G \"\") a@G b@G\n1<0 f1 eval: a/Let/L-"
 }
 
