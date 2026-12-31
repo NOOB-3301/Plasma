@@ -26,6 +26,7 @@ pub enum LenKind {
     MaxContent
     FitContent
     Fr              // grid tracks only: px holds the factor
+    Stretch         // width: stretch, -webkit-fill-available
     Normal          // gap, line-height, letter-spacing: normal
     Math            // min(), max(), clamp() that mix px and %: `Pool.px` resolves it
 }
@@ -113,16 +114,25 @@ pub struct Shadow {
     pub inset: bool = false
 }
 
-@derive(Eq)
-pub struct Stop { pub color: u32, pub at: Option<Len> }
+/// A color stop, or with `hint` only the midpoint between its neighbours.
+@derive(Copy, Eq)
+pub struct Stop { pub color: u32, pub at: Option<Len>, pub hint: bool = false }
+
+/// Which color space a gradient blends in. Hue-based spaces count as `Oklab`.
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum Blend { Srgb, SrgbLinear, Oklab }
+@derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum RadialSize { FarthestCorner, FarthestSide, ClosestCorner, ClosestSide, Explicit }
 
 @derive(Eq)
 pub enum Image {
     None
     Url(str)
-    Linear { angle: f32, repeating: bool, stops: Vec<Stop> }                 // angle in degrees, 0 = to top
-    Radial { circle: bool, x: Len, y: Len, repeating: bool, stops: Vec<Stop> }
-    Conic { from_deg: f32, x: Len, y: Len, stops: Vec<Stop> }
+    /// `angle` in degrees, 0 = to top. `corner` is not 0 for `to top right` and so on (1 top, 2 right,
+    /// 4 bottom, 8 left): the angle then depends on the box, and `angle` is that of a square one.
+    Linear { angle: f32, corner: u8, repeating: bool, blend: Blend, stops: Vec<Stop> }
+    /// `rx` and `ry` count only for `Explicit` sizes.
+    Radial { circle: bool, size: RadialSize, rx: Len, ry: Len, x: Len, y: Len, repeating: bool, blend: Blend, stops: Vec<Stop> }
+    /// Stop positions are percentages of the full turn.
+    Conic { from_deg: f32, x: Len, y: Len, repeating: bool, blend: Blend, stops: Vec<Stop> }
 }
 
 @derive(Copy, Eq, Show, std.Enum) @repr(u8) pub enum BgSize { Auto, Cover, Contain, Size }
@@ -199,6 +209,11 @@ pub struct Inherited {
     pub stroke_dash: u32 = 0               // Pool.text of stroke-dasharray
     pub stroke_dash_offset: f32 = 0.0
     pub text_anchor: u8 = 0                // 0 start, 1 middle, 2 end
+    pub text_fill: Option<u32> = .None     // -webkit-text-fill-color, when it differs from `color`
+    pub underline_offset: Len = Len { kind: .Auto }
+    /// How the font size came about, for the smaller default of `monospace`: 1..8 = a keyword, 0 = not.
+    pub size_keyword: u8 = 0
+    pub size_absolute: bool = false
     pub text_shadow: u32 = 0               // Pool.shadows
     pub text_balance: bool = false         // text-wrap: balance or pretty
     pub vertical: bool = false             // writing-mode is not horizontal-tb
@@ -287,6 +302,15 @@ pub struct Computed {
     pub column_count: u32 = 0
     pub column_width: Len = Len { kind: .Auto }
     pub content: u32 = 0                   // Pool.content; for ::before and ::after 0 = no box
+    pub counter_reset: u32 = 0             // Pool.text: "name 1 other 0", numbers always written
+    pub counter_increment: u32 = 0
+    pub counter_set: u32 = 0
+    pub border_image: u32 = 0              // Pool.text of border-image-source
+    pub content_visibility: u8 = 0         // 1 auto, 2 hidden
+    pub field_sizing: bool = false         // field-sizing: content
+    pub stop_color: u32 = 255              // SVG gradient stops
+    pub stop_opacity: f32 = 1.0
+    pub webkit_box: bool = false           // display was written -webkit-box
     pub scroll_smooth: bool = false
     pub animation: bool = false            // names a CSS animation or has a transition: see `Styles.motion`
 }

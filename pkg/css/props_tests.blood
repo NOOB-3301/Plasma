@@ -1,0 +1,23 @@
+namespace css
+
+test "properties are found by name, alias and any case" {
+    let t = Props.new()
+    assert t.find("margin-top") == P.MarginTop
+    assert t.find("Margin-Top") == P.MarginTop
+    assert t.find("word-wrap") == P.OverflowWrap
+    assert t.find("-webkit-flex") == P.Flex
+    assert t.find("--x") == P.Custom
+    assert t.find("nope") == P.None
+    assert t.longhands_of(.Margin).len() == 4
+    assert P.MarginInlineStart.physical(true) == P.MarginRight
+    assert P.Color.inherited() && !P.Width.inherited()
+}
+
+test "keywords keep the order of the enums they stand for" {
+    assert P.Display.keyword("FLEX") == Option<u8>.Some(7)
+    assert Display.of(7) == Display.Flex
+    assert P.Display.keyword_at(20) == "table-caption"
+    assert Align.of((P.AlignItems.keyword("self-end") ?? 0).to_u64()) == Align.SelfEnd
+    assert BorderStyle.of((P.OutlineStyle.keyword("auto") ?? 0).to_u64()) == BorderStyle.Auto
+    assert P.Color.keyword("x").is_none()
+}

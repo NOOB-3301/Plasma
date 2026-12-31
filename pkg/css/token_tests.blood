@@ -1,0 +1,36 @@
+namespace css
+
+priv fn kinds(s: str) -> str {
+    let c = Cur.new(s)
+    let out = ""
+    for t in c.toks { out.push("${t.kind} ") }
+    out
+}
+
+test "tokenizer kinds" {
+    assert kinds("a-b --x -1px +.5 #1a #a @media url( x ) url('y')") == "TK.Ident TK.Space TK.Ident TK.Space TK.Dim TK.Space TK.Number TK.Space TK.Hash TK.Space TK.Hash TK.Space TK.At TK.Space TK.Url TK.Space TK.Function TK.Str TK.RParen TK.Eof "
+    assert kinds("a/**/b<!---->") == "TK.Ident TK.Ident TK.Cdo TK.Cdc TK.Eof "
+    assert kinds("'a\nb") == "TK.BadStr TK.Space TK.Ident TK.Eof "
+    assert kinds("1e3 1e 5%") == "TK.Number TK.Space TK.Dim TK.Space TK.Percent TK.Eof "
+}
+
+test "numbers and escapes" {
+    let c = Cur.new("-12.50px 1e-2 \\31 23 w-1\\/2 'a\\\nb' .1")
+    assert c.next().num == -12.5
+    c.ws()
+    assert c.next().num == 0.01
+    c.ws()
+    let t = c.next()
+    assert c.val(t) == "123"
+    c.ws()
+    let u = c.next()
+    assert c.val(u) == "w-1/2"
+    c.ws()
+    let s = c.next()
+    assert c.val(s) == "ab"
+    c.ws()
+    assert c.next().num == 0.1
+    let out = ""
+    push_ident(mut out, "1a/b")
+    assert out == "\\31 a\\/b"
+}

@@ -1,0 +1,937 @@
+/// Every property the engine knows: names, kinds, keywords, initial values, and which longhands a
+/// shorthand sets. The order of a property's keywords is the order of the matching enum in `computed.blood`.
+namespace css
+
+/// How a longhand's value is read.
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Syn {
+    Kw            // one of its keywords
+    KwList        // the same, comma-separated
+    Align         // align-* and justify-*
+    Color
+    Paint         // SVG fill and stroke
+    Len           // length
+    LenPos        // length, not negative
+    LenPct
+    LenPctPos
+    Num
+    NumPos
+    NumPct
+    NumOrLen
+    NumOrLenPct
+    Int
+    Idents        // identifiers separated by spaces
+    Text          // kept as tidied text and not looked into
+    Special       // has its own code in `longhand.blood`
+    Logical       // takes the syntax of the physical property it maps to
+    Shorthand
+}
+
+pub struct PropInfo {
+    pub name: str
+    pub syn: Syn
+    pub keywords: str = ""         // separated by spaces
+    pub initial: str = ""
+    pub flags: u8 = 0
+}
+pub const INHERITED: u8 = 1
+pub const EARLY: u8 = 2            // other properties of the same element depend on it
+pub const TEXT_ONLY: u8 = 4        // has no field in `Computed`: `computed_value` looks its declaration up
+
+/// A property. Longhands first, then logical longhands, then shorthands.
+@derive(Copy, Eq, Show, std.Enum)
+@repr(u16)
+pub enum P {
+    None
+    Custom                         // --anything; the name is beside it
+    Color, Direction, WritingMode, ColorScheme, FontFamily, FontSize
+    FontWeight, FontStyle, FontStretch, FontSizeAdjust, FontKerning, FontOpticalSizing
+    FontPalette, FontFeatureSettings, FontVariationSettings, FontVariantLigatures, FontVariantCaps, FontVariantNumeric
+    FontVariantEastAsian, FontVariantAlternates, FontVariantPosition, FontVariantEmoji, FontSynthesisWeight, FontSynthesisStyle
+    FontSynthesisSmallCaps, LineHeight, LetterSpacing, WordSpacing, TextAlign, TextAlignLast
+    TextIndent, TextTransform, WhiteSpaceCollapse, TextWrapMode, TextWrapStyle, WordBreak
+    OverflowWrap, LineBreak, Hyphens, HyphenateCharacter, HyphenateLimitChars, TabSize
+    TextOrientation, TextRendering, TextUnderlineOffset, TextUnderlinePosition, TextDecorationSkipInk, TextEmphasisStyle
+    TextEmphasisColor, TextEmphasisPosition, TextSizeAdjust, TextAnchor, TextShadow, Visibility
+    ListStyleType, ListStylePosition, ListStyleImage, BorderCollapse, BorderSpacing, CaptionSide
+    EmptyCells, Cursor, PointerEvents, UserSelect, Fill, FillOpacity
+    FillRule, Stroke, StrokeOpacity, StrokeWidth, StrokeLinecap, StrokeLinejoin
+    StrokeMiterlimit, StrokeDasharray, StrokeDashoffset, ClipRule, ColorInterpolation, ColorInterpolationFilters
+    PaintOrder, ShapeRendering, DominantBaseline, MarkerStart, MarkerMid, MarkerEnd
+    AccentColor, CaretColor, Quotes, Orphans, Widows, ImageRendering
+    ImageOrientation, PrintColorAdjust, Speak, MathStyle, MathDepth, InterpolateSize
+    ScrollbarColor, WebkitFontSmoothing, WebkitTapHighlightColor, WebkitTextFillColor, WebkitTextStrokeColor, WebkitTextStrokeWidth
+    WebkitTextSecurity, WebkitLocale, WebkitRtlOrdering, WebkitLineBreak, Display, Position
+    Float, Clear, BoxSizing, OverflowX, OverflowY, ZIndex
+    Opacity, Width, Height, MinWidth, MinHeight, MaxWidth
+    MaxHeight, AspectRatio, Top, Right, Bottom, Left
+    MarginTop, MarginRight, MarginBottom, MarginLeft, PaddingTop, PaddingRight
+    PaddingBottom, PaddingLeft, BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth
+    BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor
+    BorderBottomColor, BorderLeftColor, BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius
+    BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat, OutlineWidth
+    OutlineStyle, OutlineColor, OutlineOffset, BackgroundColor, BackgroundImage, BackgroundPositionX
+    BackgroundPositionY, BackgroundSize, BackgroundRepeat, BackgroundAttachment, BackgroundOrigin, BackgroundClip
+    BackgroundBlendMode, BoxShadow, FlexDirection, FlexWrap, FlexGrow, FlexShrink
+    FlexBasis, Order, AlignItems, AlignSelf, AlignContent, JustifyItems
+    JustifySelf, JustifyContent, RowGap, ColumnGap, GridTemplateColumns, GridTemplateRows
+    GridTemplateAreas, GridAutoColumns, GridAutoRows, GridAutoFlow, GridRowStart, GridRowEnd
+    GridColumnStart, GridColumnEnd, VerticalAlign, TextDecorationLine, TextDecorationColor, TextDecorationStyle
+    TextDecorationThickness, TextOverflow, WebkitLineClamp, WebkitBoxOrient, WebkitBoxAlign, WebkitBoxPack
+    WebkitBoxFlex, WebkitBoxDirection, WebkitUserDrag, WebkitUserModify, WebkitAppRegion, ObjectFit
+    ObjectPosition, TableLayout, Transform, Translate, Rotate, Scale
+    TransformOrigin, TransformBox, TransformStyle, Perspective, PerspectiveOrigin, BackfaceVisibility
+    Isolation, WillChange, Filter, BackdropFilter, ClipPath, Clip
+    MixBlendMode, MaskImage, MaskMode, MaskRepeat, MaskPositionX, MaskPositionY
+    MaskClip, MaskOrigin, MaskSize, MaskComposite, MaskType, Contain
+    ContentVisibility, ContainIntrinsicWidth, ContainIntrinsicHeight, ContainerType, ContainerName, ColumnCount
+    ColumnWidth, ColumnFill, ColumnSpan, ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor
+    Content, CounterReset, CounterIncrement, CounterSet, ScrollBehavior, Appearance
+    ScrollbarWidth, ScrollbarGutter, Resize, UnicodeBidi, TransitionProperty, TransitionDuration
+    TransitionTimingFunction, TransitionDelay, TransitionBehavior, AnimationName, AnimationDuration, AnimationTimingFunction
+    AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition
+    AnimationTimeline, AnimationRangeStart, AnimationRangeEnd, OverscrollBehaviorX, OverscrollBehaviorY, ScrollSnapType
+    ScrollSnapAlign, ScrollSnapStop, ScrollMarginTop, ScrollMarginRight, ScrollMarginBottom, ScrollMarginLeft
+    ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft, ScrollTimelineName, ScrollTimelineAxis
+    ViewTimelineName, ViewTimelineAxis, OverflowAnchor, OverflowClipMargin, TouchAction, BreakBefore
+    BreakAfter, BreakInside, BoxDecorationBreak, ShapeOutside, ShapeMargin, ShapeImageThreshold
+    ObjectViewBox, OffsetPath, OffsetDistance, OffsetRotate, OffsetAnchor, OffsetPosition
+    ViewTransitionName, ViewTransitionClass, FieldSizing, Zoom, InitialLetter, TextBoxTrim
+    TextBoxEdge, TextCombineUpright, AnchorName, AnchorScope, PositionAnchor, PositionArea
+    PositionVisibility, PositionTryOrder, PositionTryFallbacks, Overlay, AlignmentBaseline, BaselineShift
+    StopColor, StopOpacity, FloodColor, FloodOpacity, LightingColor, VectorEffect
+    Page, X, Y, Cx, Cy, R
+    Rx, Ry, D, MarginInlineStart, MarginInlineEnd, MarginBlockStart
+    MarginBlockEnd, PaddingInlineStart, PaddingInlineEnd, PaddingBlockStart, PaddingBlockEnd, InsetInlineStart
+    InsetInlineEnd, InsetBlockStart, InsetBlockEnd, BorderInlineStartWidth, BorderInlineEndWidth, BorderBlockStartWidth
+    BorderBlockEndWidth, BorderInlineStartStyle, BorderInlineEndStyle, BorderBlockStartStyle, BorderBlockEndStyle, BorderInlineStartColor
+    BorderInlineEndColor, BorderBlockStartColor, BorderBlockEndColor, BorderStartStartRadius, BorderStartEndRadius, BorderEndEndRadius
+    BorderEndStartRadius, InlineSize, BlockSize, MinInlineSize, MinBlockSize, MaxInlineSize
+    MaxBlockSize, OverflowInline, OverflowBlock, OverscrollBehaviorInline, OverscrollBehaviorBlock, ScrollMarginInlineStart
+    ScrollMarginInlineEnd, ScrollMarginBlockStart, ScrollMarginBlockEnd, ScrollPaddingInlineStart, ScrollPaddingInlineEnd, ScrollPaddingBlockStart
+    ScrollPaddingBlockEnd, ContainIntrinsicInlineSize, ContainIntrinsicBlockSize, All, Margin, Padding
+    Inset, BorderWidth, BorderStyle, BorderColor, BorderTop, BorderRight
+    BorderBottom, BorderLeft, Border, BorderRadius, BorderImage, MarginInline
+    MarginBlock, PaddingInline, PaddingBlock, InsetInline, InsetBlock, BorderInlineWidth
+    BorderBlockWidth, BorderInlineStyle, BorderBlockStyle, BorderInlineColor, BorderBlockColor, BorderInlineStart
+    BorderInlineEnd, BorderBlockStart, BorderBlockEnd, BorderInline, BorderBlock, Outline
+    Background, BackgroundPosition, Flex, FlexFlow, Gap, GridArea
+    GridRow, GridColumn, GridTemplate, Grid, PlaceItems, PlaceContent
+    PlaceSelf, Overflow, ListStyle, Font, FontVariant, FontSynthesis
+    TextDecoration, TextEmphasis, TextWrap, WhiteSpace, WebkitTextStroke, Transition
+    Animation, Columns, ColumnRule, Mask, MaskPosition, OverscrollBehavior
+    ScrollMargin, ScrollMarginInline, ScrollMarginBlock, ScrollPadding, ScrollPaddingInline, ScrollPaddingBlock
+    Container, ContainIntrinsicSize, Marker, AnimationRange, ScrollTimeline, ViewTimeline
+    PositionTry, TextBox, Offset
+}
+
+pub const LONGHANDS: u16 = 347       // physical ones, from 2
+pub const LOGICALS: u16 = 395
+pub const PROP_COUNT: u16 = 473
+
+const PROPS: [PropInfo; 473] = [
+    PropInfo { name: "", syn: .Text },
+    PropInfo { name: "--", syn: .Text, flags: 1 },
+    PropInfo { name: "color", syn: .Color, initial: "canvastext", flags: 3 },
+    PropInfo { name: "direction", syn: .Kw, keywords: "ltr rtl", initial: "ltr", flags: 3 },
+    PropInfo { name: "writing-mode", syn: .Kw, keywords: "horizontal-tb vertical-rl vertical-lr sideways-rl sideways-lr", initial: "horizontal-tb", flags: 3 },
+    PropInfo { name: "color-scheme", syn: .Idents, initial: "normal", flags: 3 },
+    PropInfo { name: "font-family", syn: .Special, initial: "\"Times New Roman\"", flags: 3 },
+    PropInfo { name: "font-size", syn: .LenPctPos, keywords: "xx-small x-small small medium large x-large xx-large xxx-large smaller larger", initial: "medium", flags: 3 },
+    PropInfo { name: "font-weight", syn: .Special, keywords: "normal bold bolder lighter", initial: "normal", flags: 1 },
+    PropInfo { name: "font-style", syn: .Special, keywords: "normal italic oblique", initial: "normal", flags: 1 },
+    PropInfo { name: "font-stretch", syn: .Special, keywords: "normal ultra-condensed extra-condensed condensed semi-condensed semi-expanded expanded extra-expanded ultra-expanded", initial: "100%", flags: 5 },
+    PropInfo { name: "font-size-adjust", syn: .Text, initial: "none", flags: 5 },
+    PropInfo { name: "font-kerning", syn: .Kw, keywords: "auto normal none", initial: "auto", flags: 5 },
+    PropInfo { name: "font-optical-sizing", syn: .Kw, keywords: "auto none", initial: "auto", flags: 5 },
+    PropInfo { name: "font-palette", syn: .Text, initial: "normal", flags: 5 },
+    PropInfo { name: "font-feature-settings", syn: .Text, initial: "normal", flags: 1 },
+    PropInfo { name: "font-variation-settings", syn: .Text, initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-ligatures", syn: .Idents, initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-caps", syn: .Kw, keywords: "normal small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps", initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-numeric", syn: .Idents, initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-east-asian", syn: .Idents, initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-alternates", syn: .Text, initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-position", syn: .Kw, keywords: "normal sub super", initial: "normal", flags: 5 },
+    PropInfo { name: "font-variant-emoji", syn: .Kw, keywords: "normal text emoji unicode", initial: "normal", flags: 5 },
+    PropInfo { name: "font-synthesis-weight", syn: .Kw, keywords: "auto none", initial: "auto", flags: 5 },
+    PropInfo { name: "font-synthesis-style", syn: .Kw, keywords: "auto none", initial: "auto", flags: 5 },
+    PropInfo { name: "font-synthesis-small-caps", syn: .Kw, keywords: "auto none", initial: "auto", flags: 5 },
+    PropInfo { name: "line-height", syn: .Special, keywords: "normal", initial: "normal", flags: 1 },
+    PropInfo { name: "letter-spacing", syn: .LenPct, keywords: "normal", initial: "normal", flags: 1 },
+    PropInfo { name: "word-spacing", syn: .LenPct, keywords: "normal", initial: "0px", flags: 1 },
+    PropInfo { name: "text-align", syn: .Kw, keywords: "start end left right center justify -webkit-left -webkit-right -webkit-center match-parent", initial: "start", flags: 1 },
+    PropInfo { name: "text-align-last", syn: .Kw, keywords: "auto start end left right center justify", initial: "auto", flags: 5 },
+    PropInfo { name: "text-indent", syn: .Special, initial: "0px", flags: 1 },
+    PropInfo { name: "text-transform", syn: .Kw, keywords: "none uppercase lowercase capitalize full-width full-size-kana math-auto", initial: "none", flags: 1 },
+    PropInfo { name: "white-space-collapse", syn: .Kw, keywords: "collapse preserve preserve-breaks break-spaces", initial: "collapse", flags: 1 },
+    PropInfo { name: "text-wrap-mode", syn: .Kw, keywords: "wrap nowrap", initial: "wrap", flags: 1 },
+    PropInfo { name: "text-wrap-style", syn: .Kw, keywords: "auto balance stable pretty", initial: "auto", flags: 1 },
+    PropInfo { name: "word-break", syn: .Kw, keywords: "normal break-all keep-all break-word auto-phrase", initial: "normal", flags: 1 },
+    PropInfo { name: "overflow-wrap", syn: .Kw, keywords: "normal break-word anywhere", initial: "normal", flags: 1 },
+    PropInfo { name: "line-break", syn: .Kw, keywords: "auto loose normal strict anywhere", initial: "auto", flags: 5 },
+    PropInfo { name: "hyphens", syn: .Kw, keywords: "manual none auto", initial: "manual", flags: 5 },
+    PropInfo { name: "hyphenate-character", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "hyphenate-limit-chars", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "tab-size", syn: .NumOrLen, initial: "8", flags: 1 },
+    PropInfo { name: "text-orientation", syn: .Kw, keywords: "mixed upright sideways", initial: "mixed", flags: 5 },
+    PropInfo { name: "text-rendering", syn: .Kw, keywords: "auto optimizespeed optimizelegibility geometricprecision", initial: "auto", flags: 5 },
+    PropInfo { name: "text-underline-offset", syn: .LenPct, keywords: "auto", initial: "auto", flags: 1 },
+    PropInfo { name: "text-underline-position", syn: .Idents, initial: "auto", flags: 5 },
+    PropInfo { name: "text-decoration-skip-ink", syn: .Kw, keywords: "auto none all", initial: "auto", flags: 5 },
+    PropInfo { name: "text-emphasis-style", syn: .Text, initial: "none", flags: 5 },
+    PropInfo { name: "text-emphasis-color", syn: .Color, initial: "currentcolor", flags: 5 },
+    PropInfo { name: "text-emphasis-position", syn: .Idents, initial: "over", flags: 5 },
+    PropInfo { name: "text-size-adjust", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "text-anchor", syn: .Kw, keywords: "start middle end", initial: "start", flags: 1 },
+    PropInfo { name: "text-shadow", syn: .Special, initial: "none", flags: 1 },
+    PropInfo { name: "visibility", syn: .Kw, keywords: "visible hidden collapse", initial: "visible", flags: 1 },
+    PropInfo { name: "list-style-type", syn: .Special, keywords: "none disc circle square decimal decimal-leading-zero lower-alpha upper-alpha lower-roman upper-roman disclosure-open disclosure-closed", initial: "disc", flags: 1 },
+    PropInfo { name: "list-style-position", syn: .Kw, keywords: "outside inside", initial: "outside", flags: 1 },
+    PropInfo { name: "list-style-image", syn: .Special, initial: "none", flags: 1 },
+    PropInfo { name: "border-collapse", syn: .Kw, keywords: "separate collapse", initial: "separate", flags: 1 },
+    PropInfo { name: "border-spacing", syn: .Special, initial: "0px", flags: 1 },
+    PropInfo { name: "caption-side", syn: .Kw, keywords: "top bottom", initial: "top", flags: 1 },
+    PropInfo { name: "empty-cells", syn: .Kw, keywords: "show hide", initial: "show", flags: 5 },
+    PropInfo { name: "cursor", syn: .Special, keywords: "auto default none context-menu help pointer progress wait cell crosshair text vertical-text alias copy move no-drop not-allowed grab grabbing e-resize n-resize ne-resize nw-resize s-resize se-resize sw-resize w-resize ew-resize ns-resize nesw-resize nwse-resize col-resize row-resize all-scroll zoom-in zoom-out", initial: "auto", flags: 1 },
+    PropInfo { name: "pointer-events", syn: .Kw, keywords: "auto none visiblepainted visiblefill visiblestroke visible painted fill stroke bounding-box all", initial: "auto", flags: 1 },
+    PropInfo { name: "user-select", syn: .Kw, keywords: "auto none text all contain", initial: "auto", flags: 1 },
+    PropInfo { name: "fill", syn: .Paint, initial: "rgb(0, 0, 0)", flags: 1 },
+    PropInfo { name: "fill-opacity", syn: .NumPct, initial: "1", flags: 1 },
+    PropInfo { name: "fill-rule", syn: .Kw, keywords: "nonzero evenodd", initial: "nonzero", flags: 1 },
+    PropInfo { name: "stroke", syn: .Paint, initial: "none", flags: 1 },
+    PropInfo { name: "stroke-opacity", syn: .NumPct, initial: "1", flags: 1 },
+    PropInfo { name: "stroke-width", syn: .NumOrLenPct, initial: "1px", flags: 1 },
+    PropInfo { name: "stroke-linecap", syn: .Kw, keywords: "butt round square", initial: "butt", flags: 1 },
+    PropInfo { name: "stroke-linejoin", syn: .Kw, keywords: "miter round bevel", initial: "miter", flags: 1 },
+    PropInfo { name: "stroke-miterlimit", syn: .Num, initial: "4", flags: 1 },
+    PropInfo { name: "stroke-dasharray", syn: .Text, initial: "none", flags: 1 },
+    PropInfo { name: "stroke-dashoffset", syn: .NumOrLenPct, initial: "0px", flags: 1 },
+    PropInfo { name: "clip-rule", syn: .Kw, keywords: "nonzero evenodd", initial: "nonzero", flags: 5 },
+    PropInfo { name: "color-interpolation", syn: .Kw, keywords: "srgb auto linearrgb", initial: "srgb", flags: 5 },
+    PropInfo { name: "color-interpolation-filters", syn: .Kw, keywords: "linearrgb auto srgb", initial: "linearrgb", flags: 5 },
+    PropInfo { name: "paint-order", syn: .Idents, initial: "normal", flags: 5 },
+    PropInfo { name: "shape-rendering", syn: .Kw, keywords: "auto optimizespeed crispedges geometricprecision", initial: "auto", flags: 5 },
+    PropInfo { name: "dominant-baseline", syn: .Kw, keywords: "auto alphabetic central hanging ideographic mathematical middle text-after-edge text-before-edge use-script no-change reset-size", initial: "auto", flags: 5 },
+    PropInfo { name: "marker-start", syn: .Text, initial: "none", flags: 5 },
+    PropInfo { name: "marker-mid", syn: .Text, initial: "none", flags: 5 },
+    PropInfo { name: "marker-end", syn: .Text, initial: "none", flags: 5 },
+    PropInfo { name: "accent-color", syn: .Color, keywords: "auto", initial: "auto", flags: 1 },
+    PropInfo { name: "caret-color", syn: .Color, keywords: "auto", initial: "auto", flags: 1 },
+    PropInfo { name: "quotes", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "orphans", syn: .Int, initial: "2", flags: 5 },
+    PropInfo { name: "widows", syn: .Int, initial: "2", flags: 5 },
+    PropInfo { name: "image-rendering", syn: .Kw, keywords: "auto smooth high-quality pixelated crisp-edges -webkit-optimize-contrast", initial: "auto", flags: 5 },
+    PropInfo { name: "image-orientation", syn: .Text, initial: "from-image", flags: 5 },
+    PropInfo { name: "print-color-adjust", syn: .Kw, keywords: "economy exact", initial: "economy", flags: 5 },
+    PropInfo { name: "speak", syn: .Text, initial: "normal", flags: 5 },
+    PropInfo { name: "math-style", syn: .Kw, keywords: "normal compact", initial: "normal", flags: 5 },
+    PropInfo { name: "math-depth", syn: .Text, initial: "0", flags: 5 },
+    PropInfo { name: "interpolate-size", syn: .Kw, keywords: "numeric-only allow-keywords", initial: "numeric-only", flags: 5 },
+    PropInfo { name: "scrollbar-color", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "-webkit-font-smoothing", syn: .Kw, keywords: "auto none antialiased subpixel-antialiased", initial: "auto", flags: 5 },
+    PropInfo { name: "-webkit-tap-highlight-color", syn: .Color, initial: "rgba(0, 0, 0, 0.18)", flags: 5 },
+    PropInfo { name: "-webkit-text-fill-color", syn: .Color, initial: "currentcolor", flags: 1 },
+    PropInfo { name: "-webkit-text-stroke-color", syn: .Color, initial: "currentcolor", flags: 5 },
+    PropInfo { name: "-webkit-text-stroke-width", syn: .LenPos, keywords: "thin medium thick", initial: "0px", flags: 5 },
+    PropInfo { name: "-webkit-text-security", syn: .Kw, keywords: "none disc circle square", initial: "none", flags: 5 },
+    PropInfo { name: "-webkit-locale", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "-webkit-rtl-ordering", syn: .Kw, keywords: "logical visual", initial: "logical", flags: 5 },
+    PropInfo { name: "-webkit-line-break", syn: .Text, initial: "auto", flags: 5 },
+    PropInfo { name: "display", syn: .Special, keywords: "none contents block flow-root inline inline-block list-item flex inline-flex grid inline-grid table inline-table table-row-group table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption -webkit-box -webkit-inline-box ruby ruby-text math", initial: "inline" },
+    PropInfo { name: "position", syn: .Kw, keywords: "static relative absolute fixed sticky", initial: "static" },
+    PropInfo { name: "float", syn: .Kw, keywords: "none left right inline-start inline-end", initial: "none" },
+    PropInfo { name: "clear", syn: .Kw, keywords: "none left right both inline-start inline-end", initial: "none" },
+    PropInfo { name: "box-sizing", syn: .Kw, keywords: "content-box border-box", initial: "content-box" },
+    PropInfo { name: "overflow-x", syn: .Kw, keywords: "visible hidden clip scroll auto", initial: "visible" },
+    PropInfo { name: "overflow-y", syn: .Kw, keywords: "visible hidden clip scroll auto", initial: "visible" },
+    PropInfo { name: "z-index", syn: .Int, keywords: "auto", initial: "auto" },
+    PropInfo { name: "opacity", syn: .NumPct, initial: "1" },
+    PropInfo { name: "width", syn: .LenPctPos, keywords: "auto min-content max-content fit-content stretch", initial: "auto" },
+    PropInfo { name: "height", syn: .LenPctPos, keywords: "auto min-content max-content fit-content stretch", initial: "auto" },
+    PropInfo { name: "min-width", syn: .LenPctPos, keywords: "auto min-content max-content fit-content stretch", initial: "auto" },
+    PropInfo { name: "min-height", syn: .LenPctPos, keywords: "auto min-content max-content fit-content stretch", initial: "auto" },
+    PropInfo { name: "max-width", syn: .LenPctPos, keywords: "none min-content max-content fit-content stretch", initial: "none" },
+    PropInfo { name: "max-height", syn: .LenPctPos, keywords: "none min-content max-content fit-content stretch", initial: "none" },
+    PropInfo { name: "aspect-ratio", syn: .Special, keywords: "auto", initial: "auto" },
+    PropInfo { name: "top", syn: .LenPct, keywords: "auto", initial: "auto" },
+    PropInfo { name: "right", syn: .LenPct, keywords: "auto", initial: "auto" },
+    PropInfo { name: "bottom", syn: .LenPct, keywords: "auto", initial: "auto" },
+    PropInfo { name: "left", syn: .LenPct, keywords: "auto", initial: "auto" },
+    PropInfo { name: "margin-top", syn: .LenPct, keywords: "auto", initial: "0px" },
+    PropInfo { name: "margin-right", syn: .LenPct, keywords: "auto", initial: "0px" },
+    PropInfo { name: "margin-bottom", syn: .LenPct, keywords: "auto", initial: "0px" },
+    PropInfo { name: "margin-left", syn: .LenPct, keywords: "auto", initial: "0px" },
+    PropInfo { name: "padding-top", syn: .LenPctPos, initial: "0px" },
+    PropInfo { name: "padding-right", syn: .LenPctPos, initial: "0px" },
+    PropInfo { name: "padding-bottom", syn: .LenPctPos, initial: "0px" },
+    PropInfo { name: "padding-left", syn: .LenPctPos, initial: "0px" },
+    PropInfo { name: "border-top-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium" },
+    PropInfo { name: "border-right-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium" },
+    PropInfo { name: "border-bottom-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium" },
+    PropInfo { name: "border-left-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium" },
+    PropInfo { name: "border-top-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset", initial: "none" },
+    PropInfo { name: "border-right-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset", initial: "none" },
+    PropInfo { name: "border-bottom-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset", initial: "none" },
+    PropInfo { name: "border-left-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset", initial: "none" },
+    PropInfo { name: "border-top-color", syn: .Color, initial: "currentcolor" },
+    PropInfo { name: "border-right-color", syn: .Color, initial: "currentcolor" },
+    PropInfo { name: "border-bottom-color", syn: .Color, initial: "currentcolor" },
+    PropInfo { name: "border-left-color", syn: .Color, initial: "currentcolor" },
+    PropInfo { name: "border-top-left-radius", syn: .Special, initial: "0px" },
+    PropInfo { name: "border-top-right-radius", syn: .Special, initial: "0px" },
+    PropInfo { name: "border-bottom-right-radius", syn: .Special, initial: "0px" },
+    PropInfo { name: "border-bottom-left-radius", syn: .Special, initial: "0px" },
+    PropInfo { name: "border-image-source", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "border-image-slice", syn: .Text, initial: "100%", flags: 4 },
+    PropInfo { name: "border-image-width", syn: .Text, initial: "1", flags: 4 },
+    PropInfo { name: "border-image-outset", syn: .Text, initial: "0", flags: 4 },
+    PropInfo { name: "border-image-repeat", syn: .Idents, initial: "stretch", flags: 4 },
+    PropInfo { name: "outline-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium" },
+    PropInfo { name: "outline-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset auto", initial: "none" },
+    PropInfo { name: "outline-color", syn: .Color, keywords: "auto invert", initial: "auto" },
+    PropInfo { name: "outline-offset", syn: .Len, initial: "0px" },
+    PropInfo { name: "background-color", syn: .Color, initial: "transparent" },
+    PropInfo { name: "background-image", syn: .Special, initial: "none" },
+    PropInfo { name: "background-position-x", syn: .Special, initial: "0%" },
+    PropInfo { name: "background-position-y", syn: .Special, initial: "0%" },
+    PropInfo { name: "background-size", syn: .Special, initial: "auto" },
+    PropInfo { name: "background-repeat", syn: .Special, initial: "repeat" },
+    PropInfo { name: "background-attachment", syn: .KwList, keywords: "scroll fixed local", initial: "scroll" },
+    PropInfo { name: "background-origin", syn: .KwList, keywords: "border-box padding-box content-box", initial: "padding-box" },
+    PropInfo { name: "background-clip", syn: .KwList, keywords: "border-box padding-box content-box text", initial: "border-box" },
+    PropInfo { name: "background-blend-mode", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "box-shadow", syn: .Special, initial: "none" },
+    PropInfo { name: "flex-direction", syn: .Kw, keywords: "row row-reverse column column-reverse", initial: "row" },
+    PropInfo { name: "flex-wrap", syn: .Kw, keywords: "nowrap wrap wrap-reverse", initial: "nowrap" },
+    PropInfo { name: "flex-grow", syn: .NumPos, initial: "0" },
+    PropInfo { name: "flex-shrink", syn: .NumPos, initial: "1" },
+    PropInfo { name: "flex-basis", syn: .LenPctPos, keywords: "auto content min-content max-content fit-content stretch", initial: "auto" },
+    PropInfo { name: "order", syn: .Int, initial: "0" },
+    PropInfo { name: "align-items", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "normal" },
+    PropInfo { name: "align-self", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "auto" },
+    PropInfo { name: "align-content", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "normal" },
+    PropInfo { name: "justify-items", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "normal" },
+    PropInfo { name: "justify-self", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "auto" },
+    PropInfo { name: "justify-content", syn: .Align, keywords: "auto normal start end flex-start flex-end center baseline last-baseline stretch space-between space-around space-evenly left right self-start self-end", initial: "normal" },
+    PropInfo { name: "row-gap", syn: .LenPctPos, keywords: "normal", initial: "normal" },
+    PropInfo { name: "column-gap", syn: .LenPctPos, keywords: "normal", initial: "normal" },
+    PropInfo { name: "grid-template-columns", syn: .Special, initial: "none" },
+    PropInfo { name: "grid-template-rows", syn: .Special, initial: "none" },
+    PropInfo { name: "grid-template-areas", syn: .Special, initial: "none" },
+    PropInfo { name: "grid-auto-columns", syn: .Special, initial: "auto" },
+    PropInfo { name: "grid-auto-rows", syn: .Special, initial: "auto" },
+    PropInfo { name: "grid-auto-flow", syn: .Special, initial: "row" },
+    PropInfo { name: "grid-row-start", syn: .Special, initial: "auto" },
+    PropInfo { name: "grid-row-end", syn: .Special, initial: "auto" },
+    PropInfo { name: "grid-column-start", syn: .Special, initial: "auto" },
+    PropInfo { name: "grid-column-end", syn: .Special, initial: "auto" },
+    PropInfo { name: "vertical-align", syn: .LenPct, keywords: "baseline top middle bottom text-top text-bottom sub super -webkit-baseline-middle", initial: "baseline" },
+    PropInfo { name: "text-decoration-line", syn: .Special, initial: "none" },
+    PropInfo { name: "text-decoration-color", syn: .Color, initial: "currentcolor" },
+    PropInfo { name: "text-decoration-style", syn: .Kw, keywords: "solid double dotted dashed wavy", initial: "solid" },
+    PropInfo { name: "text-decoration-thickness", syn: .LenPct, keywords: "auto from-font", initial: "auto" },
+    PropInfo { name: "text-overflow", syn: .Special, keywords: "clip ellipsis", initial: "clip" },
+    PropInfo { name: "-webkit-line-clamp", syn: .Int, keywords: "none", initial: "none" },
+    PropInfo { name: "-webkit-box-orient", syn: .Kw, keywords: "horizontal vertical inline-axis block-axis", initial: "horizontal", flags: 4 },
+    PropInfo { name: "-webkit-box-align", syn: .Kw, keywords: "stretch start end center baseline", initial: "stretch", flags: 4 },
+    PropInfo { name: "-webkit-box-pack", syn: .Kw, keywords: "start end center justify", initial: "start", flags: 4 },
+    PropInfo { name: "-webkit-box-flex", syn: .Num, initial: "0", flags: 4 },
+    PropInfo { name: "-webkit-box-direction", syn: .Kw, keywords: "normal reverse", initial: "normal", flags: 4 },
+    PropInfo { name: "-webkit-user-drag", syn: .Kw, keywords: "auto none element", initial: "auto", flags: 4 },
+    PropInfo { name: "-webkit-user-modify", syn: .Kw, keywords: "read-only read-write read-write-plaintext-only", initial: "read-only", flags: 4 },
+    PropInfo { name: "-webkit-app-region", syn: .Kw, keywords: "none drag no-drag", initial: "none", flags: 4 },
+    PropInfo { name: "object-fit", syn: .Kw, keywords: "fill contain cover none scale-down", initial: "fill" },
+    PropInfo { name: "object-position", syn: .Special, initial: "50% 50%" },
+    PropInfo { name: "table-layout", syn: .Kw, keywords: "auto fixed", initial: "auto" },
+    PropInfo { name: "transform", syn: .Special, initial: "none" },
+    PropInfo { name: "translate", syn: .Special, initial: "none" },
+    PropInfo { name: "rotate", syn: .Special, initial: "none" },
+    PropInfo { name: "scale", syn: .Special, initial: "none" },
+    PropInfo { name: "transform-origin", syn: .Special, initial: "50% 50%" },
+    PropInfo { name: "transform-box", syn: .Kw, keywords: "view-box content-box border-box fill-box stroke-box", initial: "view-box", flags: 4 },
+    PropInfo { name: "transform-style", syn: .Kw, keywords: "flat preserve-3d", initial: "flat", flags: 4 },
+    PropInfo { name: "perspective", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "perspective-origin", syn: .Text, initial: "50% 50%", flags: 4 },
+    PropInfo { name: "backface-visibility", syn: .Kw, keywords: "visible hidden", initial: "visible", flags: 4 },
+    PropInfo { name: "isolation", syn: .Kw, keywords: "auto isolate", initial: "auto" },
+    PropInfo { name: "will-change", syn: .Idents, initial: "auto" },
+    PropInfo { name: "filter", syn: .Text, initial: "none" },
+    PropInfo { name: "backdrop-filter", syn: .Text, initial: "none" },
+    PropInfo { name: "clip-path", syn: .Text, initial: "none" },
+    PropInfo { name: "clip", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "mix-blend-mode", syn: .Kw, keywords: "normal multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity plus-darker plus-lighter", initial: "normal" },
+    PropInfo { name: "mask-image", syn: .Text, initial: "none" },
+    PropInfo { name: "mask-mode", syn: .Text, initial: "match-source", flags: 4 },
+    PropInfo { name: "mask-repeat", syn: .Text, initial: "repeat", flags: 4 },
+    PropInfo { name: "mask-position-x", syn: .Text, initial: "0%", flags: 4 },
+    PropInfo { name: "mask-position-y", syn: .Text, initial: "0%", flags: 4 },
+    PropInfo { name: "mask-clip", syn: .Text, initial: "border-box", flags: 4 },
+    PropInfo { name: "mask-origin", syn: .Text, initial: "border-box", flags: 4 },
+    PropInfo { name: "mask-size", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "mask-composite", syn: .Text, initial: "add", flags: 4 },
+    PropInfo { name: "mask-type", syn: .Kw, keywords: "luminance alpha", initial: "luminance", flags: 4 },
+    PropInfo { name: "contain", syn: .Idents, initial: "none" },
+    PropInfo { name: "content-visibility", syn: .Kw, keywords: "visible auto hidden", initial: "visible" },
+    PropInfo { name: "contain-intrinsic-width", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "contain-intrinsic-height", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "container-type", syn: .Kw, keywords: "normal inline-size size", initial: "normal" },
+    PropInfo { name: "container-name", syn: .Special, initial: "none", flags: 4 },
+    PropInfo { name: "column-count", syn: .Int, keywords: "auto", initial: "auto" },
+    PropInfo { name: "column-width", syn: .LenPos, keywords: "auto", initial: "auto" },
+    PropInfo { name: "column-fill", syn: .Kw, keywords: "balance auto", initial: "balance", flags: 4 },
+    PropInfo { name: "column-span", syn: .Kw, keywords: "none all", initial: "none", flags: 4 },
+    PropInfo { name: "column-rule-width", syn: .LenPos, keywords: "thin medium thick", initial: "medium", flags: 4 },
+    PropInfo { name: "column-rule-style", syn: .Kw, keywords: "none hidden solid dashed dotted double groove ridge inset outset", initial: "none", flags: 4 },
+    PropInfo { name: "column-rule-color", syn: .Color, initial: "currentcolor", flags: 4 },
+    PropInfo { name: "content", syn: .Special, initial: "normal" },
+    PropInfo { name: "counter-reset", syn: .Text, initial: "none" },
+    PropInfo { name: "counter-increment", syn: .Text, initial: "none" },
+    PropInfo { name: "counter-set", syn: .Text, initial: "none" },
+    PropInfo { name: "scroll-behavior", syn: .Kw, keywords: "auto smooth", initial: "auto" },
+    PropInfo { name: "appearance", syn: .Special, keywords: "none auto", initial: "none" },
+    PropInfo { name: "scrollbar-width", syn: .Kw, keywords: "auto thin none", initial: "auto" },
+    PropInfo { name: "scrollbar-gutter", syn: .Idents, initial: "auto" },
+    PropInfo { name: "resize", syn: .Kw, keywords: "none both horizontal vertical block inline", initial: "none" },
+    PropInfo { name: "unicode-bidi", syn: .Kw, keywords: "normal embed isolate bidi-override isolate-override plaintext", initial: "normal", flags: 4 },
+    PropInfo { name: "transition-property", syn: .Text, initial: "all", flags: 4 },
+    PropInfo { name: "transition-duration", syn: .Text, initial: "0s", flags: 4 },
+    PropInfo { name: "transition-timing-function", syn: .Text, initial: "ease", flags: 4 },
+    PropInfo { name: "transition-delay", syn: .Text, initial: "0s", flags: 4 },
+    PropInfo { name: "transition-behavior", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "animation-name", syn: .Special, initial: "none", flags: 4 },
+    PropInfo { name: "animation-duration", syn: .Text, initial: "0s", flags: 4 },
+    PropInfo { name: "animation-timing-function", syn: .Text, initial: "ease", flags: 4 },
+    PropInfo { name: "animation-delay", syn: .Text, initial: "0s", flags: 4 },
+    PropInfo { name: "animation-iteration-count", syn: .Text, initial: "1", flags: 4 },
+    PropInfo { name: "animation-direction", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "animation-fill-mode", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "animation-play-state", syn: .Text, initial: "running", flags: 4 },
+    PropInfo { name: "animation-composition", syn: .Text, initial: "replace", flags: 4 },
+    PropInfo { name: "animation-timeline", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "animation-range-start", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "animation-range-end", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "overscroll-behavior-x", syn: .Kw, keywords: "auto contain none", initial: "auto", flags: 4 },
+    PropInfo { name: "overscroll-behavior-y", syn: .Kw, keywords: "auto contain none", initial: "auto", flags: 4 },
+    PropInfo { name: "scroll-snap-type", syn: .Idents, initial: "none", flags: 4 },
+    PropInfo { name: "scroll-snap-align", syn: .Idents, initial: "none", flags: 4 },
+    PropInfo { name: "scroll-snap-stop", syn: .Kw, keywords: "normal always", initial: "normal", flags: 4 },
+    PropInfo { name: "scroll-margin-top", syn: .Len, initial: "0px", flags: 4 },
+    PropInfo { name: "scroll-margin-right", syn: .Len, initial: "0px", flags: 4 },
+    PropInfo { name: "scroll-margin-bottom", syn: .Len, initial: "0px", flags: 4 },
+    PropInfo { name: "scroll-margin-left", syn: .Len, initial: "0px", flags: 4 },
+    PropInfo { name: "scroll-padding-top", syn: .LenPctPos, keywords: "auto", initial: "auto", flags: 4 },
+    PropInfo { name: "scroll-padding-right", syn: .LenPctPos, keywords: "auto", initial: "auto", flags: 4 },
+    PropInfo { name: "scroll-padding-bottom", syn: .LenPctPos, keywords: "auto", initial: "auto", flags: 4 },
+    PropInfo { name: "scroll-padding-left", syn: .LenPctPos, keywords: "auto", initial: "auto", flags: 4 },
+    PropInfo { name: "scroll-timeline-name", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "scroll-timeline-axis", syn: .Text, initial: "block", flags: 4 },
+    PropInfo { name: "view-timeline-name", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "view-timeline-axis", syn: .Text, initial: "block", flags: 4 },
+    PropInfo { name: "overflow-anchor", syn: .Kw, keywords: "auto none", initial: "auto", flags: 4 },
+    PropInfo { name: "overflow-clip-margin", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "touch-action", syn: .Idents, initial: "auto", flags: 4 },
+    PropInfo { name: "break-before", syn: .Kw, keywords: "auto avoid avoid-page page left right recto verso avoid-column column", initial: "auto", flags: 4 },
+    PropInfo { name: "break-after", syn: .Kw, keywords: "auto avoid avoid-page page left right recto verso avoid-column column", initial: "auto", flags: 4 },
+    PropInfo { name: "break-inside", syn: .Kw, keywords: "auto avoid avoid-page avoid-column", initial: "auto", flags: 4 },
+    PropInfo { name: "box-decoration-break", syn: .Kw, keywords: "slice clone", initial: "slice", flags: 4 },
+    PropInfo { name: "shape-outside", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "shape-margin", syn: .LenPctPos, initial: "0px", flags: 4 },
+    PropInfo { name: "shape-image-threshold", syn: .NumPct, initial: "0", flags: 4 },
+    PropInfo { name: "object-view-box", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "offset-path", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "offset-distance", syn: .LenPct, initial: "0px", flags: 4 },
+    PropInfo { name: "offset-rotate", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "offset-anchor", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "offset-position", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "view-transition-name", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "view-transition-class", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "field-sizing", syn: .Kw, keywords: "fixed content", initial: "fixed" },
+    PropInfo { name: "zoom", syn: .Text, initial: "1", flags: 4 },
+    PropInfo { name: "initial-letter", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "text-box-trim", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "text-box-edge", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "text-combine-upright", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "anchor-name", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "anchor-scope", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "position-anchor", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "position-area", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "position-visibility", syn: .Text, initial: "always", flags: 4 },
+    PropInfo { name: "position-try-order", syn: .Text, initial: "normal", flags: 4 },
+    PropInfo { name: "position-try-fallbacks", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "overlay", syn: .Kw, keywords: "none auto", initial: "none", flags: 4 },
+    PropInfo { name: "alignment-baseline", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "baseline-shift", syn: .Text, initial: "baseline", flags: 4 },
+    PropInfo { name: "stop-color", syn: .Color, initial: "rgb(0, 0, 0)" },
+    PropInfo { name: "stop-opacity", syn: .NumPct, initial: "1" },
+    PropInfo { name: "flood-color", syn: .Color, initial: "rgb(0, 0, 0)", flags: 4 },
+    PropInfo { name: "flood-opacity", syn: .NumPct, initial: "1", flags: 4 },
+    PropInfo { name: "lighting-color", syn: .Color, initial: "rgb(255, 255, 255)", flags: 4 },
+    PropInfo { name: "vector-effect", syn: .Kw, keywords: "none non-scaling-stroke", initial: "none", flags: 4 },
+    PropInfo { name: "page", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "x", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "y", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "cx", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "cy", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "r", syn: .Text, initial: "0px", flags: 4 },
+    PropInfo { name: "rx", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "ry", syn: .Text, initial: "auto", flags: 4 },
+    PropInfo { name: "d", syn: .Text, initial: "none", flags: 4 },
+    PropInfo { name: "margin-inline-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "margin-inline-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "margin-block-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "margin-block-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "padding-inline-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "padding-inline-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "padding-block-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "padding-block-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "inset-inline-start", syn: .Logical, initial: "auto" },
+    PropInfo { name: "inset-inline-end", syn: .Logical, initial: "auto" },
+    PropInfo { name: "inset-block-start", syn: .Logical, initial: "auto" },
+    PropInfo { name: "inset-block-end", syn: .Logical, initial: "auto" },
+    PropInfo { name: "border-inline-start-width", syn: .Logical, initial: "medium" },
+    PropInfo { name: "border-inline-end-width", syn: .Logical, initial: "medium" },
+    PropInfo { name: "border-block-start-width", syn: .Logical, initial: "medium" },
+    PropInfo { name: "border-block-end-width", syn: .Logical, initial: "medium" },
+    PropInfo { name: "border-inline-start-style", syn: .Logical, initial: "none" },
+    PropInfo { name: "border-inline-end-style", syn: .Logical, initial: "none" },
+    PropInfo { name: "border-block-start-style", syn: .Logical, initial: "none" },
+    PropInfo { name: "border-block-end-style", syn: .Logical, initial: "none" },
+    PropInfo { name: "border-inline-start-color", syn: .Logical, initial: "currentcolor" },
+    PropInfo { name: "border-inline-end-color", syn: .Logical, initial: "currentcolor" },
+    PropInfo { name: "border-block-start-color", syn: .Logical, initial: "currentcolor" },
+    PropInfo { name: "border-block-end-color", syn: .Logical, initial: "currentcolor" },
+    PropInfo { name: "border-start-start-radius", syn: .Logical, initial: "0px" },
+    PropInfo { name: "border-start-end-radius", syn: .Logical, initial: "0px" },
+    PropInfo { name: "border-end-end-radius", syn: .Logical, initial: "0px" },
+    PropInfo { name: "border-end-start-radius", syn: .Logical, initial: "0px" },
+    PropInfo { name: "inline-size", syn: .Logical, initial: "auto" },
+    PropInfo { name: "block-size", syn: .Logical, initial: "auto" },
+    PropInfo { name: "min-inline-size", syn: .Logical, initial: "auto" },
+    PropInfo { name: "min-block-size", syn: .Logical, initial: "auto" },
+    PropInfo { name: "max-inline-size", syn: .Logical, initial: "none" },
+    PropInfo { name: "max-block-size", syn: .Logical, initial: "none" },
+    PropInfo { name: "overflow-inline", syn: .Logical, initial: "visible" },
+    PropInfo { name: "overflow-block", syn: .Logical, initial: "visible" },
+    PropInfo { name: "overscroll-behavior-inline", syn: .Logical, initial: "auto" },
+    PropInfo { name: "overscroll-behavior-block", syn: .Logical, initial: "auto" },
+    PropInfo { name: "scroll-margin-inline-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "scroll-margin-inline-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "scroll-margin-block-start", syn: .Logical, initial: "0px" },
+    PropInfo { name: "scroll-margin-block-end", syn: .Logical, initial: "0px" },
+    PropInfo { name: "scroll-padding-inline-start", syn: .Logical, initial: "auto" },
+    PropInfo { name: "scroll-padding-inline-end", syn: .Logical, initial: "auto" },
+    PropInfo { name: "scroll-padding-block-start", syn: .Logical, initial: "auto" },
+    PropInfo { name: "scroll-padding-block-end", syn: .Logical, initial: "auto" },
+    PropInfo { name: "contain-intrinsic-inline-size", syn: .Logical, initial: "none" },
+    PropInfo { name: "contain-intrinsic-block-size", syn: .Logical, initial: "none" },
+    PropInfo { name: "all", syn: .Shorthand },
+    PropInfo { name: "margin", syn: .Shorthand },
+    PropInfo { name: "padding", syn: .Shorthand },
+    PropInfo { name: "inset", syn: .Shorthand },
+    PropInfo { name: "border-width", syn: .Shorthand },
+    PropInfo { name: "border-style", syn: .Shorthand },
+    PropInfo { name: "border-color", syn: .Shorthand },
+    PropInfo { name: "border-top", syn: .Shorthand },
+    PropInfo { name: "border-right", syn: .Shorthand },
+    PropInfo { name: "border-bottom", syn: .Shorthand },
+    PropInfo { name: "border-left", syn: .Shorthand },
+    PropInfo { name: "border", syn: .Shorthand },
+    PropInfo { name: "border-radius", syn: .Shorthand },
+    PropInfo { name: "border-image", syn: .Shorthand },
+    PropInfo { name: "margin-inline", syn: .Shorthand },
+    PropInfo { name: "margin-block", syn: .Shorthand },
+    PropInfo { name: "padding-inline", syn: .Shorthand },
+    PropInfo { name: "padding-block", syn: .Shorthand },
+    PropInfo { name: "inset-inline", syn: .Shorthand },
+    PropInfo { name: "inset-block", syn: .Shorthand },
+    PropInfo { name: "border-inline-width", syn: .Shorthand },
+    PropInfo { name: "border-block-width", syn: .Shorthand },
+    PropInfo { name: "border-inline-style", syn: .Shorthand },
+    PropInfo { name: "border-block-style", syn: .Shorthand },
+    PropInfo { name: "border-inline-color", syn: .Shorthand },
+    PropInfo { name: "border-block-color", syn: .Shorthand },
+    PropInfo { name: "border-inline-start", syn: .Shorthand },
+    PropInfo { name: "border-inline-end", syn: .Shorthand },
+    PropInfo { name: "border-block-start", syn: .Shorthand },
+    PropInfo { name: "border-block-end", syn: .Shorthand },
+    PropInfo { name: "border-inline", syn: .Shorthand },
+    PropInfo { name: "border-block", syn: .Shorthand },
+    PropInfo { name: "outline", syn: .Shorthand },
+    PropInfo { name: "background", syn: .Shorthand },
+    PropInfo { name: "background-position", syn: .Shorthand },
+    PropInfo { name: "flex", syn: .Shorthand },
+    PropInfo { name: "flex-flow", syn: .Shorthand },
+    PropInfo { name: "gap", syn: .Shorthand },
+    PropInfo { name: "grid-area", syn: .Shorthand },
+    PropInfo { name: "grid-row", syn: .Shorthand },
+    PropInfo { name: "grid-column", syn: .Shorthand },
+    PropInfo { name: "grid-template", syn: .Shorthand },
+    PropInfo { name: "grid", syn: .Shorthand },
+    PropInfo { name: "place-items", syn: .Shorthand },
+    PropInfo { name: "place-content", syn: .Shorthand },
+    PropInfo { name: "place-self", syn: .Shorthand },
+    PropInfo { name: "overflow", syn: .Shorthand },
+    PropInfo { name: "list-style", syn: .Shorthand },
+    PropInfo { name: "font", syn: .Shorthand },
+    PropInfo { name: "font-variant", syn: .Shorthand },
+    PropInfo { name: "font-synthesis", syn: .Shorthand },
+    PropInfo { name: "text-decoration", syn: .Shorthand },
+    PropInfo { name: "text-emphasis", syn: .Shorthand },
+    PropInfo { name: "text-wrap", syn: .Shorthand },
+    PropInfo { name: "white-space", syn: .Shorthand },
+    PropInfo { name: "-webkit-text-stroke", syn: .Shorthand },
+    PropInfo { name: "transition", syn: .Shorthand },
+    PropInfo { name: "animation", syn: .Shorthand },
+    PropInfo { name: "columns", syn: .Shorthand },
+    PropInfo { name: "column-rule", syn: .Shorthand },
+    PropInfo { name: "mask", syn: .Shorthand },
+    PropInfo { name: "mask-position", syn: .Shorthand },
+    PropInfo { name: "overscroll-behavior", syn: .Shorthand },
+    PropInfo { name: "scroll-margin", syn: .Shorthand },
+    PropInfo { name: "scroll-margin-inline", syn: .Shorthand },
+    PropInfo { name: "scroll-margin-block", syn: .Shorthand },
+    PropInfo { name: "scroll-padding", syn: .Shorthand },
+    PropInfo { name: "scroll-padding-inline", syn: .Shorthand },
+    PropInfo { name: "scroll-padding-block", syn: .Shorthand },
+    PropInfo { name: "container", syn: .Shorthand },
+    PropInfo { name: "contain-intrinsic-size", syn: .Shorthand },
+    PropInfo { name: "marker", syn: .Shorthand },
+    PropInfo { name: "animation-range", syn: .Shorthand },
+    PropInfo { name: "scroll-timeline", syn: .Shorthand },
+    PropInfo { name: "view-timeline", syn: .Shorthand },
+    PropInfo { name: "position-try", syn: .Shorthand },
+    PropInfo { name: "text-box", syn: .Shorthand },
+    PropInfo { name: "offset", syn: .Shorthand },
+]
+
+/// The physical property a logical one means in horizontal left-to-right text.
+const LOGICAL_TO: [P; 48] = [
+    .MarginLeft, .MarginRight, .MarginTop, .MarginBottom,
+    .PaddingLeft, .PaddingRight, .PaddingTop, .PaddingBottom,
+    .Left, .Right, .Top, .Bottom,
+    .BorderLeftWidth, .BorderRightWidth, .BorderTopWidth, .BorderBottomWidth,
+    .BorderLeftStyle, .BorderRightStyle, .BorderTopStyle, .BorderBottomStyle,
+    .BorderLeftColor, .BorderRightColor, .BorderTopColor, .BorderBottomColor,
+    .BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius,
+    .Width, .Height, .MinWidth, .MinHeight,
+    .MaxWidth, .MaxHeight, .OverflowX, .OverflowY,
+    .OverscrollBehaviorX, .OverscrollBehaviorY, .ScrollMarginLeft, .ScrollMarginRight,
+    .ScrollMarginTop, .ScrollMarginBottom, .ScrollPaddingLeft, .ScrollPaddingRight,
+    .ScrollPaddingTop, .ScrollPaddingBottom, .ContainIntrinsicWidth, .ContainIntrinsicHeight,
+]
+
+/// What each shorthand sets, in the order CSSOM lists them.
+const SHORT_TO: [str; 78] = [
+    "",
+    "margin-top margin-right margin-bottom margin-left",
+    "padding-top padding-right padding-bottom padding-left",
+    "top right bottom left",
+    "border-top-width border-right-width border-bottom-width border-left-width",
+    "border-top-style border-right-style border-bottom-style border-left-style",
+    "border-top-color border-right-color border-bottom-color border-left-color",
+    "border-top-width border-top-style border-top-color",
+    "border-right-width border-right-style border-right-color",
+    "border-bottom-width border-bottom-style border-bottom-color",
+    "border-left-width border-left-style border-left-color",
+    "border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-image-source border-image-slice border-image-width border-image-outset border-image-repeat",
+    "border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius",
+    "border-image-source border-image-slice border-image-width border-image-outset border-image-repeat",
+    "margin-inline-start margin-inline-end",
+    "margin-block-start margin-block-end",
+    "padding-inline-start padding-inline-end",
+    "padding-block-start padding-block-end",
+    "inset-inline-start inset-inline-end",
+    "inset-block-start inset-block-end",
+    "border-inline-start-width border-inline-end-width",
+    "border-block-start-width border-block-end-width",
+    "border-inline-start-style border-inline-end-style",
+    "border-block-start-style border-block-end-style",
+    "border-inline-start-color border-inline-end-color",
+    "border-block-start-color border-block-end-color",
+    "border-inline-start-width border-inline-start-style border-inline-start-color",
+    "border-inline-end-width border-inline-end-style border-inline-end-color",
+    "border-block-start-width border-block-start-style border-block-start-color",
+    "border-block-end-width border-block-end-style border-block-end-color",
+    "border-inline-start-width border-inline-end-width border-inline-start-style border-inline-end-style border-inline-start-color border-inline-end-color",
+    "border-block-start-width border-block-end-width border-block-start-style border-block-end-style border-block-start-color border-block-end-color",
+    "outline-color outline-style outline-width",
+    "background-image background-position-x background-position-y background-size background-repeat background-attachment background-origin background-clip background-color",
+    "background-position-x background-position-y",
+    "flex-grow flex-shrink flex-basis",
+    "flex-direction flex-wrap",
+    "row-gap column-gap",
+    "grid-row-start grid-column-start grid-row-end grid-column-end",
+    "grid-row-start grid-row-end",
+    "grid-column-start grid-column-end",
+    "grid-template-rows grid-template-columns grid-template-areas",
+    "grid-template-rows grid-template-columns grid-template-areas grid-auto-rows grid-auto-columns grid-auto-flow",
+    "align-items justify-items",
+    "align-content justify-content",
+    "align-self justify-self",
+    "overflow-x overflow-y",
+    "list-style-position list-style-image list-style-type",
+    "font-style font-variant-ligatures font-variant-caps font-variant-numeric font-variant-east-asian font-variant-alternates font-variant-position font-variant-emoji font-weight font-stretch font-size line-height font-family font-optical-sizing font-size-adjust font-kerning font-feature-settings font-variation-settings",
+    "font-variant-ligatures font-variant-caps font-variant-numeric font-variant-east-asian font-variant-alternates font-variant-position font-variant-emoji",
+    "font-synthesis-weight font-synthesis-style font-synthesis-small-caps",
+    "text-decoration-line text-decoration-thickness text-decoration-style text-decoration-color",
+    "text-emphasis-style text-emphasis-color",
+    "text-wrap-mode text-wrap-style",
+    "white-space-collapse text-wrap-mode",
+    "-webkit-text-stroke-width -webkit-text-stroke-color",
+    "transition-property transition-duration transition-timing-function transition-delay transition-behavior",
+    "animation-duration animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-name animation-timeline animation-range-start animation-range-end",
+    "column-width column-count",
+    "column-rule-width column-rule-style column-rule-color",
+    "mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-composite mask-mode",
+    "mask-position-x mask-position-y",
+    "overscroll-behavior-x overscroll-behavior-y",
+    "scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left",
+    "scroll-margin-inline-start scroll-margin-inline-end",
+    "scroll-margin-block-start scroll-margin-block-end",
+    "scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left",
+    "scroll-padding-inline-start scroll-padding-inline-end",
+    "scroll-padding-block-start scroll-padding-block-end",
+    "container-name container-type",
+    "contain-intrinsic-width contain-intrinsic-height",
+    "marker-start marker-mid marker-end",
+    "animation-range-start animation-range-end",
+    "scroll-timeline-name scroll-timeline-axis",
+    "view-timeline-name view-timeline-axis",
+    "position-try-order position-try-fallbacks",
+    "text-box-trim text-box-edge",
+    "offset-position offset-path offset-distance offset-rotate offset-anchor",
+]
+
+/// Other names for the same property.
+const ALIASES: [(str, str); 113] = [
+    ("grid-gap", "gap"),
+    ("grid-row-gap", "row-gap"),
+    ("grid-column-gap", "column-gap"),
+    ("word-wrap", "overflow-wrap"),
+    ("line-clamp", "-webkit-line-clamp"),
+    ("-webkit-user-select", "user-select"),
+    ("-webkit-text-size-adjust", "text-size-adjust"),
+    ("-webkit-appearance", "appearance"),
+    ("-moz-appearance", "appearance"),
+    ("-webkit-print-color-adjust", "print-color-adjust"),
+    ("-webkit-column-break-before", "break-before"),
+    ("-webkit-column-break-after", "break-after"),
+    ("-webkit-column-break-inside", "break-inside"),
+    ("page-break-before", "break-before"),
+    ("page-break-after", "break-after"),
+    ("page-break-inside", "break-inside"),
+    ("-webkit-font-feature-settings", "font-feature-settings"),
+    ("-webkit-mask-box-image", "mask-image"),
+    ("-webkit-margin-start", "margin-inline-start"),
+    ("-webkit-margin-end", "margin-inline-end"),
+    ("-webkit-margin-before", "margin-block-start"),
+    ("-webkit-margin-after", "margin-block-end"),
+    ("-webkit-padding-start", "padding-inline-start"),
+    ("-webkit-padding-end", "padding-inline-end"),
+    ("-webkit-padding-before", "padding-block-start"),
+    ("-webkit-padding-after", "padding-block-end"),
+    ("-webkit-border-start", "border-inline-start"),
+    ("-webkit-border-end", "border-inline-end"),
+    ("-webkit-border-before", "border-block-start"),
+    ("-webkit-border-after", "border-block-end"),
+    ("-webkit-logical-width", "inline-size"),
+    ("-webkit-logical-height", "block-size"),
+    ("-webkit-min-logical-width", "min-inline-size"),
+    ("-webkit-max-logical-width", "max-inline-size"),
+    ("-webkit-min-logical-height", "min-block-size"),
+    ("-webkit-max-logical-height", "max-block-size"),
+    ("-epub-text-transform", "text-transform"),
+    ("-epub-word-break", "word-break"),
+    ("-webkit-align-content", "align-content"),
+    ("-webkit-align-items", "align-items"),
+    ("-webkit-align-self", "align-self"),
+    ("-webkit-animation", "animation"),
+    ("-webkit-animation-delay", "animation-delay"),
+    ("-webkit-animation-direction", "animation-direction"),
+    ("-webkit-animation-duration", "animation-duration"),
+    ("-webkit-animation-fill-mode", "animation-fill-mode"),
+    ("-webkit-animation-iteration-count", "animation-iteration-count"),
+    ("-webkit-animation-name", "animation-name"),
+    ("-webkit-animation-play-state", "animation-play-state"),
+    ("-webkit-animation-timing-function", "animation-timing-function"),
+    ("-webkit-backface-visibility", "backface-visibility"),
+    ("-webkit-background-clip", "background-clip"),
+    ("-webkit-background-origin", "background-origin"),
+    ("-webkit-background-size", "background-size"),
+    ("-webkit-border-radius", "border-radius"),
+    ("-webkit-border-bottom-left-radius", "border-bottom-left-radius"),
+    ("-webkit-border-bottom-right-radius", "border-bottom-right-radius"),
+    ("-webkit-border-top-left-radius", "border-top-left-radius"),
+    ("-webkit-border-top-right-radius", "border-top-right-radius"),
+    ("-webkit-box-shadow", "box-shadow"),
+    ("-webkit-box-sizing", "box-sizing"),
+    ("-webkit-clip-path", "clip-path"),
+    ("-webkit-column-count", "column-count"),
+    ("-webkit-column-gap", "column-gap"),
+    ("-webkit-column-rule", "column-rule"),
+    ("-webkit-column-rule-color", "column-rule-color"),
+    ("-webkit-column-rule-style", "column-rule-style"),
+    ("-webkit-column-rule-width", "column-rule-width"),
+    ("-webkit-column-span", "column-span"),
+    ("-webkit-column-width", "column-width"),
+    ("-webkit-columns", "columns"),
+    ("-webkit-filter", "filter"),
+    ("-webkit-flex", "flex"),
+    ("-webkit-flex-basis", "flex-basis"),
+    ("-webkit-flex-direction", "flex-direction"),
+    ("-webkit-flex-flow", "flex-flow"),
+    ("-webkit-flex-grow", "flex-grow"),
+    ("-webkit-flex-shrink", "flex-shrink"),
+    ("-webkit-flex-wrap", "flex-wrap"),
+    ("-webkit-justify-content", "justify-content"),
+    ("-webkit-mask", "mask"),
+    ("-webkit-mask-clip", "mask-clip"),
+    ("-webkit-mask-composite", "mask-composite"),
+    ("-webkit-mask-image", "mask-image"),
+    ("-webkit-mask-origin", "mask-origin"),
+    ("-webkit-mask-position", "mask-position"),
+    ("-webkit-mask-position-x", "mask-position-x"),
+    ("-webkit-mask-position-y", "mask-position-y"),
+    ("-webkit-mask-repeat", "mask-repeat"),
+    ("-webkit-mask-size", "mask-size"),
+    ("-webkit-opacity", "opacity"),
+    ("-webkit-order", "order"),
+    ("-webkit-perspective", "perspective"),
+    ("-webkit-perspective-origin", "perspective-origin"),
+    ("-webkit-shape-image-threshold", "shape-image-threshold"),
+    ("-webkit-shape-margin", "shape-margin"),
+    ("-webkit-shape-outside", "shape-outside"),
+    ("-webkit-text-emphasis", "text-emphasis"),
+    ("-webkit-text-emphasis-color", "text-emphasis-color"),
+    ("-webkit-text-emphasis-position", "text-emphasis-position"),
+    ("-webkit-text-emphasis-style", "text-emphasis-style"),
+    ("-webkit-text-orientation", "text-orientation"),
+    ("-webkit-transform", "transform"),
+    ("-webkit-transform-origin", "transform-origin"),
+    ("-webkit-transform-style", "transform-style"),
+    ("-webkit-transition", "transition"),
+    ("-webkit-transition-delay", "transition-delay"),
+    ("-webkit-transition-duration", "transition-duration"),
+    ("-webkit-transition-property", "transition-property"),
+    ("-webkit-transition-timing-function", "transition-timing-function"),
+    ("-webkit-writing-mode", "writing-mode"),
+    ("-webkit-hyphenate-character", "hyphenate-character"),
+    ("-webkit-backdrop-filter", "backdrop-filter"),
+]
+
+/// Lookup tables built once per document.
+pub struct Props {
+    priv by_name: Map<str, u16> = Map.new()
+    priv longhands: Vec<Vec<P>> = []       // by shorthand
+}
+
+pub fn Props.new() -> Props {
+    let m = Map.with_capacity<str, u16>(700)
+    for i in 2..PROP_COUNT.to_u64() { m.insert(PROPS[i].name.clone(), i.to_u16()) }
+    for a in ALIASES {
+        let id = m.get_cloned_str(a.1) ?? 0
+        m.insert(a.0.clone(), id)
+    }
+    let longs: Vec<Vec<P>> = []
+    for s in SHORT_TO {
+        let v: Vec<P> = []
+        if s.len() > 0 { for w in s.split(" ") { v.push(P.of((m.get_cloned_str(w) ?? 0).to_u64())) } }
+        longs.push(move v)
+    }
+    Props { by_name: move m, longhands: move longs }
+}
+
+/// The property with this name in any case, aliases included. `P.Custom` for `--x`, `P.None` if unknown.
+pub fn Props.find(t: Props, name: str) -> P {
+    if name.starts_with("--") { return if name.len() > 2 { .Custom } else { .None } }
+    if t.by_name.get_view_str(name) is .Some(i) { return P.of(i.to_u64()) }
+    let b: [u8] = name
+    for c in b {
+        if c >= 'A' && c <= 'Z' {
+            let low = std.text.ascii_lower_str(name)
+            return P.of((t.by_name.get_cloned_str(low) ?? 0).to_u64())
+        }
+    }
+    .None
+}
+
+/// The longhands of a shorthand; empty for anything else, and for `all`.
+pub fn Props.longhands_of(t: Props, p: P) -> view Vec<P> {
+    let i = p.index()
+    if i < LOGICALS.to_u64() { t.longhands[0] } else { t.longhands[i - LOGICALS.to_u64()] }
+}
+
+@inline
+pub fn P.syn(p: P) -> Syn { PROPS[p.index()].syn }
+/// The initial value as `getComputedStyle` writes it.
+pub fn P.initial(p: P) -> str { PROPS[p.index()].initial.clone() }
+pub fn P.css_name(p: P) -> str { PROPS[p.index()].name.clone() }
+@inline
+pub fn P.inherited(p: P) -> bool { PROPS[p.index()].flags & INHERITED != 0 }
+@inline
+pub fn P.early(p: P) -> bool { PROPS[p.index()].flags & EARLY != 0 }
+pub fn P.is_shorthand(p: P) -> bool { p.index() >= LOGICALS.to_u64() }
+@inline
+pub fn P.is_logical(p: P) -> bool { p.index() >= LONGHANDS.to_u64() && p.index() < LOGICALS.to_u64() }
+
+/// The physical property a longhand ends up as.
+pub fn P.physical(p: P, rtl: bool) -> P {
+    if !p.is_logical() { return p }
+    let q = LOGICAL_TO[p.index() - LONGHANDS.to_u64()]
+    if !rtl { return q }
+    match q {
+        .MarginLeft => .MarginRight
+        .MarginRight => .MarginLeft
+        .PaddingLeft => .PaddingRight
+        .PaddingRight => .PaddingLeft
+        .Left => .Right
+        .Right => .Left
+        .BorderLeftWidth => .BorderRightWidth
+        .BorderRightWidth => .BorderLeftWidth
+        .BorderLeftStyle => .BorderRightStyle
+        .BorderRightStyle => .BorderLeftStyle
+        .BorderLeftColor => .BorderRightColor
+        .BorderRightColor => .BorderLeftColor
+        .BorderTopLeftRadius => .BorderTopRightRadius
+        .BorderTopRightRadius => .BorderTopLeftRadius
+        .BorderBottomLeftRadius => .BorderBottomRightRadius
+        .BorderBottomRightRadius => .BorderBottomLeftRadius
+        .ScrollMarginLeft => .ScrollMarginRight
+        .ScrollMarginRight => .ScrollMarginLeft
+        .ScrollPaddingLeft => .ScrollPaddingRight
+        .ScrollPaddingRight => .ScrollPaddingLeft
+        _ => q
+    }
+}
+
+/// Position of a keyword (given in any case) in the property's list.
+pub fn P.keyword(p: P, word: [u8]) -> Option<u8> {
+    let list: [u8] = PROPS[p.index()].keywords
+    let at: u64 = 0
+    let n: u8 = 0
+    while at < list.len() {
+        let e = at
+        while e < list.len() && list[e] != ' ' { e += 1 }
+        if e - at == word.len() && eq_ci(word, list[at..e]) { return .Some(n) }
+        n += 1
+        at = e + 1
+    }
+    .None
+}
+
+/// The keyword at a position in the property's list.
+pub fn P.keyword_at(p: P, n: u8) -> str {
+    let list: [u8] = PROPS[p.index()].keywords
+    let at: u64 = 0
+    let k: u8 = 0
+    while at < list.len() {
+        let e = at
+        while e < list.len() && list[e] != ' ' { e += 1 }
+        if k == n { return PROPS[p.index()].keywords[at..e] }
+        k += 1
+        at = e + 1
+    }
+    ""
+}
