@@ -140,6 +140,23 @@ pub fn Doc.insert_before(mut d: Doc, parent: u32, node: u32, before: u32) {
     }
 }
 
+/// `insert_before` for a node the parser just made or took out.
+@inline
+fn Doc.place_new(mut d: Doc, parent: u32, node: u32, before: u32) {
+    if d.record { d.insert_before(parent, node, before) } else { d.put(parent, node, before) }
+}
+
+/// Adds to the end of a text node.
+@inline
+fn Doc.append_data(mut d: Doc, n: u32, s: str) {
+    if d.record {
+        d.set_data(n, std.text.concat(d.texts[d.nodes[n].data], s))
+        return
+    }
+    d.texts[d.nodes[n].data].push(s)
+    d.data_changed(n)
+}
+
 /// Links a parentless node into place.
 priv fn Doc.put(mut d: Doc, parent: u32, node: u32, before: u32) {
     let prev = if before == 0 { d.nodes[parent].last } else { d.nodes[before].prev }
@@ -175,6 +192,7 @@ priv fn Doc.arrive(mut d: Doc, top: u32, last: bool) {
             let id = d.elems[e].id
             if id != 0 && shadow == 0 { d.id_here(id, at, last && at == top && d.nodes[top].first == 0) }
             if d.notifies(at) { d.events.push(Event { kind: .Connected, node: at }) }
+            if d.nodes[at].name == dom.names.INPUT || d.nodes[at].name == dom.names.OPTION { d.form_arrived(at) }
             let tree = d.elems[e].shadow
             if tree != 0 {
                 d.nodes[tree].flags = d.nodes[tree].flags | CONNECTED | IN_SHADOW | DIRTY_LAYOUT | BELOW

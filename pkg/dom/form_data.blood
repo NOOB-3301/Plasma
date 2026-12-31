@@ -1,0 +1,224 @@
+/// Submitting a form: which entries go, how they are encoded, and where to.
+namespace dom
+
+pub enum EntryValue {
+    Text(str)
+    File(File)
+}
+
+/// One `name=value` of a submission or a FormData.
+pub struct Entry {
+    pub name: str
+    pub value: EntryValue
+}
+
+/// The entry list of a form, with `submitter` (0 = none) as the button that was pressed. `x` and `y` are the
+/// place in an image button.
+pub fn Doc.form_entries(d: Doc, form: u32, submitter: u32, x: i32, y: i32) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for n in d.form_elements(form) {
+        let tag = d.nodes[n].name
+        if d.is_disabled(n) || d.is_in_datalist(n) { continue }
+        let name = d.attr_or_empty(n, dom.names.NAME).to_owned()
+        let t = InputType.Text
+        match tag {
+            dom.names.INPUT => { t = d.input_type(n) }
+            dom.names.BUTTON => { t = .Button }
+            dom.names.SELECT | dom.names.TEXTAREA => {}
+            _ => { continue }
+        }
+        if t.is_button() && n != submitter { continue }
+        if (t == InputType.Checkbox || t == InputType.Radio) && !d.is_checked(n) { continue }
+        if t == InputType.Image {
+            let lead = if name.len() > 0 { "$name." } else { "" }
+            out.push(Entry { name: "${lead}x", value: .Text("$x") })
+            out.push(Entry { name: "${lead}y", value: .Text("$y") })
+            continue
+        }
+        if name.len() == 0 { continue }
+        if tag == dom.names.SELECT {
+            let multiple = d.has_attr(n, dom.names.MULTIPLE)
+            let only = if multiple { 0 } else { d.selected_option(n) }
+            let at = d.next_option(n, 0)
+            while at != 0 {
+                let on = if multiple { d.is_selected(at) } else { at == only }
+                if on && !d.is_disabled(at) { out.push(Entry { name: name.clone(), value: .Text(d.option_value(at)) }) }
+                at = d.next_option(n, at)
+            }
+            continue
+        }
+        if t == InputType.File {
+            if d.elems[d.nodes[n].data].form is .Some(f) && f.view().files.len() > 0 {
+                for file in f.view().files { out.push(Entry { name: name.clone(), value: .File(file.clone()) }) }
+            } else {
+                let none = File { name: "", mime: "application/octet-stream", bytes: [] }
+                out.push(Entry { name, value: .File(none) })
+            }
+            continue
+        }
+        if t == InputType.Hidden && std.text.eq_ignore_ascii_case(name, "_charset_") {
+            out.push(Entry { name, value: .Text("UTF-8") })
+            continue
+        }
+        out.push(Entry { name, value: .Text(d.value(n)) })
+        if (tag == dom.names.TEXTAREA || t.is_text() || t == InputType.Hidden) && d.attr(n, dom.names.DIRNAME) is .Some(dir) {
+            if dir.len() > 0 {
+                let way = if d.attr_is(n, dom.names.DIR, "rtl") { "rtl" } else { "ltr" }
+                out.push(Entry { name: dir.to_owned(), value: .Text(way) })
+            }
+        }
+    }
+    out
+}
+
+priv fn Doc.is_in_datalist(d: Doc, n: u32) -> bool {
+    let at = d.nodes[n].parent
+    while at != 0 {
+        if d.is_html(at, dom.names.DATALIST) { return true }
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Dialog }
+
+@derive(Copy, Eq, Show)
+pub enum Encoding { Url, Multipart, Plain }
+
+/// Where a form goes, after the overrides on the button that was pressed.
+pub struct Submission {
+    pub action: str        // as written; empty means the document's own address
+    pub method: Method
+    pub encoding: Encoding
+    pub target: str
+    pub no_validate: bool
+}
+
+pub fn Doc.submission(d: Doc, form: u32, submitter: u32) -> Submission {
+    let method = d.pick(form, submitter, dom.names.METHOD, dom.names.FORMMETHOD)
+    let encoding = d.pick(form, submitter, dom.names.ENCTYPE, dom.names.FORMENCTYPE)
+    Submission {
+        action: trim_spaces(d.pick(form, submitter, dom.names.ACTION, dom.names.FORMACTION)),
+        method: if std.text.eq_ignore_ascii_case(method, "post") { .Post }
+            else if std.text.eq_ignore_ascii_case(method, "dialog") { .Dialog }
+            else { .Get },
+        encoding: if std.text.eq_ignore_ascii_case(encoding, "multipart/form-data") { .Multipart }
+            else if std.text.eq_ignore_ascii_case(encoding, "text/plain") { .Plain }
+            else { .Url },
+        target: d.pick(form, submitter, dom.names.TARGET, dom.names.FORMTARGET),
+        no_validate: d.has_attr(form, dom.names.NOVALIDATE)
+            || (submitter != 0 && d.has_attr(submitter, dom.names.FORMNOVALIDATE)),
+    }
+}
+
+priv fn Doc.pick(d: Doc, form: u32, submitter: u32, name: u32, override_name: u32) -> str {
+    if submitter != 0 && d.attr(submitter, override_name) is .Some(v) { return v.to_owned() }
+    d.attr_or_empty(form, name).to_owned()
+}
+
+/// A button that submits its form.
+pub fn Doc.is_submit_button(d: Doc, n: u32) -> bool {
+    if d.is_html(n, dom.names.INPUT) {
+        let t = d.input_type(n)
+        return t == InputType.Submit || t == InputType.Image
+    }
+    d.is_html(n, dom.names.BUTTON) && !d.attr_is(n, dom.names.TYPE, "button") && !d.attr_is(n, dom.names.TYPE, "reset")
+}
+
+/// The button that Enter in a text field presses, or 0.
+pub fn Doc.default_button(d: Doc, form: u32) -> u32 {
+    for n in d.form_elements(form) {
+        if d.is_submit_button(n) { return n }
+    }
+    0
+}
+
+/// Whether Enter in a field submits a form without a submit button: only when it has a single such field.
+pub fn Doc.enter_submits(d: Doc, form: u32) -> bool {
+    let fields: u32 = 0
+    for n in d.form_elements(form) {
+        if !d.is_html(n, dom.names.INPUT) { continue }
+        let t = d.input_type(n)
+        if t.is_text() || (t.is_numeric() && t != InputType.Range) { fields += 1 }
+    }
+    fields <= 1
+}
+
+/// `application/x-www-form-urlencoded`. A file goes as its name.
+pub fn encode_url(entries: Vec<Entry>) -> str {
+    let out = std.text.Builder.new()
+    for e in entries {
+        if out.len() > 0 { out.push_str("&") }
+        push_url(with_crlf(e.name), mut out)
+        out.push_str("=")
+        match e.value {
+            .Text(s) => push_url(with_crlf(s), mut out),
+            .File(f) => push_url(f.name, mut out),
+        }
+    }
+    out.finish()
+}
+
+/// Percent-encodes for a form: letters, digits and `*-._` stay, a space becomes a plus.
+pub fn push_url(s: str, mut out: std.text.Builder) {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if std.text.is_ascii_alnum(c) || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_str("+")
+        } else {
+            out.push_str("%")
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// `text/plain` encoding.
+pub fn encode_plain(entries: Vec<Entry>) -> str {
+    let out = ""
+    for e in entries {
+        out.push(with_crlf(e.name))
+        out.push("=")
+        match e.value {
+            .Text(s) => out.push(with_crlf(s)),
+            .File(f) => out.push(f.name),
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+/// `multipart/form-data`. The request's content type is `multipart/form-data; boundary=` and `boundary`.
+pub fn encode_multipart(entries: Vec<Entry>, boundary: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${quote(with_crlf(e.name))}\"")
+        match e.value {
+            .Text(s) => {
+                out.push_str("\r\n\r\n")
+                out.push_str(with_crlf(s))
+            }
+            .File(f) => {
+                let mime = if f.mime.len() == 0 { "application/octet-stream" } else { f.mime.clone() }
+                out.push_str("; filename=\"${quote(f.name)}\"\r\nContent-Type: $mime\r\n\r\n")
+                out.push_bytes(f.bytes)
+            }
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    out.into_vec()
+}
+
+priv fn quote(s: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(s, "\r", "%0D"), "\n", "%0A"), "\"", "%22")
+}
+
+/// Every line break as CR LF.
+priv fn with_crlf(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    std.text.replace(plain_newlines(s), "\n", "\r\n")
+}

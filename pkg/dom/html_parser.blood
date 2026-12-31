@@ -1,0 +1,770 @@
+/// The HTML tree builder: the stack of open elements, the list of active formatting elements, and the
+/// public `Parser`. The rules for each insertion mode are in `html_modes.blood`.
+///
+/// Whole documents: `let p = Parser.new(mut d, d.root)`, `p.feed(bytes)` as input arrives, `p.finish()` when it ends, and
+/// `p.next(mut d)` until it answers Done. `innerHTML`: `d.parse_fragment(context, html)`.
+///
+/// Scripts: when `next` answers Script, the caller runs (or skips) it, calls `p.script_done()`, and goes on with
+/// `next`. While a script runs, `document.write(s)` is `p.write(s)` followed by the same `next` loop until it answers
+/// NeedMore; a script written that way is run inside that loop and has its own `script_done`.
+namespace dom
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+enum Mode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
+}
+
+/// An open element. `key` is the name atom for an HTML element, and that plus SVG_KEY or MATH_KEY for others, so
+/// that comparing keys with a name asks "is it this HTML element".
+@derive(Copy)
+struct Open {
+    node: u32
+    key: u32
+}
+
+const SVG_KEY: u32 = 1073741824
+const MATH_KEY: u32 = 2147483648
+
+fn key_of(name: u32, ns: Ns) -> u32 {
+    match ns {
+        .Svg => name | SVG_KEY,
+        .MathMl => name | MATH_KEY,
+        _ => name,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Script(u32)   // run this script now
+    NeedMore
+    Done
+}
+
+pub struct Parser {
+    priv input: str = ""
+    priv ended: bool = false         // no more input will come
+    priv carry: Vec<u8> = []         // a UTF-8 sequence cut by the end of a chunk
+    priv started: bool = false       // past the place for a byte order mark
+    priv after_cr: bool = false
+    priv points: Vec<u64> = []       // per running script: how much input follows its insertion point
+    lx: Lexer = Lexer {}
+    document: u32                    // the Document or Fragment being filled
+    context: u32 = 0                 // fragment case: the element whose content this is
+    context_key: u32 = 0
+    scripting: bool = true
+    allow_shadow: bool = true        // `<template shadowrootmode>` makes a shadow root
+    mode: Mode = .Initial
+    after_text: Mode = .InBody       // the mode to go back to from Text and InTableText
+    template_modes: Vec<Mode> = []
+    open: Vec<Open> = []
+    formatting: Vec<u32> = []        // 0 is a marker
+    head: u32 = 0
+    form: u32 = 0
+    frameset_ok: bool = true
+    foster: bool = false
+    skip_newline: bool = false       // right after <pre>, <listing> or <textarea>
+    p_open: u32 = 0                  // how many <p> are open; most checks for one end here
+    templates: u32 = 0               // how many <template> are open
+    table_text: str = ""
+    script: u32 = 0                  // a script whose end tag was just read
+    stopped: bool = false
+    has_selected_content: bool = false
+}
+
+/// A parser that fills `document`, a Document node with no children. With `scripting`, `<noscript>` holds plain text and
+/// scripts are reported (only in the main document).
+pub fn Parser.new(document: u32, scripting: bool = true) -> Parser { Parser { document, scripting } }
+
+/// Turns off declarative shadow roots, as for `DOMParser` and `innerHTML`.
+pub fn Parser.without_shadow(move p: Parser) -> Parser {
+    p.allow_shadow = false
+    p
+}
+
+/// Adds UTF-8 input, in chunks of any size. Bad bytes become U+FFFD, a byte order mark at the start is dropped.
+pub fn Parser.feed(mut p: Parser, bytes: [u8]) {
+    if p.carry.len() > 0 {
+        let joined = std.mem.replace(mut p.carry, [])
+        joined.push_bytes(bytes)
+        p.feed_whole(joined)
+    } else {
+        p.feed_whole(bytes)
+    }
+}
+
+priv fn Parser.feed_whole(mut p: Parser, bytes: [u8]) {
+    if !p.started && bytes.len() < 3 && bytes.len() > 0 && bytes[0] == 0xEF {
+        p.carry = bytes.to_vec()
+        return
+    }
+    let from: u64 = 0
+    if !p.started && bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { from = 3 }
+    if bytes.len() > 0 { p.started = true }
+    let end = bytes.len()
+    if end > from { end = cut_point(bytes, from) }
+    if end < bytes.len() { p.carry = bytes[end..].to_vec() }
+    let text: str = std.bytes.to_str(bytes[from..end]) ?? std.text.from_utf8_lossy(bytes[from..end])
+    p.feed_str(move text)
+}
+
+/// Where the last complete sequence ends.
+priv fn cut_point(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = n
+    // At most three continuation bytes back is the lead byte.
+    while i > from && n - i < 4 {
+        i -= 1
+        let c = b[i]
+        if c < 0x80 { return n }
+        if c >= 0xC0 {
+            let need: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }
+            return if n - i < need { i } else { n }
+        }
+    }
+    n
+}
+
+/// Adds text. The whole input at once is taken over without a copy.
+pub fn Parser.feed_str(mut p: Parser, move s: str) {
+    p.started = true
+    let s = p.normalize(move s)
+    let gap = s.len()
+    if p.input.len() == p.lx.pos && p.points.is_empty() {
+        p.input = s
+        p.lx.pos = 0
+        return
+    }
+    p.compact()
+    p.input.push(s)
+    for i in 0..p.points.len() { p.points[i] = p.points[i] + gap }
+}
+
+/// CR LF and lone CR become LF, also when a chunk ends between the two.
+priv fn Parser.normalize(mut p: Parser, move s: str) -> str {
+    if s.len() == 0 { return s }
+    let skip = p.after_cr && s.byte(0) == '\n'
+    p.after_cr = s.byte(s.len() - 1) == '\r'
+    if skip { s = s[1..].clone() }
+    if std.bytes.find_byte(s, 0, s.len(), '\r') == s.len() { return s }
+    plain_newlines(s)
+}
+
+/// CR LF and lone CR as LF.
+fn plain_newlines(s: str) -> str {
+    let b: [u8] = s
+    let out: str = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    loop {
+        let cr = std.bytes.find_byte(b, from, b.len(), '\r')
+        out.push(s[from..cr])
+        if cr == b.len() { break }
+        out.push("\n")
+        from = if cr + 1 < b.len() && b[cr + 1] == '\n' { cr + 2 } else { cr + 1 }
+    }
+    out
+}
+
+/// Drops the input that was read.
+priv fn Parser.compact(mut p: Parser) {
+    if p.lx.pos == 0 { return }
+    p.input = p.input[p.lx.pos..].clone()
+    p.lx.pos = 0
+}
+
+/// The input is complete.
+pub fn Parser.finish(mut p: Parser) {
+    if p.carry.len() > 0 {
+        let rest = std.mem.replace(mut p.carry, [])
+        p.feed_str(std.text.from_utf8_lossy(rest))
+    }
+    p.ended = true
+}
+
+/// `document.write` from the script being run: puts `s` at the insertion point. Follow it with `next` until NeedMore.
+pub fn Parser.write(mut p: Parser, s: str) {
+    p.compact()
+    let s = p.normalize(s.clone())
+    let after = if p.points.len() > 0 { p.points[p.points.len() - 1] } else { 0 }
+    let at = p.input.len() - after
+    let new: str = std.text.with_capacity(p.input.len() + s.len())
+    new.push(p.input[..at])
+    new.push(s)
+    new.push(p.input[at..])
+    p.input = new
+}
+
+/// The script last reported has run.
+pub fn Parser.script_done(mut p: Parser) { let _ = p.points.try_pop() }
+
+/// Whether a script this parser reported is running, so that `document.write` goes to it.
+pub fn Parser.is_in_script(p: Parser) -> bool { p.points.len() > 0 }
+
+/// Reads on until something needs the caller.
+pub fn Parser.next(mut p: Parser, mut d: Doc) -> Step {
+    if p.stopped { return .Done }
+    let input = std.mem.replace(mut p.input, "")
+    let in_script = p.points.len() > 0
+    let limit = if in_script { input.len() - p.points[p.points.len() - 1] } else { input.len() }
+    let last = p.ended && !in_script
+    let step: Step = .NeedMore
+    loop {
+        p.lx.in_foreign = p.is_foreign_top()
+        if !p.lx.scan(input, limit, last, mut d.atoms) { break }
+        p.token(input, mut d)
+        if p.script != 0 {
+            step = .Script(p.script)
+            p.script = 0
+            p.points.push(input.len() - p.lx.pos)
+            break
+        }
+        if p.stopped {
+            step = .Done
+            break
+        }
+    }
+    p.input = input
+    step
+}
+
+/// Parses a whole document's text into an empty Document node, scripts unrun.
+pub fn Doc.parse_document(mut d: Doc, document: u32, move html: str, scripting: bool = false) {
+    let p = Parser.new(document, scripting)
+    p.feed_str(move html)
+    p.finish()
+    while p.next(mut d) is .Script(_) { p.script_done() }
+}
+
+/// Parses `html` as the content of `context` (for `innerHTML`, `insertAdjacentHTML`, `DOMParser`-less fragments) into a new Fragment.
+/// Scripts in it are marked as done. `shadow` allows declarative shadow roots (`setHTMLUnsafe`).
+pub fn Doc.parse_fragment(mut d: Doc, context: u32, move html: str, scripting: bool = true, shadow: bool = false) -> u32 {
+    let top = d.new_fragment()
+    let p = Parser.for_fragment(d, context, top, scripting)
+    p.allow_shadow = shadow
+    p.feed_str(move html)
+    p.finish()
+    while p.next(mut d) is .Script(_) { p.script_done() }
+    top
+}
+
+fn Parser.for_fragment(d: Doc, context: u32, top: u32, scripting: bool) -> Parser {
+    let key = key_of(d.nodes[context].name, d.nodes[context].ns)
+    let p = Parser { document: top, scripting, context, context_key: key, mode: .InBody }
+    p.push(top, dom.names.HTML)
+    match key {
+        dom.names.TITLE | dom.names.TEXTAREA => { p.lx.mode = .Rcdata }
+        dom.names.STYLE | dom.names.XMP | dom.names.IFRAME | dom.names.NOEMBED | dom.names.NOFRAMES => {
+            p.lx.mode = .Rawtext
+        }
+        dom.names.SCRIPT => { p.lx.mode = .Script }
+        dom.names.NOSCRIPT => { if scripting { p.lx.mode = .Rawtext } }
+        dom.names.PLAINTEXT => { p.lx.mode = .Plaintext }
+        dom.names.TEMPLATE => { p.template_modes.push(.InTemplate) }
+        _ => {}
+    }
+    p.reset_mode()
+    let at = context
+    while at != 0 && p.form == 0 {
+        if d.is_html(at, dom.names.FORM) { p.form = at }
+        at = d.nodes[at].parent
+    }
+    p
+}
+
+// ---- The stack of open elements
+
+@inline
+fn Parser.top_key(p: Parser) -> u32 {
+    if p.open.len() == 0 { 0 } else { p.open[p.open.len() - 1].key }
+}
+
+@inline
+fn Parser.top(p: Parser) -> u32 { p.open[p.open.len() - 1].node }
+
+/// The adjusted current node: the context element while only the root is open.
+@inline
+fn Parser.adjusted(p: Parser) -> Open {
+    if p.open.len() == 1 && p.context != 0 { return Open { node: p.context, key: p.context_key } }
+    p.open[p.open.len() - 1]
+}
+
+@inline
+fn Parser.is_foreign_top(p: Parser) -> bool { p.open.len() > 0 && p.adjusted().key >= SVG_KEY }
+
+@inline
+fn Parser.push(mut p: Parser, node: u32, key: u32) {
+    p.open.push(Open { node, key })
+    if key == dom.names.P { p.p_open += 1 }
+    if key == dom.names.TEMPLATE { p.templates += 1 }
+}
+
+@inline
+fn Parser.pop(mut p: Parser, mut d: Doc) {
+    let .Some(gone) = p.open.try_pop() else { return }
+    if gone.key == dom.names.P { p.p_open -= 1 }
+    if gone.key == dom.names.TEMPLATE { p.close_template(gone.node, mut d) }
+    if gone.key == dom.names.OPTION && p.has_selected_content { d.show_selected(gone.node) }
+}
+
+/// A template that stood for a declarative shadow root never becomes part of the page.
+priv fn Parser.close_template(mut p: Parser, node: u32, mut d: Doc) {
+    p.templates -= 1
+    let e = d.nodes[node].data
+    if d.nodes[d.elems[e].content].kind == Kind.ShadowRoot {
+        d.elems[e].content = 0
+        d.free_subtree(node)
+    }
+}
+
+/// Pops up to and including the nearest element with this key.
+fn Parser.pop_to(mut p: Parser, key: u32, mut d: Doc) {
+    while p.open.len() > 0 {
+        let done = p.top_key() == key
+        p.pop(mut d)
+        if done { break }
+    }
+}
+
+/// Takes an element out of the middle of the stack.
+fn Parser.drop_open(mut p: Parser, i: u64) {
+    let .Some(gone) = p.open.try_remove(i) else { return }
+    if gone.key == dom.names.P { p.p_open -= 1 }
+}
+
+fn Parser.open_index(p: Parser, node: u32) -> Option<u64> {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Scope { Plain, List, Button, Table }
+
+fn is_boundary(key: u32, scope: Scope) -> bool {
+    if scope == Scope.Table { return key == dom.names.HTML || key == dom.names.TABLE || key == dom.names.TEMPLATE }
+    if key < SVG_KEY {
+        if dom.names.bits_of(key) & dom.names.SCOPING != 0 { return true }
+        return match scope {
+            .List => key == dom.names.OL || key == dom.names.UL,
+            .Button => key == dom.names.BUTTON,
+            _ => false,
+        }
+    }
+    is_text_point(key) || key == dom.names.ANNOTATION_XML | MATH_KEY || is_svg_point(key)
+}
+
+/// MathML text integration points.
+fn is_text_point(key: u32) -> bool {
+    if key < MATH_KEY { return false }
+    let n = key ^ MATH_KEY
+    n == dom.names.MI || n == dom.names.MO || n == dom.names.MN || n == dom.names.MS || n == dom.names.MTEXT
+}
+
+/// SVG elements that hold HTML.
+fn is_svg_point(key: u32) -> bool {
+    key == dom.names.FOREIGNOBJECT | SVG_KEY || key == dom.names.DESC | SVG_KEY || key == dom.names.TITLE | SVG_KEY
+}
+
+fn Parser.has_in_scope(p: Parser, key: u32, scope: Scope) -> bool {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        let k = p.open[i].key
+        if k == key { return true }
+        if is_boundary(k, scope) { return false }
+    }
+    false
+}
+
+@inline
+fn is_heading(key: u32) -> bool {
+    match key {
+        dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 => true,
+        _ => false,
+    }
+}
+
+@inline
+fn is_section(key: u32) -> bool { key == dom.names.TBODY || key == dom.names.THEAD || key == dom.names.TFOOT }
+
+/// Pops elements whose end tag may be left out, except those with the name `keep`.
+@inline
+fn Parser.close_implied(mut p: Parser, keep: u32, mut d: Doc) {
+    loop {
+        let k = p.top_key()
+        if k == keep || k >= SVG_KEY || dom.names.bits_of(k) & dom.names.IMPLIED == 0 { return }
+        p.pop(mut d)
+    }
+}
+
+/// The thorough variant, for the end of a template.
+fn Parser.close_implied_all(mut p: Parser, mut d: Doc) {
+    loop {
+        let k = p.top_key()
+        if k >= SVG_KEY { return }
+        let more = dom.names.bits_of(k) & dom.names.IMPLIED != 0 || is_section(k)
+        match k {
+            dom.names.CAPTION | dom.names.COLGROUP | dom.names.TD | dom.names.TH | dom.names.TR => {}
+            _ => { if !more { return } }
+        }
+        p.pop(mut d)
+    }
+}
+
+/// Closes an open `<p>` that is in button scope.
+@inline
+fn Parser.close_p(mut p: Parser, mut d: Doc) {
+    if p.p_open == 0 { return }
+    if p.has_in_scope(dom.names.P, .Button) { p.close_p_now(mut d) }
+}
+
+fn Parser.close_p_now(mut p: Parser, mut d: Doc) {
+    p.close_implied(dom.names.P, mut d)
+    p.pop_to(dom.names.P, mut d)
+}
+
+/// Pops to a table, a table section or a row (or the root).
+fn Parser.clear_to(mut p: Parser, level: u32, mut d: Doc) {
+    loop {
+        let k = p.top_key()
+        if k == dom.names.HTML || k == dom.names.TEMPLATE || k == level { return }
+        if level == dom.names.TBODY && is_section(k) { return }
+        if p.open.len() <= 1 { return }
+        p.pop(mut d)
+    }
+}
+
+/// "Reset the insertion mode appropriately".
+fn Parser.reset_mode(mut p: Parser) {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let key = if last && p.context != 0 { p.context_key } else { p.open[i].key }
+        let mode: Option<Mode> = match key {
+            dom.names.TD | dom.names.TH => if last { .None } else { .Some(.InCell) },
+            dom.names.TR => .Some(.InRow),
+            dom.names.TBODY | dom.names.THEAD | dom.names.TFOOT => .Some(.InTableBody),
+            dom.names.CAPTION => .Some(.InCaption),
+            dom.names.COLGROUP => .Some(.InColumnGroup),
+            dom.names.TABLE => .Some(.InTable),
+            dom.names.TEMPLATE => .Some(p.template_modes[p.template_modes.len() - 1]),
+            dom.names.HEAD => if last { .None } else { .Some(.InHead) },
+            dom.names.BODY => .Some(.InBody),
+            dom.names.FRAMESET => .Some(.InFrameset),
+            dom.names.HTML => .Some(if p.head == 0 { .BeforeHead } else { .AfterHead }),
+            _ => .None,
+        }
+        if mode is .Some(m) {
+            p.mode = m
+            return
+        }
+    }
+    p.mode = .InBody
+}
+
+// ---- Putting nodes in the tree
+
+/// The place for a new node: `(parent, before)`. `target` overrides the current node when not 0.
+@inline
+fn Parser.place(p: Parser, d: Doc, target: u32) -> (u32, u32) {
+    let at = if target != 0 { target } else { p.top() }
+    if p.foster && d.nodes[at].kind == Kind.Element && d.nodes[at].ns == Ns.Html { return p.foster_place(d, at) }
+    (inside(d, at), 0)
+}
+
+/// Where children of `n` go: into a template's contents.
+@inline
+fn inside(d: Doc, n: u32) -> u32 {
+    if d.nodes[n].name == dom.names.TEMPLATE && d.nodes[n].kind == Kind.Element {
+        let content = d.elems[d.nodes[n].data].content
+        if content != 0 { return content }
+    }
+    n
+}
+
+/// Content that a table can't hold goes before the table.
+fn Parser.foster_place(p: Parser, d: Doc, at: u32) -> (u32, u32) {
+    let key = d.nodes[at].name
+    if key != dom.names.TABLE && key != dom.names.TR && !is_section(key) { return (inside(d, at), 0) }
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].key == dom.names.TEMPLATE { return (inside(d, p.open[i].node), 0) }
+        if p.open[i].key == dom.names.TABLE {
+            let table = p.open[i].node
+            let parent = d.nodes[table].parent
+            if parent != 0 { return (parent, table) }
+            return (inside(d, p.open[i - 1].node), 0)
+        }
+    }
+    (p.open[0].node, 0)
+}
+
+fn Parser.insert_node(p: Parser, node: u32, target: u32, mut d: Doc) {
+    let (parent, before) = p.place(d, target)
+    d.place_new(parent, node, before)
+}
+
+/// Adds text at the current place, joining it to a text node already there.
+fn Parser.insert_text(p: Parser, s: str, mut d: Doc) {
+    if s.len() == 0 { return }
+    let (parent, before) = p.place(d, 0)
+    let near = if before != 0 { d.nodes[before].prev } else { d.nodes[parent].last }
+    if near != 0 && d.nodes[near].kind == Kind.Text {
+        d.append_data(near, s)
+        return
+    }
+    if d.nodes[parent].kind == Kind.Document { return }
+    let node = d.new_text(s.clone())
+    d.place_new(parent, node, before)
+}
+
+/// The current token's attributes, in a list of just the right size.
+fn Parser.take_attrs(mut p: Parser) -> Vec<Attr> {
+    let n = p.lx.attrs.len()
+    if n == 0 { return [] }
+    let out: Vec<Attr> = Vec.with_capacity(n)
+    for i in 0..n { out.push(Attr { name: p.lx.attrs[i].name, value: std.mem.take(mut p.lx.attrs[i].value) }) }
+    p.lx.attrs.clear()
+    out
+}
+
+/// Makes an HTML element for the current start tag and opens it.
+@inline
+fn Parser.insert(mut p: Parser, mut d: Doc) -> u32 {
+    let attrs = p.take_attrs()
+    p.insert_with(p.lx.name, .Html, move attrs, mut d)
+}
+
+/// Like `insert`, for an element without content.
+fn Parser.insert_void(mut p: Parser, mut d: Doc) -> u32 {
+    let node = p.insert(mut d)
+    p.pop(mut d)
+    node
+}
+
+/// Opens an HTML element that the markup left out.
+fn Parser.insert_implied(mut p: Parser, name: u32, mut d: Doc) -> u32 { p.insert_with(name, .Html, [], mut d) }
+
+fn Parser.insert_with(mut p: Parser, name: u32, ns: Ns, move attrs: Vec<Attr>, mut d: Doc) -> u32 {
+    let node = d.new_element(name, ns)
+    if attrs.len() > 0 { d.give_attrs(node, move attrs) }
+    if ns == Ns.Html { p.owner_and_script(node, name, mut d) }
+    let (parent, before) = p.place(d, 0)
+    d.place_new(parent, node, before)
+    p.push(node, key_of(name, ns))
+    node
+}
+
+/// Remembers the open form for a control that won't be inside it, and flags scripts.
+@inline
+priv fn Parser.owner_and_script(mut p: Parser, node: u32, name: u32, mut d: Doc) {
+    match name {
+        dom.names.SCRIPT | dom.names.STYLE | dom.names.LINK => {
+            let done = if p.context != 0 || (!p.scripting && name == dom.names.SCRIPT) { SCRIPT_STARTED } else { 0 }
+            d.nodes[node].flags = d.nodes[node].flags | PARSER_INSERTED | done
+        }
+        dom.names.BUTTON | dom.names.FIELDSET | dom.names.INPUT | dom.names.OBJECT | dom.names.OUTPUT | dom.names.SELECT
+            | dom.names.TEXTAREA | dom.names.IMG => {
+            if p.form == 0 || p.templates > 0 || p.context != 0 || d.has_attr(node, dom.names.FORM) { return }
+            // Inside the open form the tree itself says who the owner is.
+            if p.open_index(p.form).is_none() { d.set_parser_owner(node, p.form) }
+        }
+        dom.names.SELECTEDCONTENT => { p.has_selected_content = true }
+        _ => {}
+    }
+}
+
+// ---- Active formatting elements
+
+fn Parser.push_marker(mut p: Parser) { p.formatting.push(0) }
+
+fn Parser.clear_to_marker(mut p: Parser) {
+    while p.formatting.try_pop() is .Some(n) {
+        if n == 0 { return }
+    }
+}
+
+/// Adds an element to the list, where at most three alike may follow a marker.
+fn Parser.push_formatting(mut p: Parser, node: u32, d: Doc) {
+    let same: u64 = 0
+    let first: u64 = 0
+    let i = p.formatting.len()
+    while i > 0 {
+        i -= 1
+        let other = p.formatting[i]
+        if other == 0 { break }
+        if d.nodes[other].name == d.nodes[node].name && same_attrs(d, other, node) {
+            same += 1
+            first = i
+        }
+    }
+    if same >= 3 { let _ = p.formatting.try_remove(first) }
+    p.formatting.push(node)
+}
+
+priv fn same_attrs(d: Doc, a: u32, b: u32) -> bool {
+    let x = d.nodes[a].data
+    let y = d.nodes[b].data
+    if d.elems[x].attrs.len() != d.elems[y].attrs.len() { return false }
+    for i in 0..d.elems[x].attrs.len() {
+        if d.attr(b, d.elems[x].attrs[i].name) is .Some(v) {
+            if v != d.elems[x].attrs[i].value { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Opens again the formatting elements that were closed only by their surroundings.
+@inline
+fn Parser.reconstruct(mut p: Parser, mut d: Doc) {
+    let n = p.formatting.len()
+    if n == 0 { return }
+    let last = p.formatting[n - 1]
+    if last == 0 || p.open_index(last).is_some() { return }
+    p.reopen(mut d)
+}
+
+priv fn Parser.reopen(mut p: Parser, mut d: Doc) {
+    let i = p.formatting.len() - 1
+    while i > 0 {
+        let before = p.formatting[i - 1]
+        if before == 0 || p.open_index(before).is_some() { break }
+        i -= 1
+    }
+    while i < p.formatting.len() {
+        let node = d.clone_node(p.formatting[i], false)
+        p.insert_node(node, 0, mut d)
+        p.push(node, d.nodes[node].name)
+        p.formatting[i] = node
+        i += 1
+    }
+}
+
+/// The last active formatting element with this name after the last marker.
+fn Parser.formatting_named(p: Parser, name: u32, d: Doc) -> Option<u64> {
+    let i = p.formatting.len()
+    while i > 0 {
+        i -= 1
+        if p.formatting[i] == 0 { return .None }
+        if d.nodes[p.formatting[i]].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Parser.formatting_index(p: Parser, node: u32) -> Option<u64> {
+    for i in 0..p.formatting.len() {
+        if p.formatting[i] == node { return .Some(i) }
+    }
+    .None
+}
+
+/// The adoption agency algorithm: an end tag for a formatting element that may not be the innermost one.
+fn Parser.adopt(mut p: Parser, name: u32, mut d: Doc) {
+    if p.top_key() == name && p.formatting_index(p.top()).is_none() {
+        p.pop(mut d)
+        return
+    }
+    for _ in 0u32..8 {
+        let .Some(list_at) = p.formatting_named(name, d) else {
+            p.end_other(name, mut d)
+            return
+        }
+        let element = p.formatting[list_at]
+        let .Some(stack_at) = p.open_index(element) else {
+            let _ = p.formatting.try_remove(list_at)
+            return
+        }
+        let hidden = false
+        for i in stack_at + 1..p.open.len() {
+            if is_boundary(p.open[i].key, .Plain) { hidden = true }
+        }
+        if hidden { return }
+        let block_at = p.open.len()
+        for i in stack_at + 1..p.open.len() {
+            if is_special(p.open[i].key) {
+                block_at = i
+                break
+            }
+        }
+        if block_at == p.open.len() {
+            while p.open.len() > stack_at { p.pop(mut d) }
+            let _ = p.formatting.try_remove(list_at)
+            return
+        }
+        let block = p.open[block_at].node
+        let ancestor = p.open[stack_at - 1].node
+        let mark = list_at
+        let last = block
+        let at = block_at
+        let rounds: u32 = 0
+        loop {
+            rounds += 1
+            at -= 1
+            let node = p.open[at].node
+            if node == element { break }
+            let listed = p.formatting_index(node)
+            if listed is .Some(i) && rounds > 3 {
+                let _ = p.formatting.try_remove(i)
+                if i < mark { mark -= 1 }
+                listed = .None
+            }
+            let .Some(i) = listed else {
+                p.drop_open(at)
+                block_at -= 1
+                continue
+            }
+            let copy = d.clone_node(node, false)
+            p.formatting[i] = copy
+            p.open[at].node = copy
+            if last == block { mark = i + 1 }
+            d.append(copy, last)
+            last = copy
+        }
+        d.remove(last)
+        p.insert_node(last, ancestor, mut d)
+        let copy = d.clone_node(element, false)
+        while d.nodes[block].first != 0 { d.append(copy, d.nodes[block].first) }
+        d.append(inside(d, block), copy)
+        if p.formatting_index(element) is .Some(i) {
+            let _ = p.formatting.try_remove(i)
+            if i < mark { mark -= 1 }
+        }
+        p.formatting.insert(mark, copy) ?? p.formatting.push(copy)
+        if p.open_index(element) is .Some(i) { p.drop_open(i) }
+        let .Some(under) = p.open_index(block) else { return }
+        let entry = Open { node: copy, key: name }
+        p.open.insert(under + 1, entry) ?? p.open.push(entry)
+    }
+}
+
+fn is_special(key: u32) -> bool {
+    if key < SVG_KEY { return dom.names.bits_of(key) & dom.names.SPECIAL != 0 }
+    is_text_point(key) || is_svg_point(key) || key == dom.names.ANNOTATION_XML | MATH_KEY
+}

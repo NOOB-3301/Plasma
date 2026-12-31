@@ -1,0 +1,226 @@
+/// Constraint validation: what `checkValidity`, `:invalid` and the browser's own messages go by.
+namespace dom
+
+pub const VALUE_MISSING: u32 = 1
+pub const TYPE_MISMATCH: u32 = 2
+pub const PATTERN_MISMATCH: u32 = 4
+pub const TOO_LONG: u32 = 8
+pub const TOO_SHORT: u32 = 16
+pub const RANGE_UNDERFLOW: u32 = 32
+pub const RANGE_OVERFLOW: u32 = 64
+pub const STEP_MISMATCH: u32 = 128
+pub const CUSTOM_ERROR: u32 = 512
+
+/// `willValidate`: the element takes part in validation at all.
+pub fn Doc.will_validate(d: Doc, n: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return false }
+    match d.nodes[n].name {
+        dom.names.INPUT => {
+            match d.input_type(n) {
+                .Hidden | .Reset | .Button => { return false }
+                _ => {}
+            }
+            if d.has_attr(n, dom.names.READONLY) && d.takes_readonly(n) { return false }
+        }
+        dom.names.TEXTAREA => { if d.has_attr(n, dom.names.READONLY) { return false } }
+        dom.names.BUTTON => { if !d.is_submit_button(n) { return false } }
+        dom.names.SELECT => {}
+        _ => { return false }
+    }
+    !d.is_disabled(n) && !d.is_in_list(n)
+}
+
+priv fn Doc.is_in_list(d: Doc, n: u32) -> bool {
+    let at = d.nodes[n].parent
+    while at != 0 {
+        if d.is_html(at, dom.names.DATALIST) { return true }
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+/// Whether `readonly` means something for this input.
+pub fn Doc.takes_readonly(d: Doc, n: u32) -> bool {
+    let t = d.input_type(n)
+    t.is_text() || (t.is_numeric() && t != InputType.Range)
+}
+
+/// What is wrong with the value: the flags above, 0 when valid. `matches(pattern, value)` runs the `pattern` attribute as a
+/// regular expression over the whole value, and answers true for one that doesn't compile.
+pub fn Doc.validity(d: Doc, n: u32, matches: (str, str) -> bool) -> u32 {
+    let out: u32 = 0
+    if d.elems[d.nodes[n].data].form is .Some(f) && f.view().custom_validity.len() > 0 { out = CUSTOM_ERROR }
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return out }
+    let required = d.has_attr(n, dom.names.REQUIRED)
+    match d.nodes[n].name {
+        dom.names.SELECT => { return if required && d.select_is_empty(n) { out | VALUE_MISSING } else { out } }
+        dom.names.TEXTAREA => {
+            let value = d.value(n)
+            if required && value.len() == 0 && !d.has_attr(n, dom.names.READONLY) { out = out | VALUE_MISSING }
+            return out | d.length_flags(n, value)
+        }
+        dom.names.INPUT => {}
+        _ => { return out }
+    }
+    let t = d.input_type(n)
+    match t {
+        .Checkbox => { return if required && !d.is_checked(n) { out | VALUE_MISSING } else { out } }
+        .Radio => {
+            let needed = false
+            for other in d.radio_group(n) {
+                if d.is_checked(other) { return out }
+                if d.has_attr(other, dom.names.REQUIRED) { needed = true }
+            }
+            return if needed { out | VALUE_MISSING } else { out }
+        }
+        .File => {
+            let empty = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().files.len() == 0 } else { true }
+            return if required && empty { out | VALUE_MISSING } else { out }
+        }
+        .Hidden | .Submit | .Image | .Reset | .Button | .Color => { return out }
+        _ => {}
+    }
+    let value = d.value(n)
+    if value.len() == 0 {
+        let frozen = d.has_attr(n, dom.names.READONLY)
+        return if required && !frozen && t != InputType.Range { out | VALUE_MISSING } else { out }
+    }
+    let multiple = t == InputType.Email && d.has_attr(n, dom.names.MULTIPLE)
+    if t == InputType.Email {
+        let ok = true
+        if multiple {
+            for part in std.text.split(value, ",") { if !is_email(part) { ok = false } }
+        } else {
+            ok = is_email(value)
+        }
+        if !ok { out = out | TYPE_MISMATCH }
+    }
+    if t == InputType.Url && !is_absolute_url(value) { out = out | TYPE_MISMATCH }
+    if t.is_text() {
+        out = out | d.length_flags(n, value)
+        if d.has_attr(n, dom.names.PATTERN) {
+            let pattern = d.attr_or_empty(n, dom.names.PATTERN).to_owned()
+            if multiple {
+                for part in std.text.split(value, ",") { if !matches(pattern, part) { out = out | PATTERN_MISMATCH } }
+            } else if !matches(pattern, value) {
+                out = out | PATTERN_MISMATCH
+            }
+        }
+        return out
+    }
+    let .Some(v) = to_number(t, value) else { return out }
+    let limits = d.limits(n, t)
+    // A time may run past midnight: from 22:00 to 06:00.
+    let wraps = t == InputType.Time && limits.min is .Some(a) && limits.max is .Some(b) && a > b
+    if limits.min is .Some(low) && v < low && !(wraps && v <= (limits.max ?? 0.0)) { out = out | RANGE_UNDERFLOW }
+    if limits.max is .Some(high) && v > high && !(wraps && v >= (limits.min ?? 0.0)) { out = out | RANGE_OVERFLOW }
+    if limits.step is .Some(step) {
+        let at = (v - limits.base) / step
+        let off = (at - at.round()).abs()
+        // Allow for rounding: 0.3 is three steps of 0.1.
+        if off > 0.0000001 * (if at.abs() > 1.0 { at.abs() } else { 1.0 }) && off > 0.0000001 { out = out | STEP_MISMATCH }
+    }
+    out
+}
+
+/// `minlength` and `maxlength` count only text the user typed.
+priv fn Doc.length_flags(d: Doc, n: u32, value: str) -> u32 {
+    let edited = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().edited } else { false }
+    if !edited || value.len() == 0 { return 0 }
+    let size = len16(value)
+    if d.length_limit(n, dom.names.MAXLENGTH) is .Some(max) && size > max { return TOO_LONG }
+    if d.length_limit(n, dom.names.MINLENGTH) is .Some(min) && size < min { return TOO_SHORT }
+    0
+}
+
+/// Nothing chosen, or only the placeholder option (the first, with an empty value).
+priv fn Doc.select_is_empty(d: Doc, select: u32) -> bool {
+    let multiple = d.has_attr(select, dom.names.MULTIPLE)
+    if multiple { return d.selected_option(select) == 0 }
+    let at = d.selected_option(select)
+    if at == 0 { return true }
+    d.is_dropdown(select) && at == d.next_option(select, 0) && d.nodes[at].parent == select && d.option_value(at).len() == 0
+}
+
+/// The address syntax the HTML standard gives for `type=email`.
+pub fn is_email(s: str) -> bool {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0, b.len(), '@')
+    if at == 0 || at == b.len() { return false }
+    for i in 0..at {
+        if !std.text.is_ascii_alnum(b[i]) && std.bytes.find_byte_opt(b".!#$%&'*+/=?^_`{|}~-", b[i]).is_none() { return false }
+    }
+    let from = at + 1
+    loop {
+        let to = std.bytes.find_byte(b, from, b.len(), '.')
+        if to == from || to - from > 63 || b[from] == '-' || b[to - 1] == '-' { return false }
+        for i in from..to {
+            if !std.text.is_ascii_alnum(b[i]) && b[i] != '-' { return false }
+        }
+        if to == b.len() { return true }
+        from = to + 1
+    }
+}
+
+/// A scheme, a colon and something behind it; for the web's own schemes a host too.
+pub fn is_absolute_url(s: str) -> bool {
+    let b: [u8] = s
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    if colon == 0 || colon == b.len() || !std.text.is_ascii_alpha(b[0]) { return false }
+    for i in 0..colon {
+        if !std.text.is_ascii_alnum(b[i]) && b[i] != '+' && b[i] != '-' && b[i] != '.' { return false }
+    }
+    let head: view str = s[..colon]
+    let web = false
+    for scheme in ["http", "https", "ws", "wss", "ftp"] {
+        if std.text.eq_ignore_ascii_case(head, scheme) { web = true }
+    }
+    if !web { return true }
+    let i = colon + 1
+    while i < b.len() && (b[i] == '/' || b[i] == '\\') { i += 1 }
+    if i == b.len() || b[i] == '?' || b[i] == '#' || b[i] == ':' { return false }
+    while i < b.len() && b[i] != '/' && b[i] != '?' && b[i] != '#' {
+        if b[i] == ' ' || b[i] == '<' || b[i] == '>' || b[i] == '^' || b[i] == '|' { return false }
+        i += 1
+    }
+    true
+}
+
+/// `validationMessage`, in the words of the common browsers. `flags` come from `validity`.
+pub fn Doc.validation_message(d: Doc, n: u32, flags: u32) -> str {
+    if flags & CUSTOM_ERROR != 0 {
+        if d.elems[d.nodes[n].data].form is .Some(f) { return f.view().custom_validity.clone() }
+    }
+    let t = if d.nodes[n].name == dom.names.INPUT { d.input_type(n) } else { InputType.Hidden }
+    if flags & VALUE_MISSING != 0 {
+        if d.nodes[n].name == dom.names.SELECT { return "Please select an item in the list." }
+        return match t {
+            .Checkbox => "Please check this box if you want to proceed.",
+            .Radio => "Please select one of these options.",
+            .File => "Please select a file.",
+            _ => "Please fill out this field.",
+        }
+    }
+    let value = d.value(n)
+    if flags & TYPE_MISMATCH != 0 {
+        if t == InputType.Url { return "Please enter a URL." }
+        if !value.contains("@") { return "Please include an '@' in the email address. '$value' is missing an '@'." }
+        return "Please enter an email address."
+    }
+    if flags & PATTERN_MISMATCH != 0 {
+        let hint = d.attr_or_empty(n, dom.names.TITLE)
+        return if hint.len() == 0 { "Please match the requested format." } else { "Please match the requested format. $hint" }
+    }
+    if flags & TOO_LONG != 0 {
+        let max = d.length_limit(n, dom.names.MAXLENGTH) ?? 0
+        return "Please shorten this text to $max characters or less (you are currently using ${len16(value)} characters)."
+    }
+    if flags & TOO_SHORT != 0 {
+        let min = d.length_limit(n, dom.names.MINLENGTH) ?? 0
+        return "Please lengthen this text to $min characters or more (you are currently using ${len16(value)} characters)."
+    }
+    if flags & RANGE_UNDERFLOW != 0 { return "Value must be greater than or equal to ${d.attr_or_empty(n, dom.names.MIN)}." }
+    if flags & RANGE_OVERFLOW != 0 { return "Value must be less than or equal to ${d.attr_or_empty(n, dom.names.MAX)}." }
+    if flags & STEP_MISMATCH != 0 { return "Please enter a valid value." }
+    ""
+}

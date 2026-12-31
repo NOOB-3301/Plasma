@@ -1,0 +1,343 @@
+/// Input types and what each makes of its value: sanitizing, numbers, dates.
+namespace dom
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum InputType {
+    Text
+    Search
+    Tel
+    Url
+    Email
+    Password
+    Date
+    Month
+    Week
+    Time
+    DateTimeLocal
+    Number
+    Range
+    Color
+    Checkbox
+    Radio
+    File
+    Submit
+    Image
+    Reset
+    Button
+    Hidden
+}
+
+priv const TYPE_NAMES: [str; 22] = [
+    "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number",
+    "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button", "hidden",
+]
+priv const TYPES: [InputType; 22] = [
+    .Text, .Search, .Tel, .Url, .Email, .Password, .Date, .Month, .Week, .Time, .DateTimeLocal, .Number,
+    .Range, .Color, .Checkbox, .Radio, .File, .Submit, .Image, .Reset, .Button, .Hidden,
+]
+
+/// The type a `type` attribute stands for; unknown words mean text.
+pub fn input_type_of(word: str) -> InputType {
+    for i in 0..TYPE_NAMES.len() {
+        if std.text.eq_ignore_ascii_case(word, TYPE_NAMES[i]) { return TYPES[i] }
+    }
+    .Text
+}
+
+/// What the `type` property of an input reads.
+pub fn InputType.name(t: InputType) -> str {
+    for i in 0..TYPES.len() {
+        if TYPES[i] == t { return TYPE_NAMES[i] }
+    }
+    "text"
+}
+
+/// Holds typed text with a caret and selection.
+pub fn InputType.is_text(t: InputType) -> bool {
+    match t {
+        .Text | .Search | .Tel | .Url | .Email | .Password => true,
+        _ => false,
+    }
+}
+
+/// `value` is state of its own (not the attribute).
+pub fn InputType.has_value(t: InputType) -> bool {
+    match t {
+        .Checkbox | .Radio | .File | .Submit | .Image | .Reset | .Button | .Hidden => false,
+        _ => true,
+    }
+}
+
+/// Has `min`, `max` and `step`.
+pub fn InputType.is_numeric(t: InputType) -> bool {
+    match t {
+        .Date | .Month | .Week | .Time | .DateTimeLocal | .Number | .Range => true,
+        _ => false,
+    }
+}
+
+pub fn InputType.is_button(t: InputType) -> bool {
+    match t {
+        .Submit | .Image | .Reset | .Button => true,
+        _ => false,
+    }
+}
+
+fn strip_newlines(s: view str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' && b[i] != '\r' { continue }
+        out.push(s[from..i])
+        from = i + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+fn trim_spaces(s: view str) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    let kept: view str = s[from..to]
+    kept.to_owned()
+}
+
+/// The value sanitization of a type, except for range, which also needs the element's limits.
+pub fn sanitize(t: InputType, given: view str, multiple: bool) -> str {
+    let s = given.to_owned()
+    match t {
+        .Text | .Search | .Tel | .Password => strip_newlines(s),
+        .Url => trim_spaces(strip_newlines(s)),
+        .Email => {
+            if !multiple { return trim_spaces(strip_newlines(s)) }
+            let parts: Vec<str> = []
+            for part in std.text.split(s, ",") { parts.push(trim_spaces(part)) }
+            std.text.join(parts, ",")
+        }
+        .Number | .Range => if parse_float(s).is_some() { s } else { "" },
+        .Date | .Month | .Week | .Time => if to_number(t, s).is_some() { s } else { "" },
+        .DateTimeLocal => if to_number(t, s) is .Some(v) { from_number(t, v) } else { "" },
+        .Color => if is_simple_color(s) { std.text.ascii_lower_str(s) } else { "#000000" },
+        _ => s,
+    }
+}
+
+priv fn is_simple_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1u64..7 {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The standard's "valid floating-point number": no plus sign, no spaces, no lone dot.
+pub fn parse_float(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    if i < b.len() && b[i] == '-' { i += 1 }
+    let whole = digits_from(b, i)
+    let after = whole
+    if whole < b.len() && b[whole] == '.' {
+        after = digits_from(b, whole + 1)
+        if after == whole + 1 { return .None }
+    } else if whole == i {
+        return .None
+    }
+    if after < b.len() && (b[after] == 'e' || b[after] == 'E') {
+        let e = after + 1
+        if e < b.len() && (b[e] == '-' || b[e] == '+') { e += 1 }
+        after = digits_from(b, e)
+        if after == e { return .None }
+    }
+    if after != b.len() { return .None }
+    let v = (try std.num.parse_f64(s)).ok()
+    if v is .Some(x) && x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn digits_from(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    i
+}
+
+/// A number as JavaScript prints it, for the usual sizes.
+pub fn show_number(v: f64) -> str {
+    let out = ""
+    out.push_f64_shortest_compact(v)
+    if out.ends_with(".0") { out = out[..out.len() - 2].clone() }
+    if out == "-0" { "0" } else { out }
+}
+
+const DAY_MS: f64 = 86400000.0
+
+/// A date, time or number as the number `valueAsNumber` gives: milliseconds since 1970, for month the count of months
+/// since then. Nothing for a string that isn't valid.
+pub fn to_number(t: InputType, s: str) -> Option<f64> {
+    match t {
+        .Number | .Range => parse_float(s),
+        .Date => {
+            let .Some(day) = parse_date(s) else { return .None }
+            .Some(day.to_f64() * DAY_MS)
+        }
+        .Month => {
+            let .Some((year, month)) = parse_month(s) else { return .None }
+            .Some(((year - 1970) * 12 + month - 1).to_f64())
+        }
+        .Week => {
+            let .Some(at) = (try s.find("-W")).ok() else { return .None }
+            let .Some(year) = parse_int(s[..at], 4, true) else { return .None }
+            let .Some(week) = parse_int(s[at + 2..], 2, false) else { return .None }
+            if year < 1 || week < 1 || week > weeks_in(year) { return .None }
+            .Some((first_monday(year) + (week - 1) * 7).to_f64() * DAY_MS)
+        }
+        .Time => parse_time(s),
+        .DateTimeLocal => {
+            let at = (try s.find("T")).ok() ?? (try s.find(" ")).unwrap_or(s.len())
+            if at == s.len() { return .None }
+            let .Some(day) = parse_date(s[..at]) else { return .None }
+            let .Some(time) = parse_time(s[at + 1..]) else { return .None }
+            .Some(day.to_f64() * DAY_MS + time)
+        }
+        _ => .None,
+    }
+}
+
+/// The inverse of `to_number`.
+pub fn from_number(t: InputType, v: f64) -> str {
+    match t {
+        .Number | .Range => show_number(v),
+        .Month => {
+            let months = v.floor().to_i64() + 1970 * 12
+            "${pad(months / 12, 4)}-${pad(months % 12 + 1, 2)}"
+        }
+        .Time => show_time(v - (v / DAY_MS).floor() * DAY_MS),
+        .Date => show_date((v / DAY_MS).floor().to_i64()),
+        .DateTimeLocal => {
+            let day = (v / DAY_MS).floor()
+            "${show_date(day.to_i64())}T${show_time(v - day * DAY_MS)}"
+        }
+        .Week => {
+            let day = (v / DAY_MS).floor().to_i64()
+            // The year of the week is the year its Thursday is in.
+            let (year, _, _) = date_of(monday_of(day) + 3)
+            "${pad(year, 4)}-W${pad((monday_of(day) - first_monday(year)) / 7 + 1, 2)}"
+        }
+        _ => "",
+    }
+}
+
+priv fn pad(v: i64, width: u64) -> str {
+    let out = ""
+    let n: str = std.text.show(v)
+    for _ in n.len()..width { out.push("0") }
+    out.push(n)
+    out
+}
+
+/// Exactly `width` digits, or at least that many with `more`.
+priv fn parse_int(s: str, width: u64, more: bool) -> Option<i64> {
+    if s.len() < width || (s.len() > width && !more) || s.len() > 9 { return .None }
+    let b: [u8] = s
+    let v: i64 = 0
+    for i in 0..b.len() {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        v = v * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn parse_month(s: str) -> Option<(i64, i64)> {
+    let .Some(at) = (try s.find("-")).ok() else { return .None }
+    let .Some(year) = parse_int(s[..at], 4, true) else { return .None }
+    let .Some(month) = parse_int(s[at + 1..], 2, false) else { return .None }
+    if year < 1 || month < 1 || month > 12 { return .None }
+    .Some((year, month))
+}
+
+/// Days since 1970-01-01.
+priv fn parse_date(s: str) -> Option<i64> {
+    if s.len() < 10 || !s.is_char_boundary(s.len() - 3) || s.byte(s.len() - 3) != '-' { return .None }
+    let .Some((year, month)) = parse_month(s[..s.len() - 3]) else { return .None }
+    let .Some(day) = parse_int(s[s.len() - 2..], 2, false) else { return .None }
+    if day < 1 || day > days_in(year, month) { return .None }
+    .Some(day_number(year, month, day))
+}
+
+/// Milliseconds since midnight.
+priv fn parse_time(s: str) -> Option<f64> {
+    if s.len() < 5 || !std.text.is_ascii(s) || s.byte(2) != ':' { return .None }
+    let .Some(hour) = parse_int(s[..2], 2, false) else { return .None }
+    let .Some(minute) = parse_int(s[3..5], 2, false) else { return .None }
+    if hour > 23 || minute > 59 { return .None }
+    let ms = (hour * 60 + minute) * 60000
+    if s.len() == 5 { return .Some(ms.to_f64()) }
+    if s.len() < 8 || s.byte(5) != ':' { return .None }
+    let .Some(second) = parse_int(s[6..8], 2, false) else { return .None }
+    if second > 59 { return .None }
+    ms += second * 1000
+    if s.len() == 8 { return .Some(ms.to_f64()) }
+    if s.byte(8) != '.' || s.len() < 10 || s.len() > 12 { return .None }
+    let .Some(part) = parse_int(s[9..], s.len() - 9, false) else { return .None }
+    let scale: i64 = if s.len() == 10 { 100 } else if s.len() == 11 { 10 } else { 1 }
+    .Some((ms + part * scale).to_f64())
+}
+
+priv fn show_time(v: f64) -> str {
+    let ms = v.to_i64()
+    let out = "${pad(ms / 3600000, 2)}:${pad(ms / 60000 % 60, 2)}"
+    if ms % 60000 != 0 { out.push(":${pad(ms / 1000 % 60, 2)}") }
+    if ms % 1000 != 0 { out.push(".${pad(ms % 1000, 3)}") }
+    out
+}
+
+priv fn show_date(day: i64) -> str {
+    let (year, month, date) = date_of(day)
+    "${pad(year, 4)}-${pad(month, 2)}-${pad(date, 2)}"
+}
+
+fn is_leap(year: i64) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+priv fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar, by counting the leap days of whole years.
+fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - 1
+    let days = y * 365 + y / 4 - y / 100 + y / 400 - 719162
+    for m in 1..month { days += days_in(year, m) }
+    days + day - 1
+}
+
+fn date_of(day: i64) -> (i64, i64, i64) {
+    let year = 1970 + day / 366
+    while day_number(year + 1, 1, 1) <= day { year += 1 }
+    while day_number(year, 1, 1) > day { year -= 1 }
+    let left = day - day_number(year, 1, 1)
+    let month: i64 = 1
+    while left >= days_in(year, month) {
+        left -= days_in(year, month)
+        month += 1
+    }
+    (year, month, left + 1)
+}
+
+/// The Monday on or before a day; 1970-01-01 was a Thursday.
+priv fn monday_of(day: i64) -> i64 {
+    let since = (day + 3) % 7
+    day - (if since < 0 { since + 7 } else { since })
+}
+
+/// The Monday of week 1, the week with January 4th.
+priv fn first_monday(year: i64) -> i64 { monday_of(day_number(year, 1, 4)) }
+
+priv fn weeks_in(year: i64) -> i64 { (first_monday(year + 1) - first_monday(year)) / 7 }

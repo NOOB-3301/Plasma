@@ -89,6 +89,7 @@ pub struct Elem {
 pub struct FormState {
     pub value: str = ""        // current value of input/textarea
     pub dirty_value: bool = false
+    pub edited: bool = false   // the last change of the value was typed, so length limits count
     pub checked: bool = false
     pub dirty_checked: bool = false
     pub indeterminate: bool = false

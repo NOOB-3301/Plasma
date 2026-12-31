@@ -60,6 +60,19 @@ pub fn Doc.set_attr(mut d: Doc, n: u32, name: u32, move value: str) {
     }
 }
 
+/// The attributes of an element that is new and in no tree: no records, events or dirty flags.
+fn Doc.give_attrs(mut d: Doc, n: u32, move attrs: Vec<Attr>) {
+    let e = d.nodes[n].data
+    for i in 0..attrs.len() {
+        if attrs[i].name == dom.names.CLASS {
+            split_words(mut d.atoms, attrs[i].value, mut d.elems[e].classes)
+        } else if attrs[i].name == dom.names.ID {
+            d.elems[e].id = d.atoms.intern(attrs[i].value)
+        }
+    }
+    d.elems[e].attrs = attrs
+}
+
 /// Removes an attribute and returns its value.
 pub fn Doc.remove_attr(mut d: Doc, n: u32, name: u32) -> Option<str> {
     let e = d.nodes[n].data
@@ -174,10 +187,12 @@ fn Doc.style_note(mut d: Doc, kind: NoteKind, n: u32, atom: u32) {
 }
 
 /// Call after `FormState` of `n` changed (checked, value, selected, indeterminate, modal and so on), and for an
-/// option also on its select: `:checked`, `:placeholder-shown`, `:invalid` and the like may differ now.
+/// option also on its select, unless a function in `forms.blood` changed it: `:checked`, `:placeholder-shown`, `:invalid` and the like may differ now.
 pub fn Doc.state_changed(mut d: Doc, n: u32) {
+    if d.nodes[n].flags & CONNECTED == 0 { return }
     d.style_note(.State, n, 0)
     d.mark_style(n, false)
+    d.mark_layout(n)
 }
 
 /// Updates the id or class list for a value about to be stored ("" when about to be removed).
@@ -233,10 +248,14 @@ priv fn Doc.attr_changed(mut d: Doc, n: u32, name: u32, move old: Option<str>, s
     if !same || d.is_custom(n) {
         if flags & CONNECTED != 0 && d.notifies(n) || d.is_custom(n) {
             let custom = d.is_custom(n)
-            d.events.push(Event { kind: .Attribute, node: n, name, old: if custom { old } else { .None } })
+            d.events.push(Event { kind: .Attribute, node: n, name, old: if custom { old.clone() } else { .None } })
         }
     }
     if same { return }
+    match name {
+        dom.names.CHECKED | dom.names.SELECTED | dom.names.TYPE => d.form_attr_changed(n, name, old),
+        _ => {}
+    }
     if name == dom.names.SLOT {
         let p = d.nodes[n].parent
         if p != 0 { d.child_slots_changed(p) }

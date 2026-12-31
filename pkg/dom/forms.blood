@@ -1,3 +1,770 @@
+/// Form controls without JavaScript: current values, checkedness, options, labels, owners, disabled state, reset.
+///
+/// A control gets a `FormState` only when something makes it differ from its attributes. Reading goes through the
+/// functions here, which know both.
 namespace dom
+
+pub fn Doc.input_type(d: Doc, n: u32) -> InputType {
+    if d.attr(n, dom.names.TYPE) is .Some(v) { input_type_of(v) } else { .Text }
+}
+
+pub fn Doc.is_input(d: Doc, n: u32, t: InputType) -> bool { d.is_html(n, dom.names.INPUT) && d.input_type(n) == t }
+
+/// Makes the state of `n` if it has none, starting from its attributes, and lets `change` edit it.
+pub fn Doc.edit_form(mut d: Doc, n: u32, change: (mut FormState) -> ()) {
+    let e = d.nodes[n].data
+    let state = FormState {}
+    if std.mem.replace(mut d.elems[e].form, .None) is .Some(old) {
+        state = old.into_inner()
+    } else {
+        state.checked = d.has_attr(n, dom.names.CHECKED)
+        state.selected = d.has_attr(n, dom.names.SELECTED)
+    }
+    change(mut state)
+    d.elems[e].form = .Some(Box.new(move state))
+}
+
+// ---- Values
+
+/// The `value` property of any control.
+pub fn Doc.value(d: Doc, n: u32) -> str {
+    match d.nodes[n].name {
+        dom.names.INPUT => {
+            let t = d.input_type(n)
+            if t.has_value() {
+                if d.elems[d.nodes[n].data].form is .Some(s) && s.view().dirty_value { return s.view().value.clone() }
+                return d.sanitized(n, t, d.attr_or_empty(n, dom.names.VALUE))
+            }
+            if t == InputType.File {
+                if d.elems[d.nodes[n].data].form is .Some(s) && s.view().files.len() > 0 { return "C:\\fakepath\\${s.view().files[0].name}" }
+                return ""
+            }
+            if d.attr(n, dom.names.VALUE) is .Some(v) { return v.to_owned() }
+            if t == InputType.Checkbox || t == InputType.Radio { "on" } else { "" }
+        }
+        dom.names.TEXTAREA => {
+            if d.elems[d.nodes[n].data].form is .Some(s) && s.view().dirty_value { return s.view().value.clone() }
+            plain_newlines(d.child_text(n))
+        }
+        dom.names.SELECT => {
+            let o = d.selected_option(n)
+            if o == 0 { "" } else { d.option_value(o) }
+        }
+        dom.names.OPTION => d.option_value(n),
+        dom.names.OUTPUT => d.text_content(n),
+        _ => d.attr_or_empty(n, dom.names.VALUE).to_owned(),
+    }
+}
+
+/// The text of the direct text children: the default value of a textarea, the source of a script.
+pub fn Doc.child_text(d: Doc, n: u32) -> str {
+    let out = ""
+    let at = d.nodes[n].first
+    while at != 0 {
+        if d.nodes[at].kind == Kind.Text { out.push(d.texts[d.nodes[at].data]) }
+        at = d.nodes[at].next
+    }
+    out
+}
+
+/// `control.value = s`. An input of type file takes only the empty string, any other is ignored.
+pub fn Doc.set_value(mut d: Doc, n: u32, s: str) { d.put_value(n, s, false) }
+
+/// Text the user typed: like `set_value`, and counted by `minlength` and `maxlength`.
+pub fn Doc.set_typed_value(mut d: Doc, n: u32, s: str) { d.put_value(n, s, true) }
+
+priv fn Doc.put_value(mut d: Doc, n: u32, s: str, typed: bool) {
+    let new = ""
+    match d.nodes[n].name {
+        dom.names.INPUT => {
+            let t = d.input_type(n)
+            if t == InputType.File {
+                if s.len() == 0 { d.edit_form(n) { mut f => f.files.clear() } }
+                return
+            }
+            if !t.has_value() {
+                d.set_attr(n, dom.names.VALUE, s.clone())
+                return
+            }
+            new = d.sanitized(n, t, s)
+        }
+        dom.names.TEXTAREA => { new = plain_newlines(s) }
+        dom.names.SELECT => {
+            d.set_select_value(n, s)
+            return
+        }
+        dom.names.OUTPUT => {
+            d.set_text_content(n, s.clone())
+            return
+        }
+        _ => {
+            d.set_attr(n, dom.names.VALUE, s.clone())
+            return
+        }
+    }
+    let same = new == d.value(n)
+    let end = len16(new)
+    d.edit_form(n) { mut f =>
+        f.dirty_value = true
+        f.edited = typed
+        if !same {
+            f.sel_start = end
+            f.sel_end = end
+            f.sel_backward = false
+        }
+        f.value = new.clone()
+    }
+    if !same { d.state_changed(n) }
+}
+
+/// `value` as this input would store it.
+fn Doc.sanitized(d: Doc, n: u32, t: InputType, s: view str) -> str {
+    let clean = sanitize(t, s, d.has_attr(n, dom.names.MULTIPLE))
+    if t == InputType.Range { return d.fit_range(n, clean) }
+    clean
+}
+
+/// A range always has a value inside its limits and on a step; the middle by default.
+priv fn Doc.fit_range(d: Doc, n: u32, s: str) -> str {
+    let limits = d.limits(n, .Range)
+    let low = limits.min ?? 0.0
+    let high = limits.max ?? 100.0
+    let v = if high < low { low } else { low + (high - low) / 2.0 }
+    let given = parse_float(s)
+    if given is .Some(x) { v = x }
+    if v > high { v = high }
+    if v < low { v = low }
+    if limits.step is .Some(step) {
+        let steps = ((v - limits.base) / step + 0.5).floor()
+        let near = limits.base + steps * step
+        if near > high && high >= low { near = near - step }
+        if near < low { near = near + step }
+        // Steps such as 0.1 leave a tail of digits in the sum.
+        if near != v { return tidy(near, step) }
+    }
+    if given is .Some(x) && x == v { return s.clone() }
+    show_number(v)
+}
+
+/// `v` printed with no more decimals than `step` has.
+priv fn tidy(v: f64, step: f64) -> str {
+    let s = show_number(step)
+    let dot = (try s.find(".")).unwrap_or(s.len())
+    let decimals = if dot == s.len() { 0 } else { s.len() - dot - 1 }
+    let scale: f64 = 1.0
+    for _ in 0..decimals { scale = scale * 10.0 }
+    show_number((v * scale).round() / scale)
+}
+
+/// `min`, `max` and `step` as numbers. `step` is missing for `step=any`.
+@derive(Copy)
+pub struct Limits {
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    pub step: Option<f64> = .None
+    pub base: f64 = 0.0
+}
+
+pub fn Doc.limits(d: Doc, n: u32, t: InputType) -> Limits {
+    let out = Limits {}
+    if d.attr(n, dom.names.MIN) is .Some(v) { out.min = to_number(t, v) }
+    if d.attr(n, dom.names.MAX) is .Some(v) { out.max = to_number(t, v) }
+    let scale: f64 = match t {
+        .Date => DAY_MS,
+        .Week => DAY_MS * 7.0,
+        .Time | .DateTimeLocal => 1000.0,
+        _ => 1.0,
+    }
+    let step: f64 = if scale == 1000.0 { 60000.0 } else { scale }
+    if d.attr(n, dom.names.STEP) is .Some(v) {
+        if std.text.eq_ignore_ascii_case(v, "any") {
+            step = 0.0
+        } else if parse_float(v) is .Some(x) && x > 0.0 {
+            step = x * scale
+        }
+    }
+    if step > 0.0 { out.step = .Some(step) }
+    out.base = if out.min is .Some(m) { m }
+        else if t != InputType.Range && to_number(t, d.attr_or_empty(n, dom.names.VALUE)) is .Some(v) { v }
+        // Weeks count from the Monday before 1970 began.
+        else if t == InputType.Week { -259200000.0 }
+        else { 0.0 }
+    out
+}
+
+/// `stepUp(count)`, or `stepDown` for a negative count. False when the type or `step=any` has no steps.
+pub fn Doc.step_by(mut d: Doc, n: u32, count: i64) -> bool {
+    let t = d.input_type(n)
+    let limits = d.limits(n, t)
+    let .Some(step) = limits.step else { return false }
+    if !t.is_numeric() { return false }
+    if limits.min is .Some(low) && limits.max is .Some(high) && low > high { return true }
+    let old = to_number(t, d.value(n)) ?? 0.0
+    let v = old
+    let at = (v - limits.base) / step
+    if (at - at.round()).abs() > 0.000001 {
+        // Off a step, the first move goes to the nearest one in that direction.
+        v = limits.base + (if count < 0 { at.floor() } else { at.ceil() }) * step
+        if count < 0 { v = v + (count + 1).to_f64() * step } else { v = v + (count - 1).to_f64() * step }
+    } else {
+        v = v + count.to_f64() * step
+    }
+    if limits.min is .Some(low) && v < low { v = limits.base + ((low - limits.base) / step).ceil() * step }
+    if limits.max is .Some(high) && v > high { v = limits.base + ((high - limits.base) / step).floor() * step }
+    if (count < 0 && v > old) || (count > 0 && v < old) { return true }
+    let text = if t == InputType.Number || t == InputType.Range { tidy(v, smaller(step, limits.base)) } else { from_number(t, v) }
+    d.set_value(n, text)
+    true
+}
+
+/// Whichever number has more decimals.
+priv fn smaller(step: f64, base: f64) -> f64 {
+    let a = show_number(step)
+    let b = show_number(base)
+    let da = a.len() - (try a.find(".")).unwrap_or(a.len())
+    let db = b.len() - (try b.find(".")).unwrap_or(b.len())
+    if db > da { base } else { step }
+}
+
+// ---- Caret and selection in text controls
+
+/// A text input or a textarea.
+pub fn Doc.is_text_control(d: Doc, n: u32) -> bool {
+    d.is_html(n, dom.names.TEXTAREA) || (d.is_html(n, dom.names.INPUT) && d.input_type(n).is_text())
+}
+
+/// `setSelectionRange`, clamped to the value.
+pub fn Doc.set_selection(mut d: Doc, n: u32, start: u32, end: u32, backward: bool) {
+    let size = len16(d.value(n))
+    let to = if end > size { size } else { end }
+    let from = if start > to { to } else { start }
+    d.edit_form(n) { mut f =>
+        f.sel_start = from
+        f.sel_end = to
+        f.sel_backward = backward
+    }
+}
+
+/// `(start, end)` of the selection in UTF-16 units.
+pub fn Doc.selection(d: Doc, n: u32) -> (u32, u32) {
+    let a: u32 = 0
+    let b: u32 = 0
+    if d.elems[d.nodes[n].data].form is .Some(f) {
+        a = f.view().sel_start
+        b = f.view().sel_end
+    }
+    let size = len16(d.value(n))
+    (if a > size { size } else { a }, if b > size { size } else { b })
+}
+
+/// Types `s` over the selection, as far as `maxlength` lets it. Returns the text that went in.
+pub fn Doc.type_text(mut d: Doc, n: u32, s: str) -> str {
+    let (from, to) = d.selection(n)
+    let old = d.value(n)
+    let new = if d.is_html(n, dom.names.TEXTAREA) { plain_newlines(s) } else { strip_newlines(s) }
+    if d.length_limit(n, dom.names.MAXLENGTH) is .Some(max) {
+        let kept = len16(old) - (to - from)
+        let room = if max > kept { max - kept } else { 0 }
+        if len16(new) > room { new = slice16(new, 0, room) }
+    }
+    d.set_typed_value(n, splice16(old, from, to - from, new))
+    let at = from + len16(new)
+    d.set_selection(n, at, at, false)
+    new
+}
+
+/// Backspace or Delete: removes the selection, or the character before or after the caret.
+pub fn Doc.delete_text(mut d: Doc, n: u32, backward: bool) -> bool {
+    let (from, to) = d.selection(n)
+    let old = d.value(n)
+    if from == to {
+        let at = spot16(old, from).byte
+        if backward {
+            if at == 0 { return false }
+            from = offset16(old, std.text.prev_grapheme(old, at))
+        } else {
+            if at == old.len() { return false }
+            to = offset16(old, std.text.next_grapheme(old, at))
+        }
+    }
+    d.set_typed_value(n, splice16(old, from, to - from, ""))
+    d.set_selection(n, from, from, false)
+    true
+}
+
+/// A length attribute that is a valid non-negative number.
+fn Doc.length_limit(d: Doc, n: u32, name: u32) -> Option<u32> {
+    let .Some(v) = d.attr(n, name) else { return .None }
+    let s = trim_spaces(v)
+    let end = digits_from(s, 0)
+    if end == 0 || end > 9 { return .None }
+    let .Some(v) = (try std.num.parse_u64(s[..end])).ok() else { return .None }
+    .Some(v.to_u32())
+}
+
+// ---- Checkboxes and radio buttons
+
+pub fn Doc.is_checked(d: Doc, n: u32) -> bool {
+    if d.elems[d.nodes[n].data].form is .Some(f) { return f.view().checked }
+    d.has_attr(n, dom.names.CHECKED)
+}
+
+/// `input.checked = on`, or the user's click. Checking a radio button unchecks the rest of its group.
+pub fn Doc.set_checked(mut d: Doc, n: u32, on: bool) {
+    let was = d.is_checked(n)
+    d.edit_form(n) { mut f =>
+        f.checked = on
+        f.dirty_checked = true
+    }
+    if was != on { d.state_changed(n) }
+    if on { d.uncheck_others(n) }
+}
+
+pub fn Doc.set_indeterminate(mut d: Doc, n: u32, on: bool) {
+    d.edit_form(n) { mut f => f.indeterminate = on }
+    d.state_changed(n)
+}
+
+/// The radio buttons that exclude each other with `n`, itself included, in tree order.
+pub fn Doc.radio_group(d: Doc, n: u32) -> Vec<u32> {
+    let name: view str = d.attr_or_empty(n, dom.names.NAME)
+    if name.len() == 0 { return [n] }
+    let out: Vec<u32> = []
+    let owner = d.form_owner(n)
+    let top = d.root_of(n)
+    let at = d.next_elem_in(top, top)
+    if d.is_element(top) && top != n { at = top }
+    if top == n { return [n] }
+    while at != 0 {
+        if d.nodes[at].name == dom.names.INPUT && d.attr_or_empty(at, dom.names.NAME) == name && d.is_input(at, .Radio)
+            && d.form_owner(at) == owner { out.push(at) }
+        at = d.next_elem_in(at, top)
+    }
+    out
+}
+
+priv fn Doc.uncheck_others(mut d: Doc, n: u32) {
+    if !d.is_input(n, .Radio) { return }
+    for other in d.radio_group(n) {
+        if other == n || !d.is_checked(other) { continue }
+        d.edit_form(other) { mut f => f.checked = false }
+        d.state_changed(other)
+    }
+}
+
+// ---- Select and option
+
+pub fn Doc.option_value(d: Doc, n: u32) -> str {
+    if d.attr(n, dom.names.VALUE) is .Some(v) { return v.to_owned() }
+    d.option_text(n)
+}
+
+/// `option.text`: whitespace collapsed, script text left out.
+pub fn Doc.option_text(d: Doc, n: u32) -> str {
+    let text = ""
+    let at = d.next_in(n, n)
+    while at != 0 {
+        if d.nodes[at].kind == Kind.Text { text.push(d.texts[d.nodes[at].data]) }
+        at = if d.nodes[at].name == dom.names.SCRIPT { d.skip_in(at, n) } else { d.next_in(at, n) }
+    }
+    collapse(text)
+}
+
+/// `s` without space at the ends and with single spaces inside.
+pub fn collapse(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !is_space(b[i]) { i += 1 }
+        if i == from { break }
+        if out.len() > 0 { out.push(" ") }
+        out.push(s[from..i])
+    }
+    out
+}
+
+/// The option after `after` in a select (or datalist); start with 0.
+pub fn Doc.next_option(d: Doc, select: u32, after: u32) -> u32 {
+    let at = if after == 0 { d.next_elem_in(select, select) } else { d.skip_in(after, select) }
+    while at != 0 {
+        if d.is_html(at, dom.names.OPTION) { return at }
+        at = if d.is_html(at, dom.names.SELECT) { d.skip_in(at, select) } else { d.next_in(at, select) }
+    }
+    0
+}
+
+/// The select an option belongs to, or 0.
+pub fn Doc.select_of(d: Doc, option: u32) -> u32 {
+    let at = d.nodes[option].parent
+    while at != 0 {
+        if d.is_html(at, dom.names.SELECT) { return at }
+        at = d.nodes[at].parent
+    }
+    0
+}
+
+/// Its own selected flag, before the rules of the select around it.
+priv fn Doc.is_flagged(d: Doc, option: u32) -> bool {
+    if d.elems[d.nodes[option].data].form is .Some(f) { return f.view().selected }
+    d.has_attr(option, dom.names.SELECTED)
+}
+
+/// A select shown as a drop-down, which always shows one of its options.
+pub fn Doc.is_dropdown(d: Doc, select: u32) -> bool {
+    if d.has_attr(select, dom.names.MULTIPLE) { return false }
+    let size = d.length_limit(select, dom.names.SIZE) ?? 1
+    size <= 1
+}
+
+/// The option a select shows: the only selected one, or the first selected of a multiple select. 0 when none is.
+pub fn Doc.selected_option(d: Doc, select: u32) -> u32 {
+    let multiple = d.has_attr(select, dom.names.MULTIPLE)
+    let found: u32 = 0
+    let usable: u32 = 0
+    let at = d.next_option(select, 0)
+    while at != 0 {
+        if d.is_flagged(at) {
+            if multiple { return at }
+            found = at
+        }
+        if usable == 0 && !d.is_disabled(at) { usable = at }
+        at = d.next_option(select, at)
+    }
+    if found != 0 || !d.is_dropdown(select) { return found }
+    // `selectedIndex = -1` leaves a drop-down empty until its options change.
+    if d.elems[d.nodes[select].data].form is .Some(f) && f.view().dirty_selected { return 0 }
+    usable
+}
+
+/// `option.selected`.
+pub fn Doc.is_selected(d: Doc, option: u32) -> bool {
+    let select = d.select_of(option)
+    if select == 0 || d.has_attr(select, dom.names.MULTIPLE) { return d.is_flagged(option) }
+    d.selected_option(select) == option
+}
+
+/// `option.selected = on`, or the user's choice. In a single select it takes over from the others.
+pub fn Doc.set_selected(mut d: Doc, option: u32, on: bool) {
+    let select = d.select_of(option)
+    let single = select != 0 && !d.has_attr(select, dom.names.MULTIPLE)
+    if single && on { d.clear_options(select, option) }
+    d.edit_form(option) { mut f =>
+        f.selected = on
+        f.dirty_selected = true
+    }
+    if select == 0 { return }
+    if single { d.edit_form(select) { mut f => f.dirty_selected = false } }
+    d.state_changed(option)
+    d.state_changed(select)
+    d.update_selected_content(select)
+}
+
+priv fn Doc.clear_options(mut d: Doc, select: u32, keep: u32) {
+    let at = d.next_option(select, 0)
+    while at != 0 {
+        if at != keep && d.is_flagged(at) {
+            d.edit_form(at) { mut f => f.selected = false }
+            d.state_changed(at)
+        }
+        at = d.next_option(select, at)
+    }
+}
+
+/// `select.selectedIndex`, -1 when nothing is selected.
+pub fn Doc.selected_index(d: Doc, select: u32) -> i32 {
+    let want = d.selected_option(select)
+    let i: i32 = 0
+    let at = d.next_option(select, 0)
+    while at != 0 {
+        if at == want { return i }
+        i += 1
+        at = d.next_option(select, at)
+    }
+    -1
+}
+
+/// `select.selectedIndex = i`; out of range selects nothing.
+pub fn Doc.set_selected_index(mut d: Doc, select: u32, index: i32) {
+    let at = d.next_option(select, 0)
+    let i: i32 = 0
+    while at != 0 && i != index {
+        i += 1
+        at = d.next_option(select, at)
+    }
+    d.select_only(select, at)
+}
+
+/// `select.value = s`: the first option with that value, or none.
+pub fn Doc.set_select_value(mut d: Doc, select: u32, s: str) {
+    let at = d.next_option(select, 0)
+    while at != 0 && d.option_value(at) != s { at = d.next_option(select, at) }
+    d.select_only(select, at)
+}
+
+priv fn Doc.select_only(mut d: Doc, select: u32, option: u32) {
+    d.clear_options(select, option)
+    if option != 0 {
+        d.set_selected(option, true)
+        return
+    }
+    d.edit_form(select) { mut f => f.dirty_selected = true }
+    d.state_changed(select)
+    d.update_selected_content(select)
+}
+
+/// Options came or went: an empty drop-down shows an option again.
+fn Doc.options_changed(mut d: Doc, option: u32) {
+    let select = d.select_of(option)
+    if select == 0 { return }
+    if d.elems[d.nodes[select].data].form is .Some(f) && f.view().dirty_selected { d.edit_form(select) { mut f => f.dirty_selected = false } }
+}
+
+/// Copies the content of the selected option into the select's `<selectedcontent>`, if it has one.
+fn Doc.update_selected_content(mut d: Doc, select: u32) {
+    if d.has_attr(select, dom.names.MULTIPLE) { return }
+    let at = d.next_elem_in(select, select)
+    while at != 0 && !d.is_html(at, dom.names.SELECTEDCONTENT) { at = d.next_elem_in(at, select) }
+    if at == 0 { return }
+    let option = d.selected_option(select)
+    let copy: u32 = 0
+    if option != 0 {
+        copy = d.new_fragment()
+        let child = d.nodes[option].first
+        while child != 0 {
+            let new = d.clone_node(child, true)
+            d.append(copy, new)
+            child = d.nodes[child].next
+        }
+    }
+    d.replace_children(at, copy)
+}
+
+/// The parser finished an option: `<selectedcontent>` shows it if it is the selected one.
+fn Doc.show_selected(mut d: Doc, option: u32) {
+    let select = d.select_of(option)
+    if select != 0 && d.selected_option(select) == option { d.update_selected_content(select) }
+}
+
+// ---- Labels, owners, disabled
+
+/// Elements a label can name.
+pub fn Doc.is_labelable(d: Doc, n: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return false }
+    match d.nodes[n].name {
+        dom.names.INPUT => d.input_type(n) != InputType.Hidden,
+        dom.names.BUTTON | dom.names.METER | dom.names.OUTPUT | dom.names.PROGRESS | dom.names.SELECT | dom.names.TEXTAREA => true,
+        name => d.atoms.is_custom(name),
+    }
+}
+
+/// `label.control`: the control a label names, or 0.
+pub fn Doc.labeled_control(d: Doc, label: u32) -> u32 {
+    if d.attr(label, dom.names.FOR) is .Some(v) {
+        let .Some(id) = d.atoms.lookup(v) else { return 0 }
+        let n = d.id_in_tree(label, id)
+        return if n != 0 && d.is_labelable(n) { n } else { 0 }
+    }
+    let at = d.next_elem_in(label, label)
+    while at != 0 {
+        if d.is_labelable(at) { return at }
+        at = d.next_elem_in(at, label)
+    }
+    0
+}
+
+/// The first element with an id in the tree that `n` is in.
+pub fn Doc.id_in_tree(d: Doc, n: u32, id: u32) -> u32 {
+    if d.nodes[n].flags & (CONNECTED | IN_SHADOW) == CONNECTED { return d.peek_id(id) }
+    let top = d.root_of(n)
+    if d.is_element(top) && id != 0 && d.elem(top).id == id { return top }
+    d.find_id(top, id)
+}
+
+/// `control.labels`, in tree order.
+pub fn Doc.labels_of(d: Doc, control: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !d.is_labelable(control) { return out }
+    let top = d.root_of(control)
+    let at = top
+    while at != 0 {
+        if d.is_html(at, dom.names.LABEL) && d.labeled_control(at) == control { out.push(at) }
+        at = d.next_elem_in(at, top)
+    }
+    out
+}
+
+/// Elements that belong to a form and are in `form.elements` (images are left out there).
+pub fn Doc.is_listed(d: Doc, n: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return false }
+    match d.nodes[n].name {
+        dom.names.BUTTON | dom.names.FIELDSET | dom.names.INPUT | dom.names.OBJECT | dom.names.OUTPUT | dom.names.SELECT
+            | dom.names.TEXTAREA => true,
+        name => d.atoms.is_custom(name),
+    }
+}
+
+/// The form a control belongs to, or 0. For an option or label ask about its select or control instead.
+pub fn Doc.form_owner(d: Doc, n: u32) -> u32 {
+    if d.is_listed(n) && d.attr(n, dom.names.FORM) is .Some(v) {
+        let .Some(id) = d.atoms.lookup(v) else { return 0 }
+        let f = d.id_in_tree(n, id)
+        return if f != 0 && d.is_html(f, dom.names.FORM) { f } else { 0 }
+    }
+    let at = d.nodes[n].parent
+    while at != 0 {
+        if d.is_html(at, dom.names.FORM) { return at }
+        at = d.nodes[at].parent
+    }
+    if d.elems[d.nodes[n].data].form is .Some(s) && s.view().owner != 0 && d.is_html(s.view().owner, dom.names.FORM) && d.root_of(s.view().owner) == d.root_of(n) {
+        return s.view().owner
+    }
+    0
+}
+
+fn Doc.set_parser_owner(mut d: Doc, n: u32, form: u32) { d.edit_form(n) { mut f => f.owner = form } }
+
+/// `form.elements`, in tree order, with image buttons too (the caller leaves them out where the API does).
+pub fn Doc.form_elements(d: Doc, form: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let top = d.root_of(form)
+    let at = top
+    while at != 0 {
+        if d.is_listed(at) && d.form_owner(at) == form { out.push(at) }
+        at = d.next_elem_in(at, top)
+    }
+    out
+}
+
+/// "Actually disabled": by its own attribute, a disabled fieldset around it (but not in the fieldset's first
+/// legend), or for an option a disabled optgroup.
+pub fn Doc.is_disabled(d: Doc, n: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return false }
+    match d.nodes[n].name {
+        dom.names.OPTION => {
+            if d.has_attr(n, dom.names.DISABLED) { return true }
+            let p = d.nodes[n].parent
+            return p != 0 && d.is_html(p, dom.names.OPTGROUP) && d.has_attr(p, dom.names.DISABLED)
+        }
+        dom.names.OPTGROUP => { return d.has_attr(n, dom.names.DISABLED) }
+        dom.names.BUTTON | dom.names.INPUT | dom.names.SELECT | dom.names.TEXTAREA | dom.names.FIELDSET => {
+            if d.has_attr(n, dom.names.DISABLED) { return true }
+        }
+        name => {
+            if !d.atoms.is_custom(name) { return false }
+            if d.has_attr(n, dom.names.DISABLED) { return true }
+        }
+    }
+    let below = n
+    let at = d.nodes[n].parent
+    while at != 0 {
+        if d.is_html(at, dom.names.FIELDSET) && d.has_attr(at, dom.names.DISABLED) {
+            let legend = d.first_elem(at)
+            while legend != 0 && !d.is_html(legend, dom.names.LEGEND) { legend = d.next_elem(legend) }
+            if legend == 0 || legend != below { return true }
+        }
+        below = at
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+// ---- Reset, copies, attribute changes
+
+/// `form.reset()` after its event: every control goes back to its attributes.
+pub fn Doc.reset_form(mut d: Doc, form: u32) {
+    for n in d.form_elements(form) { d.reset_control(n) }
+}
+
+pub fn Doc.reset_control(mut d: Doc, n: u32) {
+    if d.is_html(n, dom.names.SELECT) {
+        d.drop_state(n)
+        let at = d.next_option(n, 0)
+        while at != 0 {
+            d.drop_state(at)
+            at = d.next_option(n, at)
+        }
+        d.update_selected_content(n)
+        return
+    }
+    let owner: u32 = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().owner } else { 0 }
+    d.drop_state(n)
+    if owner != 0 { d.set_parser_owner(n, owner) }
+    if d.is_checked(n) { d.uncheck_others(n) }
+}
+
+priv fn Doc.drop_state(mut d: Doc, n: u32) {
+    let e = d.nodes[n].data
+    if d.elems[e].form.is_none() { return }
+    let custom = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().custom_validity.clone() } else { "" }
+    d.elems[e].form = .None
+    if custom.len() > 0 { d.edit_form(n) { mut f => f.custom_validity = custom.clone() } }
+    d.state_changed(n)
+}
+
+/// The state a clone starts with. Both are indexes into `elems`.
 fn Doc.clone_form(mut d: Doc, from: u32, to: u32) {
+    let state = FormState {}
+    if d.elems[from].form is .Some(old) {
+        let f = old.view()
+        state.value = f.value.clone()
+        state.dirty_value = f.dirty_value
+        state.checked = f.checked
+        state.dirty_checked = f.dirty_checked
+        state.indeterminate = f.indeterminate
+        state.selected = f.selected
+        state.dirty_selected = f.dirty_selected
+    }
+    d.elems[to].form = .Some(Box.new(move state))
+}
+
+/// Follows a change of an attribute that a control's state starts from.
+fn Doc.form_attr_changed(mut d: Doc, n: u32, name: u32, old: Option<str>) {
+    if d.nodes[n].ns != Ns.Html { return }
+    match name {
+        dom.names.CHECKED => {
+            if d.elems[d.nodes[n].data].form is .Some(f) && !f.view().dirty_checked {
+                let on = d.has_attr(n, name)
+                d.edit_form(n) { mut f => f.checked = on }
+            }
+            if d.nodes[n].name == dom.names.INPUT && d.is_checked(n) { d.uncheck_others(n) }
+        }
+        dom.names.SELECTED => {
+            if d.nodes[n].name != dom.names.OPTION { return }
+            if d.elems[d.nodes[n].data].form is .Some(f) && !f.view().dirty_selected {
+                let on = d.has_attr(n, name)
+                d.edit_form(n) { mut f => f.selected = on }
+            }
+        }
+        dom.names.TYPE => {
+            if d.nodes[n].name != dom.names.INPUT { return }
+            let before = if old is .Some(s) { input_type_of(s) } else { InputType.Text }
+            let after = d.input_type(n)
+            let dirty = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().dirty_value } else { false }
+            if !dirty { return }
+            let value = if d.elems[d.nodes[n].data].form is .Some(f) { f.view().value.clone() } else { "" }
+            if after.has_value() {
+                value = d.sanitized(n, after, value)
+                d.edit_form(n) { mut f => f.value = value.clone() }
+            } else {
+                // The value moves to the attribute, which is where these types keep it.
+                d.edit_form(n) { mut f => f.dirty_value = false }
+                if before.has_value() && value.len() > 0 && after != InputType.File {
+                    d.set_attr(n, dom.names.VALUE, move value)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A checked radio button or an option joined a tree.
+fn Doc.form_arrived(mut d: Doc, n: u32) {
+    if d.nodes[n].name == dom.names.OPTION {
+        d.options_changed(n)
+    } else if d.nodes[n].name == dom.names.INPUT && d.is_checked(n) {
+        d.uncheck_others(n)
+    }
 }

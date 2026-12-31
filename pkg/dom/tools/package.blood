@@ -1,0 +1,7 @@
+/// Runs the parser over the html5lib test files and times it on real pages. Not part of the program.
+Package {
+    name: "domtest"
+    entry: "domtest.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "dom" }]
+}

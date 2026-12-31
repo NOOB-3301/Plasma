@@ -1,0 +1,763 @@
+/// The HTML tokenizer. Tokens are ranges of the input where they can be, so text isn't copied before it lands in the
+/// tree. Parse errors aren't reported.
+///
+/// The input is a `str` with newlines already normalized. When a token runs into `limit` and more input
+/// may come, `scan` reports that and leaves `pos` at the token's start: the token is read again from
+/// there later. That makes any chunking, and `document.write` in the middle of a tag, come out right.
+namespace dom
+
+/// How text is read, chosen by the tree builder after a start tag.
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum TextMode {
+    Data
+    Rcdata        // title, textarea: character references, ends at its own end tag
+    Rawtext
+    Script
+    Plaintext
+    Cdata
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum TokenKind {
+    Text          // `text_of`
+    Null          // one U+0000 in the data state: dropped or replaced by the tree builder
+    Start
+    End
+    Comment       // `text`
+    Instruction   // `name`, `text`
+    Doctype       // `text` is the name
+    Eof
+}
+
+pub struct Lexer {
+    pub pos: u64 = 0
+    pub mode: TextMode = .Data
+    pub last_tag: u32 = 0            // name of the last start tag, which an end tag must match to end raw text
+    pub in_foreign: bool = false     // `<![CDATA[` is allowed
+    priv escaped: u8 = 0             // Script: 1 inside `<!--`, 2 inside `<script` inside that
+
+    // The token
+    pub kind: TokenKind = .Eof
+    pub name: u32 = 0
+    pub self_closing: bool = false
+    pub attrs: Vec<Attr> = []
+    pub from: u64 = 0                // Text when not `owned`: range of the input
+    pub to: u64 = 0
+    pub owned: bool = false          // Text is in `text`
+    pub text: str = ""
+    pub has_name: bool = false       // Doctype
+    pub public_id: Option<str> = .None
+    pub system_id: Option<str> = .None
+    pub force_quirks: bool = false
+}
+
+pub fn Lexer.new() -> Lexer { Lexer {} }
+
+const TAG_END: u8 = 1       // whitespace / >
+const NAME_END: u8 = 2      // whitespace / > =
+const VALUE_END: u8 = 4     // whitespace >
+const SPACE: u8 = 8
+const ODD: u8 = 16          // NUL or an upper-case letter: a name with one takes the slow path
+
+priv fn make_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for c in b" \n\t\x0C" { t[c.to_u64()] = TAG_END | NAME_END | VALUE_END | SPACE }
+    let slash: u8 = '/'
+    let gt: u8 = '>'
+    let eq: u8 = '='
+    t[slash.to_u64()] = TAG_END | NAME_END
+    t[gt.to_u64()] = TAG_END | NAME_END | VALUE_END
+    t[eq.to_u64()] = NAME_END
+    t[0] = ODD
+    for i in 65..=90 { t[i] = ODD }
+    t
+}
+
+priv const CLASS: [u8; 256] = make_classes()
+
+@inline(always)
+priv fn class(c: u8) -> u8 { CLASS[c.to_u64()] }
+
+/// The text of a Text token.
+@inline
+pub fn Lexer.text_of(lx: Lexer, input: str) -> view str {
+    if lx.owned { return lx.text }
+    input[lx.from..lx.to]
+}
+
+/// Reads the next token from `input[lx.pos..limit]`. Returns false when it needs input beyond `limit`; with `last`, `limit`
+/// is the end of the document and the answer is always true, ending in Eof tokens.
+pub fn Lexer.scan(mut lx: Lexer, input: str, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    let pos = lx.pos
+    if pos >= limit {
+        lx.kind = .Eof
+        return last
+    }
+    match lx.mode {
+        .Data => {}
+        .Cdata => { return lx.cdata(input, limit, last) }
+        .Plaintext => { return lx.raw_piece(b, limit) }
+        .Script => { return lx.script(input, limit, last, mut atoms) }
+        .Rcdata | .Rawtext => { return lx.raw(input, limit, last, mut atoms) }
+    }
+    let c = b[pos]
+    if c == '<' { return lx.markup(input, limit, last, mut atoms) }
+    if c == '&' { return lx.reference(input, limit, last) }
+    if c == 0 {
+        lx.kind = .Null
+        lx.pos = pos + 1
+        return true
+    }
+    // Most texts between tags are a few characters, so look at those before starting the wide search.
+    let near = if limit - pos > 16 { pos + 16 } else { limit }
+    let i = pos + 1
+    while i < near && b[i] != '<' && b[i] != '&' && b[i] != 0 { i += 1 }
+    if i == near && near < limit { i = std.bytes.find_byte3(b, near, limit, '<', '&', 0) }
+    lx.plain(pos, i)
+}
+
+@inline
+priv fn Lexer.plain(mut lx: Lexer, from: u64, to: u64) -> bool {
+    lx.kind = .Text
+    lx.owned = false
+    lx.from = from
+    lx.to = to
+    lx.pos = to
+    true
+}
+
+/// Text up to a NUL, which becomes U+FFFD in raw text.
+priv fn Lexer.raw_piece(mut lx: Lexer, b: [u8], end: u64) -> bool {
+    let pos = lx.pos
+    if b[pos] == 0 { return lx.replacement() }
+    lx.plain(pos, std.bytes.find_byte(b, pos, end, 0))
+}
+
+priv fn Lexer.replacement(mut lx: Lexer) -> bool {
+    lx.kind = .Text
+    lx.owned = true
+    lx.text = "\u{fffd}"
+    lx.pos += 1
+    true
+}
+
+priv fn Lexer.cdata(mut lx: Lexer, input: str, limit: u64, last: bool) -> bool {
+    let b: [u8] = input
+    let end = std.bytes.find(b, lx.pos, limit, b"]]>")
+    if end == lx.pos {
+        lx.pos += 3
+        lx.mode = .Data
+        return lx.plain(lx.pos, lx.pos)
+    }
+    let stop = end
+    if end == limit && !last {
+        // Two brackets at the end may be the start of the close.
+        while stop > lx.pos && end - stop < 2 && b[stop - 1] == ']' { stop -= 1 }
+        if stop == lx.pos { return false }
+    }
+    if b[lx.pos] == 0 {
+        lx.kind = .Null
+        lx.pos += 1
+        return true
+    }
+    lx.plain(lx.pos, std.bytes.find_byte(b, lx.pos, stop, 0))
+}
+
+/// Whether `b[at..]` is `</` + the last start tag + a delimiter. The second answer: too close to `limit` to tell.
+priv fn Lexer.closes(lx: Lexer, b: [u8], at: u64, limit: u64, last: bool, atoms: Atoms) -> (bool, bool) {
+    let name: [u8] = atoms.text(lx.last_tag)
+    let end = at + 2 + name.len()
+    if lx.last_tag == 0 { return (false, false) }
+    let n = if end < limit { name.len() } else if limit > at + 2 { limit - at - 2 } else { 0 }
+    if at + 1 < limit && b[at + 1] != '/' { return (false, false) }
+    for i in 0..n {
+        if i < name.len() && std.text.ascii_lower(b[at + 2 + i]) != name[i] { return (false, false) }
+    }
+    if end >= limit { return (false, !last) }
+    (class(b[end]) & TAG_END != 0, false)
+}
+
+/// Text of title, textarea, style and the like.
+priv fn Lexer.raw(mut lx: Lexer, input: str, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    let refs = lx.mode == TextMode.Rcdata
+    if refs && b[lx.pos] == '&' { return lx.reference(input, limit, last) }
+    if b[lx.pos] == 0 { return lx.replacement() }
+    let amp: u8 = if refs { '&' } else { '<' }
+    let i = lx.pos
+    loop {
+        i = std.bytes.find_byte3(b, i, limit, '<', amp, 0)
+        if i == limit || b[i] != '<' { break }
+        let (yes, unsure) = lx.closes(b, i, limit, last, atoms)
+        if yes {
+            if i > lx.pos { break }
+            lx.mode = .Data
+            return lx.markup(input, limit, last, mut atoms) || lx.back_to(if refs { .Rcdata } else { .Rawtext })
+        }
+        if unsure {
+            if i > lx.pos { break }
+            return false
+        }
+        i += 1
+    }
+    lx.plain(lx.pos, i)
+}
+
+/// The end tag wasn't complete, so the raw text goes on until it is.
+priv fn Lexer.back_to(mut lx: Lexer, mode: TextMode) -> bool {
+    lx.mode = mode
+    false
+}
+
+/// Whether `b[at..]` is `word` (lower case) in any case, then a tag delimiter. The second answer: unsure, at the limit.
+priv fn word_at(b: [u8], at: u64, limit: u64, last: bool, word: [u8]) -> (bool, bool) {
+    for i in 0..word.len() {
+        if at + i >= limit { return (false, !last) }
+        if std.text.ascii_lower(b[at + i]) != word[i] { return (false, false) }
+    }
+    let end = at + word.len()
+    if end >= limit { return (false, !last) }
+    (class(b[end]) & TAG_END != 0, false)
+}
+
+priv fn Lexer.script(mut lx: Lexer, input: str, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    if b[lx.pos] == 0 { return lx.replacement() }
+    let i = lx.pos
+    loop {
+        // Dashes matter only inside an escaped part.
+        let dash: u8 = if lx.escaped == 0 { '<' } else { '-' }
+        i = std.bytes.find_byte3(b, i, limit, '<', dash, 0)
+        if i == limit || b[i] == 0 { break }
+        let unsure = false
+        let step: u64 = 1
+        if b[i] == '-' {
+            if i + 2 < limit {
+                if b[i + 1] == '-' && b[i + 2] == '>' {
+                    lx.escaped = 0
+                    step = 3
+                }
+            } else {
+                unsure = !last && (i + 1 == limit || b[i + 1] == '-')
+            }
+        } else {
+            let (close, maybe) = lx.closes(b, i, limit, last, atoms)
+            unsure = maybe
+            if close {
+                if lx.escaped == 2 {
+                    lx.escaped = 1
+                } else {
+                    if i > lx.pos { break }
+                    lx.mode = .Data
+                    let kept = lx.escaped
+                    if lx.markup(input, limit, last, mut atoms) {
+                        lx.escaped = 0
+                        return true
+                    }
+                    lx.escaped = kept
+                    return lx.back_to(.Script)
+                }
+            } else if lx.escaped == 0 {
+                if starts_at(b, i, limit, b"<!--") {
+                    lx.escaped = 1
+                    step = 2
+                } else if limit - i < 4 && !last && starts_at(b"<!--", 0, limit - i, b[i..limit]) {
+                    unsure = true
+                }
+            } else if lx.escaped == 1 && !maybe {
+                let (open, maybe_open) = word_at(b, i + 1, limit, last, b"script")
+                if open { lx.escaped = 2 }
+                unsure = maybe_open
+            }
+        }
+        if unsure {
+            if i > lx.pos { break }
+            return false
+        }
+        i += step
+    }
+    lx.plain(lx.pos, i)
+}
+
+priv fn starts_at(b: [u8], at: u64, limit: u64, word: [u8]) -> bool {
+    if limit - at < word.len() { return false }
+    for i in 0..word.len() {
+        if b[at + i] != word[i] { return false }
+    }
+    true
+}
+
+/// At `<` in the data state.
+priv fn Lexer.markup(mut lx: Lexer, input: str, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    let at = lx.pos
+    if at + 1 >= limit { return if last { lx.plain(at, limit) } else { false } }
+    let c = b[at + 1]
+    if std.text.is_ascii_alpha(c) {
+        lx.kind = .Start
+        return lx.tag(input, at + 1, limit, last, mut atoms)
+    }
+    if c == '/' {
+        if at + 2 >= limit { return if last { lx.plain(at, limit) } else { false } }
+        let e = b[at + 2]
+        if std.text.is_ascii_alpha(e) {
+            lx.kind = .End
+            return lx.tag(input, at + 2, limit, last, mut atoms)
+        }
+        if e == '>' {
+            lx.pos = at + 3
+            return lx.plain(at + 3, at + 3)
+        }
+        return lx.bogus(input, at + 2, limit, last)
+    }
+    if c == '!' { return lx.declaration(input, limit, last) }
+    if c == '?' { return lx.instruction(input, limit, last, mut atoms) }
+    lx.plain(at, at + 1)
+}
+
+/// A start or end tag whose name starts at `at`.
+priv fn Lexer.tag(mut lx: Lexer, input: str, at: u64, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    let i = at
+    let h: u32 = dom.names.HASH_SEED
+    let odd: u8 = 0
+    while i < limit && class(b[i]) & TAG_END == 0 {
+        odd = odd | class(b[i])
+        h = dom.names.hash_step(h, b[i])
+        i += 1
+    }
+    if i >= limit { return lx.cut_off(limit, last) }
+    lx.name = if odd & ODD == 0 { atoms.intern_hashed(input[at..i], h) } else { atoms.intern(clean_name(input[at..i])) }
+    lx.self_closing = false
+    lx.attrs.clear()
+    if b[i] == '>' {
+        lx.pos = i + 1
+        return true
+    }
+    loop {
+        while i < limit && class(b[i]) & SPACE != 0 { i += 1 }
+        if i >= limit { return lx.cut_off(limit, last) }
+        if b[i] == '>' { break }
+        if b[i] == '/' {
+            i += 1
+            if i >= limit { return lx.cut_off(limit, last) }
+            if b[i] == '>' {
+                lx.self_closing = true
+                break
+            }
+            continue
+        }
+        let name_from = i
+        h = dom.names.hash_step(dom.names.HASH_SEED, b[i])
+        odd = class(b[i])
+        i += 1
+        while i < limit && class(b[i]) & NAME_END == 0 {
+            odd = odd | class(b[i])
+            h = dom.names.hash_step(h, b[i])
+            i += 1
+        }
+        if i >= limit { return lx.cut_off(limit, last) }
+        let name = if odd & ODD == 0 { atoms.intern_hashed(input[name_from..i], h) }
+            else { atoms.intern(clean_name(input[name_from..i])) }
+        while i < limit && class(b[i]) & SPACE != 0 { i += 1 }
+        if i >= limit { return lx.cut_off(limit, last) }
+        let from = i
+        let to = i
+        if b[i] == '=' {
+            i += 1
+            while i < limit && class(b[i]) & SPACE != 0 { i += 1 }
+            if i >= limit { return lx.cut_off(limit, last) }
+            if b[i] == '"' || b[i] == '\'' {
+                let quote = b[i]
+                from = i + 1
+                to = std.bytes.find_byte(b, from, limit, quote)
+                if to >= limit { return lx.cut_off(limit, last) }
+                i = to + 1
+            } else {
+                from = i
+                while i < limit && class(b[i]) & VALUE_END == 0 { i += 1 }
+                if i >= limit { return lx.cut_off(limit, last) }
+                to = i
+            }
+        }
+        let twice = false
+        for a in 0..lx.attrs.len() {
+            if lx.attrs[a].name == name { twice = true }
+        }
+        if !twice { lx.attrs.push(Attr { name, value: attr_value(input[from..to]) }) }
+    }
+    lx.pos = i + 1
+    true
+}
+
+/// The input ends inside a tag: with no more to come the tag is dropped.
+priv fn Lexer.cut_off(mut lx: Lexer, limit: u64, last: bool) -> bool {
+    if !last { return false }
+    lx.pos = limit
+    lx.kind = .Eof
+    true
+}
+
+@cold
+priv fn clean_name(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    no_nul(low)
+}
+
+/// `s` with every U+0000 replaced.
+priv fn no_nul(s: view str) -> str {
+    let b: [u8] = s
+    if std.bytes.find_byte(b, 0, b.len(), 0) == b.len() { return s.to_owned() }
+    let out: str = std.text.with_capacity(s.len() + 2)
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != 0 { continue }
+        out.push(s[from..i])
+        out.push("\u{fffd}")
+        from = i + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+/// An attribute value with references decoded.
+@inline
+priv fn attr_value(s: view str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    let n = b.len()
+    if n > 24 {
+        i = std.bytes.find_byte2(b, 0, n, '&', 0)
+    } else {
+        while i < n && b[i] != '&' && b[i] != 0 { i += 1 }
+    }
+    if i == n { return s.to_owned() }
+    decode_value(s, i)
+}
+
+@cold
+priv fn decode_value(s: str, first: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out: str = std.text.with_capacity(n)
+    out.push(s[..first])
+    let i = first
+    while i < n {
+        if b[i] == 0 {
+            out.push("\u{fffd}")
+            i += 1
+        } else {
+            let used = decode_reference(b, i, n, true, true, mut out)
+            if used == 0 {
+                out.push("&")
+                used = 1
+            }
+            i += used
+        }
+        let next = std.bytes.find_byte2(b, i, n, '&', 0)
+        out.push(s[i..next])
+        i = next
+    }
+    out
+}
+
+/// At `&` in data or Rcdata.
+priv fn Lexer.reference(mut lx: Lexer, input: str, limit: u64, last: bool) -> bool {
+    let b: [u8] = input
+    let out = ""
+    let used = decode_reference(b, lx.pos, limit, last, false, mut out)
+    if used == MORE { return false }
+    if used == 0 { return lx.plain(lx.pos, lx.pos + 1) }
+    lx.kind = .Text
+    lx.owned = true
+    lx.text = out
+    lx.pos += used
+    true
+}
+
+/// `decode_reference` can't tell yet.
+const MORE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Decodes the character reference at `b[at] == '&'`, appending to `out`. Returns the bytes read, 0 when it is
+/// no reference and the `&` stands for itself, or `MORE`.
+fn decode_reference(b: [u8], at: u64, limit: u64, last: bool, in_attr: bool, mut out: str) -> u64 {
+    let i = at + 1
+    if i >= limit { return if last { 0 } else { MORE } }
+    if b[i] == '#' { return decode_number(b, at, limit, last, mut out) }
+    while i < limit && std.text.is_ascii_alnum(b[i]) { i += 1 }
+    let n = i - at - 1
+    if i >= limit && !last { return MORE }
+    if n == 0 { return 0 }
+    let name = b[at + 1..i]
+    let buf: [u8; 8] = [0; 8]
+    if i < limit && b[i] == ';' {
+        let size = html.named_entity_into(name, mut buf)
+        if size > 0 {
+            push_bytes(mut out, buf[0..size])
+            return n + 2
+        }
+    }
+    // Names that work without the semicolon. In an attribute such a name must not run on into `=` or a word.
+    if in_attr {
+        if (i < limit && b[i] == '=') || !is_legacy(name) { return 0 }
+        push_bytes(mut out, buf[0..html.named_entity_into(name, mut buf)])
+        return n + 1
+    }
+    let len = if n > 6 { 6 } else { n }
+    while len >= 2 {
+        let head = name[0..len]
+        if is_legacy(head) {
+            push_bytes(mut out, buf[0..html.named_entity_into(head, mut buf)])
+            return len + 1
+        }
+        len -= 1
+    }
+    0
+}
+
+priv fn push_bytes(mut out: str, b: [u8]) { out.push(std.bytes.to_str(b) ?? "") }
+
+priv fn decode_number(b: [u8], at: u64, limit: u64, last: bool, mut out: str) -> u64 {
+    let i = at + 2
+    if i >= limit { return if last { 0 } else { MORE } }
+    let hex = b[i] == 'x' || b[i] == 'X'
+    if hex { i += 1 }
+    let from = i
+    let code: u32 = 0
+    while i < limit {
+        let v = digit(b[i])
+        if v >= (if hex { 16 } else { 10 }) { break }
+        if code < 0x11_0000 { code = code * (if hex { 16 } else { 10 }) + v }
+        i += 1
+    }
+    if i >= limit && !last { return MORE }
+    if i == from { return 0 }
+    if i < limit && b[i] == ';' { i += 1 }
+    if code == 0 || code > 0x10_FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+        code = 0xFFFD
+    } else if code >= 0x80 && code <= 0x9F {
+        let c: u32 = std.text.windows_1252_char(code.to_u8())
+        code = c
+    }
+    out.push_scalar(code)
+    i - at
+}
+
+priv fn digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = std.text.ascii_lower(c)
+    if l >= 'a' && l <= 'f' { return (l - 'a').to_u32() + 10 }
+    99
+}
+
+/// The named references that need no semicolon.
+priv const LEGACY: [str; 106] = [
+    "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil", "ETH",
+    "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT", "Ntilde",
+    "Oacute", "Ocirc", "Ograve", "Oslash", "Otilde", "Ouml", "QUOT", "REG", "THORN", "Uacute", "Ucirc",
+    "Ugrave", "Uuml", "Yacute", "aacute", "acirc", "acute", "aelig", "agrave", "amp", "aring", "atilde",
+    "auml", "brvbar", "ccedil", "cedil", "cent", "copy", "curren", "deg", "divide", "eacute", "ecirc",
+    "egrave", "eth", "euml", "frac12", "frac14", "frac34", "gt", "iacute", "icirc", "iexcl", "igrave",
+    "iquest", "iuml", "laquo", "lt", "macr", "micro", "middot", "nbsp", "not", "ntilde", "oacute", "ocirc",
+    "ograve", "ordf", "ordm", "oslash", "otilde", "ouml", "para", "plusmn", "pound", "quot", "raquo",
+    "reg", "sect", "shy", "sup1", "sup2", "sup3", "szlig", "thorn", "times", "uacute", "ucirc", "ugrave",
+    "uml", "uuml", "yacute", "yen", "yuml",
+]
+
+priv fn is_legacy(name: [u8]) -> bool {
+    if name.len() < 2 || name.len() > 6 { return false }
+    for word in LEGACY {
+        let w: [u8] = word
+        if w.len() == name.len() && w[0] == name[0] && std.bytes.eq(w, name) { return true }
+    }
+    false
+}
+
+/// After `<!`.
+priv fn Lexer.declaration(mut lx: Lexer, input: str, limit: u64, last: bool) -> bool {
+    let b: [u8] = input
+    let at = lx.pos + 2
+    if starts_at(b, at, limit, b"--") { return lx.comment(input, at + 2, limit, last) }
+    if limit - at < 7 && !last {
+        // A few characters that may still become one of the three.
+        let rest = b[at..limit]
+        if starts_at(b"--", 0, 2, rest) || starts_at(b"[CDATA[", 0, 7, rest) { return false }
+        let same = true
+        for i in 0..rest.len() {
+            if std.text.ascii_lower(rest[i]) != b"doctype"[i] { same = false }
+        }
+        if same { return false }
+    }
+    if limit - at >= 7 {
+        if std.bytes.eq_ignore_ascii_case(b, at, at + 7, "doctype") { return lx.doctype(input, at + 7, limit, last) }
+        if lx.in_foreign && starts_at(b, at, limit, b"[CDATA[") {
+            lx.mode = .Cdata
+            return lx.plain(at + 7, at + 7)
+        }
+    }
+    lx.bogus(input, at, limit, last)
+}
+
+/// A comment that runs to the next `>`.
+priv fn Lexer.bogus(mut lx: Lexer, input: str, from: u64, limit: u64, last: bool) -> bool {
+    let end = std.bytes.find_byte(input, from, limit, '>')
+    if end == limit && !last { return false }
+    lx.kind = .Comment
+    lx.text = no_nul(input[from..end])
+    lx.pos = if end == limit { limit } else { end + 1 }
+    true
+}
+
+/// After `<!--`.
+priv fn Lexer.comment(mut lx: Lexer, input: str, from: u64, limit: u64, last: bool) -> bool {
+    let b: [u8] = input
+    let end = limit
+    let next = limit
+    if from < limit && b[from] == '>' {
+        end = from
+        next = from + 1
+    } else if starts_at(b, from, limit, b"->") {
+        end = from
+        next = from + 2
+    } else {
+        let i = from
+        while i < limit {
+            i = std.bytes.find_byte(b, i, limit, '-')
+            if i + 1 >= limit { break }
+            if b[i + 1] != '-' {
+                i += 1
+                continue
+            }
+            let j = i + 2
+            while j < limit && b[j] == '-' { j += 1 }
+            if j < limit && b[j] == '>' {
+                end = j - 2
+                next = j + 1
+                break
+            }
+            if j + 1 < limit && b[j] == '!' && b[j + 1] == '>' {
+                end = j - 2
+                next = j + 2
+                break
+            }
+            i = j
+        }
+        if next == limit && end == limit {
+            if !last { return false }
+            // What looks like the start of the end isn't part of the comment.
+            for tail in ["--!", "--", "-"] {
+                if input[from..limit].ends_with(tail) {
+                    end = limit - tail.len()
+                    break
+                }
+            }
+        }
+    }
+    lx.kind = .Comment
+    lx.text = no_nul(input[from..end])
+    lx.pos = next
+    true
+}
+
+/// At `<?`. A target that XML reserves, or that is no plain name, makes it a comment.
+priv fn Lexer.instruction(mut lx: Lexer, input: str, limit: u64, last: bool, mut atoms: Atoms) -> bool {
+    let b: [u8] = input
+    let from = lx.pos + 2
+    let i = from
+    while i < limit && (std.text.is_ascii_alnum(b[i]) || b[i] == '_' || b[i] == '-') { i += 1 }
+    if i >= limit {
+        if !last { return false }
+        if i == from || valid_target(input[from..i]) { return lx.cut_off(limit, last) }
+    }
+    if i == from || !valid_target(input[from..i]) || (class(b[i]) & SPACE == 0 && b[i] != '?' && b[i] != '>') {
+        return lx.bogus(input, from - 1, limit, last)
+    }
+    let end = std.bytes.find_byte(b, i, limit, '>')
+    if end == limit { return lx.cut_off(limit, last) }
+    lx.pos = end + 1
+    lx.kind = .Instruction
+    lx.name = atoms.intern(input[from..i])
+    while i < end && class(b[i]) & SPACE != 0 { i += 1 }
+    if end > i && b[end - 1] == '?' { end -= 1 }
+    lx.text = no_nul(input[i..end])
+    true
+}
+
+priv fn valid_target(s: str) -> bool {
+    let c = s.byte(0)
+    (std.text.is_ascii_alpha(c) || c == '_') && !std.text.eq_ignore_ascii_case(s, "xml")
+        && !std.text.eq_ignore_ascii_case(s, "xml-stylesheet")
+}
+
+/// After `<!doctype`.
+priv fn Lexer.doctype(mut lx: Lexer, input: str, from: u64, limit: u64, last: bool) -> bool {
+    let b: [u8] = input
+    lx.kind = .Doctype
+    lx.has_name = false
+    lx.text = ""
+    lx.public_id = .None
+    lx.system_id = .None
+    lx.force_quirks = false
+    let i = skip_space(b, from, limit)
+    if i < limit && b[i] != '>' {
+        let start = i
+        while i < limit && class(b[i]) & VALUE_END == 0 { i += 1 }
+        lx.has_name = true
+        lx.text = clean_name(input[start..i])
+        i = skip_space(b, i, limit)
+    } else {
+        lx.force_quirks = true
+    }
+    if i >= limit { return lx.doctype_cut(limit, last) }
+    if b[i] != '>' {
+        let is_public = limit - i >= 6 && std.bytes.eq_ignore_ascii_case(b, i, i + 6, "public")
+        let is_system = limit - i >= 6 && std.bytes.eq_ignore_ascii_case(b, i, i + 6, "system")
+        if !is_public && !is_system {
+            lx.force_quirks = true
+        } else {
+            i = skip_space(b, i + 6, limit)
+            if i >= limit { return lx.doctype_cut(limit, last) }
+            let ids: u32 = if is_public { 2 } else { 1 }
+            while ids > 0 {
+                ids -= 1
+                let first = is_public && ids == 1
+                if b[i] != '"' && b[i] != '\'' {
+                    // The system id may be missing after a public one.
+                    if first || !is_public || b[i] != '>' { lx.force_quirks = true }
+                    break
+                }
+                let end = i + 1
+                while end < limit && b[end] != b[i] && b[end] != '>' { end += 1 }
+                let id = no_nul(input[i + 1..end])
+                if first { lx.public_id = .Some(id) } else { lx.system_id = .Some(id) }
+                if end >= limit { return lx.doctype_cut(limit, last) }
+                if b[end] == '>' {
+                    lx.force_quirks = true
+                    i = end
+                    break
+                }
+                i = skip_space(b, end + 1, limit)
+                if i >= limit { return lx.doctype_cut(limit, last) }
+            }
+        }
+    }
+    let end = std.bytes.find_byte(b, i, limit, '>')
+    if end == limit && !last { return false }
+    lx.pos = if end == limit { limit } else { end + 1 }
+    true
+}
+
+priv fn Lexer.doctype_cut(mut lx: Lexer, limit: u64, last: bool) -> bool {
+    lx.force_quirks = true
+    lx.pos = if last { limit } else { lx.pos }
+    last
+}
+
+priv fn skip_space(b: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit && class(b[i]) & SPACE != 0 { i += 1 }
+    i
+}

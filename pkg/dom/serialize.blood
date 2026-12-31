@@ -1,0 +1,279 @@
+/// HTML serialization (`innerHTML`, `outerHTML`, `getHTML`) and XML serialization (`XMLSerializer`).
+namespace dom
+
+pub struct HtmlOptions {
+    /// `<noscript>` content is raw text when scripting is on.
+    pub scripting: bool = true
+    /// Write shadow roots made serializable, as `<template shadowrootmode>`.
+    pub serializable_shadow: bool = false
+}
+
+pub fn Doc.inner_html(d: Doc, n: u32, options: HtmlOptions = HtmlOptions {}) -> str {
+    let out = std.text.Builder.new()
+    d.push_shadow(n, options, mut out)
+    let top = inside(d, n)
+    if !dom.names.is_void(d.nodes[n].name) || d.nodes[n].ns != Ns.Html || d.nodes[n].kind != Kind.Element {
+        d.push_html(top, top, options, mut out)
+    }
+    out.finish()
+}
+
+pub fn Doc.outer_html(d: Doc, n: u32, options: HtmlOptions = HtmlOptions {}) -> str {
+    let out = std.text.Builder.new()
+    d.push_html(n, 0, options, mut out)
+    out.finish()
+}
+
+/// Writes `n` and all below it, or with `skip == n` only what is below. No recursion on tree depth.
+priv fn Doc.push_html(d: Doc, n: u32, skip: u32, options: HtmlOptions, mut out: std.text.Builder) {
+    let at = n
+    loop {
+        let down: u32 = 0
+        if at == skip {
+            down = d.nodes[at].first
+        } else {
+            down = d.push_open(at, options, mut out)
+        }
+        if down != 0 {
+            at = down
+            continue
+        }
+        if at != skip { d.push_close(at, mut out) }
+        while at != n && d.nodes[at].next == 0 {
+            at = d.nodes[at].parent
+            if at != skip { d.push_close(at, mut out) }
+        }
+        if at == n { return }
+        at = d.nodes[at].next
+    }
+}
+
+/// Writes the start of a node and returns the child to go on with.
+priv fn Doc.push_open(d: Doc, n: u32, options: HtmlOptions, mut out: std.text.Builder) -> u32 {
+    let node = d.nodes[n]
+    match node.kind {
+        .Text => {
+            let p = node.parent
+            let raw = p != 0 && d.nodes[p].kind == Kind.Element && d.nodes[p].ns == Ns.Html
+                && (dom.names.bits_of(d.nodes[p].name) & dom.names.RAW != 0
+                    || (options.scripting && d.nodes[p].name == dom.names.NOSCRIPT))
+            if raw { out.push_str(d.texts[node.data]) } else { escape(d.texts[node.data], .Text, mut out) }
+            0
+        }
+        .Comment => {
+            out.push_str("<!--")
+            out.push_str(d.texts[node.data])
+            out.push_str("-->")
+            0
+        }
+        .ProcessingInstruction => {
+            out.push_str("<?")
+            out.push_str(d.atoms.text(node.name))
+            out.push_str(" ")
+            out.push_str(d.texts[node.data])
+            out.push_str("?>")
+            0
+        }
+        .Doctype => {
+            out.push_str("<!DOCTYPE ")
+            out.push_str(d.atoms.text(node.name))
+            out.push_str(">")
+            0
+        }
+        .Element => {
+            out.push_str("<")
+            d.push_tag_name(n, mut out)
+            for a in d.elems[node.data].attrs {
+                out.push_str(" ")
+                out.push_str(d.atoms.text(a.name))
+                out.push_str("=\"")
+                escape(a.value, .Attribute, mut out)
+                out.push_str("\"")
+            }
+            out.push_str(">")
+            if is_void_element(d, n) { return 0 }
+            d.push_shadow(n, options, mut out)
+            if node.name == dom.names.TEMPLATE && node.ns == Ns.Html {
+                let content = d.elems[node.data].content
+                if content != 0 {
+                    d.push_html(content, content, options, mut out)
+                    return 0
+                }
+            }
+            node.first
+        }
+        _ => node.first,
+    }
+}
+
+priv fn Doc.push_close(d: Doc, n: u32, mut out: std.text.Builder) {
+    if d.nodes[n].kind != Kind.Element || is_void_element(d, n) { return }
+    out.push_str("</")
+    d.push_tag_name(n, mut out)
+    out.push_str(">")
+}
+
+priv fn Doc.push_tag_name(d: Doc, n: u32, mut out: std.text.Builder) {
+    let prefix = d.prefix(n)
+    if prefix != 0 {
+        out.push_str(d.atoms.text(prefix))
+        out.push_str(":")
+    }
+    out.push_str(d.atoms.text(d.nodes[n].name))
+}
+
+priv fn is_void_element(d: Doc, n: u32) -> bool {
+    d.nodes[n].ns == Ns.Html && d.nodes[n].kind == Kind.Element && dom.names.is_void(d.nodes[n].name)
+}
+
+/// The declarative form of a serializable shadow root.
+priv fn Doc.push_shadow(d: Doc, n: u32, options: HtmlOptions, mut out: std.text.Builder) {
+    let root = d.shadow_of(n)
+    if root == 0 || !options.serializable_shadow || d.nodes[root].flags & SHADOW_SERIALIZABLE == 0 { return }
+    let flags = d.nodes[root].flags
+    out.push_str("<template shadowrootmode=\"")
+    out.push_str(if flags & SHADOW_CLOSED != 0 { "closed" } else { "open" })
+    out.push_str("\"")
+    if flags & SHADOW_DELEGATES_FOCUS != 0 { out.push_str(" shadowrootdelegatesfocus=\"\"") }
+    out.push_str(" shadowrootserializable=\"\"")
+    if flags & SHADOW_CLONABLE != 0 { out.push_str(" shadowrootclonable=\"\"") }
+    out.push_str(">")
+    d.push_html(root, root, options, mut out)
+    out.push_str("</template>")
+}
+
+@derive(Copy, Eq)
+priv enum Place { Text, Attribute, XmlText, XmlAttribute }
+
+/// Writes `s` with the characters escaped that the place needs.
+priv fn escape(s: str, place: Place, mut out: std.text.Builder) {
+    let b: [u8] = s
+    let from: u64 = 0
+    let quoted = place == Place.Attribute || place == Place.XmlAttribute
+    let xml = place == Place.XmlText || place == Place.XmlAttribute
+    for i in 0..b.len() {
+        let c = b[i]
+        if c > '>' && c != 0xC2 { continue }
+        let size: u64 = 1
+        let word = if c == '&' { "&amp;" }
+            else if c == '<' { "&lt;" }
+            else if c == '>' { "&gt;" }
+            else if c == '"' && quoted { "&quot;" }
+            else if c == 0xC2 && !xml && b[i + 1] == 0xA0 { "&nbsp;" }
+            else if c == '\t' && place == Place.XmlAttribute { "&#x9;" }
+            else if c == '\n' && place == Place.XmlAttribute { "&#xA;" }
+            else if c == '\r' && place == Place.XmlAttribute { "&#xD;" }
+            else { "" }
+        if word.len() == 0 { continue }
+        if c == 0xC2 { size = 2 }
+        out.push_str(s[from..i])
+        out.push_str(word)
+        from = i + size
+    }
+    out.push_str(s[from..])
+}
+
+/// `XMLSerializer.serializeToString`.
+pub fn Doc.to_xml(d: Doc, n: u32) -> str {
+    let out = std.text.Builder.new()
+    d.push_xml(n, "", false, mut out)
+    out.finish()
+}
+
+/// `ns` is the default namespace in force, `xlink` whether that prefix was declared further up.
+priv fn Doc.push_xml(d: Doc, n: u32, ns: str, xlink: bool, mut out: std.text.Builder) {
+    let node = d.nodes[n]
+    match node.kind {
+        .Element => {}
+        .Text => {
+            escape(d.texts[node.data], .XmlText, mut out)
+            return
+        }
+        .Comment | .ProcessingInstruction => {
+            let _ = d.push_open(n, HtmlOptions {}, mut out)
+            return
+        }
+        .Doctype => {
+            out.push_str("<!DOCTYPE ")
+            out.push_str(d.atoms.text(node.name))
+            let public_id: view str = d.doctypes[node.data].public_id
+            let system_id: view str = d.doctypes[node.data].system_id
+            if public_id.len() > 0 {
+                out.push_str(" PUBLIC \"")
+                out.push_str(public_id)
+                out.push_str("\"")
+            } else if system_id.len() > 0 {
+                out.push_str(" SYSTEM")
+            }
+            if system_id.len() > 0 {
+                out.push_str(" \"")
+                out.push_str(system_id)
+                out.push_str("\"")
+            }
+            out.push_str(">")
+            return
+        }
+        _ => {
+            let at = node.first
+            while at != 0 {
+                d.push_xml(at, ns, xlink, mut out)
+                at = d.nodes[at].next
+            }
+            return
+        }
+    }
+    let own = d.ns_uri(n)
+    let prefix = d.prefix(n)
+    let inner = if prefix == 0 { own.clone() } else { ns.clone() }
+    out.push_str("<")
+    d.push_tag_name(n, mut out)
+    if prefix != 0 {
+        out.push_str(" xmlns:")
+        out.push_str(d.atoms.text(prefix))
+        out.push_str("=\"")
+        escape(own, .XmlAttribute, mut out)
+        out.push_str("\"")
+    } else if own != ns {
+        out.push_str(" xmlns=\"")
+        escape(own, .XmlAttribute, mut out)
+        out.push_str("\"")
+    }
+    let has_xlink = xlink
+    for a in d.elems[node.data].attrs {
+        // Written above, from the element's real namespace.
+        if a.name == dom.names.XMLNS { continue }
+        let name: view str = d.atoms.text(a.name)
+        if a.name == dom.names.XMLNS_XLINK {
+            if has_xlink { continue }
+            has_xlink = true
+        } else if name.starts_with("xlink:") && !has_xlink {
+            has_xlink = true
+            out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"")
+        }
+        out.push_str(" ")
+        out.push_str(name)
+        out.push_str("=\"")
+        escape(a.value, .XmlAttribute, mut out)
+        out.push_str("\"")
+    }
+    let top = inside(d, n)
+    let at = d.nodes[top].first
+    if at == 0 {
+        if node.ns != Ns.Html {
+            out.push_str("/>")
+            return
+        }
+        if dom.names.is_void(node.name) {
+            out.push_str(" />")
+            return
+        }
+    }
+    out.push_str(">")
+    while at != 0 {
+        d.push_xml(at, inner, has_xlink, mut out)
+        at = d.nodes[at].next
+    }
+    out.push_str("</")
+    d.push_tag_name(n, mut out)
+    out.push_str(">")
+}

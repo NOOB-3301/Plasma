@@ -1,4 +1,5 @@
 Package {
     name: "dom"
     caps: []
+    deps: [Dep { name: "html", source: .Blood }]
 }

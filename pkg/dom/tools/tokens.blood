@@ -1,0 +1,189 @@
+/// The tokenizer tests: JSON files of inputs and expected tokens.
+namespace domtest
+
+fn tokens(dir: str, show: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let good: u64 = 0
+    let all: u64 = 0
+    let skipped: u64 = 0
+    for name in files(dir, ".test")? {
+        let bad: u64 = 0
+        let file = std.json.decode<std.json.Value>(std.sys.Fs.read_text(std.path.join(dir, name))?)?
+        for case in list(field(file, "tests")) {
+            let twice = field(case, "doubleEscaped") is .Bool(true)
+            let input = text(field(case, "input"))
+            if twice {
+                let .Some(s) = unescape(input) else {
+                    skipped += 1
+                    continue
+                }
+                input = s
+            }
+            let want = ""
+            let odd = false
+            for t in list(field(case, "output")) {
+                if twice {
+                    if unescape(show_want(t)) is .Some(s) { want.push(s) } else { odd = true }
+                } else {
+                    want.push(show_want(t))
+                }
+            }
+            if odd {
+                skipped += 1
+                continue
+            }
+            want = join_text(want)
+            let states: Vec<str> = []
+            for s in list(field(case, "initialStates")) { states.push(text(s)) }
+            if states.len() == 0 { states.push("Data state") }
+            for state in states {
+                for way in 0u32..2 {
+                    all += 1
+                    let got = join_text(run_tokens(input, state, text(field(case, "lastStartTag")), way == 1))
+                    if got == want {
+                        good += 1
+                        continue
+                    }
+                    bad += 1
+                    if show { std.sys.Stdio.eprintln("---- $name $state way=$way\n$input\n-- want $want\n-- got  $got") }
+                }
+            }
+        }
+        if bad > 0 { std.sys.Stdio.eprintln("$name: $bad failed") }
+    }
+    std.sys.Stdio.write_out("tokens: $good of $all, $skipped skipped for lone surrogates\n")?
+    good == all
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value { (try v.get(key)).unwrap_or(.Null) }
+
+fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+fn text(v: std.json.Value) -> str {
+    if v is .Str(s) { return s.clone() }
+    ""
+}
+
+/// Decodes `\uXXXX`; nothing for a lone surrogate, which a `str` can't hold.
+fn unescape(s: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    let high: u32 = 0
+    loop {
+        let next = (try s.find_from("\\u", at)).unwrap_or(s.len())
+        if high != 0 && next != at { return .None }
+        out.push(s[at..next])
+        if next == s.len() { break }
+        let code: u32 = 0
+        for i in 0..4 { code = code * 16 + std.enc.HEX_VALUES[s.byte(next + 2 + i).to_u64()].to_u32() }
+        at = next + 6
+        if high != 0 {
+            if code < 0xDC00 || code > 0xDFFF { return .None }
+            out.push_scalar(0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00))
+            high = 0
+        } else if code >= 0xD800 && code < 0xDC00 {
+            high = code
+        } else if code >= 0xDC00 && code < 0xE000 {
+            return .None
+        } else {
+            out.push_scalar(code)
+        }
+    }
+    if high != 0 { return .None }
+    .Some(out)
+}
+
+// Tokens as text: a letter, the parts between \x01, and \x02 at the end.
+
+fn show_want(t: std.json.Value) -> str {
+    let parts = list(t)
+    let kind = text(parts[0])
+    match kind {
+        "Character" => "T${text(parts[1])}\x02",
+        "Comment" => "C${text(parts[1])}\x02",
+        "ProcessingInstruction" => "I${text(parts[1])}\x01${text(parts[2])}\x02",
+        "EndTag" => "E${text(parts[1])}\x02",
+        "DOCTYPE" => {
+            let good = parts[4] is .Bool(true)
+            "D${maybe(parts[1])}\x01${maybe(parts[2])}\x01${maybe(parts[3])}\x01$good\x02"
+        }
+        _ => {
+            let attrs: Vec<str> = []
+            if parts[2] is .Object { keys, values } {
+                for i in 0..keys.len() { attrs.push("${keys.get(i)}=${text(values.get(i))}") }
+            }
+            start(text(parts[1]), move attrs, parts.len() > 3)
+        }
+    }
+}
+
+fn start(name: str, move attrs: Vec<str>, closed: bool) -> str {
+    attrs.sort()
+    let mark = if closed { "/" } else { "" }
+    "S$name$mark\x01${std.text.join(attrs, "\x01")}\x02"
+}
+
+fn maybe(v: std.json.Value) -> str { if v is .Str(s) { "'$s" } else { "null" } }
+
+fn maybe_text(v: Option<str>) -> str { if v is .Some(s) { "'$s" } else { "null" } }
+
+/// Joins text tokens that follow each other.
+fn join_text(s: str) -> str {
+    let out = ""
+    let in_text = false
+    for t in std.text.split(s, "\x02") {
+        let is_text = t.starts_with("T")
+        if !(is_text && in_text) && out.len() > 0 { out.push("\x02") }
+        if is_text && in_text { out.push(t[1..]) } else { out.push(t) }
+        in_text = is_text
+    }
+    out
+}
+
+fn run_tokens(input: str, state: str, last_tag: str, chunked: bool) -> str {
+    let atoms = dom.Atoms.new()
+    let input = std.text.replace(std.text.replace(input, "\r\n", "\n"), "\r", "\n")
+    let lx = dom.Lexer.new()
+    lx.mode = match state {
+        "PLAINTEXT state" => .Plaintext,
+        "RCDATA state" => .Rcdata,
+        "RAWTEXT state" => .Rawtext,
+        "Script data state" => .Script,
+        "CDATA section state" => .Cdata,
+        _ => .Data,
+    }
+    lx.last_tag = atoms.intern(last_tag)
+    let limit = if chunked { 0 } else { input.len() }
+    let out = ""
+    loop {
+        if !lx.scan(input, limit, limit == input.len(), mut atoms) {
+            limit += 1
+            while !input.is_char_boundary(limit) { limit += 1 }
+            continue
+        }
+        let name = atoms.text(lx.name).to_owned()
+        match lx.kind {
+            .Eof => { return out }
+            .Text => { if lx.text_of(input).len() > 0 { out.push("T${lx.text_of(input).to_owned()}\x02") } }
+            .Null => { out.push("T\0\x02") }
+            .Comment => { out.push("C${lx.text}\x02") }
+            .Instruction => { out.push("I$name\x01${lx.text}\x02") }
+            .End => { out.push("E$name\x02") }
+            .Doctype => {
+                let title = if lx.has_name { "'${lx.text}" } else { "null" }
+                out.push("D$title\x01${maybe_text(lx.public_id)}\x01${maybe_text(lx.system_id)}\x01${!lx.force_quirks}\x02")
+            }
+            .Start => {
+                lx.last_tag = lx.name
+                let attrs: Vec<str> = []
+                for a in lx.attrs { attrs.push("${atoms.text(a.name).to_owned()}=${a.value}") }
+                out.push(start(name, move attrs, lx.self_closing))
+            }
+        }
+    }
+}

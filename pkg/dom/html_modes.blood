@@ -1,0 +1,1315 @@
+/// The tree construction rules of the HTML standard, one function per insertion mode and kind of token.
+/// A mode function answers true when the token must be handled again in the mode it switched to.
+namespace dom
+
+/// Handles the token in `p.lx`.
+fn Parser.token(mut p: Parser, input: str, mut d: Doc) {
+    if p.mode == Mode.InTableText {
+        match p.lx.kind {
+            .Text | .Null => {}
+            _ => { p.flush_table_text(mut d) }
+        }
+    }
+    match p.lx.kind {
+        .Text => {
+            if p.lx.owned {
+                let s = std.mem.take(mut p.lx.text)
+                p.lx.owned = false
+                p.text_token(s, mut d)
+            } else {
+                p.text_token(input[p.lx.from..p.lx.to], mut d)
+            }
+        }
+        .Null => {
+            if p.is_foreign_text(d) { p.insert_text("\u{fffd}", mut d) }
+        }
+        .Start => {
+            p.skip_newline = false
+            p.lx.last_tag = p.lx.name
+            if p.open.len() > 0 && p.adjusted().key >= SVG_KEY && !p.html_rules_for_start(d) {
+                p.foreign_start(mut d)
+            } else {
+                while p.start(mut d) {}
+            }
+        }
+        .End => {
+            p.skip_newline = false
+            if p.open.len() > 0 && p.adjusted().key >= SVG_KEY {
+                p.foreign_end(mut d)
+            } else {
+                while p.end(mut d) {}
+            }
+        }
+        .Comment | .Instruction => {
+            p.skip_newline = false
+            let s = std.mem.take(mut p.lx.text)
+            let node = if p.lx.kind == TokenKind.Comment { d.new_comment(move s) } else { d.new_instruction(p.lx.name, move s) }
+            match p.mode {
+                .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => { d.place_new(p.document, node, 0) }
+                .AfterBody => { d.place_new(p.open[0].node, node, 0) }
+                _ => { p.insert_node(node, 0, mut d) }
+            }
+        }
+        .Doctype => {
+            p.skip_newline = false
+            if p.mode == Mode.Initial { p.doctype(mut d) }
+        }
+        .Eof => {
+            while !p.stopped { p.eof(mut d) }
+        }
+    }
+}
+
+// ---- Text
+
+/// Foreign content takes the text, not an insertion mode.
+fn Parser.is_foreign_text(p: Parser, d: Doc) -> bool {
+    p.open.len() > 0 && p.adjusted().key >= SVG_KEY && !p.html_text_here(d)
+}
+
+/// Content was seen that a frameset can't replace. What is in a template doesn't count.
+@inline
+fn Parser.no_frameset(mut p: Parser) { if p.templates == 0 { p.frameset_ok = false } }
+
+/// In a template, or parsing the contents of one.
+fn Parser.in_template(p: Parser) -> bool { p.templates > 0 || p.context_key == dom.names.TEMPLATE }
+
+/// Length of the whitespace `s` starts with.
+@inline
+fn blank_prefix(s: str) -> u64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i
+}
+
+priv fn Parser.text_token(mut p: Parser, s: str, mut d: Doc) {
+    if s.len() == 0 { return }
+    let from: u64 = 0
+    if p.skip_newline {
+        p.skip_newline = false
+        if s.byte(0) == '\n' { from = 1 }
+    }
+    if p.is_foreign_text(d) {
+        if p.frameset_ok && !is_blank(s) { p.no_frameset() }
+        p.insert_text(s[from..], mut d)
+        return
+    }
+    while from < s.len() {
+        let rest: view str = s[from..]
+        match p.mode {
+            .InBody | .InCaption | .InCell | .InTemplate => {
+                p.body_text(rest, mut d)
+                return
+            }
+            .Text => {
+                p.insert_text(rest, mut d)
+                return
+            }
+            .InTableText => {
+                p.table_text.push(rest)
+                return
+            }
+            .InTable | .InTableBody | .InRow => {
+                let k = p.top_key()
+                if k == dom.names.TABLE || k == dom.names.TR || k == dom.names.TEMPLATE || is_section(k) {
+                    p.after_text = p.mode
+                    p.mode = .InTableText
+                    p.table_text = rest.to_owned()
+                } else {
+                    p.foster = true
+                    p.body_text(rest, mut d)
+                    p.foster = false
+                }
+                return
+            }
+            .InFrameset | .AfterFrameset | .AfterAfterFrameset => {
+                let b: [u8] = rest
+                let keep = ""
+                for i in 0..b.len() {
+                    if is_space(b[i]) { keep.push(rest[i..i + 1]) }
+                }
+                p.insert_text(keep, mut d)
+                return
+            }
+            _ => {}
+        }
+        // The other modes keep or drop whitespace and leave at the first other character.
+        let blank = blank_prefix(rest)
+        if blank > 0 {
+            match p.mode {
+                .Initial | .BeforeHtml | .BeforeHead => {}
+                .AfterBody | .AfterAfterBody => { p.body_text(rest[..blank], mut d) }
+                _ => { p.insert_text(rest[..blank], mut d) }
+            }
+            from += blank
+            continue
+        }
+        p.leave_mode(mut d)
+        if p.mode == Mode.InColumnGroup { return }
+    }
+}
+
+/// What "anything else" does in the modes before and after the body, and in a column group.
+fn Parser.leave_mode(mut p: Parser, mut d: Doc) {
+    match p.mode {
+        .Initial => {
+            d.set_quirks(p.document, true, false)
+            p.mode = .BeforeHtml
+        }
+        .BeforeHtml => {
+            let html = d.new_element(dom.names.HTML, .Html)
+            d.place_new(p.document, html, 0)
+            p.push(html, dom.names.HTML)
+            p.mode = .BeforeHead
+        }
+        .BeforeHead => {
+            p.head = p.insert_implied(dom.names.HEAD, mut d)
+            p.mode = .InHead
+        }
+        .InHead => {
+            p.pop(mut d)
+            p.mode = .AfterHead
+        }
+        .InHeadNoscript => {
+            p.pop(mut d)
+            p.mode = .InHead
+        }
+        .AfterHead => {
+            let _ = p.insert_implied(dom.names.BODY, mut d)
+            p.mode = .InBody
+        }
+        .AfterBody | .AfterAfterBody => { p.mode = .InBody }
+        .InColumnGroup => {
+            if p.top_key() != dom.names.COLGROUP { return }
+            p.pop(mut d)
+            p.mode = .InTable
+        }
+        _ => {}
+    }
+}
+
+@inline
+priv fn Parser.body_text(mut p: Parser, s: str, mut d: Doc) {
+    p.reconstruct(mut d)
+    if p.frameset_ok && !is_blank(s) { p.no_frameset() }
+    p.insert_text(s, mut d)
+}
+
+priv fn Parser.flush_table_text(mut p: Parser, mut d: Doc) {
+    let s = std.mem.take(mut p.table_text)
+    p.mode = p.after_text
+    if is_blank(s) {
+        p.insert_text(s, mut d)
+        return
+    }
+    p.foster = true
+    p.body_text(s, mut d)
+    p.foster = false
+}
+
+// ---- Doctype and end of input
+
+priv fn Parser.doctype(mut p: Parser, mut d: Doc) {
+    let name = d.atoms.intern(p.lx.text)
+    let public_id = if p.lx.public_id is .Some(s) { s.clone() } else { "" }
+    let system_id = if p.lx.system_id is .Some(s) { s.clone() } else { "" }
+    let quirks = p.lx.force_quirks || name != dom.names.HTML || is_quirky(public_id, system_id, p.lx.system_id.is_some())
+    let lower = std.text.ascii_lower_str(public_id)
+    let transitional = lower.starts_with("-//w3c//dtd html 4.01 frameset//") || lower.starts_with("-//w3c//dtd html 4.01 transitional//")
+    let limited = lower.starts_with("-//w3c//dtd xhtml 1.0 frameset//") || lower.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+        || (transitional && p.lx.system_id.is_some())
+    let node = d.new_doctype(name, move public_id, move system_id)
+    d.place_new(p.document, node, 0)
+    d.set_quirks(p.document, quirks, !quirks && limited)
+    p.mode = .BeforeHtml
+}
+
+/// The flags belong to the main document; other documents in the arena have no style.
+fn Doc.set_quirks(mut d: Doc, document: u32, quirks: bool, limited: bool) {
+    if document != d.root { return }
+    d.quirks = quirks
+    d.limited_quirks = limited
+}
+
+priv fn is_quirky(public_id: str, system_id: str, has_system: bool) -> bool {
+    let id = std.text.ascii_lower_str(public_id)
+    if id == "-//w3o//dtd w3 html strict 3.0//en//" || id == "-/w3c/dtd html 4.0 transitional/en" || id == "html" { return true }
+    if std.text.eq_ignore_ascii_case(system_id, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") { return true }
+    if !has_system && (id.starts_with("-//w3c//dtd html 4.01 frameset//")
+        || id.starts_with("-//w3c//dtd html 4.01 transitional//")) { return true }
+    for start in [
+        "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0 level 1//",
+        "-//ietf//dtd html 2.0 level 2//", "-//ietf//dtd html 2.0 strict level 1//",
+        "-//ietf//dtd html 2.0 strict level 2//", "-//ietf//dtd html 2.0 strict//", "-//ietf//dtd html 2.0//",
+        "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//", "-//ietf//dtd html 3.2 final//",
+        "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//",
+        "-//ietf//dtd html level 1//", "-//ietf//dtd html level 2//", "-//ietf//dtd html level 3//",
+        "-//ietf//dtd html strict level 0//", "-//ietf//dtd html strict level 1//",
+        "-//ietf//dtd html strict level 2//", "-//ietf//dtd html strict level 3//", "-//ietf//dtd html strict//",
+        "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
+        "-//microsoft//dtd internet explorer 2.0 html strict//", "-//microsoft//dtd internet explorer 2.0 html//",
+        "-//microsoft//dtd internet explorer 2.0 tables//", "-//microsoft//dtd internet explorer 3.0 html strict//",
+        "-//microsoft//dtd internet explorer 3.0 html//", "-//microsoft//dtd internet explorer 3.0 tables//",
+        "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//",
+        "-//o'reilly and associates//dtd html 2.0//", "-//o'reilly and associates//dtd html extended 1.0//",
+        "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+        "-//sq//dtd html 2.0 hotmetal + extensions//", "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+        "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+        "-//spyglass//dtd html 2.0 extended//", "-//sun microsystems corp.//dtd hotjava html//",
+        "-//sun microsystems corp.//dtd hotjava strict html//", "-//w3c//dtd html 3 1995-03-24//",
+        "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//", "-//w3c//dtd html 3.2//",
+        "-//w3c//dtd html 3.2s draft//", "-//w3c//dtd html 4.0 frameset//", "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental 19960712//", "-//w3c//dtd html experimental 970421//",
+        "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//", "-//webtechs//dtd mozilla html 2.0//",
+        "-//webtechs//dtd mozilla html//",
+    ] {
+        if id.starts_with(start) { return true }
+    }
+    false
+}
+
+/// One step of what the end of input does in the current mode.
+priv fn Parser.eof(mut p: Parser, mut d: Doc) {
+    match p.mode {
+        .Initial | .BeforeHtml | .BeforeHead | .InHead | .InHeadNoscript | .AfterHead => { p.leave_mode(mut d) }
+        .Text => {
+            if p.top_key() == dom.names.SCRIPT {
+                d.nodes[p.top()].flags = d.nodes[p.top()].flags | SCRIPT_STARTED
+            }
+            p.pop(mut d)
+            p.mode = p.after_text
+        }
+        .InColumnGroup if p.top_key() == dom.names.COLGROUP => { p.leave_mode(mut d) }
+        _ => {
+            if p.templates == 0 {
+                while p.open.len() > 0 { p.pop(mut d) }
+                p.stopped = true
+                return
+            }
+            p.pop_to(dom.names.TEMPLATE, mut d)
+            p.clear_to_marker()
+            let _ = p.template_modes.try_pop()
+            p.reset_mode()
+        }
+    }
+}
+
+// ---- Start tags
+
+/// Handles a start tag in the current mode.
+priv fn Parser.start(mut p: Parser, mut d: Doc) -> bool {
+    match p.mode {
+        .InBody => p.start_in_body(mut d),
+        .Initial => {
+            p.leave_mode(mut d)
+            true
+        }
+        .BeforeHtml => {
+            if p.lx.name != dom.names.HTML {
+                p.leave_mode(mut d)
+                return true
+            }
+            let html = d.new_element(dom.names.HTML, .Html)
+            d.give_attrs(html, p.take_attrs())
+            d.place_new(p.document, html, 0)
+            p.push(html, dom.names.HTML)
+            p.mode = .BeforeHead
+            false
+        }
+        .BeforeHead => {
+            if p.lx.name == dom.names.HTML { return p.start_in_body(mut d) }
+            if p.lx.name == dom.names.HEAD {
+                p.head = p.insert(mut d)
+                p.mode = .InHead
+                return false
+            }
+            p.leave_mode(mut d)
+            true
+        }
+        .InHead => p.start_in_head(mut d),
+        .InHeadNoscript => {
+            match p.lx.name {
+                dom.names.HTML => p.start_in_body(mut d),
+                dom.names.BASEFONT | dom.names.BGSOUND | dom.names.LINK | dom.names.META | dom.names.NOFRAMES
+                    | dom.names.STYLE => p.start_in_head(mut d),
+                dom.names.HEAD | dom.names.NOSCRIPT => false,
+                _ => {
+                    p.leave_mode(mut d)
+                    true
+                }
+            }
+        }
+        .AfterHead => p.start_after_head(mut d),
+        .Text => false,
+        .InTable | .InTableText => p.start_in_table(mut d),
+        .InCaption => {
+            match p.lx.name {
+                dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.TBODY | dom.names.TD | dom.names.TFOOT
+                    | dom.names.TH | dom.names.THEAD | dom.names.TR => p.close_caption(mut d),
+                _ => p.start_in_body(mut d),
+            }
+        }
+        .InColumnGroup => {
+            match p.lx.name {
+                dom.names.HTML => p.start_in_body(mut d),
+                dom.names.COL => {
+                    let _ = p.insert_void(mut d)
+                    false
+                }
+                dom.names.TEMPLATE => p.start_in_head(mut d),
+                _ => {
+                    if p.top_key() != dom.names.COLGROUP { return false }
+                    p.leave_mode(mut d)
+                    true
+                }
+            }
+        }
+        .InTableBody => {
+            match p.lx.name {
+                dom.names.TR => {
+                    p.clear_to(dom.names.TBODY, mut d)
+                    let _ = p.insert(mut d)
+                    p.mode = .InRow
+                    false
+                }
+                dom.names.TD | dom.names.TH => {
+                    p.clear_to(dom.names.TBODY, mut d)
+                    let _ = p.insert_implied(dom.names.TR, mut d)
+                    p.mode = .InRow
+                    true
+                }
+                dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.TBODY | dom.names.TFOOT
+                    | dom.names.THEAD => p.close_section(mut d),
+                _ => p.start_in_table(mut d),
+            }
+        }
+        .InRow => {
+            match p.lx.name {
+                dom.names.TD | dom.names.TH => {
+                    p.clear_to(dom.names.TR, mut d)
+                    let _ = p.insert(mut d)
+                    p.mode = .InCell
+                    p.push_marker()
+                    false
+                }
+                dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.TBODY | dom.names.TFOOT
+                    | dom.names.THEAD | dom.names.TR => p.close_row(mut d),
+                _ => p.start_in_table(mut d),
+            }
+        }
+        .InCell => {
+            match p.lx.name {
+                dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.TBODY | dom.names.TD | dom.names.TFOOT
+                    | dom.names.TH | dom.names.THEAD | dom.names.TR => {
+                    if !p.has_in_scope(dom.names.TD, .Table) && !p.has_in_scope(dom.names.TH, .Table) { return false }
+                    p.close_cell(mut d)
+                    true
+                }
+                _ => p.start_in_body(mut d),
+            }
+        }
+        .InTemplate => p.start_in_template(mut d),
+        .AfterBody | .AfterAfterBody => {
+            if p.lx.name == dom.names.HTML { return p.start_in_body(mut d) }
+            p.mode = .InBody
+            true
+        }
+        .InFrameset => {
+            match p.lx.name {
+                dom.names.HTML => p.start_in_body(mut d),
+                dom.names.FRAMESET => {
+                    let _ = p.insert(mut d)
+                    false
+                }
+                dom.names.FRAME => {
+                    let _ = p.insert_void(mut d)
+                    false
+                }
+                dom.names.NOFRAMES => p.start_in_head(mut d),
+                _ => false,
+            }
+        }
+        .AfterFrameset | .AfterAfterFrameset => {
+            match p.lx.name {
+                dom.names.HTML => p.start_in_body(mut d),
+                dom.names.NOFRAMES => p.start_in_head(mut d),
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Opens an element whose content is raw text (or Rcdata).
+priv fn Parser.start_raw(mut p: Parser, mode: TextMode, mut d: Doc) -> bool {
+    let _ = p.insert(mut d)
+    p.lx.mode = mode
+    p.after_text = p.mode
+    p.mode = .Text
+    false
+}
+
+priv fn Parser.start_in_head(mut p: Parser, mut d: Doc) -> bool {
+    match p.lx.name {
+        dom.names.HTML => p.start_in_body(mut d),
+        dom.names.BASE | dom.names.BASEFONT | dom.names.BGSOUND | dom.names.LINK | dom.names.META => {
+            let _ = p.insert_void(mut d)
+            false
+        }
+        dom.names.TITLE => p.start_raw(.Rcdata, mut d),
+        dom.names.NOFRAMES | dom.names.STYLE => p.start_raw(.Rawtext, mut d),
+        dom.names.NOSCRIPT => {
+            if p.scripting { return p.start_raw(.Rawtext, mut d) }
+            let _ = p.insert(mut d)
+            p.mode = .InHeadNoscript
+            false
+        }
+        dom.names.SCRIPT => p.start_raw(.Script, mut d),
+        dom.names.TEMPLATE => {
+            p.start_template(mut d)
+            false
+        }
+        dom.names.HEAD => false,
+        _ => {
+            p.leave_mode(mut d)
+            true
+        }
+    }
+}
+
+priv fn Parser.start_template(mut p: Parser, mut d: Doc) {
+    let host = p.adjusted().node
+    let mode = ""
+    for a in p.lx.attrs {
+        if a.name == dom.names.SHADOWROOTMODE { mode = std.text.ascii_lower_str(a.value) }
+    }
+    let shadow = p.allow_shadow && (mode == "open" || mode == "closed") && p.open.len() > 1 && p.templates == 0
+        && d.can_host_shadow(host) && d.shadow_of(host) == 0
+    if shadow {
+        let bits = SHADOW_DECLARATIVE | (if mode == "closed" { SHADOW_CLOSED } else { 0 })
+        for a in p.lx.attrs {
+            match a.name {
+                dom.names.SHADOWROOTDELEGATESFOCUS => { bits = bits | SHADOW_DELEGATES_FOCUS }
+                dom.names.SHADOWROOTCLONABLE => { bits = bits | SHADOW_CLONABLE }
+                dom.names.SHADOWROOTSERIALIZABLE => { bits = bits | SHADOW_SERIALIZABLE }
+                _ => {}
+            }
+        }
+        let root = d.attach_shadow(host, bits)
+        // The tag itself stays out of the tree; what it holds goes to the shadow root.
+        let node = d.new_element(dom.names.TEMPLATE, .Html)
+        let e = d.nodes[node].data
+        let unused = d.elems[e].content
+        d.free_subtree(unused)
+        d.elems[e].content = root
+        p.push(node, dom.names.TEMPLATE)
+    } else {
+        let _ = p.insert(mut d)
+    }
+    p.push_marker()
+    // In the head it may still turn out to be a page of frames.
+    if p.mode != Mode.InHead && p.mode != Mode.AfterHead { p.frameset_ok = false }
+    p.mode = .InTemplate
+    p.template_modes.push(.InTemplate)
+}
+
+priv fn Parser.start_after_head(mut p: Parser, mut d: Doc) -> bool {
+    match p.lx.name {
+        dom.names.HTML => p.start_in_body(mut d),
+        dom.names.BODY => {
+            let _ = p.insert(mut d)
+            p.no_frameset()
+            p.mode = .InBody
+            false
+        }
+        dom.names.FRAMESET => {
+            let _ = p.insert(mut d)
+            p.mode = .InFrameset
+            false
+        }
+        dom.names.BASE | dom.names.BASEFONT | dom.names.BGSOUND | dom.names.LINK | dom.names.META | dom.names.NOFRAMES
+            | dom.names.SCRIPT | dom.names.STYLE | dom.names.TEMPLATE | dom.names.TITLE => {
+            p.push(p.head, dom.names.HEAD)
+            let again = p.start_in_head(mut d)
+            if p.open_index(p.head) is .Some(i) { p.drop_open(i) }
+            again
+        }
+        dom.names.HEAD => false,
+        _ => {
+            p.leave_mode(mut d)
+            true
+        }
+    }
+}
+
+priv fn Parser.start_in_template(mut p: Parser, mut d: Doc) -> bool {
+    let mode: Mode = match p.lx.name {
+        dom.names.BASE | dom.names.BASEFONT | dom.names.BGSOUND | dom.names.LINK | dom.names.META | dom.names.NOFRAMES
+            | dom.names.SCRIPT | dom.names.STYLE | dom.names.TEMPLATE | dom.names.TITLE => { return p.start_in_head(mut d) }
+        dom.names.CAPTION | dom.names.COLGROUP | dom.names.TBODY | dom.names.TFOOT | dom.names.THEAD => .InTable,
+        dom.names.COL => .InColumnGroup,
+        dom.names.TR => .InTableBody,
+        dom.names.TD | dom.names.TH => .InRow,
+        _ => .InBody,
+    }
+    p.template_modes[p.template_modes.len() - 1] = mode
+    p.mode = mode
+    true
+}
+
+priv fn Parser.start_in_table(mut p: Parser, mut d: Doc) -> bool {
+    match p.lx.name {
+        dom.names.CAPTION => {
+            p.clear_to(dom.names.TABLE, mut d)
+            p.push_marker()
+            let _ = p.insert(mut d)
+            p.mode = .InCaption
+            false
+        }
+        dom.names.COLGROUP => {
+            p.clear_to(dom.names.TABLE, mut d)
+            let _ = p.insert(mut d)
+            p.mode = .InColumnGroup
+            false
+        }
+        dom.names.COL => {
+            p.clear_to(dom.names.TABLE, mut d)
+            let _ = p.insert_implied(dom.names.COLGROUP, mut d)
+            p.mode = .InColumnGroup
+            true
+        }
+        dom.names.TBODY | dom.names.TFOOT | dom.names.THEAD => {
+            p.clear_to(dom.names.TABLE, mut d)
+            let _ = p.insert(mut d)
+            p.mode = .InTableBody
+            false
+        }
+        dom.names.TD | dom.names.TH | dom.names.TR => {
+            p.clear_to(dom.names.TABLE, mut d)
+            let _ = p.insert_implied(dom.names.TBODY, mut d)
+            p.mode = .InTableBody
+            true
+        }
+        dom.names.TABLE => {
+            if !p.has_in_scope(dom.names.TABLE, .Table) { return false }
+            p.pop_to(dom.names.TABLE, mut d)
+            p.reset_mode()
+            true
+        }
+        dom.names.STYLE | dom.names.SCRIPT | dom.names.TEMPLATE => p.start_in_head(mut d),
+        dom.names.INPUT if token_is_hidden(p.lx) => {
+            let _ = p.insert_void(mut d)
+            false
+        }
+        dom.names.FORM => {
+            if p.form != 0 && !p.in_template() { return false }
+            let node = p.insert_void(mut d)
+            if !p.in_template() { p.form = node }
+            false
+        }
+        _ => {
+            p.foster = true
+            let again = p.start_in_body(mut d)
+            p.foster = false
+            again
+        }
+    }
+}
+
+priv fn token_is_hidden(lx: Lexer) -> bool {
+    for a in lx.attrs {
+        if a.name == dom.names.TYPE { return std.text.eq_ignore_ascii_case(a.value, "hidden") }
+    }
+    false
+}
+
+/// Ends the caption for a token that can't be in one. False when there is none.
+priv fn Parser.close_caption(mut p: Parser, mut d: Doc) -> bool {
+    if !p.has_in_scope(dom.names.CAPTION, .Table) { return false }
+    p.close_implied(0, mut d)
+    p.pop_to(dom.names.CAPTION, mut d)
+    p.clear_to_marker()
+    p.mode = .InTable
+    true
+}
+
+priv fn Parser.close_section(mut p: Parser, mut d: Doc) -> bool {
+    if !p.has_in_scope(dom.names.TBODY, .Table) && !p.has_in_scope(dom.names.THEAD, .Table)
+        && !p.has_in_scope(dom.names.TFOOT, .Table) { return false }
+    p.clear_to(dom.names.TBODY, mut d)
+    p.pop(mut d)
+    p.mode = .InTable
+    true
+}
+
+priv fn Parser.close_row(mut p: Parser, mut d: Doc) -> bool {
+    if !p.has_in_scope(dom.names.TR, .Table) { return false }
+    p.clear_to(dom.names.TR, mut d)
+    p.pop(mut d)
+    p.mode = .InTableBody
+    true
+}
+
+priv fn Parser.close_cell(mut p: Parser, mut d: Doc) {
+    p.close_implied(0, mut d)
+    loop {
+        let k = p.top_key()
+        p.pop(mut d)
+        if k == dom.names.TD || k == dom.names.TH || p.open.len() == 0 { break }
+    }
+    p.clear_to_marker()
+    p.mode = .InRow
+}
+
+/// Adds the attributes that an element doesn't have yet.
+priv fn Parser.add_missing(mut p: Parser, node: u32, mut d: Doc) {
+    if d.nodes[node].kind != Kind.Element { return }
+    for a in p.take_attrs() {
+        if !d.has_attr(node, a.name) { d.set_attr(node, a.name, a.value.clone()) }
+    }
+}
+
+priv fn Parser.start_in_body(mut p: Parser, mut d: Doc) -> bool {
+    let name = p.lx.name
+    match name {
+        dom.names.DIV | dom.names.UL | dom.names.P | dom.names.SECTION | dom.names.HEADER | dom.names.NAV | dom.names.MAIN
+            | dom.names.FOOTER | dom.names.ARTICLE | dom.names.ASIDE | dom.names.OL | dom.names.DL | dom.names.FIELDSET
+            | dom.names.FIGURE | dom.names.FIGCAPTION | dom.names.DETAILS | dom.names.SUMMARY | dom.names.DIALOG
+            | dom.names.MENU | dom.names.ADDRESS | dom.names.BLOCKQUOTE | dom.names.CENTER | dom.names.DIR
+            | dom.names.HGROUP | dom.names.SEARCH => {
+            p.close_p(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.SPAN | dom.names.LABEL => {
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.A => {
+            if p.formatting_named(name, d) is .Some(i) {
+                let old = p.formatting[i]
+                p.adopt(name, mut d)
+                p.forget_formatting(old)
+                if p.open_index(old) is .Some(k) { p.drop_open(k) }
+            }
+            p.reconstruct(mut d)
+            let node = p.insert(mut d)
+            p.push_formatting(node, d)
+        }
+        dom.names.B | dom.names.BIG | dom.names.CODE | dom.names.EM | dom.names.FONT | dom.names.I | dom.names.S
+            | dom.names.SMALL | dom.names.STRIKE | dom.names.STRONG | dom.names.TT | dom.names.U => {
+            p.reconstruct(mut d)
+            let node = p.insert(mut d)
+            p.push_formatting(node, d)
+        }
+        dom.names.NOBR => {
+            p.reconstruct(mut d)
+            if p.has_in_scope(name, .Plain) {
+                p.adopt(name, mut d)
+                p.reconstruct(mut d)
+            }
+            let node = p.insert(mut d)
+            p.push_formatting(node, d)
+        }
+        dom.names.LI => {
+            p.no_frameset()
+            let i = p.open.len()
+            while i > 0 {
+                i -= 1
+                let k = p.open[i].key
+                if k == name {
+                    p.close_implied(name, mut d)
+                    p.pop_to(name, mut d)
+                    break
+                }
+                if is_special(k) && !is_loose_box(k) { break }
+            }
+            p.close_p(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.DD | dom.names.DT => {
+            p.no_frameset()
+            let i = p.open.len()
+            while i > 0 {
+                i -= 1
+                let k = p.open[i].key
+                if k == dom.names.DD || k == dom.names.DT {
+                    p.close_implied(k, mut d)
+                    p.pop_to(k, mut d)
+                    break
+                }
+                if is_special(k) && !is_loose_box(k) { break }
+            }
+            p.close_p(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 => {
+            p.close_p(mut d)
+            if is_heading(p.top_key()) { p.pop(mut d) }
+            let _ = p.insert(mut d)
+        }
+        dom.names.BUTTON => {
+            if p.has_in_scope(name, .Plain) {
+                p.close_implied(0, mut d)
+                p.pop_to(name, mut d)
+            }
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+            p.no_frameset()
+        }
+        dom.names.AREA | dom.names.BR | dom.names.EMBED | dom.names.IMG | dom.names.KEYGEN | dom.names.WBR => {
+            p.reconstruct(mut d)
+            let _ = p.insert_void(mut d)
+            p.no_frameset()
+        }
+        dom.names.INPUT => {
+            if p.context_key == dom.names.SELECT { return false }
+            if p.has_in_scope(dom.names.SELECT, .Plain) { p.pop_to(dom.names.SELECT, mut d) }
+            p.reconstruct(mut d)
+            if !token_is_hidden(p.lx) { p.no_frameset() }
+            let _ = p.insert_void(mut d)
+        }
+        dom.names.HR => {
+            p.close_p(mut d)
+            if p.has_in_scope(dom.names.SELECT, .Plain) { p.close_implied(0, mut d) }
+            let _ = p.insert_void(mut d)
+            p.no_frameset()
+        }
+        dom.names.PARAM | dom.names.SOURCE | dom.names.TRACK => { let _ = p.insert_void(mut d) }
+        dom.names.FORM => {
+            if p.form != 0 && !p.in_template() { return false }
+            p.close_p(mut d)
+            let node = p.insert(mut d)
+            if !p.in_template() { p.form = node }
+        }
+        dom.names.TABLE => {
+            if !d.quirks { p.close_p(mut d) }
+            let _ = p.insert(mut d)
+            p.no_frameset()
+            p.mode = .InTable
+        }
+        dom.names.SELECT => {
+            if p.context_key == name { return false }
+            if p.has_in_scope(name, .Plain) {
+                p.pop_to(name, mut d)
+                return false
+            }
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+            p.no_frameset()
+        }
+        dom.names.OPTION => {
+            if p.has_in_scope(dom.names.SELECT, .Plain) {
+                p.close_implied(dom.names.OPTGROUP, mut d)
+            } else if p.top_key() == name {
+                p.pop(mut d)
+            }
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.OPTGROUP => {
+            if p.has_in_scope(dom.names.SELECT, .Plain) {
+                p.close_implied(0, mut d)
+            } else if p.top_key() == dom.names.OPTION {
+                p.pop(mut d)
+            }
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+        }
+        dom.names.BASE | dom.names.BASEFONT | dom.names.BGSOUND | dom.names.LINK | dom.names.META | dom.names.NOFRAMES
+            | dom.names.SCRIPT | dom.names.STYLE | dom.names.TEMPLATE | dom.names.TITLE => { return p.start_in_head(mut d) }
+        dom.names.PRE | dom.names.LISTING => {
+            p.close_p(mut d)
+            let _ = p.insert(mut d)
+            p.skip_newline = true
+            p.no_frameset()
+        }
+        dom.names.TEXTAREA => {
+            p.no_frameset()
+            let _ = p.start_raw(.Rcdata, mut d)
+            p.skip_newline = true
+        }
+        dom.names.XMP => {
+            p.close_p(mut d)
+            p.reconstruct(mut d)
+            p.no_frameset()
+            return p.start_raw(.Rawtext, mut d)
+        }
+        dom.names.IFRAME => {
+            p.no_frameset()
+            return p.start_raw(.Rawtext, mut d)
+        }
+        dom.names.NOEMBED => { return p.start_raw(.Rawtext, mut d) }
+        dom.names.NOSCRIPT if p.scripting => { return p.start_raw(.Rawtext, mut d) }
+        dom.names.PLAINTEXT => {
+            p.close_p(mut d)
+            let _ = p.insert(mut d)
+            p.lx.mode = .Plaintext
+        }
+        dom.names.APPLET | dom.names.MARQUEE | dom.names.OBJECT => {
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+            p.push_marker()
+            p.no_frameset()
+        }
+        dom.names.IMAGE => {
+            p.lx.name = dom.names.IMG
+            return true
+        }
+        dom.names.RB | dom.names.RTC => {
+            if p.has_in_scope(dom.names.RUBY, .Plain) { p.close_implied(0, mut d) }
+            let _ = p.insert(mut d)
+        }
+        dom.names.RP | dom.names.RT => {
+            if p.has_in_scope(dom.names.RUBY, .Plain) { p.close_implied(dom.names.RTC, mut d) }
+            let _ = p.insert(mut d)
+        }
+        dom.names.MATH => {
+            p.reconstruct(mut d)
+            p.insert_foreign(.MathMl, mut d)
+        }
+        dom.names.SVG => {
+            p.reconstruct(mut d)
+            p.insert_foreign(.Svg, mut d)
+        }
+        dom.names.HTML => { if p.templates == 0 { p.add_missing(p.open[0].node, mut d) } }
+        dom.names.BODY => {
+            if p.open.len() < 2 || p.open[1].key != name || p.templates > 0 { return false }
+            p.no_frameset()
+            p.add_missing(p.open[1].node, mut d)
+        }
+        dom.names.FRAMESET => {
+            if p.open.len() < 2 || p.open[1].key != dom.names.BODY || !p.frameset_ok { return false }
+            d.remove(p.open[1].node)
+            while p.open.len() > 1 { p.pop(mut d) }
+            let _ = p.insert(mut d)
+            p.mode = .InFrameset
+        }
+        dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.FRAME | dom.names.HEAD | dom.names.TBODY
+            | dom.names.TD | dom.names.TFOOT | dom.names.TH | dom.names.THEAD | dom.names.TR => {}
+        _ => {
+            p.reconstruct(mut d)
+            let _ = p.insert(mut d)
+        }
+    }
+    false
+}
+
+@inline
+priv fn is_loose_box(key: u32) -> bool { key == dom.names.DIV || key == dom.names.P || key == dom.names.ADDRESS }
+
+priv fn Parser.forget_formatting(mut p: Parser, node: u32) {
+    for i in 0..p.formatting.len() {
+        if p.formatting[i] == node {
+            let _ = p.formatting.try_remove(i)
+            return
+        }
+    }
+}
+
+// ---- End tags
+
+priv fn Parser.end(mut p: Parser, mut d: Doc) -> bool {
+    let name = p.lx.name
+    match p.mode {
+        .InBody => p.end_in_body(mut d),
+        .Text => {
+            let node = p.top()
+            let is_script = p.top_key() == dom.names.SCRIPT
+            p.pop(mut d)
+            p.mode = p.after_text
+            if is_script { p.report_script(node, d) }
+            false
+        }
+        .Initial => {
+            p.leave_mode(mut d)
+            true
+        }
+        .BeforeHtml | .BeforeHead => {
+            match name {
+                dom.names.HEAD | dom.names.BODY | dom.names.HTML | dom.names.BR => {
+                    p.leave_mode(mut d)
+                    true
+                }
+                dom.names.TEMPLATE if p.mode == Mode.BeforeHead => p.end_template(mut d),
+                _ => false,
+            }
+        }
+        .InHead => {
+            match name {
+                dom.names.HEAD => {
+                    p.leave_mode(mut d)
+                    false
+                }
+                dom.names.BODY | dom.names.HTML | dom.names.BR => {
+                    p.leave_mode(mut d)
+                    true
+                }
+                dom.names.TEMPLATE => p.end_template(mut d),
+                _ => false,
+            }
+        }
+        .InHeadNoscript => {
+            if name != dom.names.NOSCRIPT && name != dom.names.BR { return false }
+            p.leave_mode(mut d)
+            name == dom.names.BR
+        }
+        .AfterHead => {
+            match name {
+                dom.names.TEMPLATE => p.end_template(mut d),
+                dom.names.BODY | dom.names.HTML | dom.names.BR => {
+                    p.leave_mode(mut d)
+                    true
+                }
+                _ => false,
+            }
+        }
+        .InTable | .InTableText => p.end_in_table(mut d),
+        .InCaption => {
+            match name {
+                dom.names.CAPTION => {
+                    let _ = p.close_caption(mut d)
+                    false
+                }
+                dom.names.TABLE => p.close_caption(mut d),
+                dom.names.BODY | dom.names.COL | dom.names.COLGROUP | dom.names.HTML | dom.names.TBODY | dom.names.TD
+                    | dom.names.TFOOT | dom.names.TH | dom.names.THEAD | dom.names.TR => false,
+                _ => p.end_in_body(mut d),
+            }
+        }
+        .InColumnGroup => {
+            match name {
+                dom.names.COLGROUP => {
+                    p.leave_mode(mut d)
+                    false
+                }
+                dom.names.COL => false,
+                dom.names.TEMPLATE => p.end_template(mut d),
+                _ => {
+                    if p.top_key() != dom.names.COLGROUP { return false }
+                    p.leave_mode(mut d)
+                    true
+                }
+            }
+        }
+        .InTableBody => {
+            match name {
+                dom.names.TBODY | dom.names.TFOOT | dom.names.THEAD => {
+                    if !p.has_in_scope(name, .Table) { return false }
+                    let _ = p.close_section(mut d)
+                    false
+                }
+                dom.names.TABLE => p.close_section(mut d),
+                dom.names.BODY | dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.HTML | dom.names.TD
+                    | dom.names.TH | dom.names.TR => false,
+                _ => p.end_in_table(mut d),
+            }
+        }
+        .InRow => {
+            match name {
+                dom.names.TR => {
+                    let _ = p.close_row(mut d)
+                    false
+                }
+                dom.names.TABLE => p.close_row(mut d),
+                dom.names.TBODY | dom.names.TFOOT | dom.names.THEAD => {
+                    if !p.has_in_scope(name, .Table) { return false }
+                    p.close_row(mut d)
+                }
+                dom.names.BODY | dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.HTML | dom.names.TD
+                    | dom.names.TH => false,
+                _ => p.end_in_table(mut d),
+            }
+        }
+        .InCell => {
+            match name {
+                dom.names.TD | dom.names.TH => {
+                    if !p.has_in_scope(name, .Table) { return false }
+                    p.close_implied(0, mut d)
+                    p.pop_to(name, mut d)
+                    p.clear_to_marker()
+                    p.mode = .InRow
+                    false
+                }
+                dom.names.BODY | dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.HTML => false,
+                dom.names.TABLE | dom.names.TBODY | dom.names.TFOOT | dom.names.THEAD | dom.names.TR => {
+                    if !p.has_in_scope(name, .Table) { return false }
+                    p.close_cell(mut d)
+                    true
+                }
+                _ => p.end_in_body(mut d),
+            }
+        }
+        .InTemplate => if name == dom.names.TEMPLATE { p.end_template(mut d) } else { false },
+        .AfterBody => {
+            if name == dom.names.HTML {
+                if p.context == 0 { p.mode = .AfterAfterBody }
+                return false
+            }
+            p.mode = .InBody
+            true
+        }
+        .AfterAfterBody => {
+            p.mode = .InBody
+            true
+        }
+        .InFrameset => {
+            if name != dom.names.FRAMESET || p.open.len() <= 1 { return false }
+            p.pop(mut d)
+            if p.context == 0 && p.top_key() != dom.names.FRAMESET { p.mode = .AfterFrameset }
+            false
+        }
+        .AfterFrameset => {
+            if name == dom.names.HTML { p.mode = .AfterAfterFrameset }
+            false
+        }
+        .AfterAfterFrameset => false,
+    }
+}
+
+/// Hands a finished script to the caller, unless it is in a place where scripts don't run.
+priv fn Parser.report_script(mut p: Parser, node: u32, d: Doc) {
+    if p.context == 0 && p.scripting && d.nodes[node].flags & CONNECTED != 0 { p.script = node }
+}
+
+fn Parser.end_template(mut p: Parser, mut d: Doc) -> bool {
+    if p.templates == 0 { return false }
+    p.close_implied_all(mut d)
+    p.pop_to(dom.names.TEMPLATE, mut d)
+    p.clear_to_marker()
+    let _ = p.template_modes.try_pop()
+    p.reset_mode()
+    false
+}
+
+priv fn Parser.end_in_table(mut p: Parser, mut d: Doc) -> bool {
+    match p.lx.name {
+        dom.names.TABLE => {
+            if !p.has_in_scope(dom.names.TABLE, .Table) { return false }
+            p.pop_to(dom.names.TABLE, mut d)
+            p.reset_mode()
+            false
+        }
+        dom.names.BODY | dom.names.CAPTION | dom.names.COL | dom.names.COLGROUP | dom.names.HTML | dom.names.TBODY
+            | dom.names.TD | dom.names.TFOOT | dom.names.TH | dom.names.THEAD | dom.names.TR => false,
+        dom.names.TEMPLATE => p.end_template(mut d),
+        _ => {
+            p.foster = true
+            let again = p.end_in_body(mut d)
+            p.foster = false
+            again
+        }
+    }
+}
+
+priv fn Parser.end_in_body(mut p: Parser, mut d: Doc) -> bool {
+    let name = p.lx.name
+    match name {
+        dom.names.DIV | dom.names.UL | dom.names.SECTION | dom.names.HEADER | dom.names.NAV | dom.names.MAIN
+            | dom.names.FOOTER | dom.names.ARTICLE | dom.names.ASIDE | dom.names.OL | dom.names.DL | dom.names.FIELDSET
+            | dom.names.FIGURE | dom.names.FIGCAPTION | dom.names.DETAILS | dom.names.SUMMARY | dom.names.DIALOG
+            | dom.names.MENU | dom.names.ADDRESS | dom.names.BLOCKQUOTE | dom.names.CENTER | dom.names.DIR
+            | dom.names.HGROUP | dom.names.SEARCH | dom.names.BUTTON | dom.names.LISTING | dom.names.PRE | dom.names.SELECT => {
+            if p.top_key() == name {
+                p.pop(mut d)
+                return false
+            }
+            if !p.has_in_scope(name, .Plain) { return false }
+            p.close_implied(0, mut d)
+            p.pop_to(name, mut d)
+        }
+        dom.names.P => {
+            if p.p_open == 0 || !p.has_in_scope(name, .Button) { let _ = p.insert_implied(name, mut d) }
+            p.close_p_now(mut d)
+        }
+        dom.names.LI => {
+            if !p.has_in_scope(name, .List) { return false }
+            p.close_implied(name, mut d)
+            p.pop_to(name, mut d)
+        }
+        dom.names.DD | dom.names.DT => {
+            if !p.has_in_scope(name, .Plain) { return false }
+            p.close_implied(name, mut d)
+            p.pop_to(name, mut d)
+        }
+        dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 => {
+            let found = false
+            for h in [dom.names.H1, dom.names.H2, dom.names.H3, dom.names.H4, dom.names.H5, dom.names.H6] {
+                if p.has_in_scope(h, .Plain) { found = true }
+            }
+            if !found { return false }
+            p.close_implied(0, mut d)
+            loop {
+                let done = is_heading(p.top_key())
+                p.pop(mut d)
+                if done { break }
+            }
+        }
+        dom.names.A | dom.names.B | dom.names.BIG | dom.names.CODE | dom.names.EM | dom.names.FONT | dom.names.I
+            | dom.names.NOBR | dom.names.S | dom.names.SMALL | dom.names.STRIKE | dom.names.STRONG | dom.names.TT
+            | dom.names.U => { p.adopt(name, mut d) }
+        dom.names.FORM => { p.end_form(mut d) }
+        dom.names.APPLET | dom.names.MARQUEE | dom.names.OBJECT => {
+            if !p.has_in_scope(name, .Plain) { return false }
+            p.close_implied(0, mut d)
+            p.pop_to(name, mut d)
+            p.clear_to_marker()
+        }
+        dom.names.BR => {
+            p.reconstruct(mut d)
+            let _ = p.insert_implied(name, mut d)
+            p.pop(mut d)
+            p.no_frameset()
+        }
+        dom.names.TEMPLATE => { return p.end_template(mut d) }
+        dom.names.BODY | dom.names.HTML => {
+            if !p.has_in_scope(dom.names.BODY, .Plain) { return false }
+            p.mode = .AfterBody
+            return name == dom.names.HTML
+        }
+        _ => { p.end_other(name, mut d) }
+    }
+    false
+}
+
+priv fn Parser.end_form(mut p: Parser, mut d: Doc) {
+    if p.in_template() {
+        if !p.has_in_scope(dom.names.FORM, .Plain) { return }
+        p.close_implied(0, mut d)
+        p.pop_to(dom.names.FORM, mut d)
+        return
+    }
+    let form = p.form
+    p.form = 0
+    if form == 0 || !p.has_in_scope(dom.names.FORM, .Plain) { return }
+    if p.open_index(form).is_none() { return }
+    p.close_implied(0, mut d)
+    // Elements still open in the form stay open.
+    if p.open_index(form) is .Some(i) { p.drop_open(i) }
+}
+
+/// "Any other end tag": closes the nearest element with the name, unless something special is in between.
+@inline
+fn Parser.end_other(mut p: Parser, name: u32, mut d: Doc) {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        let k = p.open[i].key
+        if k == name {
+            p.close_implied(name, mut d)
+            while p.open.len() > i { p.pop(mut d) }
+            return
+        }
+        if is_special(k) { return }
+    }
+}
+
+// ---- SVG and MathML
+
+/// An `annotation-xml` that says it holds HTML.
+priv fn holds_html(d: Doc, at: Open) -> bool {
+    at.key == dom.names.ANNOTATION_XML | MATH_KEY
+        && (d.attr_is(at.node, dom.names.ENCODING, "text/html")
+            || d.attr_is(at.node, dom.names.ENCODING, "application/xhtml+xml"))
+}
+
+priv fn Parser.html_text_here(p: Parser, d: Doc) -> bool {
+    let at = p.adjusted()
+    is_text_point(at.key) || is_svg_point(at.key) || holds_html(d, at)
+}
+
+/// Whether a start tag follows the HTML rules although the current node is foreign.
+priv fn Parser.html_rules_for_start(p: Parser, d: Doc) -> bool {
+    let at = p.adjusted()
+    let name = p.lx.name
+    if is_text_point(at.key) { return name != dom.names.MGLYPH && name != dom.names.MALIGNMARK }
+    if at.key == dom.names.ANNOTATION_XML | MATH_KEY && name == dom.names.SVG { return true }
+    is_svg_point(at.key) || holds_html(d, at)
+}
+
+/// Opens an SVG or MathML element for the current start tag, with the spelling SVG and MathML want.
+priv fn Parser.insert_foreign(mut p: Parser, ns: Ns, mut d: Doc) {
+    let name = p.lx.name
+    if ns == Ns.Svg && dom.names.bits_of(name) & dom.names.SVG_TAG != 0 { name = dom.names.SVG_FIX[name.to_u64()].to_u32() }
+    let attrs = p.take_attrs()
+    for i in 0..attrs.len() {
+        let a = attrs[i].name
+        let bits = dom.names.bits_of(a)
+        let fix = if bits & dom.names.SVG_ATTR == 0 { false } else { ns == Ns.Svg }
+        if fix { attrs[i].name = dom.names.SVG_FIX[a.to_u64()].to_u32() }
+        if ns == Ns.MathMl && d.atoms.text(a) == "definitionurl" { attrs[i].name = dom.names.DEFINITIONURL }
+    }
+    let node = p.insert_with(name, ns, move attrs, mut d)
+    if !p.lx.self_closing { return }
+    p.pop(mut d)
+    if ns == Ns.Svg && name == dom.names.SCRIPT { p.report_script(node, d) }
+}
+
+/// HTML tags that end foreign content.
+priv fn breaks_out(lx: Lexer) -> bool {
+    match lx.name {
+        dom.names.B | dom.names.BIG | dom.names.BLOCKQUOTE | dom.names.BODY | dom.names.BR | dom.names.CENTER | dom.names.CODE
+            | dom.names.DD | dom.names.DIV | dom.names.DL | dom.names.DT | dom.names.EM | dom.names.EMBED | dom.names.H1
+            | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 | dom.names.HEAD | dom.names.HR
+            | dom.names.I | dom.names.IMG | dom.names.LI | dom.names.LISTING | dom.names.MENU | dom.names.META
+            | dom.names.NOBR | dom.names.OL | dom.names.P | dom.names.PRE | dom.names.RUBY | dom.names.S | dom.names.SMALL
+            | dom.names.SPAN | dom.names.STRONG | dom.names.STRIKE | dom.names.SUB | dom.names.SUP | dom.names.TABLE
+            | dom.names.TT | dom.names.U | dom.names.UL | dom.names.VAR => true,
+        dom.names.FONT => {
+            for a in lx.attrs {
+                if a.name == dom.names.COLOR || a.name == dom.names.FACE || a.name == dom.names.SIZE { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Pops to a place where HTML may go on.
+priv fn Parser.leave_foreign(mut p: Parser, mut d: Doc) {
+    while p.open.len() > 1 {
+        let at = p.open[p.open.len() - 1]
+        if at.key < SVG_KEY || is_text_point(at.key) || is_svg_point(at.key) || holds_html(d, at) { return }
+        p.pop(mut d)
+    }
+}
+
+priv fn Parser.foreign_start(mut p: Parser, mut d: Doc) {
+    if breaks_out(p.lx) {
+        p.leave_foreign(mut d)
+        while p.start(mut d) {}
+        return
+    }
+    p.insert_foreign(if p.adjusted().key >= MATH_KEY { .MathMl } else { .Svg }, mut d)
+}
+
+priv fn Parser.foreign_end(mut p: Parser, mut d: Doc) {
+    let name = p.lx.name
+    if name == dom.names.BR || name == dom.names.P {
+        p.leave_foreign(mut d)
+        while p.end(mut d) {}
+        return
+    }
+    if name == dom.names.SCRIPT && p.top_key() == dom.names.SCRIPT | SVG_KEY {
+        let node = p.top()
+        p.pop(mut d)
+        p.report_script(node, d)
+        return
+    }
+    let fixed = if dom.names.bits_of(name) & dom.names.SVG_TAG != 0 { dom.names.SVG_FIX[name.to_u64()].to_u32() } else { name }
+    let i = p.open.len() - 1
+    loop {
+        if i == 0 { return }
+        let k = p.open[i].key
+        let own = k & (SVG_KEY - 1)
+        if own == name || own == fixed {
+            while p.open.len() > i { p.pop(mut d) }
+            return
+        }
+        i -= 1
+        if p.open[i].key < SVG_KEY {
+            while p.end(mut d) {}
+            return
+        }
+    }
+}

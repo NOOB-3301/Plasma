@@ -24,6 +24,17 @@ pub fn Atoms.intern(mut a: Atoms, s: str) -> u32 {
     a.add(s.clone(), h)
 }
 
+/// `intern` for a scanner that hashed the bytes (`names.hash_step` from `names.HASH_SEED`) on its way.
+@inline
+fn Atoms.intern_hashed(mut a: Atoms, s: str, h: u32) -> u32 {
+    let b: [u8] = s
+    let known = well_known(b, h)
+    if known != 0 { return known }
+    let old = a.find_own(b, h)
+    if old != 0 { return old }
+    a.add(s.clone(), h)
+}
+
 /// The atom of `s` if some name or `intern` already made it. A selector or lookup by a name no document
 /// has seen can stop here.
 pub fn Atoms.lookup(a: Atoms, s: str) -> Option<u32> {

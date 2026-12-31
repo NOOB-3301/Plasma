@@ -1,0 +1,248 @@
+/// `domtest tree DIR`   tree construction tests (`*.dat`)
+/// `domtest tokens DIR` tokenizer tests (`*.test`)
+/// `domtest speed FILE...` parse speed and size of the tree
+namespace domtest
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: domtest tree|tokens|speed PATH...")
+        return 2
+    }
+    let ok = try {
+        match args[0] {
+            "tree" => trees(args[1], args.len() > 2)?,
+            "tokens" => tokens(args[1], args.len() > 2)?,
+            _ => {
+                for i in 1..args.len() { speed(args[i])? }
+                true
+            }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("can't read $path")
+            false
+        }
+        _ => {
+            std.sys.Stdio.eprintln("bad test file")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn files(dir: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(ending) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+struct TreeTest {
+    data: str = ""
+    want: str = ""
+    context: str = ""
+    on: bool = true
+    off: bool = true
+}
+
+/// The tests of one `.dat` file.
+fn read_dat(text: str) -> Vec<TreeTest> {
+    let out: Vec<TreeTest> = []
+    let t = TreeTest {}
+    let part = ""
+    let lines = std.text.lines_views(text)
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        let head = line == "#data" || line == "#errors" || line == "#new-errors" || line == "#document"
+            || line == "#document-fragment" || line == "#script-on" || line == "#script-off"
+            || line == "#description"
+        if head {
+            if line == "#data" && part != "#data" {
+                if part.len() > 0 { out.push(std.mem.replace(mut t, TreeTest {})) }
+                part = "#data"
+                continue
+            }
+            if part != "#data" || line == "#errors" {
+                part = line.to_owned()
+                if part == "#script-on" { t.off = false }
+                if part == "#script-off" { t.on = false }
+                continue
+            }
+        }
+        match part {
+            "#data" => {
+                t.data.push(line)
+                t.data.push("\n")
+            }
+            "#document" => {
+                t.want.push(line)
+                t.want.push("\n")
+            }
+            "#document-fragment" => { t.context = line.to_owned() }
+            _ => {}
+        }
+    }
+    out.push(move t)
+    // A comment line in a file reads like one more test without anything to compare.
+    out.retain { x => x.want.len() > 0 }
+    out
+}
+
+fn trees(dir: str, show: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let good: u64 = 0
+    let all: u64 = 0
+    for name in files(dir, ".dat")? {
+        // These need their scripts run.
+        if name.starts_with("scripted_") { continue }
+        let bad: u64 = 0
+        let text = std.sys.Fs.read_text(std.path.join(dir, name))?
+        for t in read_dat(text) {
+            let data = t.data.clone()
+            if data.ends_with("\n") { data = data[..data.len() - 1].clone() }
+            for scripting in [false, true] {
+                if !(if scripting { t.on } else { t.off }) { continue }
+                for way in 0u32..2 {
+                    all += 1
+                    let got = run_tree(data, t.context, scripting, way == 1)
+                    if got.trim_end() == t.want.trim_end() {
+                        good += 1
+                        continue
+                    }
+                    bad += 1
+                    if show {
+                        std.sys.Stdio.eprintln("---- $name scripting=$scripting way=$way context=${t.context}\n$data\n-- want\n${t.want}-- got\n$got")
+                    }
+                }
+            }
+        }
+        if bad > 0 { std.sys.Stdio.eprintln("$name: $bad failed") }
+    }
+    std.sys.Stdio.write_out("trees: $good of $all\n")?
+    good == all
+}
+
+fn run_tree(data: str, context: str, scripting: bool, chunked: bool) -> str {
+    let d = dom.Doc.new()
+    let top = d.root
+    if context.len() > 0 {
+        let ns = dom.Ns.Html
+        let name = context.clone()
+        if context.starts_with("svg ") { ns = .Svg }
+        if context.starts_with("math ") { ns = .MathMl }
+        if ns != dom.Ns.Html { name = context[(try context.find(" ")).unwrap_or(0) + 1..].clone() }
+        let atom = d.atoms.intern(name)
+        let c = d.new_element(atom, ns)
+        top = d.parse_fragment(c, data.clone(), scripting)
+    } else if !chunked {
+        d.parse_document(d.root, data.clone(), scripting)
+    } else {
+        let p = dom.Parser.new(d.root, scripting)
+        let b = std.bytes.of_str(data)
+        for i in 0..b.len() {
+            p.feed(b.view_of()[i..i + 1])
+            while p.next(mut d) is .Script(_) { p.script_done() }
+        }
+        p.finish()
+        while p.next(mut d) is .Script(_) { p.script_done() }
+    }
+    let out = ""
+    dump(d, top, 0, mut out)
+    out
+}
+
+fn indent(depth: u64, mut out: str) {
+    out.push("| ")
+    for _ in 0..depth { out.push("  ") }
+}
+
+/// The tree in the notation of the test files.
+fn dump(d: dom.Doc, top: u32, depth: u64, mut out: str) {
+    let n = d.nodes[top].first
+    while n != 0 {
+        indent(depth, mut out)
+        match d.kind(n) {
+            .Text => { out.push("\"${d.data(n)}\"\n") }
+            .Comment => { out.push("<!-- ${d.data(n)} -->\n") }
+            .ProcessingInstruction => { out.push("<?${d.tag(n)} ${d.data(n)}?>\n") }
+            .Doctype => {
+                out.push("<!DOCTYPE ${d.tag(n)}")
+                let t = d.doctypes[d.nodes[n].data].clone()
+                if t.public_id.len() + t.system_id.len() > 0 { out.push(" \"${t.public_id}\" \"${t.system_id}\"") }
+                out.push(">\n")
+            }
+            _ => {
+                let mark = match d.nodes[n].ns {
+                    .Svg => "svg ",
+                    .MathMl => "math ",
+                    _ => "",
+                }
+                out.push("<$mark${d.tag(n)}>\n")
+                let lines: Vec<str> = []
+                for a in d.elem(n).attrs {
+                    let name = d.atoms.text(a.name).to_owned()
+                    if mark.len() > 0 && is_namespaced(name) { name = name.replace(":", " ") }
+                    lines.push("$name=\"${a.value}\"\n")
+                }
+                lines.sort()
+                for l in lines {
+                    indent(depth + 1, mut out)
+                    out.push(l)
+                }
+                if d.is_html(n, dom.names.TEMPLATE) {
+                    indent(depth + 1, mut out)
+                    out.push("content\n")
+                    dump(d, d.elem(n).content, depth + 2, mut out)
+                }
+                dump(d, n, depth + 1, mut out)
+            }
+        }
+        n = d.nodes[n].next
+    }
+}
+
+fn is_namespaced(name: str) -> bool {
+    match name {
+        "xlink:href" | "xlink:title" | "xlink:type" | "xlink:role" | "xlink:show" | "xlink:actuate" | "xlink:arcrole"
+            | "xml:lang" | "xml:space" | "xmlns:xlink" => true,
+        _ => false,
+    }
+}
+
+
+fn speed(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let bytes = text.len()
+    let best: u64 = std.u64.MAX
+    let nodes: u64 = 0
+    let heap: u64 = 0
+    let rounds = 200_000_000 / (bytes + 1)
+    if rounds > 300 { rounds = 300 }
+    for _ in 0..rounds + 3 {
+        let copy = text.clone()
+        let before = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        let d = dom.Doc.new()
+        d.parse_document(d.root, move copy, true)
+        let took = std.perf.now_ns() - start
+        if took < best { best = took }
+        nodes = d.nodes.len()
+        heap = size_of(d)
+    }
+    let mb = bytes.to_f64() * 1000.0 / best.to_f64()
+    std.sys.Stdio.write_out("$path: $bytes bytes, $nodes nodes, ${best / 1000} us, ${mb.to_u64()} MB/s, ${heap / nodes} heap bytes a node\n")?
+}
+
+/// Bytes the document holds, counted from its parts.
+fn size_of(d: dom.Doc) -> u64 {
+    let sum = d.nodes.cap() * std.mem.size_of<dom.Node>() + d.elems.cap() * std.mem.size_of<dom.Elem>() + d.texts.cap() * 24
+    for t in d.texts { if t.len() > 23 { sum += t.len() } }
+    for e in d.elems {
+        sum += e.attrs.cap() * std.mem.size_of<dom.Attr>() + e.classes.cap() * 4
+        for a in e.attrs { if a.value.len() > 23 { sum += a.value.len() } }
+    }
+    for s in d.atoms.strs { sum += 28 + (if s.len() > 23 { s.len() } else { 0 }) }
+    sum
+}
