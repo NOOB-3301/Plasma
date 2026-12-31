@@ -1,0 +1,309 @@
+/// Writes a parsed program as an S-expression, for the other tests to compare.
+namespace js.parse
+
+/// The program `src` as text. Errors come back as `error: message @position`.
+priv fn dump(src: str, opts: js.ast.ParseOptions) -> str {
+    let a = parse(src, opts) catch { js.ast.SyntaxError { msg, pos } => { return "error: $msg @$pos" } }
+    let out = std.bytes.Bytes.new()
+    let l = a.nodes[a.fns[1].body].a
+    dump_items(a, l, false, mut out)
+    out.to_str() ?? "not UTF-8"
+}
+
+priv fn sloppy(src: str) -> str { dump(src, js.ast.ParseOptions {}) }
+priv fn strict(src: str) -> str { dump(src, js.ast.ParseOptions { strict: true }) }
+priv fn module(src: str) -> str { dump(src, js.ast.ParseOptions { module: true }) }
+
+/// Like `dump`, with what every name resolves to, then each scope.
+priv fn scopes(src: str, opts: js.ast.ParseOptions) -> str {
+    let a = parse(src, opts) catch { js.ast.SyntaxError { msg, pos } => { return "error: $msg @$pos" } }
+    let out = std.bytes.Bytes.new()
+    let l = a.nodes[a.fns[1].body].a
+    dump_items(a, l, true, mut out)
+    for i in 1..a.scopes.len() {
+        let s = a.scopes[i]
+        out.push_str("\n$i<${s.parent} f${s.func}")
+        if s.env_slots > 0 { out.push_str(" env${s.env_slots}") }
+        if s.is_with { out.push_str(" with") }
+        if s.has_eval { out.push_str(" eval") }
+        out.push_str(":")
+        for b in s.bindings {
+            out.push_str(" ${a.names[b.name]}/${"${b.kind}".replace("BindKind.", "")}/${if b.captured { "E" } else { "L" }}")
+            if b.slot == std.u32.MAX { out.push_str("-") } else { out.push_str("${b.slot}") }
+            if b.needs_tdz { out.push_str("!") }
+        }
+    }
+    out.to_str() ?? "not UTF-8"
+}
+
+priv fn dump_items(a: js.ast.Ast, l: u32, refs: bool, mut out: std.bytes.Bytes) {
+    let first = true
+    for n in a.list(l) {
+        if !first { out.push_byte(' ') }
+        first = false
+        dump_node(a, n, refs, mut out)
+    }
+}
+
+priv fn dump_ref(a: js.ast.Ast, r: u32, refs: bool, mut out: std.bytes.Bytes) {
+    if !refs { return }
+    match a.refs[r] {
+        .Global => out.push_str("@G"),
+        .Local(s) => out.push_str("@L$s"),
+        .Env { depth, slot } => out.push_str("@E$depth.$slot"),
+        .Dynamic => out.push_str("@D"),
+    }
+}
+
+priv fn dump_str(a: js.ast.Ast, s: u32, mut out: std.bytes.Bytes) {
+    if s == std.u32.MAX { return out.push_str("undefined") }
+    match a.strs[s] {
+        .Utf8(t) => {
+            out.push_byte('"')
+            out.push_str(t)
+            out.push_byte('"')
+        }
+        .Utf16(u) => {
+            out.push_str("u16[")
+            for x in u { out.push_str(" $x") }
+            out.push_str(" ]")
+        }
+    }
+}
+
+priv fn dump_op(o: u32) -> str {
+    let names = [
+        "", "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "==", "!=", "===", "!==", "<", "<=", ">",
+        ">=", "in", "instanceof", "&&", "||", "??", "neg", "plus", "!", "~", "typeof", "void", "delete", "++", "--",
+    ]
+    names[o].clone()
+}
+
+priv fn dump_fn(a: js.ast.Ast, f: u32, refs: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = f.to_u64()
+    out.push_str("(")
+    if a.fns[i].is_async { out.push_str("async-") }
+    out.push_str(if a.fns[i].is_arrow { "arrow" } else if a.fns[i].is_ctor { "ctor" } else if a.fns[i].is_method { "method" } else { "fn" })
+    if a.fns[i].is_generator { out.push_str("*") }
+    if a.fns[i].name != 0 { out.push_str(" ${a.names[a.fns[i].name]}") }
+    if refs {
+        out.push_str(" f$i s${a.fns[i].scope}")
+        if a.fns[i].body_scope != 0 { out.push_str("/${a.fns[i].body_scope}") }
+        out.push_str(" n${a.fns[i].locals}")
+        if a.fns[i].uses_args { out.push_str(" args") }
+        if a.fns[i].uses_this { out.push_str(" this") }
+        if a.fns[i].this_captured { out.push_str(" captured") }
+        if a.fns[i].has_eval { out.push_str(" eval") }
+    }
+    out.push_str(" [")
+    dump_items(a, a.fns[i].params, refs, mut out)
+    out.push_str("]")
+    if a.fns[i].expr_body {
+        out.push_str(" => ")
+        dump_node(a, a.fns[i].body, refs, mut out)
+    }
+    else if a.nodes[a.fns[i].body].a != 0 {
+        out.push_str(" ")
+        dump_items(a, a.nodes[a.fns[i].body].a, refs, mut out)
+    }
+    out.push_str(")")
+}
+
+/// `(head a b ...)`; absent children print as `_`.
+priv fn dump_kids(a: js.ast.Ast, head: str, kids: [u32], refs: bool, mut out: std.bytes.Bytes) {
+    out.push_str("($head")
+    for k in kids {
+        out.push_byte(' ')
+        dump_node(a, k, refs, mut out)
+    }
+    out.push_byte(')')
+}
+
+priv fn dump_list(a: js.ast.Ast, head: str, l: u32, refs: bool, mut out: std.bytes.Bytes) {
+    out.push_str("($head")
+    if l != 0 { out.push_byte(' ') }
+    dump_items(a, l, refs, mut out)
+    out.push_byte(')')
+}
+
+priv fn dump_node(a: js.ast.Ast, n: u32, refs: bool, mut out: std.bytes.Bytes) {
+    let d = a.nodes[n]
+    match d.kind {
+        .Nil => out.push_str("_"),
+        .Num => out.push_str("${a.nums[d.a]}"),
+        .Str => dump_str(a, d.a, mut out),
+        .BigInt => {
+            dump_str(a, d.a, mut out)
+            out.push_byte('n')
+        }
+        .Regex => {
+            out.push_str("(regex ")
+            dump_str(a, d.a, mut out)
+            out.push_byte(' ')
+            dump_str(a, d.b, mut out)
+            out.push_byte(')')
+        }
+        .Template => {
+            out.push_str("(template")
+            for i in 0..a.list(d.a).len() {
+                out.push_byte(' ')
+                let cooked = a.list(d.a)[i]
+                let raw = a.list(d.b)[i]
+                dump_str(a, cooked, mut out)
+                if cooked != raw {
+                    out.push_str(" raw ")
+                    dump_str(a, raw, mut out)
+                }
+                if i < a.list(d.c).len() {
+                    out.push_byte(' ')
+                    dump_node(a, a.list(d.c)[i], refs, mut out)
+                }
+            }
+            out.push_byte(')')
+        }
+        .TaggedTemplate => dump_kids(a, "tag", [d.a, d.b], refs, mut out),
+        .True => out.push_str("true"),
+        .False => out.push_str("false"),
+        .Null => out.push_str("null"),
+        .This => out.push_str("this"),
+        .Super => out.push_str("super"),
+        .NewTarget => out.push_str("new.target"),
+        .ImportMeta => out.push_str("import.meta"),
+        .Ident => {
+            out.push_str(a.names[d.a])
+            dump_ref(a, d.b, refs, mut out)
+        }
+        .Array => dump_list(a, "array", d.a, refs, mut out),
+        .Object => dump_list(a, "object", d.a, refs, mut out),
+        .Prop => {
+            out.push_str("(")
+            if d.d & js.ast.PROP_STATIC != 0 { out.push_str("static-") }
+            out.push_str(if d.c == 1 { "get" } else if d.c == 2 { "set" } else if d.d & js.ast.PROP_METHOD != 0 { "meth" } else if d.d & js.ast.PROP_FIELD != 0 { "field" } else if d.d & js.ast.PROP_SHORTHAND != 0 { "short" } else if d.d & js.ast.PROP_PROTO != 0 { "proto" } else { "prop" })
+            out.push_str(if d.d & js.ast.PROP_COMPUTED != 0 { " [" } else { " " })
+            dump_node(a, d.a, refs, mut out)
+            out.push_str(if d.d & js.ast.PROP_COMPUTED != 0 { "] " } else { " " })
+            dump_node(a, d.b, refs, mut out)
+            out.push_byte(')')
+        }
+        .Spread => dump_kids(a, "...", [d.a], refs, mut out),
+        .Function => dump_fn(a, d.a, refs, mut out),
+        .Class => {
+            out.push_str("(class")
+            if refs { out.push_str(" s${d.d}") }
+            if d.a != 0 { out.push_str(" ${a.names[d.a]}") }
+            if d.b != 0 {
+                out.push_str(" extends ")
+                dump_node(a, d.b, refs, mut out)
+            }
+            if d.c != 0 { out.push_byte(' ') }
+            dump_items(a, d.c, refs, mut out)
+            out.push_byte(')')
+        }
+        .StaticBlock => {
+            out.push_str("(static ")
+            dump_fn(a, d.a, refs, mut out)
+            out.push_byte(')')
+        }
+        .PrivateName => {
+            out.push_str(a.names[d.a])
+            dump_ref(a, d.b, refs, mut out)
+        }
+        .Unary => dump_kids(a, dump_op(d.a), [d.b], refs, mut out),
+        .Update => dump_kids(a, if d.c == 1 { "pre${dump_op(d.a)}" } else { "post${dump_op(d.a)}" }, [d.b], refs, mut out),
+        .Binary | .Logical => dump_kids(a, dump_op(d.a), [d.b, d.c], refs, mut out),
+        .Assign => dump_kids(a, "${dump_op(d.a)}=", [d.b, d.c], refs, mut out),
+        .Cond => dump_kids(a, "?:", [d.a, d.b, d.c], refs, mut out),
+        .Call | .New => {
+            out.push_str(if d.kind is .New { "(new " } else if d.c == 1 { "(call? " } else { "(call " })
+            dump_node(a, d.a, refs, mut out)
+            if d.b != 0 { out.push_byte(' ') }
+            dump_items(a, d.b, refs, mut out)
+            out.push_byte(')')
+        }
+        .Member | .PrivateMember => {
+            out.push_str(if d.c == 1 { "(?. " } else { "(. " })
+            dump_node(a, d.a, refs, mut out)
+            out.push_str(" ${a.names[d.b]}")
+            if d.kind is .PrivateMember { dump_ref(a, d.d, refs, mut out) }
+            out.push_byte(')')
+        }
+        .Index => dump_kids(a, if d.c == 1 { "?.[]" } else { "[]" }, [d.a, d.b], refs, mut out),
+        .Chain => dump_kids(a, "chain", [d.a], refs, mut out),
+        .Sequence => dump_list(a, "seq", d.a, refs, mut out),
+        .Yield => dump_kids(a, if d.b == 1 { "yield*" } else { "yield" }, [d.a], refs, mut out),
+        .Await => dump_kids(a, "await", [d.a], refs, mut out),
+        .ImportCall => dump_kids(a, "import", [d.a, d.b], refs, mut out),
+        .ArrayPattern => dump_list(a, "array-pattern", d.a, refs, mut out),
+        .ObjectPattern => dump_list(a, "object-pattern", d.a, refs, mut out),
+        .Default => dump_kids(a, "default", [d.a, d.b], refs, mut out),
+        .Rest => dump_kids(a, "rest", [d.a], refs, mut out),
+        .VarDecl => dump_list(a, if d.a == 0 { "var" } else if d.a == 1 { "let" } else { "const" }, d.b, refs, mut out),
+        .Declarator => {
+            if d.b == 0 { dump_node(a, d.a, refs, mut out) }
+            else { dump_kids(a, "init", [d.a, d.b], refs, mut out) }
+        }
+        .FunctionDecl => {
+            out.push_str("(decl")
+            dump_ref(a, d.b, refs, mut out)
+            if d.c != 0 {
+                out.push_str(" var")
+                dump_ref(a, d.c, refs, mut out)
+            }
+            out.push_byte(' ')
+            dump_fn(a, d.a, refs, mut out)
+            out.push_byte(')')
+        }
+        .ClassDecl => {
+            out.push_str("(decl")
+            dump_ref(a, d.b, refs, mut out)
+            out.push_byte(' ')
+            dump_node(a, d.a, refs, mut out)
+            out.push_byte(')')
+        }
+        .ExprStmt => dump_node(a, d.a, refs, mut out),
+        .Block => dump_list(a, if refs && d.b != 0 { "block s${d.b}" } else { "block" }, d.a, refs, mut out),
+        .If => dump_kids(a, "if", [d.a, d.b, d.c], refs, mut out),
+        .For => dump_kids(a, "for", [d.a, d.b, d.c, d.d], refs, mut out),
+        .ForScope => {
+            out.push_str(if refs { "(scope s${d.a} " } else { "(scope " })
+            dump_node(a, d.b, refs, mut out)
+            out.push_byte(')')
+        }
+        .ForIn => dump_kids(a, "for-in", [d.a, d.b, d.d], refs, mut out),
+        .ForOf => dump_kids(a, if d.c == 1 { "for-await" } else { "for-of" }, [d.a, d.b, d.d], refs, mut out),
+        .While => dump_kids(a, "while", [d.a, d.d], refs, mut out),
+        .DoWhile => dump_kids(a, "do", [d.d, d.a], refs, mut out),
+        .Return => dump_kids(a, "return", [d.a], refs, mut out),
+        .Break => out.push_str("(break ${a.names[d.a]})"),
+        .Continue => out.push_str("(continue ${a.names[d.a]})"),
+        .Throw => dump_kids(a, "throw", [d.a], refs, mut out),
+        .Try => dump_kids(a, "try", [d.a, d.b, d.c], refs, mut out),
+        .Catch => dump_kids(a, if refs && d.b != 0 { "catch s${d.b}" } else { "catch" }, [d.a, d.c], refs, mut out),
+        .Switch => {
+            out.push_str("(switch ")
+            if refs && d.c != 0 { out.push_str("s${d.c} ") }
+            dump_node(a, d.a, refs, mut out)
+            if d.b != 0 { out.push_byte(' ') }
+            dump_items(a, d.b, refs, mut out)
+            out.push_byte(')')
+        }
+        .Case => {
+            out.push_str("(case ")
+            dump_node(a, d.a, refs, mut out)
+            if d.b != 0 { out.push_byte(' ') }
+            dump_items(a, d.b, refs, mut out)
+            out.push_byte(')')
+        }
+        .Labeled => dump_kids(a, "label ${a.names[d.a]}", [d.b], refs, mut out),
+        .With => dump_kids(a, if refs { "with s${d.c}" } else { "with" }, [d.a, d.b], refs, mut out),
+        .Empty => out.push_str("empty"),
+        .Debugger => out.push_str("debugger"),
+        .ExportDefault => {
+            out.push_str("(default")
+            dump_ref(a, d.b, refs, mut out)
+            out.push_byte(' ')
+            dump_node(a, d.a, refs, mut out)
+            out.push_byte(')')
+        }
+    }
+}

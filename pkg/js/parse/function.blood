@@ -282,14 +282,18 @@ priv fn directives(mut p: Parser, simple: bool) fails { Stop } {
 priv fn check_strict_names(mut p: Parser, f: u32) fails { Stop } {
     let name = p.ast.fns[f].name
     let start = p.ast.fns[f].start
-    if bad_in_strict(name) && !p.ast.fns[f].is_method { fail stop(mut p, start, "Unexpected eval or arguments in strict mode") }
+    if bad_in_strict(name) && !p.ast.fns[f].is_method { fail stop(mut p, start, strict_message(name)) }
     let l = p.ast.fns[f].params
     for i in 0..list_len(p, l) {
         let nd = p.ast.nodes[list_at(p, l, i)]
         if bad_in_strict(nd.a) {
-            fail stop(mut p, nd.pos, if nd.a <= LAST_STRICT { "Unexpected strict mode reserved word" } else { "Unexpected eval or arguments in strict mode" })
+            fail stop(mut p, nd.pos, strict_message(nd.a))
         }
     }
+}
+
+priv fn strict_message(name: u32) -> str {
+    if name <= LAST_STRICT { "Unexpected strict mode reserved word" } else { "Unexpected eval or arguments in strict mode" }
 }
 
 priv fn bad_in_strict(name: u32) -> bool {
@@ -503,7 +507,6 @@ priv fn object_literal(mut p: Parser) -> u32 fails { Stop } {
             }
             else {
                 if t.k != .Ident || key.computed {
-                    if t.k >= .Break && !(p.t.k is .Eof) { fail stop(mut p, t.start, "Unexpected reserved word") }
                     fail unexpected(mut p)
                 }
                 check_name(mut p, t)?

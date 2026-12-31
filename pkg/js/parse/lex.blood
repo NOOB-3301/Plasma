@@ -4,6 +4,7 @@ namespace js.parse
 const NONE: u32 = std.u32.MAX
 
 /// Raised once the parser has recorded an error; the message is in `Parser.err`.
+@derive(Copy)
 priv struct Stop {}
 
 /// One token. Its text is `src[start..end]`.
@@ -43,6 +44,7 @@ priv struct Cx {
     labels: u32 = 0             // labels from here on belong to this function
 }
 
+@derive(Copy)
 priv struct Label {
     name: u32
     is_loop: bool = false
@@ -218,6 +220,7 @@ priv fn peek(mut p: Parser) -> Tok {
 }
 
 @inline
+@overflow(wrap)
 priv fn op(mut p: Parser, k: T, start: u64, n: u64) {
     p.t.k = k
     p.t.start = start.to_u32()

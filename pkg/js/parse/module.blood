@@ -145,7 +145,7 @@ priv fn import(mut p: Parser) -> u32 fails { Stop } {
                 n = binding_name(mut p, true)?
             }
             else {
-                if t.k != .Ident { fail stop(mut p, t.start, "Unexpected token") }
+                if t.k != .Ident { fail unexpected_at(mut p, t) }
                 check_binding(mut p, t, .Lexical)?
                 n = node(mut p, .Ident, name, 0, 0, 0, t.start)
             }
@@ -243,7 +243,7 @@ priv fn export(mut p: Parser) -> u32 fails { Stop } {
                     p.ast.exports[i].local = 0
                 }
             }
-            else if bad.k != .Eof { fail stop(mut p, bad.start, "Unexpected token") }
+            else if bad.k != .Eof { fail unexpected_at(mut p, bad) }
             semicolon(mut p)?
             0
         }
@@ -284,7 +284,7 @@ priv fn export(mut p: Parser) -> u32 fails { Stop } {
             else if nd.kind is .VarDecl {
                 for i in 0..list_len(p, nd.b) { export_names(mut p, list_at(p, nd.b, i))? }
             }
-            else { fail stop(mut p, t.start, "Unexpected token") }
+            else { fail unexpected_at(mut p, t) }
             n
         }
         _ => fail unexpected(mut p),

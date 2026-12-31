@@ -2,7 +2,7 @@
 namespace js.parse
 
 /// How deeply constructs may nest. Real code stays far below; the machine stack holds this much.
-const MAX_DEPTH: u32 = 1500
+const MAX_DEPTH: u32 = 2000
 
 // ---- Building nodes ----
 
@@ -63,6 +63,13 @@ priv fn unexpected(mut p: Parser) -> Stop {
     stop(mut p, t.start, msg)
 }
 
+/// The error for token `t`, which has been passed already.
+@cold
+priv fn unexpected_at(mut p: Parser, t: Tok) -> Stop {
+    p.t = t
+    unexpected(mut p)
+}
+
 @inline
 priv fn expect(mut p: Parser, k: T) fails { Stop } {
     if p.t.k != k { fail unexpected(mut p) }
@@ -75,10 +82,7 @@ priv fn at_word(p: Parser, name: u32) -> bool { p.t.k == .Ident && p.t.name == n
 
 /// Fails when the name token `t` can't name a variable or label here.
 priv fn check_name(mut p: Parser, t: Tok) fails { Stop } {
-    if t.k != .Ident {
-        if p.t.start == t.start { fail unexpected(mut p) }
-        fail stop(mut p, t.start, "Unexpected token")
-    }
+    if t.k != .Ident { fail unexpected_at(mut p, t) }
     if t.name > N_AWAIT { return }
     if t.name == N_AWAIT {
         if p.module || p.cx.in_async || p.cx.await_word { fail stop(mut p, t.start, "Unexpected reserved word") }
@@ -86,7 +90,7 @@ priv fn check_name(mut p: Parser, t: Tok) fails { Stop } {
         return
     }
     if p.cx.strict || (t.name == N_YIELD && p.cx.in_gen) {
-        fail stop(mut p, t.start, if t.name == N_LET { "let is disallowed as a lexically bound name" } else { "Unexpected strict mode reserved word" })
+        fail stop(mut p, t.start, "Unexpected strict mode reserved word")
     }
 }
 

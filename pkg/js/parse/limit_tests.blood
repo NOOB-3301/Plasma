@@ -1,0 +1,34 @@
+/// Code that nests or chains far more than people write.
+namespace js.parse
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+priv fn works(src: str) -> bool { !sloppy(src).starts_with("error") }
+
+test "deep nesting works up to a limit, then fails cleanly" {
+    assert works("${repeat("[", 900)}1${repeat("]", 900)}")
+    assert works("${repeat("{", 900)}${repeat("}", 900)}")
+    assert works("x = ${repeat("function () { return ", 400)}1${repeat("}", 400)}")
+    assert sloppy(repeat("(", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("{", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("!", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("new ", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("a ** ", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("class A { [", 100000)).starts_with("error: Code is nested too deeply")
+    assert sloppy("var ${repeat("[", 100000)}").starts_with("error: Code is nested too deeply")
+    assert sloppy(repeat("a => ", 100000)).starts_with("error: Code is nested too deeply")
+}
+
+test "long chains don't nest" {
+    let chain = js.parse.parse("a${repeat(".b(1)", 50000)}", js.ast.ParseOptions {})?
+    assert chain.nodes.len() > 150000
+    let sum = js.parse.parse("a${repeat(" + a", 50000)}", js.ast.ParseOptions {})?
+    assert sum.refs.len() == 50002
+    let ladder = js.parse.parse("if (a) ;${repeat(" else if (a) ;", 50000)}", js.ast.ParseOptions {})?
+    assert ladder.refs.len() == 50002
+    assert sloppy(repeat("a:", 100000)).starts_with("error")
+}

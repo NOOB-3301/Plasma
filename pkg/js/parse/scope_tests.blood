@@ -1,0 +1,102 @@
+/// What names resolve to, and what each scope and function holds.
+namespace js.parse
+
+test "scripts keep their names on the global object" {
+    assert scopes("var a; let b; const c = a; function f() { return a + b + g } class K {}", js.ast.ParseOptions { strict: false }) == "(var a@G) (let b@G) (const (init c@G a@G)) (decl@G (fn f f2 s2 n0 [] (return (+ (+ a@G b@G) g@G)))) (decl@G (class s3 K))\n1<0 f1: a/Var/L- b/Let/L-! c/Const/L- f/Function/L- K/Class/L-\n2<1 f2:\n3<1 f1:"
+}
+
+test "locals, parameters and captured variables" {
+    assert scopes("function f(a, b) { let c = a; { let d = b; } { let e, g; } return () => b }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n5 [a@L0 b@E0.0] (let (init c@L2 a@L0)) (block s3 (let (init d@L3 b@E0.0))) (block s4 (let e@L3 g@L4)) (return (arrow f3 s5 n0 [] => b@E0.0))))\n1<0 f1: f/Function/L-\n2<1 f2 env1: a/Param/L0 b/Param/E0 c/Let/L2\n3<2 f2: d/Let/L3\n4<2 f2: e/Let/L3 g/Let/L4\n5<2 f3:"
+    assert scopes("function f(a, a) { return a }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [a@L1 a@L1] (return a@L1)))\n1<0 f1: f/Function/L-\n2<1 f2: a/Param/L1"
+    assert scopes("function f(a, b) { var a; function b() {} return a }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [a@L0 b@L1] (var a@L0) (decl@L1 (fn b f3 s3 n0 [])) (return a@L0)))\n1<0 f1: f/Function/L-\n2<1 f2: a/Param/L0 b/Param/L1\n3<2 f3:"
+    assert scopes("function f(a, b = a, {c, d = e} = {}, ...e) { var a; return () => a + b }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2/3 n8 [a@L4 (default b@E0.0 a@L4) (default (object-pattern (short \"c\" c@L5) (short \"d\" (default d@L6 e@L7))) (object)) (rest e@L7)] (var a@E0.0) (return (arrow f3 s4 n0 [] => (+ a@E0.0 b@E1.0)))))\n1<0 f1: f/Function/L-\n2<1 f2 env1: a/Param/L4 b/Param/E0 c/Param/L5 d/Param/L6 e/Param/L7!\n3<2 f2 env1: a/Var/E0\n4<3 f3:"
+    assert scopes("function f() { return g(x => x + y, y => { let z = y; return () => z }); let y }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n0 [] (return (call g@G (arrow f3 s3 n1 [x@L0] => (+ x@L0 y@E0.0)) (arrow f4 s4 n1 [y@L0] (let (init z@E0.0 y@L0)) (return (arrow f5 s5 n0 [] => z@E0.0))))) (let y@E0.0)))\n1<0 f1: f/Function/L-\n2<1 f2 env1: y/Let/E0!\n3<2 f3: x/Param/L0\n4<2 f4 env1: y/Param/L0 z/Let/E0\n5<4 f5:"
+    assert scopes("(function f() { f })(function f() {}, function f(f) { f }, function f(a = f) { var f })", js.ast.ParseOptions { strict: false }) == "(call (fn f f2 s2 n1 [] f@L0) (fn f f3 s3 n0 []) (fn f f4 s4 n1 [f@L0] f@L0) (fn f f5 s5/6 n4 [(default a@L1 f@L2)] (var f@L3)))\n1<0 f1:\n2<1 f2: f/FnName/L0\n3<1 f3:\n4<1 f4: f/Param/L0\n5<1 f5: a/Param/L1 f/FnName/L2\n6<5 f5: f/Var/L3"
+}
+
+test "which reads check for initialization" {
+    assert scopes("{ let a = 1; a; () => a }", js.ast.ParseOptions { strict: false }) == "(block s2 (let (init a@E0.0 1.0)) a@E0.0 (arrow f2 s3 n0 [] => a@E0.0))\n1<0 f1:\n2<1 f1 env1: a/Let/E0\n3<2 f2:"
+    assert scopes("{ a; let a }", js.ast.ParseOptions { strict: false }) == "(block s2 a@L0 (let a@L0))\n1<0 f1:\n2<1 f1: a/Let/L0!"
+    assert scopes("{ () => a; let a }", js.ast.ParseOptions { strict: false }) == "(block s2 (arrow f2 s3 n0 [] => a@E0.0) (let a@E0.0))\n1<0 f1:\n2<1 f1 env1: a/Let/E0!\n3<2 f2:"
+    assert scopes("{ function f() { a } let a }", js.ast.ParseOptions { strict: false }) == "(block s2 (decl@L0 var@G (fn f f2 s3 n0 [] a@E0.0)) (let a@E0.0))\n1<0 f1: f/Var/L-\n2<1 f1 env1: f/Function/L0 a/Let/E0!\n3<2 f2:"
+    assert scopes("{ let a = a }", js.ast.ParseOptions { strict: false }) == "(block s2 (let (init a@L0 a@L0)))\n1<0 f1:\n2<1 f1: a/Let/L0!"
+    assert scopes("{ let [a, b = a] = 1 }", js.ast.ParseOptions { strict: false }) == "(block s2 (let (init (array-pattern a@L0 (default b@L1 a@L0)) 1.0)))\n1<0 f1:\n2<1 f1: a/Let/L0 b/Let/L1"
+    assert scopes("{ let [a = b, b] = 1 }", js.ast.ParseOptions { strict: false }) == "(block s2 (let (init (array-pattern (default a@L0 b@L1) b@L1) 1.0)))\n1<0 f1:\n2<1 f1: a/Let/L0 b/Let/L1!"
+    assert scopes("switch (1) { case 0: let a; case 1: a }", js.ast.ParseOptions { strict: false }) == "(switch s2 1.0 (case 0.0 (let a@L0)) (case 1.0 a@L0))\n1<0 f1:\n2<1 f1: a/Let/L0!"
+    assert scopes("{ class A extends B(() => A) { [A.x]() {} m() { A } } A }", js.ast.ParseOptions { strict: false }) == "(block s2 (decl@L0 (class s3 A extends (call B@G (arrow f2 s4 n0 [] => A@E0.0)) (meth [(. A@E0.0 x)] (method f3 s5 n0 [])) (meth \"m\" (method f4 s6 n0 [] A@E0.0)))) A@L0)\n1<0 f1:\n2<1 f1: A/Class/L0\n3<2 f1 env1: A/Const/E0!\n4<3 f2:\n5<3 f3:\n6<3 f4:"
+    assert scopes("for (const a of a) a", js.ast.ParseOptions { strict: false }) == "(scope s2 (for-of (const a@L0) a@L0 a@L0))\n1<0 f1:\n2<1 f1: a/Const/L0!"
+}
+
+test "loops" {
+    assert scopes("for (let i = 0; i < 9; i++) { f(() => i) }", js.ast.ParseOptions { strict: false }) == "(scope s2 (for (let (init i@E0.0 0.0)) (< i@E0.0 9.0) (post++ i@E0.0) (block (call f@G (arrow f2 s3 n0 [] => i@E0.0)))))\n1<0 f1:\n2<1 f1 env1: i/Let/E0\n3<2 f2:"
+    assert scopes("for (let i = 0; i < 9; i++) { let j = i }", js.ast.ParseOptions { strict: false }) == "(scope s2 (for (let (init i@L0 0.0)) (< i@L0 9.0) (post++ i@L0) (block s3 (let (init j@L1 i@L0)))))\n1<0 f1:\n2<1 f1: i/Let/L0\n3<2 f1: j/Let/L1"
+    assert scopes("for (const k in o) { () => k }", js.ast.ParseOptions { strict: false }) == "(scope s2 (for-in (const k@E0.0) o@G (block (arrow f2 s3 n0 [] => k@E0.0))))\n1<0 f1:\n2<1 f1 env1: k/Const/E0\n3<2 f2:"
+    assert scopes("function f() { for (var i of o) () => i }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n0 [] (for-of (var i@E0.0) o@G (arrow f3 s3 n0 [] => i@E0.0))))\n1<0 f1: f/Function/L-\n2<1 f2 env1: i/Var/E0\n3<2 f3:"
+}
+
+test "this, arguments, new.target and super" {
+    assert scopes("function f() { this; arguments; () => { this; arguments } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n0 args this captured [] this arguments@E0.0 (arrow f3 s3 n0 this [] this arguments@E0.0)))\n1<0 f1: f/Function/L-\n2<1 f2 env1: arguments/Var/E0\n3<2 f3:"
+    assert scopes("function f() { () => () => new.target }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n0 this captured [] (arrow f3 s3 n0 this [] => (arrow f4 s4 n0 this [] => new.target))))\n1<0 f1: f/Function/L-\n2<1 f2:\n3<2 f3:\n4<3 f4:"
+    assert scopes("function f(arguments) { arguments }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 [arguments@L0] arguments@L0))\n1<0 f1: f/Function/L-\n2<1 f2: arguments/Param/L0"
+    assert scopes("function f() { var arguments; let g = () => arguments }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 args [] (var arguments@E0.0) (let (init g@L0 (arrow f3 s3 n0 [] => arguments@E0.0)))))\n1<0 f1: f/Function/L-\n2<1 f2 env1: arguments/Var/E0 g/Let/L0\n3<2 f3:"
+    assert scopes("function f(a = 1) { var arguments }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2/3 n4 args [(default a@L1 1.0)] (var arguments@L3)))\n1<0 f1: f/Function/L-\n2<1 f2: a/Param/L1 arguments/Var/L2\n3<2 f2: arguments/Var/L3"
+    assert scopes("() => this; arguments", js.ast.ParseOptions { strict: false }) == "(arrow f2 s2 n0 this [] => this) arguments@G\n1<0 f1:\n2<1 f2:"
+    assert scopes("class A extends B { constructor() { () => super() } x = () => this; static { this } }", js.ast.ParseOptions { strict: false }) == "(decl@G (class s2 A extends B@G (meth \"constructor\" (ctor A f2 s3 n0 this captured [] (arrow f3 s4 n0 this [] => (call super)))) (field \"x\" (method f4 s5 n0 this captured [] => (arrow f5 s6 n0 this [] => this))) (static (method f6 s7 n0 this [] this))))\n1<0 f1: A/Class/L-\n2<1 f1:\n3<2 f2:\n4<3 f3:\n5<2 f4:\n6<5 f5:\n7<2 f6:"
+}
+
+test "functions in blocks of sloppy code" {
+    assert scopes("function f() { { function g() {} } g }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [] (block s3 (decl@L1 var@L0 (fn g f3 s4 n0 []))) g@L0))\n1<0 f1: f/Function/L-\n2<1 f2: g/Var/L0\n3<2 f2: g/Function/L1\n4<3 f3:"
+    assert scopes("function f() { let g; { function g() {} } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [] (let g@L0) (block s3 (decl@L1 (fn g f3 s4 n0 [])))))\n1<0 f1: f/Function/L-\n2<1 f2: g/Let/L0\n3<2 f2: g/Function/L1\n4<3 f3:"
+    assert scopes("function f(g) { { function g() {} } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [g@L0] (block s3 (decl@L1 (fn g f3 s4 n0 [])))))\n1<0 f1: f/Function/L-\n2<1 f2: g/Param/L0\n3<2 f2: g/Function/L1\n4<3 f3:"
+    assert scopes("function f() { { let g; { function g() {} } } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [] (block s3 (let g@L0) (block s4 (decl@L1 (fn g f3 s5 n0 []))))))\n1<0 f1: f/Function/L-\n2<1 f2:\n3<2 f2: g/Let/L0\n4<3 f2: g/Function/L1\n5<4 f3:"
+    assert scopes("{ function g() {} } ", js.ast.ParseOptions { strict: false }) == "(block s2 (decl@L0 var@G (fn g f2 s3 n0 [])))\n1<0 f1: g/Var/L-\n2<1 f1: g/Function/L0\n3<2 f2:"
+    assert scopes("function f() { switch (1) { case 1: function g() {} } try {} catch (h) { { function h() {} } } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n4 [] (switch s3 1.0 (case 1.0 (decl@L2 var@L0 (fn g f3 s4 n0 [])))) (try (block) (catch s5 h@L2 (block (block s6 (decl@L3 var@L1 (fn h f4 s7 n0 []))))) _)))\n1<0 f1: f/Function/L-\n2<1 f2: g/Var/L0 h/Var/L1\n3<2 f2: g/Function/L2\n4<3 f3:\n5<2 f2: h/CatchParam/L2\n6<5 f2: h/Function/L3\n7<6 f4:"
+    assert scopes("function f() { 'use strict'; { function g() {} } }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 [] \"use strict\" (block s3 (decl@L0 (fn g f3 s4 n0 [])))))\n1<0 f1: f/Function/L-\n2<1 f2:\n3<2 f2: g/Function/L0\n4<3 f3:"
+}
+
+test "eval and with" {
+    assert scopes("function f(a) { let b; eval('a'); return () => c + b }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 args this captured eval [a@E0.0] (let b@E0.1) (call eval@D \"a\") (return (arrow f3 s3 n0 [] => (+ c@D b@E0.1)))))\n1<0 f1 eval: f/Function/L-\n2<1 f2 env3 eval: a/Param/E0 b/Let/E1 arguments/Var/E2\n3<2 f3:"
+    assert scopes("function f(a) { 'use strict'; let b; eval('a'); c }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n1 args this captured eval [a@E0.0] \"use strict\" (let b@E0.1) (call eval@G \"a\") c@G))\n1<0 f1 eval: f/Function/L-\n2<1 f2 env3 eval: a/Param/E0 b/Let/E1 arguments/Var/E2"
+    assert scopes("function f(a) { with (o) { a; let b; b } a }", js.ast.ParseOptions { strict: false }) == "(decl@G (fn f f2 s2 n2 [a@L0] (with s3 o@G (block s4 a@D (let b@L1) b@L1)) a@L0))\n1<0 f1: f/Function/L-\n2<1 f2: a/Param/L0\n3<2 f2 env1 with:\n4<3 f2: b/Let/L1"
+    assert scopes("let a; eval(''); a; b", js.ast.ParseOptions { strict: false }) == "(let a@G) (call eval@G \"\") a@G b@G\n1<0 f1 eval: a/Let/L-"
+}
+
+test "modules" {
+    assert scopes("import d, {x as y, 'a b' as z} from 'm'; import * as ns from 'm'; let a = 1, b; export {a}; export const c = () => y + b; a", js.ast.ParseOptions { module: true }) == "(let (init a@E0.4 1.0) b@E0.5) (const (init c@E0.6 (arrow f2 s2 n0 [] => (+ y@E0.1 b@E0.5)))) a@E0.4\n1<0 f1 env7: d/Import/E0! y/Import/E1! z/Import/E2! ns/Import/E3! a/Let/E4! b/Let/E5 c/Const/E6!\n2<1 f2:"
+    assert scopes("export default 1", js.ast.ParseOptions { module: true }) == "(default@E0.0 1.0)\n1<0 f1 env1: *default*/Let/E0!"
+    assert scopes("export default function () {}", js.ast.ParseOptions { module: true }) == "(decl@E0.0 (fn default f2 s2 n0 []))\n1<0 f1 env1: *default*/Function/E0\n2<1 f2:"
+    assert scopes("export default class {}", js.ast.ParseOptions { module: true }) == "(decl@E0.0 (class s2 default))\n1<0 f1 env1: *default*/Class/E0!\n2<1 f1:"
+    assert scopes("export default function f() { f }", js.ast.ParseOptions { module: true }) == "(decl@E0.0 (fn f f2 s2 n0 [] f@E0.0))\n1<0 f1 env1: f/Function/E0\n2<1 f2:"
+    assert scopes("await 1; var x; export {x as default}", js.ast.ParseOptions { module: true }) == "(await 1.0) (var x@E0.0)\n1<0 f1 env1: x/Var/E0"
+}
+
+test "class scopes and private names" {
+    assert scopes("class A { #a; #b; m() { return this.#a } static n(o) { return #b in o } }", js.ast.ParseOptions { strict: false }) == "(decl@G (class s2 A (field #a@E0.0 _) (field #b@E0.1 _) (meth \"m\" (method f2 s3 n0 this [] (return (. this #a@E0.0)))) (static-meth \"n\" (method f3 s4 n1 [o@L0] (return (in #b@E0.1 o@L0))))))\n1<0 f1: A/Class/L-\n2<1 f1 env2: #a/Private/E0 #b/Private/E1\n3<2 f2:\n4<2 f3: o/Param/L0"
+    assert scopes("(class A { m() { return A } }); (class B {})", js.ast.ParseOptions { strict: false }) == "(class s2 A (meth \"m\" (method f2 s3 n0 [] (return A@E0.0)))) (class s4 B)\n1<0 f1:\n2<1 f1 env1: A/Const/E0\n3<2 f2:\n4<1 f1:"
+    assert scopes("class A { #a; m() { return class { #a; n() { this.#a } } } }", js.ast.ParseOptions { strict: false }) == "(decl@G (class s2 A (field #a@L0 _) (meth \"m\" (method f2 s3 n0 [] (return (class s4 (field #a@E0.0 _) (meth \"n\" (method f3 s5 n0 this [] (. this #a@E0.0)))))))))\n1<0 f1: A/Class/L-\n2<1 f1: #a/Private/L0\n3<2 f2:\n4<3 f2 env1: #a/Private/E0\n5<4 f3:"
+}
+
+test "eval code" {
+    assert scopes("var a; let b; function f() { b } a + b + c; new.target; super.x", js.ast.ParseOptions { in_function: true, allow_super: true, eval: true }) == "(var a@D) (let b@E0.0) (decl@D (fn f f2 s2 n0 [] b@E0.0)) (+ (+ a@D b@E0.0) c@D) new.target (. super x)\n1<0 f1 env1: a/Var/L- b/Let/E0! f/Function/L-\n2<1 f2:"
+    assert scopes("var a; let b; a + b + c", js.ast.ParseOptions { strict: true, eval: true }) == "(var a@L0) (let b@L1) (+ (+ a@L0 b@L1) c@D)\n1<0 f1: a/Var/L0 b/Let/L1"
+    assert scopes("super.x", js.ast.ParseOptions { strict: false }) == "error: 'super' keyword unexpected here @0"
+}
+
+test "module errors" {
+    assert module("export {a}") == "error: Export 'a' is not defined in module @8"
+    assert module("export let a; export {a}") == "error: Duplicate export of 'a' @22"
+    assert module("export default 1; export default 2") == "error: Duplicate export of 'default' @25"
+    assert module("import {if} from 'x'") == "error: Unexpected token 'if' @8"
+    assert module("import {a, a} from 'x'") == "error: Identifier 'a' has already been declared @11"
+    assert module("import a, b from 'x'") == "error: Unexpected identifier 'b' @10"
+    assert module("export {if}") == "error: Unexpected token 'if' @8"
+    assert module("export {'a'}") == "error: Unexpected string @8"
+    assert module("import {'a'} from 'x'") == "error: Unexpected string @8"
+    assert module("{ import a from 'x' }") == "error: Cannot use import statement outside a module @2"
+    assert sloppy("import a from 'x'") == "error: Cannot use import statement outside a module @0"
+    assert sloppy("export let a") == "error: Unexpected token 'export' @0"
+    assert module("import a from 'x' with {type: 'json', type: 'json'}") == "error: Import attributes has a duplicate key 'type' @38"
+    assert module("import a from 'x' with {kind: 'json'}") == "error: Import attribute 'kind' is not supported @24"
+    assert module("export {'\\ud800'} from 'x'") == "error: Invalid module export name: contains unpaired surrogate character @8"
+    assert module("export * as default from 'x'; export * from 'y'; export {default} from 'z'") == "error: Duplicate export of 'default' @57"
+}

@@ -1,0 +1,134 @@
+/// Expressions, functions and classes: the trees they give and the errors they raise.
+namespace js.parse
+
+test "literals" {
+    assert sloppy("1; .5; 1.; 1e3; 0x1F; 0o17; 0b101; 017; 089; 1_000; 0.1; 1e400; 9007199254740993; 123456789012345678; 1.5e-7") == "1.0 0.5 1.0 1000.0 31.0 15.0 5.0 15.0 89.0 1000.0 0.1 inf 9007199254740992.0 1.2345678901234568e17 1.5e-7"
+    assert sloppy("0xffffffffffffffffn; 1_0n; 0b101n; 0o777n; 0n") == "\"18446744073709551615\"n \"10\"n \"5\"n \"511\"n \"0\"n"
+    assert sloppy("'a\\n\\x41\\u{1F600}\\u0042\\\nb'; \"it's\"; '\\0'; '\\101'; '\\8'") == "\"a\nA😀Bb\" \"it's\" \"\0\" \"A\" \"8\""
+    assert sloppy("'\\ud83d\\ude00'; '\\ud83d'; 'a\\udc00b'") == "\"😀\" u16[ 55357 ] u16[ 97 56320 98 ]"
+    assert sloppy("/a[/]b/gi; /=/; a / b / c; a = /x/.y; x++ / 2; (a) / 2; [] / 1; {} /re/g") == "(regex \"a[/]b\" \"gi\") (regex \"=\" \"\") (/ (/ a b) c) (= a (. (regex \"x\" \"\") y)) (/ (post++ x) 2.0) (/ a 2.0) (/ (array) 1.0) (block) (regex \"re\" \"g\")"
+    assert sloppy("true; false; null; this; undefined") == "true false null this undefined"
+}
+
+test "templates" {
+    assert sloppy("`a`; `a$${b}c$${`$${d}`}`; f`x\\u`; f`a\\n$${1}`; ``; o.p`q`") == "(template \"a\") (template \"a\" b \"c\" (template \"\" d \"\") \"\") (tag f (template undefined raw \"x\\u\")) (tag f (template \"a\n\" raw \"a\\n\" 1.0 \"\")) (template \"\") (tag (. o p) (template \"q\"))"
+    assert sloppy("`a\r\nb`") == "(template \"a\nb\" raw \"a\nb\")"
+    assert sloppy("`\\u`") == "error: Invalid Unicode escape sequence @1"
+    assert sloppy("`\\01`") == "error: Octal escape sequences are not allowed in template strings @1"
+    assert sloppy("`abc") == "error: Unterminated template literal @0"
+}
+
+test "operators and their order" {
+    assert sloppy("a + b * c - d; a ** b ** c; -a * !b; a < b == c > d; a & b | c ^ d; a << 1 >>> 2 >> 3; a in b; a instanceof b") == "(- (+ a (* b c)) d) (** a (** b c)) (* (neg a) (! b)) (== (< a b) (> c d)) (| (& a b) (^ c d)) (>> (>>> (<< a 1.0) 2.0) 3.0) (in a b) (instanceof a b)"
+    assert sloppy("a || b && c; a ?? b; (a || b) ?? c; a ? b : c ? d : e; a, b, c; void 0, typeof x, delete x.y, ~x, +x") == "(|| a (&& b c)) (?? a b) (?? (|| a b) c) (?: a b (?: c d e)) (seq a b c) (seq (void 0.0) (typeof x) (delete (. x y)) (~ x) (plus x))"
+    assert sloppy("++a; a--; -(-1); (-1) ** 2; a\n++b; x = y = z") == "(pre++ a) (post-- a) (neg (neg 1.0)) (** (neg 1.0) 2.0) a (pre++ b) (= x (= y z))"
+    assert sloppy("-1 ** 2") == "error: Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence @3"
+    assert sloppy("a ?? b || c") == "error: Unexpected token '??' @2"
+    assert sloppy("a && b ?? c") == "error: Unexpected token '??' @7"
+    assert sloppy("a += 1; a -= 1; a *= 1; a /= 1; a %= 1; a **= 1; a <<= 1; a >>= 1; a >>>= 1; a &= 1; a |= 1; a ^= 1; a &&= 1; a ||= 1; a ??= 1") == "(+= a 1.0) (-= a 1.0) (*= a 1.0) (/= a 1.0) (%= a 1.0) (**= a 1.0) (<<= a 1.0) (>>= a 1.0) (>>>= a 1.0) (&= a 1.0) (|= a 1.0) (^= a 1.0) (&&= a 1.0) (||= a 1.0) (??= a 1.0)"
+}
+
+test "members, calls and new" {
+    assert sloppy("a.b.c; a[b]; a.if; f(1, ...x, 2,); new A; new A(1); new a.b(1).c; new new A()(); new (f())()") == "(. (. a b) c) ([] a b) (. a if) (call f 1.0 (... x) 2.0) (new A) (new A 1.0) (. (new (. a b) 1.0) c) (new (new A)) (new (call f))"
+    assert sloppy("a?.b; a?.[0].c(1); a?.(x)?.y; (a?.b).c; a ?.5 : 1; delete a?.b") == "(chain (?. a b)) (chain (call (. (?.[] a 0.0) c) 1.0)) (chain (?. (call? a x) y)) (. (chain (?. a b)) c) (?: a 0.5 1.0) (delete (chain (?. a b)))"
+    assert sloppy("a?.b`x`") == "error: Invalid tagged template on optional chain @4"
+    assert sloppy("new a?.b()") == "error: Invalid optional chain from new expression @5"
+    assert sloppy("a?.b = 1") == "error: Invalid left-hand side in assignment @0"
+    assert sloppy("import('x'); import('x', {with: {}}); eval?.('1')") == "(import \"x\" _) (import \"x\" (object (prop \"with\" (object)))) (chain (call? eval \"1\"))"
+    assert module("import.meta.url") == "(. import.meta url)"
+    assert sloppy("import.meta") == "error: Cannot use 'import.meta' outside a module @0"
+    assert sloppy("new import('x')") == "error: Cannot use new with import @4"
+    assert sloppy("function f() { return new.target }") == "(decl (fn f [] (return new.target)))"
+    assert sloppy("new.target") == "error: new.target expression is not allowed here @0"
+}
+
+test "arrays, objects and property kinds" {
+    assert sloppy("[]; [1,,2,]; [...a, b]; [,]") == "(array) (array 1.0 _ 2.0) (array (... a) b) (array _)"
+    assert sloppy("({a, b: 1, 'c d': 2, 3: 4, [k]: 5, get, set, async, get x() { return 1 }, set x(v) {}, m() {}, async n() {}, *g() {}, async *h() {}, get: 1, async() {}, ...r, __proto__: null, if: 1})") == "(object (short \"a\" a) (prop \"b\" 1.0) (prop \"c d\" 2.0) (prop 3.0 4.0) (prop [k] 5.0) (short \"get\" get) (short \"set\" set) (short \"async\" async) (get \"x\" (method [] (return 1.0))) (set \"x\" (method [v])) (meth \"m\" (method [])) (meth \"n\" (async-method [])) (meth \"g\" (method* [])) (meth \"h\" (async-method* [])) (prop \"get\" 1.0) (meth \"async\" (method [])) (... r) (proto \"__proto__\" null) (prop \"if\" 1.0))"
+    assert sloppy("({__proto__: 1, __proto__: 2})") == "error: Duplicate __proto__ fields are not allowed in object literals @16"
+    assert sloppy("({__proto__: a, __proto__: b} = 1)") == "(= (object-pattern (prop \"__proto__\" a) (prop \"__proto__\" b)) 1.0)"
+    assert sloppy("({a = 1})") == "error: Invalid shorthand property initializer @4"
+    assert sloppy("({get x(a) {}})") == "error: Getter must not have any formal parameters. @7"
+    assert sloppy("({set x() {}})") == "error: Setter must have exactly one formal parameter. @7"
+    assert sloppy("({if})") == "error: Unexpected token '}' @4"
+    assert sloppy("({async\nf(){}})") == "error: Unexpected identifier 'f' @8"
+}
+
+test "destructuring" {
+    assert sloppy("[a, b.c, [d], {e}, ...f] = x; [a = 1, , b] = x; ({a, b: c, d = 1, [k]: e.f, ...g} = x)") == "(= (array-pattern a (. b c) (array-pattern d) (object-pattern (short \"e\" e)) (rest f)) x) (= (array-pattern (default a 1.0) _ b) x) (= (object-pattern (short \"a\" a) (prop \"b\" c) (short \"d\" (default d 1.0)) (prop [k] (. e f)) (rest g)) x)"
+    assert sloppy("var {a, b: [c, d = 2], ...e} = x, [f,, ...[g]] = y") == "(var (init (object-pattern (short \"a\" a) (prop \"b\" (array-pattern c (default d 2.0))) (rest e)) x) (init (array-pattern f _ (rest (array-pattern g))) y))"
+    assert sloppy("function f({a, b = 1}, [c] = [], ...rest) {}") == "(decl (fn f [(object-pattern (short \"a\" a) (short \"b\" (default b 1.0))) (default (array-pattern c) (array)) (rest rest)]))"
+    assert sloppy("[(a)] = 1; [(a.b)] = 1") == "(= (array-pattern a) 1.0) (= (array-pattern (. a b)) 1.0)"
+    assert sloppy("[(a = 1)] = 1") == "error: Invalid destructuring assignment target @2"
+    assert sloppy("({a}) = 1") == "error: Invalid left-hand side in assignment @0"
+    assert sloppy("[...a, b] = c") == "error: Invalid left-hand side in assignment @0"
+    assert sloppy("[...a,] = c") == "error: Invalid left-hand side in assignment @0"
+    assert sloppy("[f()] = 1") == "error: Invalid destructuring assignment target @1"
+    assert sloppy("[{a = 1}.x] = 1") == "error: Invalid shorthand property initializer @4"
+    assert sloppy("f({a = 1})") == "error: Invalid shorthand property initializer @5"
+    assert sloppy("[a] += 1") == "error: Invalid left-hand side in assignment @0"
+    assert sloppy("let [a]") == "error: Missing initializer in destructuring declaration @7"
+    assert sloppy("({...{a}} = x)") == "error: `...` must be followed by an assignable reference in assignment contexts @2"
+    assert sloppy("({a: 1} = x)") == "error: Invalid destructuring assignment target @5"
+}
+
+test "arrow functions" {
+    assert sloppy("x => x; () => {}; (a, b = 1, {c}, [d], ...e) => a; async x => await x; async (a, b) => { await a }; async(a, b); async; async\nx => x") == "(arrow [x] => x) (arrow []) (arrow [a (default b 1.0) (object-pattern (short \"c\" c)) (array-pattern d) (rest e)] => a) (async-arrow [x] => (await x)) (async-arrow [a b] (await a)) (call async a b) async async (arrow [x] => x)"
+    assert sloppy("(a) \n => 1") == "error: Unexpected token '=>' @6"
+    assert sloppy("((a)) => 1") == "error: Invalid destructuring assignment target @2"
+    assert sloppy("(a, 1) => 1") == "error: Invalid destructuring assignment target @4"
+    assert sloppy("(a.b) => 1") == "error: Invalid destructuring assignment target @3"
+    assert sloppy("([a.b]) => 1") == "error: Invalid destructuring assignment target @4"
+    assert sloppy("(a,)") == "error: Unexpected token ')' @3"
+    assert sloppy("()") == "error: Unexpected token ')' @1"
+    assert sloppy("(...a)") == "error: Unexpected end of input @6"
+    assert sloppy("(a, a) => 1") == "error: Duplicate parameter name not allowed in this context @4"
+    assert sloppy("a => {} || b") == "error: Unexpected token '||' @8"
+    assert sloppy("a => ({}).x") == "(arrow [a] => (. (object) x))"
+    assert sloppy("a ? (b) : c => d") == "(?: a b (arrow [c] => d))"
+    assert sloppy("a ? (b, c) => d : e") == "(?: a (arrow [b c] => d) e)"
+    assert sloppy("async (x = await 1) => 1") == "error: missing ) after argument list @17"
+    assert sloppy("async (await) => 1") == "error: Unexpected reserved word @7"
+    assert sloppy("async (...a, b) => 1") == "error: Rest parameter must be last formal parameter @11"
+    assert sloppy("({a = 1}) => a; ({a = 1} = {}) => a") == "(arrow [(object-pattern (short \"a\" (default a 1.0)))] => a) (arrow [(default (object-pattern (short \"a\" (default a 1.0))) (object))] => a)"
+    assert sloppy("function* g() { (a = yield) => 1 }") == "error: Yield or await expression not allowed in formal parameters of an arrow function @21"
+    assert sloppy("(a /* c */) /* d */ => 1; a /* e */ => 1") == "(arrow [a] => 1.0) (arrow [a] => 1.0)"
+    assert sloppy("for (x => a in b;;) ;") == "error: Invalid left-hand side in for-in loop @5"
+}
+
+test "functions, generators and async" {
+    assert sloppy("function f(a, b) { return a } function* g() { yield; yield 1; yield* h; x = yield\n2 } async function h() { await 1; for await (x of y) ; } async function* i() { yield await 1 }") == "(decl (fn f [a b] (return a))) (decl (fn* g [] (yield _) (yield 1.0) (yield* h) (= x (yield _)) 2.0)) (decl (async-fn h [] (await 1.0) (for-await x y empty))) (decl (async-fn* i [] (yield (await 1.0))))"
+    assert sloppy("(function f() {}); (function () {}); (async function* () {}); var yield = 1, await = 2, async = 3, let = 4, of = 5; let\nx") == "(fn f []) (fn []) (async-fn* []) (var (init yield 1.0) (init await 2.0) (init async 3.0) (init let 4.0) (init of 5.0)) (let x)"
+    assert sloppy("async\nfunction f() {}") == "async (decl (fn f []))"
+    assert sloppy("function* g() { function yield() {} }") == "error: Unexpected strict mode reserved word @25"
+    assert sloppy("function* g(a = yield) {}") == "error: Yield expression not allowed in formal parameter @16"
+    assert sloppy("async function f() { var await }") == "error: Unexpected reserved word @25"
+    assert strict("var yield") == "error: Unexpected strict mode reserved word @4"
+    assert module("var await") == "error: Unexpected reserved word @4"
+    assert sloppy("await 1") == "error: Unexpected number @6"
+    assert sloppy("function* yield() {}; (function* yield() {})") == "error: Unexpected strict mode reserved word @33"
+}
+
+test "classes" {
+    assert sloppy("class A {} class B extends A.b { constructor() { super(); super.x; super[y] } static m() {} get a() {} set a(v) {} static async *g() {} [k]() {} 'str'() {} 1() {} }") == "(decl (class A)) (decl (class B extends (. A b) (meth \"constructor\" (ctor B [] (call super) (. super x) ([] super y))) (static-meth \"m\" (method [])) (get \"a\" (method [])) (set \"a\" (method [v])) (static-meth \"g\" (async-method* [])) (meth [k] (method [])) (meth \"str\" (method [])) (meth 1.0 (method []))))"
+    assert sloppy("class A { x = 1; y; static z = this; #p = 2; 'q' = 3; [k] = 4; static { this.w = 1 } #m() { return this.#p } get #g() {} static async; get\nx() {} static static; static get; get; set = 1\nasync\nb(){} has(o) { return #p in o && o?.#p } }") == "(decl (class A (field \"x\" (method [] => 1.0)) (field \"y\" _) (static-field \"z\" (method [] => this)) (field #p (method [] => 2.0)) (field \"q\" (method [] => 3.0)) (field [k] (method [] => 4.0)) (static (method [] (= (. this w) 1.0))) (meth #m (method [] (return (. this #p)))) (get #g (method [])) (static-field \"async\" _) (get \"x\" (method [])) (static-field \"static\" _) (static-field \"get\" _) (field \"get\" _) (field \"set\" (method [] => 1.0)) (field \"async\" _) (meth \"b\" (method [])) (meth \"has\" (method [o] (return (&& (in #p o) (chain (?. o #p))))))))"
+    assert sloppy("(class {}); (class N extends (a, b) {})") == "(class) (class N extends (seq a b))"
+    assert sloppy("class A { constructor() { super() } }") == "error: 'super' keyword unexpected here @26"
+    assert sloppy("class A { constructor() {} constructor() {} }") == "error: A class may only have one constructor @27"
+    assert sloppy("class A { get constructor() {} }") == "error: Class constructor may not be an accessor @14"
+    assert sloppy("class A { static prototype() {} }") == "error: Classes may not have a static property named 'prototype' @17"
+    assert sloppy("class A { #x; #x }") == "error: Identifier '#x' has already been declared @14"
+    assert sloppy("class A { get #x() {} set #x(v) {} }") == "(decl (class A (get #x (method [])) (set #x (method [v]))))"
+    assert sloppy("class A { get #x() {} static set #x(v) {} }") == "error: Identifier '#x' has already been declared @33"
+    assert sloppy("class A { m() { this.#y } }") == "error: Private field '#y' must be declared in an enclosing class @21"
+    assert sloppy("a.#y") == "error: Private field '#y' must be declared in an enclosing class @2"
+    assert sloppy("class A { #constructor }") == "error: Classes may not have a private field named '#constructor' @10"
+    assert sloppy("class A { x = arguments }") == "error: 'arguments' is not allowed in class field initializer or static initialization block @14"
+    assert sloppy("class A { #x; m() { delete this.#x } }") == "error: Private fields can not be deleted @27"
+    assert sloppy("class A { static { await } }") == "error: Unexpected reserved word @19"
+    assert sloppy("class A { static { return } }") == "error: Illegal return statement @19"
+    assert sloppy("class let {}") == "error: Unexpected strict mode reserved word @6"
+    assert sloppy("class A { x y }") == "error: Unexpected identifier 'y' @12"
+    assert sloppy("function f() { super.x }") == "error: 'super' keyword unexpected here @15"
+    assert sloppy("({ m() { super.x; () => super.y } })") == "(object (meth \"m\" (method [] (. super x) (arrow [] => (. super y)))))"
+}

@@ -1,0 +1,69 @@
+/// The parts of the tree that aren't in the S-expression: module tables, ranges, positions and names.
+namespace js.parse
+
+priv fn tree(src: str, opts: js.ast.ParseOptions) -> js.ast.Ast fails { js.ast.SyntaxError } { parse(src, opts)? }
+
+test "module tables list requests, imports and exports" {
+    let a = tree("import d, {x as y} from 'm'; import * as ns from 'n' with {type: 'json'}; import 'm'; export * from 'o'; export * as p from 'o'; export {q as r} from 'm'; export {y as s, d}; export let t, [u, {v: w}] = 1; export default function named() {}; import 'n'", js.ast.ParseOptions { module: true })?
+    let out = std.bytes.Bytes.new()
+    for i in 0..a.requests.len() { out.push_str("[${a.requests[i]} ${a.request_types[i]}]") }
+    assert out.to_str()? == "[m ][n json][o ][n ]"
+    out.clear()
+    for i in a.imports { out.push_str("[${i.module} ${a.names[i.imported]} ${a.names[i.local]}]") }
+    assert out.to_str()? == "[0 default d][0 x y][1  ns]"
+    out.clear()
+    for e in a.exports {
+        let m = if e.module == std.u32.MAX { "-" } else { "${e.module}" }
+        out.push_str("[${a.names[e.exported]} ${a.names[e.local]} $m ${a.names[e.imported]}]")
+    }
+    assert out.to_str()? == "[  2 ][p  2 ][r  0 q][s  0 x][d  0 default][t t - ][u u - ][w w - ][default named - ]"
+    assert !a.has_tla
+}
+
+test "top-level await is noticed only at the top level" {
+    let m = js.ast.ParseOptions { module: true }
+    assert tree("await 1", m)?.has_tla
+    assert tree("{ for await (let a of b) ; }", m)?.has_tla
+    assert !tree("async () => { await 1 }; async function f() { for await (a of b) ; }", m)?.has_tla
+}
+
+test "functions and classes know their text and length" {
+    let src = "function f(a, b = 1, c) { }  class K { static async m(x) { return 1 } constructor(...r) {} y = 12; }  x = async (a, b) => a + b ; ({ get z() { return 1 } })"
+    let a = tree(src, js.ast.ParseOptions {})?
+    let out = std.bytes.Bytes.new()
+    for i in 2..a.fns.len() { out.push_str("${src[a.fns[i].start.to_u64()..a.fns[i].end.to_u64()]}|${a.fns[i].length}\n") }
+    assert out.to_str()? == "function f(a, b = 1, c) { }|1\nasync m(x) { return 1 }|1\nclass K { static async m(x) { return 1 } constructor(...r) {} y = 12; }|0\n12|0\nasync (a, b) => a + b|2\nget z() { return 1 }|0\n"
+    for n in a.nodes {
+        if n.kind is .Class { assert src[a.scopes[n.d].start.to_u64()..a.scopes[n.d].end.to_u64()].starts_with("class K {") && src[a.scopes[n.d].end.to_u64()..src.len()].starts_with("  x =") }
+    }
+}
+
+test "lines and call positions" {
+    let a = tree("a;\nb.\r\nc();\rd\u{2028}new E", js.ast.ParseOptions {})?
+    assert a.line_starts.len() == 5
+    assert a.line_starts[0] == 0 && a.line_starts[1] == 3 && a.line_starts[2] == 7 && a.line_starts[3] == 12 && a.line_starts[4] == 16
+    for n in a.nodes {
+        if n.kind is .Call { assert n.pos == 7 }
+        if n.kind is .New { assert n.pos == 16 }
+    }
+}
+
+test "names are interned once, also past the table's first size" {
+    let src = std.bytes.Bytes.new()
+    for i in 0u64..3000 { src.push_str("a$i + a$i; ") }
+    let a = tree(src.to_str()?, js.ast.ParseOptions {})?
+    assert a.names.len() == 3000 + WORDS.len() + 1
+    assert a.names[0] == "" && a.names[N_EVAL] == "eval" && a.names[N_ARGUMENTS] == "arguments" && a.names[N_STAR_DEFAULT] == "*default*"
+    assert a.names[N_PROTOTYPE] == "prototype" && a.names[N_CONSTRUCTOR] == "constructor" && a.names[N_PROTO] == "__proto__" && a.names[N_DEFAULT] == "default"
+    assert a.names[N_IMPLEMENTS] == "implements" && a.names[N_AWAIT] == "await" && a.names[LAST_RESERVED] == "with" && a.names[LAST_STRICT] == "yield"
+}
+
+test "an empty source is an empty program" {
+    let a = tree("", js.ast.ParseOptions {})?
+    assert a.nodes[a.fns[1].body].kind is .Block
+    assert a.fns[1].end == 0 && a.line_starts.len() == 1
+}
+
+test "a named string export must be well-formed" {
+    assert module("export {a as '\\ud800'}; var a").starts_with("error: Invalid module export name")
+}

@@ -15,6 +15,7 @@ struct Tally {
     failed: Vec<str> = []
 }
 
+@derive(Copy)
 struct Meta {
     module: bool = false
     only_strict: bool = false
