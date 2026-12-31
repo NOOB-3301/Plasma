@@ -308,9 +308,54 @@ pub fn host_iter_next(mut rt: Rt, a: Args) -> u64 { rt.iter_method(a, IT_HOST, 1
 
 // ---- for-in. The state is a K_VALUES cell: the object to check, the position, the keys.
 
+/// Has the object only named properties of its own, and prototypes with nothing to enumerate?
+fn Rt.quiet_chain(mut rt: Rt, o: u64) -> bool {
+    if rt.kind(o) == K_PROXY || rt.has_flag(o, F_EXOTIC | F_LAZYFN) || rt.elems(o) != 0 || rt.kind(o) == K_ARRAY { return false }
+    let p: u64 = rt.proto_of(o)
+    if p == 0 || rt.quiet_epoch == rt.epoch && rt.quiet_proto == p { return true }
+    let q: u64 = p
+    while q != 0 {
+        if rt.kind(q) == K_PROXY || rt.has_flag(q, F_EXOTIC) || rt.elems(q) != 0 { return false }
+        let s: Shape = rt.shapes[rt.shape_of(q)]
+        for i in 0..s.count { let k: u64 = rt.lists[s.list].keys[i]; if k.to_u32() != 0 && ((k >> 32).to_u32() & E) != 0 && !rt.is_symbol_key(k.to_u32()) { return false } }
+        q = rt.proto_of(q)
+    }
+    rt.quiet_epoch = rt.epoch
+    rt.quiet_proto = p
+    true
+}
+
+/// `forin_start` for an object that passed `quiet_chain`.
+fn Rt.forin_plain(mut rt: Rt, o: u64) -> u64 {
+    let id: u32 = rt.shape_of(ref_of(o))
+    let s: Shape = rt.shapes[id]
+    let n: u64 = s.count.to_u64()
+    let c: u64 = rt.alloc_exact((n + 2) | (K_VALUES << 32), n + 2, UNDEF)
+    let at: u64 = c + 3
+    for i in 0..n {
+        let k: u64 = rt.lists[s.list].keys[i]
+        if k.to_u32() == 0 || ((k >> 32).to_u32() & E) == 0 { continue }
+        let f: u32 = rt.atoms[k.to_u32()].flags
+        if (f & A_BIGINDEX) != 0 { return rt.forin_slow(o) }
+        if (f & A_SYMBOL) != 0 { continue }
+        rt.heap[at] = rt.key_str(k.to_u32())
+        at += 1
+    }
+    rt.heap[c + 1] = o
+    // A shape of its own can change without becoming another.
+    rt.heap[c + 2] = (if (s.flags & SH_DICT) != 0 { NONE } else { id }).to_u64() << 32
+    while at < c + 3 + n { rt.heap[at] = HOLE; at += 1 }
+    CELL0 | c
+}
+
 fn Rt.forin_start(mut rt: Rt, v: u64) -> u64 {
     if is_nullish(v) { return CELL0 | rt.alloc_exact(2 | (K_VALUES << 32), 2, int(0)) }
     let o: u64 = rt.to_object(v)
+    if rt.quiet_chain(ref_of(o)) { return rt.forin_plain(o) }
+    rt.forin_slow(o)
+}
+
+fn Rt.forin_slow(mut rt: Rt, o: u64) -> u64 {
     rt.root(o)
     let keys: Vec<u32> = []
     let seen: Set<u32> = Set.new()
@@ -345,7 +390,7 @@ fn Rt.forin_start(mut rt: Rt, v: u64) -> u64 {
     rt.roots.truncate(rt.roots.len() - 1)
     let c: u64 = rt.alloc_exact((keys.len() + 2) | (K_VALUES << 32), keys.len() + 2, UNDEF)
     rt.heap[c + 1] = o
-    rt.heap[c + 2] = 0
+    rt.heap[c + 2] = NONE.to_u64() << 32
     for i in 0..keys.len() { let s: u64 = rt.key_value(keys[i]); rt.heap[c + 3 + i] = s }
     CELL0 | c
 }
@@ -356,10 +401,13 @@ fn Rt.forin_next(mut rt: Rt, a: u64) -> u64 {
     let n: u64 = (rt.heap[c] & 0xFFFF_FFFF) - 2
     let o: u64 = rt.heap[c + 1]
     if !is_obj(o) { return ABSENT }
-    while rt.heap[c + 2] < n {
-        let i: u64 = rt.heap[c + 2]
-        rt.heap[c + 2] = i + 1
+    while (rt.heap[c + 2] & 0xFFFF_FFFF) < n {
+        let i: u64 = rt.heap[c + 2] & 0xFFFF_FFFF
+        rt.heap[c + 2] += 1
         let v: u64 = rt.heap[c + 3 + i]
+        if v == HOLE { return ABSENT }
+        // Nothing was added or deleted since the start.
+        if rt.shape_of(ref_of(o)) == (rt.heap[c + 2] >> 32).to_u32() { return v }
         let k: u32 = rt.key_of_str(v)
         if !rt.has_flag(ref_of(o), F_EXOTIC | F_LAZYFN) && rt.has_own(ref_of(o), k) == TRUE { return v }
         let h: u64 = rt.has(ref_of(o), k)

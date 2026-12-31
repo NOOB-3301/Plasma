@@ -20,7 +20,7 @@ fn Rt.set_elems(mut rt: Rt, o: u64, cell: u64) {
 }
 
 /// Own element `i`: a value, an accessor cell, or HOLE.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Rt.elem_raw(rt: Rt, o: u64, i: u64) -> u64 {
     let c: u64 = rt.elems(o)

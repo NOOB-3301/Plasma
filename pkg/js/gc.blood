@@ -7,6 +7,9 @@ pub fn Rt.collect(mut rt: Rt) {
     rt.want_gc = false
     rt.gc.collections += 1
     std.slice.fill(mut rt.gc.marks.items.slice_mut(0, rt.gc.marks.len()), 0)
+    // Registers above the running frame hold values of finished calls. They can't outlive a collection, so
+    // what a new frame finds in its registers is always a cell that still exists.
+    std.slice.fill(mut rt.stack.items.slice_mut(rt.top, rt.stack.len()), UNDEF)
     rt.shape_marks = Vec.filled(rt.shapes.len(), 0)
     rt.buffer_marks = Vec.filled(rt.buffers.len(), 0)
     rt.gc.live = 0

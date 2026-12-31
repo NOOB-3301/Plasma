@@ -5,176 +5,181 @@ namespace js
 
 const B_NOP: u64 = 0        // nothing
 const B_MOV: u64 = 1        // a = b
-const B_LDK: u64 = 2        // a = the next word
-const B_LDI: u64 = 3        // a = int in the high half
-const B_NEWENV: u64 = 4     // a = new environment, parent b, c slots; x: fill with TDZ
-const B_MODENV: u64 = 5     // a = the environment the function closed over
-const B_COPYENV: u64 = 6    // a = copy of environment a
-const B_EVALENV: u64 = 7    // a = environment for the vars a sloppy direct eval adds, parent b
-const B_WITHENV: u64 = 8    // a = environment for `with`, parent b, object c
-const B_GETENV: u64 = 9     // a = environment b, slot c
-const B_GETENVC: u64 = 10   // the same, throwing when uninitialized; word: name
-const B_SETENV: u64 = 11    // environment b, slot c = a
-const B_SETENVC: u64 = 12   // the same, throwing when uninitialized; word: name
-const B_GETOUT: u64 = 13    // a = slot c of the environment x hops out from the function's own
-const B_GETOUTC: u64 = 14   // the same, checked; word: name
-const B_SETOUT: u64 = 15    // slot c, x hops out = a
-const B_SETOUTC: u64 = 16   // the same, checked; word: name
-const B_GETIMP: u64 = 17    // a = import in environment b slot c; word: name
-const B_GETOUTIMP: u64 = 18 // a = import x hops out, slot c; word: name
-const B_CHKTDZ: u64 = 19    // throw when a is uninitialized; word: name
-const B_CONSTERR: u64 = 20  // throw: assignment to constant; word: name
-const B_GETG: u64 = 21      // a = global; words: name | typeof flag << 32, cache
-const B_SETG: u64 = 22      // global = a, x strict; words: name, cache
-const B_INITG: u64 = 23     // initialize global lexical = a; word: name
-const B_GETDYN: u64 = 24    // a = name looked up from environment b, x: 1 typeof, 2 also this in a + 1; word: name | scope << 32; +4 found in c
-const B_SETDYN: u64 = 25    // name = a from environment b, x strict; word: name | scope << 32
-const B_FINDDYN: u64 = 26   // a = object that holds the name as GETDYN, undefined when none does, null when it isn't defined
-const B_DELDYN: u64 = 27    // a = delete name; b, word as GETDYN
-const B_GETP: u64 = 28      // a = b.name; words: name | where << 32, shape | holder << 32, epoch
-const B_GETPOWN: u64 = 29   // GETP that last hit an own inline slot
-const B_GETLEN: u64 = 30    // a = b.length; words as GETP
-const B_GETM: u64 = 31      // a = b.name, a + 1 = b, for a call; words as GETP
-const B_GETMP: u64 = 32     // GETM that last hit a prototype's slot
-const B_SETP: u64 = 33      // a.name = b, x strict; words: name | where << 32, shape | new shape << 32, epoch
-const B_SETPOWN: u64 = 34   // SETP that last hit an own inline slot
-const B_DEFP: u64 = 35      // define a.name = b on a literal; words as SETP
-const B_GETI: u64 = 36      // a = b[c]
-const B_GETIK: u64 = 37     // GETI that also leaves the converted key in x
-const B_SETI: u64 = 38      // a[b] = c, x strict
-const B_DEFI: u64 = 39      // define a[b] = c on a literal
-const B_DEFACC: u64 = 40    // define accessor a[b] with function c, x: 1 setter, 2 enumerable
-const B_DEFMETHOD: u64 = 41 // define class method a[b] = c
-const B_GETSUPER: u64 = 42  // a = super[b], this c
-const B_SETSUPER: u64 = 43  // super[a] = b, this c, x strict
-const B_GETPRIV: u64 = 44   // a = b.#c
-const B_SETPRIV: u64 = 45   // a.#b = c
-const B_DEFPRIV: u64 = 46   // add private c to a under key b; x: 0 field, 1 method, 2 getter, 3 setter
-const B_INPRIV: u64 = 47    // a = #b in c
-const B_NEWPRIV: u64 = 48   // a = new private name; word: name
-const B_DELP: u64 = 49      // a = delete b.name, x strict; word: name
-const B_DELI: u64 = 50      // a = delete b[c], x strict
-const B_IN: u64 = 51        // a = b in c
-const B_INSTOF: u64 = 52    // a = b instanceof c
-const B_TOKEY: u64 = 53     // a = property key of b
-const B_TOSTR: u64 = 54     // a = string of b for a template
-const B_CONCATN: u64 = 55   // a = c strings from b on joined
-const B_NEWOBJ: u64 = 56    // a = {} with room for b
-const B_MKOBJ: u64 = 57     // a = object from c values at b; word: key list | shape << 32
-const B_MKARR: u64 = 58     // a = array from c values at b
-const B_APUSH: u64 = 59     // array a gets b
-const B_AHOLE: u64 = 60     // array a gets a hole
-const B_ASPREAD: u64 = 61   // array a gets every item of b
-const B_OSPREAD: u64 = 62   // object a gets own enumerable properties of b
-const B_OREST: u64 = 63     // a = rest of object b without the x keys from c on
-const B_SETPROTO: u64 = 64  // a.__proto__ = b in a literal
-const B_SETHOME: u64 = 65   // function a gets home object b
-const B_CLOSURE: u64 = 66   // a = function; b environment, c this cell; word: function id
-const B_CLASS: u64 = 67     // a = class, a + 1 = prototype; b superclass; x: 1 has superclass; c environment; word: function id
-const B_ADDFIELD: u64 = 68  // class a gets instance field: key b, initializer c; x kind
-const B_STATICF: u64 = 69   // static field: a class, b key, c initializer
-const B_CALLSTATIC: u64 = 70// run static block b with this a
-const B_SETNAME: u64 = 71   // function a gets name from key b, x prefix
-const B_REGEXP: u64 = 72    // a = regular expression; words: source, flags
-const B_TEMPLATE: u64 = 73  // a = template object; words: cached value, key list index
-const B_CALL: u64 = 74      // c = call window a with b arguments
-const B_CALLS: u64 = 75     // c = call window a, arguments in the array at a + 5
-const B_CALLEVAL: u64 = 76  // CALL that may be a direct eval; word: scope | environment register << 32 | strict << 48
-const B_CALLEVALS: u64 = 77 // CALLEVAL with the arguments in the array at a + 5
-const B_NEW: u64 = 78       // c = construct window a with b arguments
-const B_NEWS: u64 = 79      // c = construct window a, arguments in the array at a + 5
-const B_SUPER: u64 = 80     // c = super(...) window a with b arguments
-const B_SUPERS: u64 = 81    // c = super(...spread) window a
-const B_BINDTHIS: u64 = 82  // this = a after super(), in cell b too; then the class's fields
-const B_RET: u64 = 83       // return a
-const B_RETU: u64 = 84      // return undefined
-const B_RETCTOR: u64 = 85   // a = what a derived constructor returns for b, this cell c
-const B_DEFCTOR: u64 = 86   // a = super(...arguments), the body of a default derived constructor
-const B_THROW: u64 = 87     // throw a
-const B_THROWERR: u64 = 88  // throw a new error; x kind; word: message
-const B_THISSLOPPY: u64 = 89// make this an object
-const B_MKTHIS: u64 = 90    // a = this cell
-const B_GETTHISC: u64 = 91  // a = this from cell b, checked
-const B_CHKTHIS: u64 = 92   // check that this (register 0) was bound
-const B_LDFN: u64 = 93      // a = running function; x: 1 its parent class instead, with new.target in a - 1, from this cell b
-const B_LDNT: u64 = 94      // a = new.target, from this cell b when x
-const B_ARGS: u64 = 95      // a = arguments object; b: 1 mapped; c parameter environment
-const B_REST: u64 = 96      // a = array of arguments from b on
-const B_JMP: u64 = 97       // jump
-const B_JT: u64 = 98        // jump when a is truthy
-const B_JF: u64 = 99        // jump when a is falsy
-const B_JNULLISH: u64 = 100 // jump when a is null or undefined
-const B_JNNULLISH: u64 = 101// jump when it is not
-const B_JUNDEF: u64 = 102   // jump when a is undefined
-const B_JNUNDEF: u64 = 103  // jump when it is not
-const B_JLT: u64 = 104      // jump when a < b
-const B_JLE: u64 = 105      // jump when a <= b
-const B_JGT: u64 = 106      // jump when a > b
-const B_JGE: u64 = 107      // jump when a >= b
-const B_JNLT: u64 = 108     // jump when not a < b
-const B_JNLE: u64 = 109     // jump when not a <= b
-const B_JNGT: u64 = 110     // jump when not a > b
-const B_JNGE: u64 = 111     // jump when not a >= b
-const B_JSEQ: u64 = 112     // jump when a === b
-const B_JSNE: u64 = 113     // jump when a !== b
-const B_JEQ: u64 = 114      // jump when a == b
-const B_JNE: u64 = 115      // jump when a != b
-const B_JSEQK: u64 = 116    // jump when a === the next word (not a number needing conversion)
-const B_JSNEK: u64 = 117    // jump when a !== the next word
-const B_JTYPE: u64 = 118    // jump when typeof a is b
-const B_JNTYPE: u64 = 119   // jump when typeof a is not b
-const B_SWITCH: u64 = 120   // jump by int a; word: lowest | count << 32; then count offsets
-const B_CMP: u64 = 121      // a = b op c; x: 0 <, 1 <=, 2 >, 3 >=, 4 ==, 5 !=, 6 ===, 7 !==
-const B_ADD: u64 = 122      // a = b + c
-const B_SUB: u64 = 123      // a = b - c
-const B_MUL: u64 = 124      // a = b * c
-const B_DIV: u64 = 125      // a = b / c
-const B_MOD: u64 = 126      // a = b % c
-const B_ARITH: u64 = 127    // a = b op c; x: operation of `arith`
-const B_ADDI: u64 = 128     // a = b + signed c, b any value
-const B_BITI: u64 = 129     // a = b op c, c a small int; x: operation of `arith`
-const B_INC: u64 = 130      // a = b + signed c, numeric always; x: from a subtraction
-const B_TONUM: u64 = 131    // a = numeric b
-const B_NEG: u64 = 132      // a = -b
-const B_PLUS: u64 = 133     // a = +b
-const B_BITNOT: u64 = 134   // a = ~b
-const B_NOT: u64 = 135      // a = !b
-const B_TYPEOF: u64 = 136   // a = typeof b
-const B_GETITER: u64 = 137  // a, a + 1 = iterator of b; x: 1 async
-const B_ITERNEXT: u64 = 138 // b = next value of iterator a, or jump
-const B_ITERSTEP: u64 = 139 // b = next value of iterator a, undefined when done
-const B_ITERREST: u64 = 140 // b = array of what is left of iterator a
-const B_ITERCALL: u64 = 141 // b = result of iterator a's next
-const B_ITERDONE: u64 = 142 // jump when result object a says done
-const B_ITERCLOSE: u64 = 143// close iterator a, errors count
-const B_ITERCLOSEQ: u64 = 144// close iterator a, errors don't
-const B_ITERRET: u64 = 145  // b = result of iterator a's return, or jump when it has none; x: errors don't count
-const B_CHKOBJ: u64 = 146   // throw when a is not an object
-const B_FORIN: u64 = 147    // a = key enumeration of b
-const B_FORINNEXT: u64 = 148// b = next key of a, or jump
-const B_INITGEN: u64 = 149  // suspend at the start of a generator
-const B_INITASYNC: u64 = 150// start an async function
-const B_YIELD: u64 = 151    // yield a; a = what comes back; a: 1 leaves how it came back in a + 1; 2 yields a result object as it is
-const B_AWAIT: u64 = 152    // a = await a; x: errors don't count
-const B_DELEGATE: u64 = 153 // c = next, throw or return of iterator a with b, way b + 1; may jump over by x
-const B_ENDFIN: u64 = 154   // end of finally: rethrow when a says so
-const B_IMPORT: u64 = 155   // a = import(b, c)
-const B_IMPORTMETA: u64 = 156// a = import.meta
-const B_DEBUGGER: u64 = 157 // nothing yet
-const B_COUNT: u64 = 158
-const OP_NAMES: [str; 158] = [
-    "NOP", "MOV", "LDK", "LDI", "NEWENV", "MODENV", "COPYENV", "EVALENV", "WITHENV", "GETENV", "GETENVC", "SETENV",
-    "SETENVC", "GETOUT", "GETOUTC", "SETOUT", "SETOUTC", "GETIMP", "GETOUTIMP", "CHKTDZ", "CONSTERR", "GETG",
-    "SETG", "INITG", "GETDYN", "SETDYN", "FINDDYN", "DELDYN", "GETP", "GETPOWN", "GETLEN", "GETM", "GETMP", "SETP",
-    "SETPOWN", "DEFP", "GETI", "GETIK", "SETI", "DEFI", "DEFACC", "DEFMETHOD", "GETSUPER", "SETSUPER", "GETPRIV",
-    "SETPRIV", "DEFPRIV", "INPRIV", "NEWPRIV", "DELP", "DELI", "IN", "INSTOF", "TOKEY", "TOSTR", "CONCATN",
-    "NEWOBJ", "MKOBJ", "MKARR", "APUSH", "AHOLE", "ASPREAD", "OSPREAD", "OREST", "SETPROTO", "SETHOME", "CLOSURE",
-    "CLASS", "ADDFIELD", "STATICF", "CALLSTATIC", "SETNAME", "REGEXP", "TEMPLATE", "CALL", "CALLS", "CALLEVAL",
-    "CALLEVALS", "NEW", "NEWS", "SUPER", "SUPERS", "BINDTHIS", "RET", "RETU", "RETCTOR", "DEFCTOR", "THROW",
-    "THROWERR", "THISSLOPPY", "MKTHIS", "GETTHISC", "CHKTHIS", "LDFN", "LDNT", "ARGS", "REST", "JMP", "JT", "JF",
-    "JNULLISH", "JNNULLISH", "JUNDEF", "JNUNDEF", "JLT", "JLE", "JGT", "JGE", "JNLT", "JNLE", "JNGT", "JNGE",
-    "JSEQ", "JSNE", "JEQ", "JNE", "JSEQK", "JSNEK", "JTYPE", "JNTYPE", "SWITCH", "CMP", "ADD", "SUB", "MUL", "DIV",
-    "MOD", "ARITH", "ADDI", "BITI", "INC", "TONUM", "NEG", "PLUS", "BITNOT", "NOT", "TYPEOF", "GETITER", "ITERNEXT",
-    "ITERSTEP", "ITERREST", "ITERCALL", "ITERDONE", "ITERCLOSE", "ITERCLOSEQ", "ITERRET", "CHKOBJ", "FORIN",
-    "FORINNEXT", "INITGEN", "INITASYNC", "YIELD", "AWAIT", "DELEGATE", "ENDFIN", "IMPORT", "IMPORTMETA", "DEBUGGER",
+const B_MOV2: u64 = 2       // a = b then c = d, packed as 12 bits each from bit 8
+const B_LDK: u64 = 3        // a = the next word
+const B_LDI: u64 = 4        // a = int in the high half
+const B_NEWENV: u64 = 5     // a = new environment, parent b, c slots; x: fill with TDZ
+const B_MODENV: u64 = 6     // a = the environment the function closed over
+const B_COPYENV: u64 = 7    // a = copy of environment a
+const B_EVALENV: u64 = 8    // a = environment for the vars a sloppy direct eval adds, parent b
+const B_WITHENV: u64 = 9    // a = environment for `with`, parent b, object c
+const B_GETENV: u64 = 10    // a = environment b, slot c
+const B_GETENVC: u64 = 11   // the same, throwing when uninitialized; word: name
+const B_SETENV: u64 = 12    // environment b, slot c = a
+const B_SETENVC: u64 = 13   // the same, throwing when uninitialized; word: name
+const B_GETOUT: u64 = 14    // a = slot c of the environment x hops out from the function's own
+const B_GETOUTC: u64 = 15   // the same, checked; word: name
+const B_SETOUT: u64 = 16    // slot c, x hops out = a
+const B_SETOUTC: u64 = 17   // the same, checked; word: name
+const B_GETIMP: u64 = 18    // a = import in environment b slot c; word: name
+const B_GETOUTIMP: u64 = 19 // a = import x hops out, slot c; word: name
+const B_CHKTDZ: u64 = 20    // throw when a is uninitialized; word: name
+const B_CONSTERR: u64 = 21  // throw: assignment to constant; word: name
+const B_GETG: u64 = 22      // a = global; words: name | typeof flag << 32, cache
+const B_SETG: u64 = 23      // global = a, x strict; words: name, cache
+const B_INITG: u64 = 24     // initialize global lexical = a; word: name
+const B_GETDYN: u64 = 25    // a = name looked up from environment b, x: 1 typeof, 2 also this in a + 1; word: name | scope << 32; +4 found in c
+const B_SETDYN: u64 = 26    // name = a from environment b, x strict; word: name | scope << 32
+const B_FINDDYN: u64 = 27   // a = object that holds the name as GETDYN, undefined when none does, null when it isn't defined
+const B_DELDYN: u64 = 28    // a = delete name; b, word as GETDYN
+const B_GETP: u64 = 29      // a = b.name; words: name | where << 32, shape | holder << 32, epoch
+const B_GETPOWN: u64 = 30   // GETP that last hit an own inline slot
+const B_GETLEN: u64 = 31    // a = b.length; words as GETP
+const B_GETM: u64 = 32      // a = b.name, a + 1 = b, for a call; words as GETP
+const B_GETMP: u64 = 33     // GETM that last hit a prototype's slot
+const B_SETP: u64 = 34      // a.name = b, x strict; words: name | where << 32, shape | new shape << 32, epoch
+const B_SETPOWN: u64 = 35   // SETP that last hit an own inline slot
+const B_DEFP: u64 = 36      // define a.name = b on a literal; words as SETP
+const B_GETI: u64 = 37      // a = b[c]
+const B_GETIK: u64 = 38     // GETI that also leaves the converted key in x
+const B_SETI: u64 = 39      // a[b] = c, x strict
+const B_DEFI: u64 = 40      // define a[b] = c on a literal
+const B_DEFACC: u64 = 41    // define accessor a[b] with function c, x: 1 setter, 2 enumerable
+const B_DEFMETHOD: u64 = 42 // define class method a[b] = c
+const B_GETSUPER: u64 = 43  // a = super[b], this c
+const B_SETSUPER: u64 = 44  // super[a] = b, this c, x strict
+const B_GETPRIV: u64 = 45   // a = b.#c
+const B_SETPRIV: u64 = 46   // a.#b = c
+const B_DEFPRIV: u64 = 47   // add private c to a under key b; x: 0 field, 1 method, 2 getter, 3 setter
+const B_INPRIV: u64 = 48    // a = #b in c
+const B_NEWPRIV: u64 = 49   // a = new private name; word: name
+const B_DELP: u64 = 50      // a = delete b.name, x strict; word: name
+const B_DELI: u64 = 51      // a = delete b[c], x strict
+const B_IN: u64 = 52        // a = b in c
+const B_INSTOF: u64 = 53    // a = b instanceof c
+const B_TOKEY: u64 = 54     // a = property key of b
+const B_TOSTR: u64 = 55     // a = string of b for a template
+const B_CONCATN: u64 = 56   // a = c strings from b on joined
+const B_NEWOBJ: u64 = 57    // a = {} with room for b
+const B_MKOBJ: u64 = 58     // a = object from c values at b; word: key list | shape << 32
+const B_MKARR: u64 = 59     // a = array from c values at b
+const B_APUSH: u64 = 60     // array a gets b
+const B_AHOLE: u64 = 61     // array a gets a hole
+const B_ASPREAD: u64 = 62   // array a gets every item of b
+const B_OSPREAD: u64 = 63   // object a gets own enumerable properties of b
+const B_OREST: u64 = 64     // a = rest of object b without the x keys from c on
+const B_SETPROTO: u64 = 65  // a.__proto__ = b in a literal
+const B_SETHOME: u64 = 66   // function a gets home object b
+const B_CLOSURE: u64 = 67   // a = function; b environment, c this cell; word: function id
+const B_CLASS: u64 = 68     // a = class, a + 1 = prototype; b superclass; x: 1 has superclass; c environment; word: function id
+const B_ADDFIELD: u64 = 69  // class a gets instance field: key b, initializer c; x kind
+const B_STATICF: u64 = 70   // static field: a class, b key, c initializer
+const B_CALLSTATIC: u64 = 71// run static block b with this a
+const B_SETNAME: u64 = 72   // function a gets name from key b, x prefix
+const B_REGEXP: u64 = 73    // a = regular expression; words: source, flags
+const B_TEMPLATE: u64 = 74  // a = template object; words: cached value, key list index
+const B_CALL: u64 = 75      // c = call window a with b arguments, x: `this` is undefined
+const B_CALLS: u64 = 76     // c = call window a, arguments in the array at a + 5
+const B_CALLEVAL: u64 = 77  // CALL that may be a direct eval; word: scope | environment register << 32 | strict << 48
+const B_CALLEVALS: u64 = 78 // CALLEVAL with the arguments in the array at a + 5
+const B_NEW: u64 = 79       // c = construct window a with b arguments
+const B_NEWS: u64 = 80      // c = construct window a, arguments in the array at a + 5
+const B_SUPER: u64 = 81     // c = super(...) window a with b arguments
+const B_SUPERS: u64 = 82    // c = super(...spread) window a
+const B_BINDTHIS: u64 = 83  // this = a after super(), in cell b too; then the class's fields
+const B_RET: u64 = 84       // return a
+const B_RETU: u64 = 85      // return undefined
+const B_RETCTOR: u64 = 86   // a = what a derived constructor returns for b, this cell c
+const B_DEFCTOR: u64 = 87   // a = super(...arguments), the body of a default derived constructor
+const B_THROW: u64 = 88     // throw a
+const B_THROWERR: u64 = 89  // throw a new error; x kind; word: message
+const B_THISSLOPPY: u64 = 90// make this an object
+const B_MKTHIS: u64 = 91    // a = this cell
+const B_GETTHISC: u64 = 92  // a = this from cell b, checked
+const B_CHKTHIS: u64 = 93   // check that this (register 0) was bound
+const B_LDFN: u64 = 94      // a = running function; x: 1 its parent class instead, with new.target in a - 1, from this cell b
+const B_LDNT: u64 = 95      // a = new.target, from this cell b when x
+const B_ARGS: u64 = 96      // a = arguments object; b: 1 mapped; c parameter environment
+const B_REST: u64 = 97      // a = array of arguments from b on
+const B_JMP: u64 = 98       // jump
+const B_JT: u64 = 99        // jump when a is truthy
+const B_JF: u64 = 100       // jump when a is falsy
+const B_JNULLISH: u64 = 101 // jump when a is null or undefined
+const B_JNNULLISH: u64 = 102// jump when it is not
+const B_JUNDEF: u64 = 103   // jump when a is undefined
+const B_JNUNDEF: u64 = 104  // jump when it is not
+const B_JLT: u64 = 105      // jump when a < b
+const B_JLE: u64 = 106      // jump when a <= b
+const B_JGT: u64 = 107      // jump when a > b
+const B_JGE: u64 = 108      // jump when a >= b
+const B_JNLT: u64 = 109     // jump when not a < b
+const B_JNLE: u64 = 110     // jump when not a <= b
+const B_JNGT: u64 = 111     // jump when not a > b
+const B_JNGE: u64 = 112     // jump when not a >= b
+const B_JSEQ: u64 = 113     // jump when a === b
+const B_JSNE: u64 = 114     // jump when a !== b
+const B_JEQ: u64 = 115      // jump when a == b
+const B_JNE: u64 = 116      // jump when a != b
+const B_JSEQK: u64 = 117    // jump when a === the next word (not a number needing conversion)
+const B_JSNEK: u64 = 118    // jump when a !== the next word
+const B_JBITS: u64 = 119    // jump when a & the next word isn't 0
+const B_JNBITS: u64 = 120   // jump when it is
+const B_JTYPE: u64 = 121    // jump when typeof a is b
+const B_JNTYPE: u64 = 122   // jump when typeof a is not b
+const B_SWITCH: u64 = 123   // jump by int a; word: lowest | count << 32; then count offsets
+const B_SWITCHS: u64 = 124  // jump by string a; word: size - 1; then a hash table of atom | offset << 32
+const B_CMP: u64 = 125      // a = b op c; x: 0 <, 1 <=, 2 >, 3 >=, 4 ==, 5 !=, 6 ===, 7 !==
+const B_ADD: u64 = 126      // a = b + c
+const B_SUB: u64 = 127      // a = b - c
+const B_MUL: u64 = 128      // a = b * c
+const B_DIV: u64 = 129      // a = b / c
+const B_MOD: u64 = 130      // a = b % c
+const B_ARITH: u64 = 131    // a = b op c; x: operation of `arith`
+const B_ADDI: u64 = 132     // a = b + signed c, b any value
+const B_BITI: u64 = 133     // a = b op c, c a small int; x: operation of `arith`
+const B_INC: u64 = 134      // a = b + signed c, numeric always; x: from a subtraction
+const B_TONUM: u64 = 135    // a = numeric b
+const B_NEG: u64 = 136      // a = -b
+const B_PLUS: u64 = 137     // a = +b
+const B_BITNOT: u64 = 138   // a = ~b
+const B_NOT: u64 = 139      // a = !b
+const B_TYPEOF: u64 = 140   // a = typeof b
+const B_GETITER: u64 = 141  // a, a + 1 = iterator of b; x: 1 async
+const B_ITERNEXT: u64 = 142 // b = next value of iterator a, or jump
+const B_ITERSTEP: u64 = 143 // b = next value of iterator a, undefined when done
+const B_ITERREST: u64 = 144 // b = array of what is left of iterator a
+const B_ITERCALL: u64 = 145 // b = result of iterator a's next
+const B_ITERDONE: u64 = 146 // jump when result object a says done
+const B_ITERCLOSE: u64 = 147// close iterator a, errors count
+const B_ITERCLOSEQ: u64 = 148// close iterator a, errors don't
+const B_ITERRET: u64 = 149  // b = result of iterator a's return, or jump when it has none; x: errors don't count
+const B_CHKOBJ: u64 = 150   // throw when a is not an object
+const B_FORIN: u64 = 151    // a = key enumeration of b
+const B_FORINNEXT: u64 = 152// b = next key of a, or jump
+const B_INITGEN: u64 = 153  // suspend at the start of a generator
+const B_INITASYNC: u64 = 154// start an async function
+const B_YIELD: u64 = 155    // yield a; a = what comes back; a: 1 leaves how it came back in a + 1; 2 yields a result object as it is
+const B_AWAIT: u64 = 156    // a = await a; x: errors don't count
+const B_DELEGATE: u64 = 157 // c = next, throw or return of iterator a with b, way b + 1; may jump over by x
+const B_ENDFIN: u64 = 158   // end of finally: rethrow when a says so
+const B_IMPORT: u64 = 159   // a = import(b, c)
+const B_IMPORTMETA: u64 = 160// a = import.meta
+const B_DEBUGGER: u64 = 161 // nothing yet
+const B_COUNT: u64 = 162
+const OP_NAMES: [str; 162] = [
+    "NOP", "MOV", "MOV2", "LDK", "LDI", "NEWENV", "MODENV", "COPYENV", "EVALENV", "WITHENV", "GETENV", "GETENVC",
+    "SETENV", "SETENVC", "GETOUT", "GETOUTC", "SETOUT", "SETOUTC", "GETIMP", "GETOUTIMP", "CHKTDZ", "CONSTERR",
+    "GETG", "SETG", "INITG", "GETDYN", "SETDYN", "FINDDYN", "DELDYN", "GETP", "GETPOWN", "GETLEN", "GETM", "GETMP",
+    "SETP", "SETPOWN", "DEFP", "GETI", "GETIK", "SETI", "DEFI", "DEFACC", "DEFMETHOD", "GETSUPER", "SETSUPER",
+    "GETPRIV", "SETPRIV", "DEFPRIV", "INPRIV", "NEWPRIV", "DELP", "DELI", "IN", "INSTOF", "TOKEY", "TOSTR",
+    "CONCATN", "NEWOBJ", "MKOBJ", "MKARR", "APUSH", "AHOLE", "ASPREAD", "OSPREAD", "OREST", "SETPROTO", "SETHOME",
+    "CLOSURE", "CLASS", "ADDFIELD", "STATICF", "CALLSTATIC", "SETNAME", "REGEXP", "TEMPLATE", "CALL", "CALLS",
+    "CALLEVAL", "CALLEVALS", "NEW", "NEWS", "SUPER", "SUPERS", "BINDTHIS", "RET", "RETU", "RETCTOR", "DEFCTOR",
+    "THROW", "THROWERR", "THISSLOPPY", "MKTHIS", "GETTHISC", "CHKTHIS", "LDFN", "LDNT", "ARGS", "REST", "JMP", "JT",
+    "JF", "JNULLISH", "JNNULLISH", "JUNDEF", "JNUNDEF", "JLT", "JLE", "JGT", "JGE", "JNLT", "JNLE", "JNGT", "JNGE",
+    "JSEQ", "JSNE", "JEQ", "JNE", "JSEQK", "JSNEK", "JBITS", "JNBITS", "JTYPE", "JNTYPE", "SWITCH", "SWITCHS",
+    "CMP", "ADD", "SUB", "MUL", "DIV", "MOD", "ARITH", "ADDI", "BITI", "INC", "TONUM", "NEG", "PLUS", "BITNOT",
+    "NOT", "TYPEOF", "GETITER", "ITERNEXT", "ITERSTEP", "ITERREST", "ITERCALL", "ITERDONE", "ITERCLOSE",
+    "ITERCLOSEQ", "ITERRET", "CHKOBJ", "FORIN", "FORINNEXT", "INITGEN", "INITASYNC", "YIELD", "AWAIT", "DELEGATE",
+    "ENDFIN", "IMPORT", "IMPORTMETA", "DEBUGGER",
 ]

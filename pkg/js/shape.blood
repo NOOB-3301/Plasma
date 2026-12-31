@@ -107,7 +107,7 @@ pub fn Rt.find(rt: Rt, s: u32, k: u32) -> u32 {
 /// The key and attributes of slot `i`.
 @inline
 pub fn Rt.entry(rt: Rt, s: u32, i: u32) -> u64 { rt.lists[rt.shapes[s].list].keys[i] }
-@inline
+@inline(always)
 pub fn Rt.attrs_at(rt: Rt, s: u32, i: u32) -> u32 { (rt.entry(s, i) >> 32).to_u32() }
 
 @overflow(wrap)
@@ -230,7 +230,7 @@ fn Rt.refresh_dict(mut rt: Rt, o: u64) {
 }
 
 /// Where slot `i` of `o` is in the heap.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Rt.slot_at(rt: Rt, o: u64, i: u32) -> u64 {
     let s: Shape = rt.shapes[rt.heap[o].to_u32()]

@@ -34,7 +34,7 @@ fn Rt.str_cell(mut rt: Rt, len: u64, flags: u64, w1: u64) -> u64 {
 }
 
 /// The text of a string, flattening it first.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Rt.text(mut rt: Rt, v: u64) -> Text {
     let i: u64 = ref_of(v)
@@ -44,7 +44,7 @@ pub fn Rt.text(mut rt: Rt, v: u64) -> Text {
 }
 
 /// The text of a string that is known to be flat (atoms are, and any string after `text`).
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Rt.flat_text(rt: Rt, i: u64) -> Text {
     let w: u64 = rt.heap[i]
@@ -58,7 +58,7 @@ pub fn Rt.flat_text(rt: Rt, i: u64) -> Text {
 }
 
 /// The UTF-16 unit at `i`, which must be in range.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Rt.unit(rt: Rt, t: Text, i: u64) -> u32 {
     if t.wide {

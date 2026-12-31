@@ -42,9 +42,10 @@ fn Rt.enter(mut rt: Rt, o: u64, nb: u64, argc: u64, pc: u64, how: u64) -> u64 {
     let np: u64 = (h >> 16) & 0xFFFF
     let from: u64 = if argc < np { argc } else { np }
     if (h & (FN_ARGS.to_u64() << 32)) != 0 { rt.keep_args(nb, argc, top) }
-    else { rt.stack[top - 1] = UNDEF }
+    // Registers past the variables keep what an earlier call left; the collector knows (see `collect`).
     let i: u64 = nb + 1 + from
-    while i < top - 1 { rt.stack[i] = UNDEF; i += 1 }
+    let end: u64 = nb + rt.code[start - 2]
+    if i < end { std.slice.fill(mut rt.stack.items.slice_mut(i, end), UNDEF) }
     rt.stack[nb - 4] = pc | (rt.base << 32)
     rt.stack[nb - 3] = rt.top | how
     rt.base = nb
@@ -119,7 +120,7 @@ fn Rt.throw_class_call(mut rt: Rt, f: u64) -> u64 {
 }
 
 /// Runs a native function and releases what it rooted.
-@inline
+@inline(always)
 fn Rt.run_native(mut rt: Rt, n: u64, a: Args) -> u64 {
     let mark: u64 = rt.roots.len()
     let f = rt.natives[n].f

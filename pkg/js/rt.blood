@@ -205,6 +205,9 @@ pub struct Rt {
     pub map_set: u32 = 0           // numbers of the original Map.prototype.set and Set.prototype.add
     pub set_add: u32 = 0
     pub eval_native: u32 = 0       // number of the original `eval`, which direct calls are recognized by
+    pub last_move: u64 = 0         // while compiling: the end of the code when a MOV was last and may take another
+    pub quiet_proto: u64 = 0       // a prototype with nothing for `for in`, as of `quiet_epoch`
+    pub quiet_epoch: u64 = std.u64.MAX
     // Limits
     pub depth: u64 = 0             // nested `run` calls on the machine stack
     pub steps: u64 = 0             // safepoints passed, in units of POLL

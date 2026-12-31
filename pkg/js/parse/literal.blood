@@ -365,6 +365,7 @@ priv fn template(mut p: Parser, tagged: bool) -> u32 fails { Stop } {
     }
     p.no_in = old_in
     next(mut p)?
+    if !tagged && cooked.len() == 1 { return node(mut p, .Str, cooked[0], 0, 0, 0, start) }
     let exprs = end_list(mut p, mark)
     let a = add_list(mut p, cooked)
     let b = add_list(mut p, raws)

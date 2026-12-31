@@ -58,7 +58,7 @@ fn ex(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
         .Update => gen_update(mut c, mut rt, mut u, nd, dst, true)
         .Binary => gen_binary(mut c, mut rt, mut u, n, dst)
         .Logical => gen_logical(mut c, mut rt, mut u, nd, dst)
-        .Assign => gen_assign(mut c, mut rt, mut u, nd, dst)
+        .Assign => gen_assign(mut c, mut rt, mut u, nd, dst, true)
         .Cond => {
             let d: u32 = dest(mut c, dst)
             let save: u32 = c.next
@@ -151,6 +151,8 @@ fn effect(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) {
             effect(mut c, mut rt, mut u, nd.c)
             land(mut rt, end)
         }
+        .Assign => { gen_assign(mut c, mut rt, mut u, nd, NOREG, false) }
+        .Unary if op_of(nd.a) is .Not | .Void => effect(mut c, mut rt, mut u, nd.b)
         .Sequence => { for i in 0..list_len(u, nd.a) { effect(mut c, mut rt, mut u, list_at(u, nd.a, i)) } }
         _ => { ex(mut c, mut rt, mut u, n, NOREG) }
     }
@@ -304,9 +306,35 @@ fn gen_binary(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
     d
 }
 
+/// Is the value always true or false?
+fn boolean(u: Unit, n: u32) -> bool {
+    let nd: js.ast.Node = u.ast.nodes[n]
+    match nd.kind {
+        .True | .False => true
+        .Unary => op_of(nd.a) is .Not
+        .Binary => op_of(nd.a) is .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Le | .Gt | .Ge
+        .Logical => !(op_of(nd.a) is .Nullish) && boolean(u, nd.b) && boolean(u, nd.c)
+        _ => false
+    }
+}
+
 fn gen_logical(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
     let d: u32 = dest(mut c, dst)
     let save: u32 = c.next
+    if !(op_of(nd.a) is .Nullish) && boolean(u, nd.b) {
+        // The left side is only a test: its value is known on the way that skips the right side.
+        let or: bool = op_of(nd.a) is .Or
+        let skip: Vec<u64> = []
+        cond(mut c, mut rt, mut u, nd.b, or, mut skip)
+        c.next = save
+        ex(mut c, mut rt, mut u, nd.c, d)
+        c.next = save
+        let over: u64 = jump(mut rt, B_JMP, 0)
+        land_all(mut rt, skip)
+        load_const(mut c, mut rt, d, bool(or))
+        land(mut rt, over)
+        return d
+    }
     ex(mut c, mut rt, mut u, nd.b, d)
     c.next = save
     let end: u64 = jump(mut rt, match op_of(nd.a) { .And => B_JF, .Or => B_JT, _ => B_JNNULLISH }, d)
@@ -337,12 +365,29 @@ fn cond(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, on: bool, mut out: Vec<u64>)
             }
             return
         }
-        .Binary => { if cond_compare(mut c, mut rt, mut u, nd, on, mut out) { c.next = save; return } }
+        .Binary => { if bit_test(mut c, mut rt, mut u, nd, on, mut out) || cond_compare(mut c, mut rt, mut u, nd, on, mut out) { c.next = save; return } }
         _ => {}
     }
     let r: u32 = ex(mut c, mut rt, mut u, n, NOREG)
     out.push(jump(mut rt, if on { B_JT } else { B_JF }, r))
     c.next = save
+}
+
+/// `x & 4` as a jump. False when `nd` isn't of that form.
+fn bit_test(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, on: bool, mut out: Vec<u64>) -> bool {
+    if !(nd.kind is .Binary) || !(op_of(nd.a) is .BitAnd) { return false }
+    let k: js.ast.Node = node_of(u, nd.c)
+    let v: js.ast.Node = node_of(u, nd.b)
+    let x: u32 = nd.b
+    if v.kind is .Num { k = v; x = nd.c }
+    if !(k.kind is .Num) { return false }
+    let m: u64 = num(u.ast.nums[k.a])
+    if !is_int(m) { return false }
+    let r: u32 = ex(mut c, mut rt, mut u, x, NOREG)
+    mark(mut rt, nd.pos)
+    out.push(jump(mut rt, if on { B_JBITS } else { B_JNBITS }, r))
+    word(mut rt, m & 0xFFFF_FFFF)
+    true
 }
 
 fn typeof_code(s: str) -> u32 {
@@ -356,6 +401,10 @@ fn cond_compare(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, on: bool, m
     let r: js.ast.Node = node_of(u, nd.c)
     let equal: bool = op is .Eq | .StrictEq
     if op is .Eq | .Ne | .StrictEq | .StrictNe {
+        if l.kind is .Str && r.kind is .Unary { let swapped: js.ast.Node = nd; swapped.b = nd.c; swapped.c = nd.b; return cond_compare(mut c, mut rt, mut u, swapped, on, mut out) }
+        // `(x & 4) !== 0`
+        if l.kind is .Num && u.ast.nums[l.a] == 0.0 && bit_test(mut c, mut rt, mut u, r, !equal == on, mut out) { return true }
+        if r.kind is .Num && u.ast.nums[r.a] == 0.0 && bit_test(mut c, mut rt, mut u, l, !equal == on, mut out) { return true }
         // typeof x === "..."
         if l.kind is .Unary && op_of(l.a) is .TypeOf && r.kind is .Str {
             let code: u32 = match u.ast.strs[r.a] { .Utf8(s) => typeof_code(s), _ => 99 }
@@ -606,7 +655,11 @@ fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
         c.next = save
         return d
     }
+    c.no_this = false
     let eval: bool = gen_callee(mut c, mut rt, mut u, nd.a, w)
+    let plain: bool = c.no_this
+    c.no_this = false
+    if plain && (eval || nd.kind is .TaggedTemplate || has_spread(u, nd.b)) { load_undef(mut c, mut rt, w + 4); plain = false }
     if nd.kind is .TaggedTemplate {
         let t: js.ast.Node = node_of(u, nd.b)
         let r: u32 = tmp(mut c)
@@ -627,7 +680,7 @@ fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
         gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALLEVAL, B_CALLEVALS, nd.pos)
         word(mut rt, c.scopes[c.scopes.len() - 1].to_u64() | (env_reg(c).to_u64() << 32) | ((if c.strict { 1 } else { 0 }) << 48))
         word(mut rt, c.thiscell.to_u64() | ((if c.derived { 1 } else { 0 }) << 32))
-    } else { gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALL, B_CALLS, nd.pos) }
+    } else { gen_args(mut c, mut rt, mut u, nd.b, w, d, if plain { B_CALL | 0x100 } else { B_CALL }, B_CALLS, nd.pos) }
     c.next = save
     d
 }
@@ -641,6 +694,7 @@ fn gen_callee(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, w: u32) -> bool {
             // `a?.b()` in parentheses keeps `this`.
             c.chains.push([])
             gen_callee(mut c, mut rt, mut u, f.a, w)
+            if c.no_this { load_undef(mut c, mut rt, w + 4); c.no_this = false }
             let ends: Vec<u64> = c.chains.pop() ?? []
             let over: u64 = jump(mut rt, B_JMP, 0)
             land_all(mut rt, ends)
@@ -654,13 +708,13 @@ fn gen_callee(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, w: u32) -> bool {
             } else {
                 mark(mut rt, f.pos)
                 load_ref(mut c, mut rt, mut u, f.b, f.a, w + 3, 0)
-                load_undef(mut c, mut rt, w + 4)
+                c.no_this = true
             }
             return u.ast.names[f.a] == "eval"
         }
         _ => {
             ex(mut c, mut rt, mut u, n, w + 3)
-            load_undef(mut c, mut rt, w + 4)
+            c.no_this = true
         }
     }
     false
@@ -878,6 +932,7 @@ fn gen_template_object(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst:
 /// Can this expression write straight into the variable it is assigned to? Only when it writes its result
 /// as the last thing it does.
 fn writes_last(u: Unit, n: u32) -> bool {
+    if u.ast.nodes[n].kind is .Cond { return writes_last(u, u.ast.nodes[n].b) && writes_last(u, u.ast.nodes[n].c) }
     u.ast.nodes[n].kind is .Num | .Str | .True | .False | .Null | .Binary | .Call | .New | .Member | .Index | .Unary | .Function | .Ident | .Array | .Object | .Template | .This | .PrivateMember
 }
 
@@ -897,7 +952,8 @@ fn dyn_store(mut c: Fc, mut rt: Rt, mut u: Unit, name: u32, at: u32, v: u32) {
     word(mut rt, dyn_word(mut c, mut rt, mut u, name))
 }
 
-fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
+/// `used`: does anyone want the assigned value? If not, the answer means nothing.
+fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32, used: bool) -> u32 {
     let t: js.ast.Node = node_of(u, nd.b)
     let op: js.ast.Op = op_of(nd.a)
     if op is .Nop {
@@ -929,15 +985,19 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
             }
             .Member | .Index | .PrivateMember => {
                 let save: u32 = c.next
+                // The value of a chain `a.x = b.y = v` stays where it is when that is a variable.
+                let v: js.ast.Node = node_of(u, nd.c)
+                let stays: bool = v.kind is .Ident && u.ast.refs[v.b] is .Local(_)
                 let d: u32 = dst
-                if d == NOREG { d = tmp(mut c); save = c.next }
+                if d == NOREG && used && !stays { d = tmp(mut c); save = c.next }
                 let p: Place = place(mut c, mut rt, mut u, nd.b, nd.c)
-                let r: u32 = ex(mut c, mut rt, mut u, nd.c, NOREG)
+                let r: u32 = ex(mut c, mut rt, mut u, nd.c, if stays { NOREG } else { d })
                 mark(mut rt, nd.pos)
                 put_place(mut c, mut rt, p, r)
-                move_to(mut c, mut rt, d, r)
                 c.next = save
-                return d
+                if !used { return r }
+                if r < save { return move_to(mut c, mut rt, dst, r) }
+                return move_to(mut c, mut rt, if d == NOREG { tmp(mut c) } else { d }, r)
             }
             _ => {
                 let r: u32 = ex(mut c, mut rt, mut u, nd.c, dst)
@@ -950,7 +1010,7 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
         }
     }
     let logical: bool = op is .And | .Or | .Nullish
-    let d: u32 = dest(mut c, dst)
+    let d: u32 = dest(mut c, dst)   // unused values go nowhere except where the operation needs a register
     let save: u32 = c.next
     if t.kind is .Ident && u.ast.refs[t.b] is .Dynamic {
         let at: u32 = dyn_find(mut c, mut rt, mut u, t.a)
@@ -983,7 +1043,7 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
                 if !(u.ast.scopes[s].bindings[i].kind is .Const | .FnName) {
                     emit_arith(mut c, mut rt, u, op, a, a, nd.c, b, nd.pos)
                     c.next = save
-                    return move_to(mut c, mut rt, d, a)
+                    return if used { move_to(mut c, mut rt, d, a) } else { a }
                 }
             }
             emit_arith(mut c, mut rt, u, op, d, a, nd.c, b, nd.pos)
@@ -1020,7 +1080,7 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
         emit_arith(mut c, mut rt, u, op, r, a, nd.c, b, nd.pos)
         mark(mut rt, nd.pos)
         put_place(mut c, mut rt, p, r)
-        move_to(mut c, mut rt, d, r)
+        if used { move_to(mut c, mut rt, d, r) }
     }
     c.next = keep
     c.next = save
@@ -1238,7 +1298,7 @@ fn array_pattern(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32, in
     let it: u32 = tmps(mut c, 2)
     mark(mut rt, nd.pos)
     emit(mut c, mut rt, B_GETITER, it, r, 0)
-    let start: u64 = rt.code.len()
+    let start: u64 = here(mut rt)
     let how: u32 = tmps(mut c, 2)
     for i in 0..list_len(u, nd.a) {
         let save: u32 = c.next
@@ -1252,7 +1312,7 @@ fn array_pattern(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32, in
         if e != 0 { finish_element(mut c, mut rt, mut u, if rest { en.a } else { e }, pl, v, init) }
         c.next = save
     }
-    let end: u64 = rt.code.len()
+    let end: u64 = here(mut rt)
     emit(mut c, mut rt, B_ITERCLOSE, it, 0, 0)
     let over: u64 = jump(mut rt, B_JMP, 0)
     iter_guard(mut c, mut rt, start, end, how, it)
@@ -1261,7 +1321,7 @@ fn array_pattern(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, r: u32, in
 
 /// The handler that closes iterator `it` when the code from `start` to `end` ends early.
 fn iter_guard(mut c: Fc, mut rt: Rt, start: u64, end: u64, how: u32, it: u32) {
-    c.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target: rt.code.len().to_u32(), reg: how | FINALLY })
+    c.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target: here(mut rt).to_u32(), reg: how | FINALLY })
     if c.is_gen {
         let no: u64 = jump(mut rt, B_JSNEK, how)
         word(mut rt, int(2))
@@ -1316,7 +1376,7 @@ fn gen_delegate(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -
     load_undef(mut c, mut rt, v)
     load_const(mut c, mut rt, v + 1, int(0))
     let res: u32 = tmps(mut c, 2)
-    let top: u64 = rt.code.len()
+    let top: u64 = here(mut rt)
     mark(mut rt, nd.pos)
     emit(mut c, mut rt, B_DELEGATE, it, v, res)
     let none: u64 = jump(mut rt, B_JMP, 0)     // taken when the iterator has no `return`
@@ -1329,10 +1389,10 @@ fn gen_delegate(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -
         let plain: u64 = jump(mut rt, B_JSNEK, v + 1)
         word(mut rt, int(2))
         // A return is awaited first; a failure there counts as a throw into the inner iterator.
-        let s: u64 = rt.code.len()
+        let s: u64 = here(mut rt)
         emit(mut c, mut rt, B_AWAIT, v, 0, 0)
         jump_to(mut rt, B_JMP, 0, top)
-        let e: u64 = rt.code.len()
+        let e: u64 = here(mut rt)
         c.handlers.push(Handler { start: s.to_u32(), end: e.to_u32(), target: e.to_u32(), reg: v })
         load_const(mut c, mut rt, v + 1, int(1))
         land(mut rt, plain)

@@ -31,6 +31,7 @@ struct Fc {
     id: u32
     next: u32 = 0
     max: u32 = 0
+    locals: u32 = 0                 // registers for `this`, parameters and variables
     envs: Vec<u32> = []             // registers of this function's environments, innermost last
     scopes: Vec<u32> = []
     slots: Vec<(u32, u32)> = []     // by local slot: (scope, binding) in force
@@ -48,6 +49,7 @@ struct Fc {
     is_async: bool = false
     is_gen: bool = false
     derived: bool = false           // `this` needs a check: a derived constructor or code inside one
+    no_this: bool = false           // the callee just compiled has no `this`; the call itself supplies undefined
     unsupported: str = ""
 }
 
@@ -85,7 +87,9 @@ fn aim(mut rt: Rt, at: u64, to: u64) {
     let off: i64 = to.to_i64() - (at + 1).to_i64()
     rt.code[at] = (rt.code[at] & 0xFFFF_FFFF) | (off.to_i32().to_u32().to_u64() << 32)
 }
-fn land(mut rt: Rt, at: u64) { let to: u64 = rt.code.len(); aim(mut rt, at, to) }
+fn land(mut rt: Rt, at: u64) { let to: u64 = here(mut rt); aim(mut rt, at, to) }
+/// The next instruction's place, which something will jump to or measure from.
+fn here(mut rt: Rt) -> u64 { rt.last_move = 0; rt.code.len() }
 fn land_all(mut rt: Rt, list: Vec<u64>) { for at in list { land(mut rt, at) } }
 fn jump_to(mut rt: Rt, op: u64, a: u32, to: u64) { let at: u64 = jump(mut rt, op, a); aim(mut rt, at, to) }
 
@@ -117,7 +121,19 @@ fn load_undef(mut c: Fc, mut rt: Rt, dst: u32) { load_const(mut c, mut rt, dst, 
 
 fn move_to(mut c: Fc, mut rt: Rt, dst: u32, src: u32) -> u32 {
     if dst == NOREG || dst == src { return src }
+    // Two moves in a row share an instruction.
+    let n: u64 = rt.code.len()
+    if rt.last_move == n && dst < 4096 && src < 4096 {
+        let w: u64 = rt.code[n - 1]
+        let (d, s): (u64, u64) = ((w >> 16) & 0xFFFF, (w >> 32) & 0xFFFF)
+        if d < 4096 && s < 4096 {
+            rt.code[n - 1] = B_MOV2 | (d << 8) | (s << 20) | (dst.to_u64() << 32) | (src.to_u64() << 44)
+            rt.last_move = 0
+            return dst
+        }
+    }
     emit(mut c, mut rt, B_MOV, dst, src, 0)
+    rt.last_move = rt.code.len()
     dst
 }
 
@@ -177,6 +193,8 @@ fn Rt.compile(mut rt: Rt, id: u32) -> bool {
     let unit: u32 = rt.fns[id].unit
     let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
     let c: Fc = Fc { fnode: rt.fns[id].node, id }
+    // Two header words: how many registers must start undefined, then the frame's shape.
+    rt.code.push(0)
     rt.code.push(0)
     let code: u64 = rt.code.len()
     let pos: u64 = rt.positions.len()
@@ -188,6 +206,7 @@ fn Rt.compile(mut rt: Rt, id: u32) -> bool {
     f.code = code.to_u32()
     f.nregs = c.max + 1        // the last one takes the arguments, see FN_ARGS
     if f.nregs > 0xFFFF { c.unsupported = "a function this large" }
+    rt.code[code - 2] = c.locals.to_u64()
     rt.code[code - 1] = f.nregs.to_u64() | (f.nparams.to_u64() << 16) | (f.flags.to_u64() << 32)
     f.handlers = h.to_u32()
     f.nhandlers = c.handlers.len().to_u32()
@@ -223,6 +242,7 @@ fn gen_function(mut c: Fc, mut rt: Rt, mut u: Unit, unit: u32) {
     let nparams: u32 = u.ast.list(f.params).len().to_u32()
     c.next = 1 + (if f.locals > nparams { f.locals } else { nparams })
     c.max = c.next
+    c.locals = c.next
     c.slots = Vec.filled((c.next + 1).to_u64(), (0, 0))
     if program && u.ast.is_module { c.is_async = u.ast.has_tla }
     if c.is_async && !c.is_gen { emit(mut c, mut rt, B_INITASYNC, 0, 0, 0) }

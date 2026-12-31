@@ -29,6 +29,7 @@ pub fn index_of(k: u32) -> u64 { (k & 0x7FFF_FFFF).to_u64() }
 @inline(always)
 pub fn index_key(i: u64) -> u32 { i.to_u32() | INDEX }
 
+@inline(always)
 pub fn Rt.is_symbol_key(rt: Rt, k: u32) -> bool { !is_index(k) && (rt.atoms[k].flags & A_SYMBOL) != 0 }
 pub fn Rt.is_private_key(rt: Rt, k: u32) -> bool { !is_index(k) && (rt.atoms[k].flags & A_PRIVATE) != 0 }
 

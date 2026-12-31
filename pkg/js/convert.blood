@@ -94,6 +94,15 @@ pub fn Rt.to_i32(mut rt: Rt, v: u64) -> Option<i32> {
     .Some(f64_to_i32(f64_of(n)))
 }
 
+/// The int32 bits of an operand of `&` whose other side is a number; EXC when it threw.
+@inline(never)
+fn Rt.bits_of(mut rt: Rt, v: u64) -> u64 {
+    let n: u64 = rt.to_numeric(v)
+    if n == EXC { return EXC }
+    if !is_num(n) { return rt.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+    f64_to_i32(f64_of(n)).to_u32().to_u64()
+}
+
 /// ToNumber as a double. `.None` when it threw.
 pub fn Rt.to_f64(mut rt: Rt, v: u64) -> Option<f64> {
     let n: u64 = rt.to_number(v)
@@ -160,8 +169,20 @@ pub fn Rt.to_object(mut rt: Rt, v: u64) -> u64 {
     OBJ0 | o
 }
 
+/// `strict_eq` for two values that aren't the same word, with the common answers for strings worked out in place.
+@inline(always)
+@overflow(wrap)
+fn Rt.same_prim(mut rt: Rt, a: u64, b: u64) -> bool {
+    if (a >> 48) == TAG_STR && (b >> 48) == TAG_STR {
+        let (i, j): (u64, u64) = (a & 0xFFFF_FFFF, b & 0xFFFF_FFFF)
+        // Lengths, then atoms: different ones never hold the same text.
+        if ((rt.heap[i] ^ rt.heap[j]) & 0xFFFF_FFFF) != 0 { return false }
+        if (rt.heap[i + 2] & 0xFFFF_FFFF) != 0 && (rt.heap[j + 2] & 0xFFFF_FFFF) != 0 { return false }
+    }
+    rt.strict_eq(a, b)
+}
+
 /// `===`
-@inline
 pub fn Rt.strict_eq(mut rt: Rt, a: u64, b: u64) -> bool {
     if a == b { return a != NAN }
     if is_num(a) { return is_num(b) && f64_of(a) == f64_of(b) }
