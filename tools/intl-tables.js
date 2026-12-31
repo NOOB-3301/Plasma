@@ -55,9 +55,9 @@ const letter = p => ({ weekday: 'W', year: 'Y', era: 'G', month: p.value === '01
 const END = { W: '1', Y: '2', M: '3', D: '4', m: '5', d: '6', G: '7' };
 const encode = parts => parts.map(p => p.type === 'literal' ? p.value : p.source === 'endRange' ? END[letter(p)] : letter(p)).join('');
 const combos = [];
-for (const G of [0, 1]) for (const W of [0, 1]) for (const Y of [0, 1]) for (const M of [0, 1, 2]) for (const D of [0, 1]) combos.push({ G, W, Y, M, D });
-const options = c => ({ timeZone: 'UTC', ...(c.G && { era: 'short' }), ...(c.W && { weekday: 'long' }), ...(c.Y && { year: 'numeric' }), ...(c.M && { month: c.M === 1 ? 'numeric' : 'long' }), ...(c.D && { day: 'numeric' }) });
-list('DATE_PATTERNS', 'Patterns by locale, joined by `;`, in the order era, weekday, year, month (none, number, name), day.\n/// W weekday, Y year, M month, D day, G era; `m` and `d` take two digits.',
+for (const G of [0, 1]) for (const W of [0, 1]) for (const Y of [0, 1]) for (const M of [0, 1, 2, 3]) for (const D of [0, 1]) combos.push({ G, W, Y, M, D });
+const options = c => ({ timeZone: 'UTC', ...(c.G && { era: 'short' }), ...(c.W && { weekday: 'long' }), ...(c.Y && { year: 'numeric' }), ...(c.M && { month: ['', 'numeric', 'short', 'long'][c.M] }), ...(c.D && { day: 'numeric' }) });
+list('DATE_PATTERNS', 'Patterns by locale, joined by `;`, in the order era, weekday, year, month (none, number, short, long), day.\n/// W weekday, Y year, M month, D day, G era; `m` and `d` take two digits.',
   LOCALES.map(l => combos.map(c => c.G + c.W + c.Y + c.M + c.D ? encode(new Intl.DateTimeFormat(l, options(c)).formatToParts(at)) : '').join(';')));
 list('RANGE_PATTERNS', 'The same without the era, each three times: when the year, the month or only the day differs. Digits 1 to 6\n/// are W, Y, M, D, m and d of the end date.',
   LOCALES.map(l => combos.filter(c => !c.G).map(c => {

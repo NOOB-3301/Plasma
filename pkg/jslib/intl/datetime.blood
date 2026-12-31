@@ -1,0 +1,385 @@
+namespace jslib.intl
+
+/// Options of `Intl.DateTimeFormat` as a script gave them.
+pub struct DateOptions {
+    pub weekday: Option<str> = .None
+    pub era: Option<str> = .None
+    pub year: Option<str> = .None
+    pub month: Option<str> = .None
+    pub day: Option<str> = .None
+    pub day_period: Option<str> = .None
+    pub hour: Option<str> = .None
+    pub minute: Option<str> = .None
+    pub second: Option<str> = .None
+    pub fractional_digits: Option<f64> = .None
+    pub time_zone_name: Option<str> = .None
+    pub hour12: Option<bool> = .None
+    pub hour_cycle: Option<str> = .None
+    pub date_style: Option<str> = .None
+    pub time_style: Option<str> = .None
+}
+
+/// What a formatter shows when no field was asked for, and which fields it needs.
+@derive(Copy, Eq)
+pub enum Want {
+    /// `new Intl.DateTimeFormat()`: a date.
+    Any
+    /// `toLocaleString()`: date and time.
+    All
+    /// `toLocaleDateString()`
+    Date
+    /// `toLocaleTimeString()`
+    Time
+}
+
+/// A checked `Intl.DateTimeFormat`. An empty field is one that isn't shown.
+pub struct DateTimeFormat {
+    pub locale: Locale
+    pub zone: jslib.date.Zone
+    pub weekday: str
+    pub era: str
+    pub year: str
+    pub month: str
+    pub day: str
+    pub day_period: str
+    pub hour: str
+    pub minute: str
+    pub second: str
+    pub fractional_digits: u64
+    pub time_zone_name: str
+    /// `h11`, `h12`, `h23` or `h24`, empty without an hour.
+    pub hour_cycle: str
+    pub date_style: str
+    pub time_style: str
+    /// Set on the copy that writes ranges, whose patterns pad less.
+    priv ranged: bool
+}
+
+const WEEKDAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const MONTH_NAMES: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+fn field(v: Option<str>, allowed: [str], name: str) -> str fails { BadOption } {
+    match v {
+        .Some(s) => one_of(s, allowed, "DateTimeFormat", name)?,
+        .None => "",
+    }
+}
+
+pub fn DateTimeFormat.new(move locale: Locale, move zone: jslib.date.Zone, o: DateOptions, want: Want) -> DateTimeFormat fails { BadOption } {
+    let text: [str; 3] = ["narrow", "short", "long"]
+    let number: [str; 2] = ["2-digit", "numeric"]
+    let styles: [str; 4] = ["full", "long", "medium", "short"]
+    let hour_cycle = field(o.hour_cycle, ["h11", "h12", "h23", "h24"], "hourCycle")?
+    let f = DateTimeFormat {
+        weekday: field(o.weekday, text, "weekday")?, era: field(o.era, text, "era")?, year: field(o.year, number, "year")?,
+        month: field(o.month, ["2-digit", "numeric", "narrow", "short", "long"], "month")?, day: field(o.day, number, "day")?,
+        day_period: field(o.day_period, text, "dayPeriod")?, hour: field(o.hour, number, "hour")?, minute: field(o.minute, number, "minute")?,
+        second: field(o.second, number, "second")?,
+        fractional_digits: digits_option(o.fractional_digits, 1, 3, "fractionalSecondDigits", "DateTimeFormat")? ?? 0,
+        time_zone_name: field(o.time_zone_name, ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"], "timeZoneName")?,
+        hour_cycle, date_style: field(o.date_style, styles, "dateStyle")?, time_style: field(o.time_style, styles, "timeStyle")?, locale, zone, ranged: false,
+    }
+    if f.time_zone_name.ends_with("Generic") { fail BadOption { message: "unsupported: timeZoneName ${f.time_zone_name}" } }
+    let has_date = f.weekday.len() + f.year.len() + f.month.len() + f.day.len() > 0
+    let has_time = f.day_period.len() + f.hour.len() + f.minute.len() + f.second.len() > 0 || f.fractional_digits > 0
+    let styled = f.date_style.len() + f.time_style.len() > 0
+    if styled {
+        if want == .Date && f.time_style.len() > 0 { fail BadOption { message: "Invalid option : timeStyle", type_error: true } }
+        if want == .Time && f.date_style.len() > 0 { fail BadOption { message: "Invalid option : dateStyle", type_error: true } }
+        let clash = ""
+        let names: [str; 10] = ["weekday", "era", "year", "month", "day", "dayPeriod", "hour", "minute", "second", "timeZoneName"]
+        let set: [bool; 10] = [
+            f.weekday.len() > 0, f.era.len() > 0, f.year.len() > 0, f.month.len() > 0, f.day.len() > 0, f.day_period.len() > 0,
+            f.hour.len() > 0, f.minute.len() > 0, f.second.len() > 0, f.time_zone_name.len() > 0,
+        ]
+        for i in 0u64..10 {
+            if clash.is_empty() && set[i] { clash = names[i].clone() }
+        }
+        if clash.is_empty() && f.fractional_digits > 0 { clash = "fractionalSecondDigits" }
+        if clash.len() > 0 {
+            fail BadOption { message: "Invalid option : option", type_error: true }
+        }
+    } else {
+        let missing = match want {
+            .Date => !has_date,
+            .Time => !has_time,
+            _ => !has_date && !has_time,
+        }
+        if missing {
+            if want != .Time {
+                f.year = "numeric"
+                f.month = "numeric"
+                f.day = "numeric"
+            }
+            if want == .Time || want == .All {
+                f.hour = "numeric"
+                f.minute = "numeric"
+                f.second = "numeric"
+            }
+        }
+    }
+    if f.hour.len() > 0 || f.time_style.len() > 0 {
+        let usual = if f.locale.area == .Gb { "h23" } else { "h12" }
+        if o.hour12 is .Some(twelve) {
+            f.hour_cycle = if twelve { "h12" } else { "h23" }
+        } else if f.hour_cycle.is_empty() {
+            f.hour_cycle = usual
+        }
+    } else {
+        f.hour_cycle = ""
+    }
+    f
+}
+
+/// Formats a valid time. Browsers put a plain space before AM and PM here, but a narrow no-break one
+/// in [[DateTimeFormat.format_to_parts]].
+pub fn DateTimeFormat.format(f: DateTimeFormat, t: f64) -> str { join_parts(f.format_to_parts(t)).replace("\u{202f}", " ") }
+
+/// The fields of one moment, ready to print.
+struct Moment {
+    f: jslib.date.Fields
+    t: f64
+}
+
+fn DateTimeFormat.moment(f: DateTimeFormat, t: f64) -> Moment { Moment { f: jslib.date.fields(f.zone.to_local(t)), t } }
+
+/// Formats a valid time. The caller has thrown `RangeError: Invalid time value` for NaN.
+pub fn DateTimeFormat.format_to_parts(f: DateTimeFormat, t: f64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    f.push_all(mut out, f.moment(t))
+    merge_literals(move out)
+}
+
+/// Joins neighbouring literals, as `formatToParts` does.
+fn merge_literals(move parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in move parts {
+        let n = out.len()
+        if n > 0 && p.kind == "literal" && out[n - 1].kind == "literal" && out[n - 1].source == p.source {
+            out[n - 1].text.push(p.text)
+        } else if p.text.len() > 0 {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+fn DateTimeFormat.push_all(f: DateTimeFormat, mut out: Vec<Part>, m: Moment) {
+    let date = f.date_pattern()
+    let time = f.time_pattern()
+    if date.len() > 0 { f.push_pattern(mut out, date, m, m) }
+    if date.len() > 0 && time.len() > 0 { push(mut out, "literal", f.joiner()) }
+    if time.len() > 0 { f.push_pattern(mut out, time, m, m) }
+}
+
+/// Between the date and the time.
+fn DateTimeFormat.joiner(f: DateTimeFormat) -> str {
+    if f.date_style.len() > 0 { return if f.date_style == "full" || f.date_style == "long" { " at " } else { ", " } }
+    if f.month == "long" { return " at " }
+    // A weekday before a plain clock time needs no comma.
+    let only_weekday = f.year.len() + f.month.len() + f.day.len() + f.era.len() == 0
+    if only_weekday && f.hour.len() > 0 && f.time_zone_name.is_empty() && f.fractional_digits == 0 {
+        let half = f.hour_cycle == "h12" || f.hour_cycle == "h11"
+        let minute = f.minute.len() > 0
+        if if f.locale.area == .In { half && !minute } else { half || minute } { return " " }
+    }
+    ", "
+}
+
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Pattern number in the tables for a set of fields.
+fn pattern_index(era: bool, weekday: bool, year: bool, month: u64, day: bool) -> u64 {
+    ((bit(era) * 2 + bit(weekday)) * 2 + bit(year)) * 8 + month * 2 + bit(day)
+}
+
+fn DateTimeFormat.index(f: DateTimeFormat, era: bool) -> u64 {
+    let month: u64 = match f.month {
+        "" => 0,
+        "numeric" | "2-digit" => 1,
+        "long" => 3,
+        _ => 2,
+    }
+    pattern_index(era, f.weekday.len() > 0, f.year.len() > 0, month, f.day.len() > 0)
+}
+
+fn DateTimeFormat.date_pattern(f: DateTimeFormat) -> str {
+    let area = f.locale.area
+    if f.date_style.len() > 0 {
+        return match f.date_style {
+            "full" => if area == .Us { "W, M D, Y" } else { "W, D M Y" },
+            "long" | "medium" => if area == .Us { "M D, Y" } else { "D M Y" },
+            _ => if area == .Us { "M/D/Y" } else { "d/m/Y" },
+        }
+    }
+    let all = DATE_PATTERNS[region_index(area)].split(";")
+    let i = f.index(f.era.len() > 0)
+    // The table has the date a lone era brings in; beside a time it stays alone.
+    if i == pattern_index(true, false, false, 0, false) { return "G" }
+    let pattern = all[i].clone()
+    // Combinations the locale data has no pattern for come out in other orders by width.
+    if f.year == "2-digit" && f.weekday == "short" && pattern == "Y W" { return "W Y" }
+    if f.era != "short" && f.weekday == "short" && pattern == "G W" { return "W G" }
+    if area == .In && f.weekday != "long" && f.month != "long" && pattern == "W, D M Y" { return "W, D M, Y" }
+    pattern
+}
+
+/// Whether hours take two digits. British patterns pad them, unless the script picked the width of
+/// another field.
+fn DateTimeFormat.pads_hour(f: DateTimeFormat, half: bool) -> bool {
+    if f.locale.area != .Gb { return !half }
+    if f.time_style.len() > 0 { return !half || !f.ranged }
+    let zone = f.time_zone_name.len() > 0
+    let picked = !f.ranged && f.minute == "2-digit" && if f.second.is_empty() { !zone } else { f.second == "2-digit" || zone }
+    !half && !picked
+}
+
+/// Letters: h hour, i minute, s second, f fraction, a day period, z zone; upper case H, I and S are
+/// two digits.
+fn DateTimeFormat.time_pattern(f: DateTimeFormat) -> str {
+    let out: str = ""
+    let half = f.hour_cycle == "h12" || f.hour_cycle == "h11"
+    if f.time_style.len() > 0 {
+        out = if f.pads_hour(half) { "H:I" } else { "h:I" }
+        if f.time_style != "short" { out.push(":S") }
+        if half { out.push("\u{202f}a") }
+        if f.time_style == "full" || f.time_style == "long" { out.push(" z") }
+        return out
+    }
+    let hour = f.hour.len() > 0
+    let minute = f.minute.len() > 0
+    let second = f.second.len() > 0
+    let fraction = f.fractional_digits > 0
+    // A fraction beside hours and minutes brings the seconds along.
+    if minute && fraction { second = true }
+    if hour { out.push(if f.hour == "2-digit" || f.pads_hour(half) { "H" } else { "h" }) }
+    if minute { out.push(if hour { ":I" } else if second { "I" } else { "i" }) }
+    if second && !(hour && !minute) { out.push(if minute { ":S" } else { "s" }) }
+    if fraction && !hour && !minute { out.push(if second { ".f" } else { "f" }) } else if fraction && minute { out.push(".f") }
+    if hour {
+        if half { out.push(if f.day_period.is_empty() || f.time_zone_name.len() > 0 { "\u{202f}a" } else { " a" }) }
+    } else if f.day_period.len() > 0 {
+        let label = if f.locale.area == .Us { "AM/PM" } else { "am/pm" }
+        out.push(if out.is_empty() { "a" } else { " \u{251c}$label: a\u{2524}" })
+    }
+    if hour && !minute && second { out.push(" (second: s)") }
+    if hour && !minute && fraction { out.push(if second { ".f" } else { " \u{251c}F14: f\u{2524}" }) }
+    if f.time_zone_name.len() > 0 { out.push(if out.is_empty() { "z" } else { " z" }) }
+    out
+}
+
+fn two(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+fn DateTimeFormat.year_text(f: DateTimeFormat, m: Moment) -> str {
+    let y = m.f.year
+    // Without an era, years before 1 count down from there: 0 is 1 BC and prints as 1.
+    let shown = if y <= 0 { 1 - y } else { y }
+    if f.year == "2-digit" || (f.date_style == "short" && f.locale.area != .Gb) { two(shown % 100) } else { "$shown" }
+}
+
+/// Writes a pattern; digits stand for the fields of `end`.
+fn DateTimeFormat.push_pattern(f: DateTimeFormat, mut out: Vec<Part>, pattern: str, start: Moment, end: Moment) {
+    let literal: str = ""
+    // In `(day: D)` and its like only what follows the colon is a field.
+    let label = false
+    for u in jslib.units_of(pattern) {
+        let c = if u < 128 { u.to_u8() } else { 0 }
+        let part = if label { Option<Part>.None } else { f.piece(c, start, end) }
+        if part is .Some(p) {
+            if literal.len() > 0 { push(mut out, "literal", literal) }
+            literal = ""
+            out.push(p)
+            continue
+        }
+        if c == '(' || u == 0x251c { label = true }
+        if c == ':' { label = false }
+        literal.push_scalar(u.to_u32())
+    }
+    if literal.len() > 0 { push(mut out, "literal", literal) }
+}
+
+fn DateTimeFormat.piece(f: DateTimeFormat, c: u8, start: Moment, end: Moment) -> Option<Part> {
+    let m = if c >= '1' && c <= '7' { end } else { start }
+    // A width the script picks for the day or the month turns the pattern's own padding off.
+    let own = f.weekday.len() > 0 || (f.day != "2-digit" && f.month != "2-digit")
+    let long = f.date_style == "full" || f.date_style == "long"
+    let (kind, text): (str, str) = match c {
+        'W' | '1' => ("weekday", name_of(WEEKDAY_NAMES[m.f.weekday.to_u64()], if long { "long" } else { f.weekday })),
+        'Y' | '2' => ("year", f.year_text(m)),
+        'M' | '3' | 'm' | '5' => ("month", match f.month {
+            "numeric" => if (c == 'm' || c == '5') && own { two(m.f.month + 1) } else { "${m.f.month + 1}" },
+            "2-digit" => two(m.f.month + 1),
+            "" => match f.date_style {
+                "" | "short" => if c == 'm' || c == '5' { two(m.f.month + 1) } else { "${m.f.month + 1}" },
+                "medium" => f.month_name(m, "short"),
+                _ => MONTH_NAMES[m.f.month.to_u64()].clone(),
+            },
+            _ => f.month_name(m, f.month),
+        }),
+        'D' | '4' | 'd' | '6' => ("day", if ((c == 'd' || c == '6') && own) || f.day == "2-digit" { two(m.f.day) } else { "${m.f.day}" }),
+        'G' | '7' => ("era", match f.era {
+            "long" => if m.f.year > 0 { "Anno Domini" } else { "Before Christ" },
+            "narrow" => if m.f.year > 0 { "A" } else { "B" },
+            _ => if m.f.year > 0 { "AD" } else { "BC" },
+        }),
+        'h' | 'H' => {
+            let h = match f.hour_cycle {
+                "h12" => (m.f.hour + 11) % 12 + 1,
+                "h11" => m.f.hour % 12,
+                "h24" => if m.f.hour == 0 { 24 } else { m.f.hour },
+                _ => m.f.hour,
+            }
+            ("hour", if c == 'H' { two(h) } else { "$h" })
+        },
+        'i' => ("minute", "${m.f.minute}"),
+        'I' => ("minute", two(m.f.minute)),
+        's' => ("second", "${m.f.second}"),
+        'S' => ("second", two(m.f.second)),
+        'f' => {
+            let text: str = "${m.f.ms}"
+            while text.len() < 3 { text = "0$text" }
+            ("fractionalSecond", text[..f.fractional_digits].clone())
+        },
+        'a' => ("dayPeriod", f.period_text(m)),
+        'z' => ("timeZoneName", f.zone_text(m.t)),
+        _ => return .None,
+    }
+    .Some(Part { kind, text })
+}
+
+/// A weekday or month name cut to a width.
+fn name_of(full: str, width: str) -> str {
+    match width {
+        "narrow" => full[..1].clone(),
+        "short" => full[..3].clone(),
+        _ => full.clone(),
+    }
+}
+
+fn DateTimeFormat.month_name(f: DateTimeFormat, m: Moment, width: str) -> str {
+    if width == "short" && m.f.month == 8 && f.locale.area != .Us { return "Sept" }
+    name_of(MONTH_NAMES[m.f.month.to_u64()], width)
+}
+
+fn DateTimeFormat.period_text(f: DateTimeFormat, m: Moment) -> str {
+    let h = m.f.hour
+    if f.day_period.is_empty() {
+        if f.locale.area == .Us { if h < 12 { return "AM" } else { return "PM" } }
+        return if h < 12 { "am" } else { "pm" }
+    }
+    if h == 12 && m.f.minute == 0 && m.f.second == 0 { return if f.day_period == "narrow" { "n" } else { "noon" } }
+    if h < 12 { "in the morning" } else if h >= 12 && h < 18 { "in the afternoon" } else if h >= 18 && h < 21 { "in the evening" } else { "at night" }
+}
+
+fn DateTimeFormat.zone_text(f: DateTimeFormat, t: f64) -> str {
+    let width = if f.time_style.len() > 0 { if f.time_style == "full" { "long" } else { "short" } } else { f.time_zone_name }
+    let seconds = f.zone.at(t).seconds
+    match width {
+        "long" => f.zone.long_name(t),
+        "short" => f.zone.short_name(t),
+        "shortOffset" => jslib.date.short_offset(seconds),
+        _ => "GMT${jslib.date.offset_text(seconds, true)}",
+    }
+}
