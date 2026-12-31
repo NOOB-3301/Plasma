@@ -11,7 +11,7 @@ pub const NIL: u32 = 0
 /// `list` = list index, `name` = index into `Ast.names`, `fn` = index into `Ast.fns`,
 /// `scope` = index into `Ast.scopes`, `op` = an `Op` tag, `flag` = 0 or 1.
 ///
-/// The parser refuses code nested more than 2,000 deep, so recursion over the tree is safe, with three
+/// The parser refuses code nested more than 2,000 deep, so recursion over the tree is safe, with two
 /// exceptions that must be walked in a loop because real code makes them very long: the left side of
 /// Binary, Logical, Member, Index, Call and TaggedTemplate, and the `else` of If.
 ///
@@ -240,7 +240,7 @@ pub struct Fn {
     pub body: u32 = 0          // Block node, or an expression node when `expr_body`
     pub scope: u32 = 0         // scope of parameters and (when there is no `body_scope`) the body's top level. The body Block's own `b` is 0
     /// Separate scope of the body's top level when parameters have expressions, else 0. A Var in it with
-    /// the name of a Param or FnName in `scope` starts with that binding's value.
+    /// the name of a Param, or `arguments`, in `scope` starts with that binding's value.
     pub body_scope: u32 = 0
     pub length: u32 = 0        // expected argument count, for `.length`
     /// Register-allocated local slots used by all scopes in this function; scopes that can't be live
