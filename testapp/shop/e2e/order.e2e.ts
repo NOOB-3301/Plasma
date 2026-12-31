@@ -12,7 +12,7 @@ test("the total is the items plus shipping", async ({ screen }) => {
 test("shows an order without writing errors to the console", async ({ screen, app }) => {
   await open(screen, "/orders/1002");
   await expect(screen.getByRole("heading", "Order 1002")).toBeVisible();
-  await expect(screen.getByTestId("total")).toHaveText("$1,708.47");
+  await expect(screen.getByTestId("total")).toHaveText("$5,963.29");
   expect((await app.logs.snapshot()).filter((l) => l.level === "error").map((l) => l.text)).toEqual([]);
   expect(await app.errors.snapshot()).toEqual([]);
 });

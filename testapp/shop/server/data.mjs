@@ -15,8 +15,8 @@ export function seed() {
   }));
   const orders = Array.from({ length: 57 }, (_, i) => {
     const items = Array.from({ length: 1 + (i % 3) }, (_, k) => {
-      const p = products[(i * 5 + k * 11) % products.length];
-      return { id: k + 1, name: p.name, quantity: 1 + ((i + k) % 3), price: p.price };
+      const p = products[(i * 5 + k * 11 + 4) % products.length];
+      return { id: k + 1, name: p.name, quantity: 1 + ((i * 3 + k) % 7), price: p.price };
     });
     const shipping = i % 4 === 0 ? 0 : 795;
     return {

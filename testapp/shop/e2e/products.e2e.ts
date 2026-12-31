@@ -69,7 +69,7 @@ test("a double click saves one product", async ({ screen }) => {
 test("loads more products while scrolling, and searches them", async ({ screen }) => {
   await open(screen, "/products");
   await expect(screen.getByTestId("count")).toHaveText(/^(15|30) of 60 products$/);
-  for (let i = 0; i < 4; i++) await screen.scrollTo("bottom");
+  await expect.poll(async () => { await screen.scrollTo("bottom"); return screen.getByTestId("count").textContent(); }).toBe("60 of 60 products");
   await expect(screen.getByText("That is all of them")).toBeVisible();
   await expect(screen.getByRole("list", "Products").getByRole("listitem")).toHaveCount(60);
   await screen.getByLabel("Search products").fill("SKU-01");

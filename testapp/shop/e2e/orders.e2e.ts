@@ -4,7 +4,7 @@ test("lists twenty orders with dates and amounts", async ({ screen }) => {
   await open(screen, "/orders");
   await expect(rows(screen)).toHaveCount(20);
   await expect(screen.getByTestId("count")).toHaveText("57 orders");
-  await expect(rows(screen).nth(1).getByRole("cell")).toHaveText(["#1002", "Edsger Knuth", "22 Jan 2026", "paid", "$1,708.47", ""]);
+  await expect(rows(screen).nth(1).getByRole("cell")).toHaveText(["#1002", "Edsger Knuth", "22 Jan 2026", "paid", "$5,963.29", ""]);
 });
 
 test("refunds an order from the row menu", async ({ screen }) => {
@@ -22,13 +22,13 @@ test("sorts by total as numbers, both ways", async ({ screen }) => {
   const totals = async () => (await screen.getByRole("cell", /^\$/).allTextContents()).map((t) => Number(t.replace(/[$,]/g, "")));
   await screen.getByRole("button", "Total").click();
   await expect(screen.getByRole("columnheader", "Total")).toHaveAttribute("aria-sort", "ascending");
-  await expect(rows(screen).first()).toContainText("$9.50");
+  await expect(rows(screen).first()).toContainText("$263.86");
   const up = await totals();
   expect(up).toHaveLength(20);
   expect(up).toEqual([...up].sort((a, b) => a - b));
   await screen.getByRole("button", "Total").click();
   await expect(screen.getByRole("columnheader", "Total")).toHaveAttribute("aria-sort", "descending");
-  await expect(rows(screen).first()).not.toContainText("$9.50");
+  await expect(rows(screen).first()).toContainText("$11,328.41");
   const down = await totals();
   expect(down).toEqual([...down].sort((a, b) => b - a));
 });
