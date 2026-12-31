@@ -1,3 +1,5 @@
 Package {
     name: "page"
+    caps: []
+    deps: [Dep { name: "dom" }, Dep { name: "css" }]
 }

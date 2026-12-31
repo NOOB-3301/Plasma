@@ -1,4 +1,5 @@
 Package {
     name: "js"
     caps: []
+    deps: [Dep { name: "page" }, Dep { name: "dom" }]
 }
