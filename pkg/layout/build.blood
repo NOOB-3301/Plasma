@@ -29,7 +29,7 @@ pub fn sync<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node:
     if !s.has(node) || s.get(node).display == css.Display.None { return true }
     let old = t.b[b]
     let light = light_dirty(doc, node)
-    if dirty || light || old.kind == .Replaced {
+    if dirty || light || old.kind == .Replaced || has(old.flags, CONTROL) {
         let new = principal(doc, s, node, has(old.flags, BLOCKIFIED))
         let same_kind = new.kind == old.kind || (plain(new.kind) && plain(old.kind))
         if !same_kind || (new.flags & PLACE) != (old.flags & PLACE) { return true }
@@ -132,7 +132,10 @@ pub fn Tree.sweep(mut t: Tree) {
         let x = t.b[b]
         if x.node != 0 && !has(x.flags, ANON) && x.pseudo == .None && t.box_of(x.node) == b { t.of[x.node] = 0 }
         if x.kind == .Table { t.tables[x.extra] = Table {} }
-        if x.kind == .Text && x.extra != 0 { t.gen[x.extra] = "" }
+        if x.kind == .Text && x.extra != 0 {
+            t.gen[x.extra] = ""
+            let _ = t.placeholders.remove(b)
+        }
         if t.controls.contains(b) { let _ = t.controls.remove(b) }
         t.b[b] = Bx {}
         t.free.push(b)
@@ -199,9 +202,19 @@ pub fn is_replaced(doc: dom.Doc, node: u32) -> bool {
     if doc.nodes[node].ns == dom.Ns.Svg { return doc.nodes[node].name == dom.names.SVG }
     if doc.nodes[node].ns != dom.Ns.Html { return false }
     match doc.nodes[node].name {
-        dom.names.IMG | dom.names.INPUT | dom.names.TEXTAREA | dom.names.SELECT | dom.names.CANVAS | dom.names.VIDEO
-        | dom.names.IFRAME | dom.names.EMBED | dom.names.PROGRESS | dom.names.METER | dom.names.AUDIO => true
-        dom.names.OBJECT => false
+        dom.names.IMG | dom.names.CANVAS | dom.names.VIDEO | dom.names.IFRAME | dom.names.EMBED | dom.names.PROGRESS | dom.names.METER
+        | dom.names.AUDIO => true
+        dom.names.INPUT => doc.input_type(node) is .Checkbox | .Radio | .Range | .Color | .Image | .File
+        _ => false
+    }
+}
+
+/// Form controls that show text of their own.
+pub fn is_text_box(doc: dom.Doc, node: u32) -> bool {
+    if doc.nodes[node].ns != dom.Ns.Html { return false }
+    match doc.nodes[node].name {
+        dom.names.TEXTAREA | dom.names.SELECT => true
+        dom.names.INPUT => !is_replaced(doc, node)
         _ => false
     }
 }
@@ -218,7 +231,13 @@ fn principal(doc: dom.Doc, s: css.Styles, node: u32, item: bool) -> Bx {
     if is_replaced(doc, node) {
         if x.kind == .Inline || has(x.flags, INLINE) { x.flags = x.flags | INLINE }
         x.kind = .Replaced
-        x.flags = (x.flags | BFC | SHRINK) & ~(RTL | INLINES)
+        x.flags = (x.flags | BFC | SHRINK) & ~RTL
+        return x
+    }
+    if is_text_box(doc, node) {
+        x.kind = .Block
+        x.flags = x.flags | BFC | SHRINK | CONTROL
+        if name != dom.names.SELECT && !(name == dom.names.INPUT && doc.input_type(node).is_button()) { x.flags = x.flags | SCROLLS }
         return x
     }
     if html {
@@ -302,7 +321,14 @@ fn fill<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
     }
     if x.kind is .Br | .Inline | .Block | .Cell | .Caption { t.b[b].fm = font_line(mut t, mut f, inh, s.pool) }
     if x.kind == .Br { return }
-    if x.pseudo != .None {
+    if has(x.flags, CONTROL) {
+        measure_control(mut t, doc, s, mut f, b)
+        let (text, placeholder) = control_text(doc, x.node)
+        if text.len() > 0 {
+            gen_text(mut t, mut f, s, b, x.node, .None, move text)
+            if placeholder { let _ = t.placeholders.insert(t.b[b].last) }
+        }
+    } else if x.pseudo != .None {
         generated(mut t, doc, s, mut f, b)
     } else {
         children(mut t, doc, s, mut f, b, x.node)
@@ -393,7 +419,7 @@ priv fn child<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, p: 
         gen_text(mut t, mut f, s, p, node, .None, "\u{200b}")
         return
     }
-    if doc.is_html(node, dom.names.INPUT) && doc.attr_is(node, dom.names.TYPE, "hidden") { return }
+    if doc.is_input(node, .Hidden) { return }
     let b = new_box(mut t, principal(doc, s, node, item))
     set_of(mut t, node, b)
     attach(mut t, p, b)

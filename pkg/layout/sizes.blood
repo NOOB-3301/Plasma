@@ -203,7 +203,10 @@ pub fn intrinsic(mut t: Tree, e: Env, b: u32) {
     if !has(x.flags, EDGES) { set_edges(mut t, e, b, std.f32.NAN) }
     let s = sty(e, x)
     let r: (f32, f32) = (0.0, 0.0)
-    if s.contain_size || s.container is .InlineSize | .Size {
+    if has(x.flags, CONTROL) {
+        let n = t.controls.lookup(b) ?? Natural { w: 0.0, h: 0.0 }
+        r = (n.w, n.w)
+    } else if s.contain_size || s.container is .InlineSize | .Size {
         r = (0.0, 0.0)
     } else {
         r = match x.kind {
@@ -281,6 +284,7 @@ pub fn contribution(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
             intrinsic(mut t, e, b)
             lo = t.b[b].min_c
             hi = t.b[b].max_c
+            if has(t.b[b].flags, CONTROL) && e.styles.pool.has_pct(s.width) { lo = t.b[b].bph() }
             if !nan(w) {
                 lo = fmax(lo, w)
                 hi = lo

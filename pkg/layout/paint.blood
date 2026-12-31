@@ -5,7 +5,7 @@ namespace layout
 @repr(u8)
 pub enum PaintKind {
     Box          // background, border and shadow of `b`; emitted for every visible box, drawn or not
-    Content      // an image, svg or form control inside `b`
+    Content      // an image, svg, checkbox or the like inside `b`
     Frag         // fragment `frag` of the line container `b`: text, or an inline box's background and border
     Marker       // the outside marker of list item `b`
     Outline      // outline of `b`
@@ -135,10 +135,10 @@ priv fn place(mut t: Tree, e: Env, mut p: Painter, b: u32, ctx: u32) {
     me.cx = me.x
     me.cy = me.y
     me.cclip = me.clip
-    if x.kind != .Inline && (s.overflow_x != css.Overflow.Visible || s.overflow_y != css.Overflow.Visible) && !viewport_overflow(t, e, b) {
+    if x.kind != .Inline && (has(x.flags, CONTROL) || s.overflow_x != css.Overflow.Visible || s.overflow_y != css.Overflow.Visible) && !viewport_overflow(t, e, b) {
         let r = Rect { x: me.x + x.b.l, y: me.y + x.b.t, w: fmax(x.w - x.b.l - x.b.r, 0.0), h: fmax(x.h - x.b.t - x.b.b, 0.0) }
-        if s.overflow_x == .Visible { r = Rect { x: -1.0e7, w: 2.0e7, ..r } }
-        if s.overflow_y == .Visible { r = Rect { y: -1.0e7, h: 2.0e7, ..r } }
+        if s.overflow_x == .Visible && !has(x.flags, CONTROL) { r = Rect { x: -1.0e7, w: 2.0e7, ..r } }
+        if s.overflow_y == .Visible && !has(x.flags, CONTROL) { r = Rect { y: -1.0e7, h: 2.0e7, ..r } }
         p.out.clips.push(Clip { parent: me.clip, xf: me.xf, r, b })
         me.cclip = (p.out.clips.len() - 1).to_u32()
         let (sx, sy) = t.scroll_of(e, b)

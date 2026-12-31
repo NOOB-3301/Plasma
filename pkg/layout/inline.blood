@@ -575,29 +575,14 @@ priv fn has_text(i: Ifc, f0: u64) -> bool {
     false
 }
 
-priv fn type_is(e: Env, z: Bx, v: str) -> bool { e.doc.attr_is(z.node, dom.names.TYPE, v) }
-
 /// The baseline of an inline-level box, from its border top.
 priv fn atomic_base(t: Tree, e: Env, z: Bx) -> f32 {
     let bottom = z.h + z.m.b
     if z.kind == .Replaced {
-        // Text fields and drop-downs line their text up with the line; the rest stand on it.
-        let name = e.doc.nodes[z.node].name
-        if e.doc.nodes[z.node].ns != dom.Ns.Html { return bottom }
-        if name == dom.names.INPUT {
-            let fl = t.fonts[z.fm]
-            if type_is(e, z, "checkbox") || type_is(e, z, "radio") { return z.h }
-            if type_is(e, z, "image") || type_is(e, z, "range") || type_is(e, z, "color") { return bottom }
-            return z.b.t + z.p.t + (z.h - z.bpv() - (fl.ascent + fl.descent)) / 2.0 + fl.ascent
-        }
-        if name == dom.names.SELECT && !e.doc.has_attr(z.node, dom.names.MULTIPLE) {
-            let fl = t.fonts[z.fm]
-            return z.b.t + z.p.t + (z.h - z.bpv() - (fl.ascent + fl.descent)) / 2.0 + fl.ascent
-        }
-        return bottom
+        return if e.doc.nodes[z.node].ns == dom.Ns.Html && e.doc.nodes[z.node].name == dom.names.INPUT && e.doc.input_type(z.node) is .Checkbox | .Radio { z.h } else { bottom }
     }
     if z.kind is .Flex | .Grid | .Table { return if nan(z.base) { bottom } else { z.base } }
-    if has(z.flags, SCROLLS) && !has(z.flags, BUTTON) { return bottom }
+    if has(z.flags, SCROLLS) && !has(z.flags, BUTTON | CONTROL) { return bottom }
     if nan(z.last_base) { bottom } else { z.last_base }
 }
 

@@ -63,7 +63,7 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
                 return
             }
             // A block whose content doesn't look at its height only changes its own height.
-            if x.l_cons.w == c.w && x.kind is .Block | .Cell | .Caption && !has(x.flags, PCT_H | BUTTON) && sty(e, x).column_count == 0 {
+            if x.l_cons.w == c.w && x.kind is .Block | .Cell | .Caption && !has(x.flags, PCT_H | BUTTON | CONTROL) && sty(e, x).column_count == 0 {
                 let h = final_h(c, x.auto_h)
                 t.b[b].h = h
                 t.b[b].l_h = h
@@ -91,7 +91,7 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
     t.b[b].base = std.f32.NAN
     t.b[b].last_base = std.f32.NAN
     match x.kind {
-        .Replaced => { t.b[b].auto_h = if nan(c.h) { t.b[b].bpv() } else { c.h } }
+        .Replaced => { t.b[b].auto_h = if nan(c.h) { replaced_size(mut t, e, b, c.w, c.h, c.w).1 } else { c.h } }
         .Flex => lay_flex(mut t, e, b, c)
         .Grid => lay_grid(mut t, e, b, c)
         .Table => lay_table(mut t, e, b, c)
@@ -104,6 +104,7 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
             }
         }
     }
+    if has(x.flags, CONTROL) { place_control_text(mut t, e, b, c) }
     let auto_h = t.b[b].auto_h
     let h = final_h(c, auto_h)
     t.b[b].h = h
@@ -133,6 +134,30 @@ pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) 
 pub fn lay_root(mut t: Tree, e: Env, b: u32, c: Cons) {
     let bf = Bfc {}
     lay(mut t, e, b, c, mut bf, 0.0, 0.0)
+}
+
+/// The text of a field or drop-down is one line in the middle of its height; a textarea starts at the top.
+priv fn place_control_text(mut t: Tree, e: Env, b: u32, c: Cons) {
+    let x = t.b[b]
+    let n = t.controls.lookup(b) ?? Natural { w: 0.0, h: 0.0 }
+    let text = x.auto_h - x.bpv()
+    let auto_h = n.h + x.bpv()
+    t.b[b].auto_h = auto_h
+    if !one_line(e, x) { return }
+    let fl = t.fonts[x.fm]
+    let inner = final_h(c, auto_h) - x.bpv()
+    if text > 0.0 { shift_content(mut t, b, (inner - text) / 2.0) }
+    t.b[b].base = x.b.t + x.p.t + (inner - fl.line) / 2.0 + fl.up
+    t.b[b].last_base = t.b[b].base
+}
+
+/// A form control whose text is a single line: anything but a textarea or list box.
+fn one_line(e: Env, x: Bx) -> bool {
+    match e.doc.nodes[x.node].name {
+        dom.names.TEXTAREA => false
+        dom.names.SELECT => e.doc.is_dropdown(x.node)
+        _ => true
+    }
 }
 
 /// Button content sits in the middle of the height.

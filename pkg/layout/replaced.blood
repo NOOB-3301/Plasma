@@ -144,7 +144,6 @@ pub fn measure_control<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut 
     let fm = font_line(mut t, mut f, st.inh, s.pool)
     t.b[b].fm = fm
     let m = t.fonts[fm]
-    let none = std.f32.NAN
     let n = Natural { w: 0.0, h: 0.0 }
     if doc.nodes[node].ns == dom.Ns.Svg {
         n = Natural { w: attr_px(doc, node, dom.names.WIDTH), h: attr_px(doc, node, dom.names.HEIGHT) }
@@ -171,22 +170,18 @@ pub fn measure_control<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut 
         }
         dom.names.SELECT => { n = select_size(t, doc, s, mut f, node, fm) }
         dom.names.INPUT => {
-            let kind = std.text.ascii_lower_str(doc.attr_or_empty(node, dom.names.TYPE).to_owned())
-            match kind {
-                "checkbox" | "radio" => { n = Natural { w: 13.0, h: 13.0 } }
-                "range" => { n = Natural { w: 129.0, h: 16.0 } }
-                "color" => { n = Natural { w: 44.0, h: 23.0 } }
-                "button" | "submit" | "reset" => {
-                    let label = if doc.attr(node, dom.names.VALUE) is .Some(v) { v.to_owned() } else if kind == "submit" { "Submit" } else if kind == "reset" { "Reset" } else { "" }
-                    n = Natural { w: width_in(t, mut f, fm, label), h: m.line }
-                }
-                "image" => { if t.natural.lookup(node) is .Some(v) { n = v } }
-                "file" => { n = Natural { w: m.zero * 34.0, h: m.line + 6.0 } }
-                "date" => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy") + 33.0, h: m.line } }
-                "time" => { n = Natural { w: width_in(t, mut f, fm, "--:-- --") + 33.0, h: m.line } }
-                "datetime-local" => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy, --:-- --") + 33.0, h: m.line } }
-                "month" => { n = Natural { w: width_in(t, mut f, fm, "---------- ----") + 33.0, h: m.line } }
-                "week" => { n = Natural { w: width_in(t, mut f, fm, "Week --, ----") + 33.0, h: m.line } }
+            match doc.input_type(node) {
+                .Checkbox | .Radio => { n = Natural { w: 13.0, h: 13.0 } }
+                .Range => { n = Natural { w: 129.0, h: 16.0 } }
+                .Color => { n = Natural { w: 44.0, h: 23.0 } }
+                .Submit | .Reset | .Button => { n = Natural { w: width_in(t, mut f, fm, control_text(doc, node).0), h: m.line } }
+                .Image => { if t.natural.lookup(node) is .Some(v) { n = v } }
+                .File => { n = Natural { w: m.zero * 34.0, h: m.line + 6.0 } }
+                .Date => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy") + PICKER, h: m.line } }
+                .Time => { n = Natural { w: width_in(t, mut f, fm, "--:-- --") + PICKER, h: m.line } }
+                .DateTimeLocal => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy, --:-- --") + PICKER, h: m.line } }
+                .Month => { n = Natural { w: width_in(t, mut f, fm, "---------- ----") + PICKER, h: m.line } }
+                .Week => { n = Natural { w: width_in(t, mut f, fm, "Week --, ----") + PICKER, h: m.line } }
                 _ => {
                     let size = attr_count(doc, node, dom.names.SIZE, 20)
                     let w = std.f32.ceil(m.avg_char * size)
@@ -197,7 +192,6 @@ pub fn measure_control<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut 
         }
         _ => {}
     }
-    let _ = none
     t.controls.insert(b, n)
 }
 
@@ -206,21 +200,63 @@ priv fn attr_count(doc: dom.Doc, node: u32, name: u32, default: i64) -> f32 {
     default.to_f32()
 }
 
+/// Room for the calendar or clock button and the padding of date fields.
+const PICKER: f32 = 33.0
+
+/// What a form control shows as text, and whether that is its placeholder.
+pub fn control_text(doc: dom.Doc, node: u32) -> (str, bool) {
+    let name = doc.nodes[node].name
+    if name == dom.names.SELECT {
+        if doc.is_dropdown(node) {
+            let o = doc.selected_option(node)
+            return (if o == 0 { "" } else { option_label(doc, o) }, false)
+        }
+        let out = ""
+        let o = doc.next_option(node, 0)
+        while o != 0 {
+            if out.len() > 0 { out.push("\n") }
+            out.push(option_label(doc, o))
+            o = doc.next_option(node, o)
+        }
+        return (out, false)
+    }
+    let v = doc.value(node)
+    if name == dom.names.INPUT {
+        match doc.input_type(node) {
+            .Submit => { return (if doc.has_attr(node, dom.names.VALUE) { v } else { "Submit" }, false) }
+            .Reset => { return (if doc.has_attr(node, dom.names.VALUE) { v } else { "Reset" }, false) }
+            .Button => { return (v, false) }
+            .Password => {
+                let out = ""
+                for _ in 0..dom.len16(v) { out.push("\u{2022}") }
+                v = out
+            }
+            .Date => {
+                return (if v.len() == 10 { "${v[5..7]}/${v[8..10]}/${v[0..4]}" } else { "mm/dd/yyyy" }, false)
+            }
+            .Time | .Month | .Week | .DateTimeLocal => { return (v, false) }
+            _ => {}
+        }
+    }
+    if v.len() > 0 { return (v, false) }
+    (doc.attr_or_empty(node, dom.names.PLACEHOLDER).to_owned(), true)
+}
+
+priv fn option_label(doc: dom.Doc, o: u32) -> str {
+    let l = doc.attr_or_empty(o, dom.names.LABEL).to_owned()
+    if l.len() > 0 { l } else { doc.option_text(o) }
+}
+
 /// Space the drop-down arrow and the padding inside a select take beside the widest option.
 const SELECT_START: f32 = 4.0
 const SELECT_END: f32 = 19.0
 
 priv fn select_size<F: Shaper>(t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node: u32, fm: u32) -> Natural {
     let widest: f32 = 0.0
-    let c = doc.next_in(node, node)
+    let c = doc.next_option(node, 0)
     while c != 0 {
-        if doc.is_html(c, dom.names.OPTION) {
-            let label = if doc.attr(c, dom.names.LABEL) is .Some(l) && l.len() > 0 { l.to_owned() } else { squeeze(doc.text_content(c)) }
-            let w = width_in(t, mut f, fm, label)
-            if !doc.is_html(doc.nodes[c].parent, dom.names.SELECT) { w += 0.0 }
-            widest = fmax(widest, w)
-        }
-        c = doc.next_in(c, node)
+        widest = fmax(widest, width_in(t, mut f, fm, option_label(doc, c)))
+        c = doc.next_option(node, c)
     }
     let m = t.fonts[fm]
     let multiple = doc.has_attr(node, dom.names.MULTIPLE)

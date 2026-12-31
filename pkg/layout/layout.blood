@@ -18,7 +18,7 @@ pub enum Kind {
     Inline       // span and friends; its geometry is the union of its fragments
     Text
     Br
-    Replaced     // img, svg, form controls: sized by itself, no boxes inside
+    Replaced     // img, svg, checkbox and the like: sized by itself, no boxes inside
     Flex
     Grid
     Table
@@ -49,6 +49,7 @@ pub const BLOCKIFIED: u32 = 0x800    // built as a flex or grid item
 pub const STATIC_INLINE: u32 = 0x1000 // out of flow, but was inline: static position is in the line
 pub const RTL: u32 = 0x2000
 pub const SCROLLS: u32 = 0x4000      // scroll container (overflow hidden, auto or scroll)
+pub const CONTROL: u32 = 0x8000      // a form control with text in it: `controls` has its default size
 // Bx.flags: what layout found out
 pub const PCT_H: u32 = 0x1_0000      // content depends on this box's definite height
 pub const FLOATS_OUT: u32 = 0x2_0000 // holds floats that belong to an outer formatting context
@@ -285,7 +286,8 @@ pub struct Tree {
     pub font_index: Map<FontKey, u32> = Map.new()
     priv last_font: u32 = 0
     priv last_key: FontKey = FontKey { font: 0, size: 0, weight: 0, slant: 0, features: 0, variant: 0, letter: 0, word: 0, line: 0 }
-    pub gen: Vec<str> = [""]         // generated text of pseudo-elements and markers
+    pub gen: Vec<str> = [""]         // generated text of pseudo-elements, markers and form controls
+    pub placeholders: Set<u32> = Set.new() // text boxes that show a placeholder
     pub natural: Map<u32, Natural> = Map.new() // loaded image sizes by element, see `set_natural`
     pub controls: Map<u32, Natural> = Map.new() // default content size of form controls, by box
     pub oofs: Vec<u32> = []

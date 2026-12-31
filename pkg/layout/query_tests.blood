@@ -151,3 +151,26 @@ test "form controls have their usual sizes" {
     assert p.at("i") == "8 36 20 10"
     assert p.at("a").ends_with("50 30")
 }
+
+test "text fields: value, placeholder, and a textarea that scrolls" {
+    let p = page_at("<div><input id=t value=\"abc\" style=\"w:50;h:30\">x</div><textarea id=a rows=2 cols=4 style=\"white-space:pre-wrap\">aaa bbb ccc ddd</textarea>", 800.0, 300.0)
+    let b = p.t.box_of(p.id("t"))
+    let k = p.t.b[p.t.b[b].first]
+    assert "${num(k.x)} ${num(k.y)} ${num(k.w)}" == "0 10 30"
+    assert size(mut p, "a") == "40 40"
+    assert p.at("a") == "0 30 40 20"
+    p.doc.set_value(p.id("t"), "")
+    p.doc.set_attr(p.id("t"), dom.names.PLACEHOLDER, "name")
+    p.relayout()
+    b = p.t.box_of(p.id("t"))
+    assert p.t.placeholders.contains(p.t.b[b].first)
+    assert p.t.raw_text(p.doc, p.t.b[b].first) == "name"
+}
+
+test "a drop-down is as wide as its widest option" {
+    let p = page_at("<select id=s><option>a</option><option id=o>bbbb</option></select>", 800.0, 300.0)
+    assert p.at("s") == "0 0 63 10"
+    p.doc.set_selected(p.id("o"), true)
+    p.relayout()
+    assert p.t.raw_text(p.doc, p.t.b[p.t.box_of(p.id("s"))].first) == "bbbb"
+}
