@@ -1,0 +1,40 @@
+/// Compiled regular expressions, kept by number. The RegExp class builds on these.
+namespace js
+
+/// Compiles a pattern, or finds the program compiled before. NONE when it threw a SyntaxError.
+pub fn Rt.regex_compile(mut rt: Rt, source: u64, flags: u64) -> u32 {
+    let src: str = rt.to_utf8(source)
+    let fl: str = rt.to_utf8(flags)
+    let key: str = "$fl/$src"
+    let st: Text = rt.text(source)
+    if !st.wide { if rt.regex_ids.get_view(key) is .Some(i) { return i } }
+    let ft: Text = rt.text(flags)
+    let fu: Vec<u16> = rt.units(ft)
+    let .Some(f) = jslib.regex.Flags.parse(.Utf16(fu)) else {
+        rt.throw_syntax("Invalid flags supplied to RegExp constructor '$fl'")
+        return NONE
+    }
+    let su: Vec<u16> = rt.units(st)
+    let why: str = ""
+    let r: Option<jslib.regex.Regex> = .None
+    try { r = .Some(jslib.regex.compile(.Utf16(su), f)?) } catch { e => { why = e.describe(src, fl) } }
+    match r {
+        .Some(x) => {
+            rt.regexes.push(move x)
+            let id: u32 = (rt.regexes.len() - 1).to_u32()
+            if !st.wide { rt.regex_ids.insert(key, id) }
+            id
+        }
+        .None => { rt.throw_syntax(why); NONE }
+    }
+}
+
+/// Matches at or after unit `from`. The groups are then in `rt.matcher`. False also when it threw.
+pub fn Rt.regex_exec(mut rt: Rt, id: u32, s: u64, from: u64, sticky: bool) -> bool {
+    let t: Text = rt.text(s)
+    let r: jslib.regex.Outcome = .NotFound
+    if t.wide { let u: Vec<u16> = rt.units(t); r = rt.regexes[id].exec(.Utf16(u), from, sticky, mut rt.matcher) }
+    else { r = rt.regexes[id].exec(.Latin1(rt.bytes[t.off..t.off + t.len]), from, sticky, mut rt.matcher) }
+    if r is .TooLong { rt.throw_new(C_ERROR, "Regular expression backtracks too much"); return false }
+    r is .Found
+}

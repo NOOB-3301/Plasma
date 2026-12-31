@@ -27,12 +27,12 @@ pub fn add_shim(mut rt: js.Rt) {
     rt.method(at, "cut", 0, shim_cut)
     rt.method(at, "imul", 0, shim_imul)
     rt.method(at, "floor", 0, shim_floor)
-    let a: u64 = rt.get_named(f, "unit")
-    let b: u64 = rt.get_named(f, "make")
-    let c: u64 = rt.get_named(f, "cut")
-    let d: u64 = rt.get_named(f, "imul")
-    let e: u64 = rt.get_named(f, "floor")
-    if rt.call(f, js.UNDEF, [a, b, c, d, e]) == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t") }
+    rt.method(at, "compile", 0, shim_compile)
+    rt.method(at, "exec", 0, shim_exec)
+    rt.method(at, "install", 0, shim_install)
+    let helpers: Vec<u64> = []
+    for n in ["unit", "make", "cut", "imul", "floor", "compile", "exec", "install"] { helpers.push(rt.get_named(f, n)) }
+    if rt.call(f, js.UNDEF, helpers) == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t") }
     rt.unroot_to(rt.root_mark() - 1)
 }
 fn shim_unit(mut rt: js.Rt, a: js.Args) -> u64 {
@@ -155,4 +155,26 @@ pub fn settle(mut rt: js.Rt) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for b in bad { if b != "" { out.push(b.clone()) } }
     out
+}
+fn shim_compile(mut rt: js.Rt, a: js.Args) -> u64 {
+    let id: u32 = rt.regex_compile(rt.arg(a, 0), rt.arg(a, 1))
+    if id == js.NONE { js.EXC } else { js.uint(id.to_u64()) }
+}
+fn shim_exec(mut rt: js.Rt, a: js.Args) -> u64 {
+    let id: u32 = js.as_int(rt.arg(a, 0)).to_u32()
+    let from: u64 = js.f64_of(rt.arg(a, 2)).to_u64()
+    if !rt.regex_exec(id, rt.arg(a, 1), from, rt.arg(a, 3) == js.TRUE) { return if rt.exc != js.UNDEF { js.EXC } else { js.NULL } }
+    let out: Vec<u64> = []
+    for i in 0..rt.regexes[id].captures {
+        out.push(if rt.matcher.start(i) is .Some(x) { js.uint(x) } else { js.int(-1) })
+        out.push(if rt.matcher.end(i) is .Some(x) { js.uint(x) } else { js.int(-1) })
+    }
+    rt.new_array(out)
+}
+fn shim_install(mut rt: js.Rt, a: js.Args) -> u64 {
+    let c: u64 = rt.arg(a, 0)
+    rt.ctors[js.C_REGEXP] = js.ref_of(c).to_u32()
+    let p: u64 = rt.get_named(c, "prototype")
+    rt.protos[js.C_REGEXP] = js.ref_of(p).to_u32()
+    js.UNDEF
 }

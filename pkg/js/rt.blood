@@ -198,6 +198,10 @@ pub struct Rt {
     pub module_ids: Map<str, u32> = Map.new()
     pub module_order: u32 = 0
     pub metas: Map<u32, u32> = Map.new()  // module -> held import.meta
+    // Regular expressions
+    pub regexes: Vec<jslib.regex.Regex> = []
+    pub regex_ids: Map<str, u32> = Map.new() // by "flags/source"
+    pub matcher: jslib.regex.Matcher = jslib.regex.Matcher.new()
     // Limits
     pub depth: u64 = 0             // nested `run` calls on the machine stack
     pub steps: u64 = 0             // safepoints passed, in units of POLL
