@@ -99,7 +99,7 @@ pub struct UsedSheet { pub node: u32, pub sheet: u32 }
 
 @derive(Copy, Eq, Show)
 pub enum LoadKind { Script, Style, Image, Font, Preload }
-pub struct Load { pub id: u64, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "" }
+pub struct Load { pub id: u32, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "" }
 
 pub struct ImageInfo { pub url: str, pub width: u32 = 0, pub height: u32 = 0, pub done: bool = false, pub failed: bool = false }
 

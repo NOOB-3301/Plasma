@@ -39,6 +39,7 @@ pub struct Page {
     pub missing: Vec<str> = []             // unsupported features that scripts or the page asked for
     // Work for the outside
     pub out: Vec<Command> = []
+    last_id: u32 = 0
     // Work for later turns
     pub clock: Clock = Clock.new()
     pub timers: Vec<Timer> = []
@@ -160,7 +161,7 @@ pub fn Page.set_url(mut p: Page, url: str) {
 }
 
 /// Commands of all kinds and pending requests share one row of numbers.
-pub fn Page.next_id(mut p: Page) -> u64 { p.io.next_id += 1; p.io.next_id - 1 }
+pub fn Page.next_id(mut p: Page) -> u32 { p.last_id += 1; p.last_id }
 
 /// Milliseconds since the page's time origin, as `performance.now()` has it.
 pub fn Page.now(p: Page) -> f64 {
