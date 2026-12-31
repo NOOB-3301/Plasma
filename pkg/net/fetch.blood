@@ -109,7 +109,7 @@ fn Loop.log_start(mut l: Loop, t: u64) needs { Io } {
     let body: Vec<u8> = []
     if !l.txs[t].preflight { if l.txs[t].body is .Some(b) { body.push_bytes(b.view_of()[0..std.num.min(b.len(), l.log.max_body)]) } }
     let e = LogEntry {
-        seq: 0, id: l.txs[t].id, method: if l.txs[t].preflight { "OPTIONS" } else { l.txs[t].method.clone() }, url: l.txs[t].url.text.clone(),
+        seq: 0, id: l.txs[t].id, context: l.txs[t].req.context, method: if l.txs[t].preflight { "OPTIONS" } else { l.txs[t].method.clone() }, url: l.txs[t].url.text.clone(),
         dest: l.txs[t].req.dest, initiator: l.txs[t].req.initiator.clone(), preflight: l.txs[t].preflight, start_ms: now_ms(),
         request_headers: l.txs[t].headers.clone(), response_headers: Headers.new(), request_body: body,
     }

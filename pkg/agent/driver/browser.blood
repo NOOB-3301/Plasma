@@ -126,6 +126,34 @@ pub struct Tab {
     pub scroll_to: str = ""          // fragment to scroll to once there is layout
 }
 
+/// Settings of one browser context, where it has its own.
+pub struct ContextView {
+    pub width: f32 = 1280.0
+    pub height: f32 = 720.0
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    /// Scripts that run in each new document before its own.
+    pub first_scripts: Vec<str> = []
+    /// Answers `confirm` and `prompt` in new tabs.
+    pub answer: page.DialogAnswer = page.DialogAnswer {}
+    pub clock: Option<TestClock> = .None
+}
+
+/// A clock that tests set. Page time and `Date` move together, except where `Date` is `fixed`.
+pub struct TestClock {
+    /// What `Date.now()` said at `real_ns`, or says for good while `paused`.
+    pub date_ms: f64
+    pub real_ns: u64 = 0
+    pub paused: bool = false
+    pub fixed: Option<f64> = .None
+}
+
+/// A request that a route holds until the test says what to do with it.
+pub struct Asked { pub id: u64, pub context: u32, pub url: str, pub method: str, pub headers: net.Headers, pub body: Vec<u8> }
+
+/// What a document left behind when the next one took its place.
+pub struct Left { pub tab: u32, pub doc: u32, pub context: u32, pub console: Vec<page.ConsoleLine>, pub errors: Vec<page.PageError>, pub dialogs: Vec<page.Dialog>, pub missing: Vec<str> }
+
 pub struct Browser {
     pub tabs: Vec<Tab> = []
     /// Index of the tab commands go to.
@@ -139,6 +167,13 @@ pub struct Browser {
     /// Things to tell the agent: downloads, tabs that opened, files a page asks for.
     pub news: Vec<str> = []
     pub downloads: Vec<str> = []
+    /// Downloads by context: the name the site suggests and where the file is.
+    pub saved: Vec<(u32, str, str)> = []
+    pub views: Map<u32, ContextView> = Map.new()
+    pub asked: Vec<Asked> = []
+    /// Kept only when `keep_left` is set, for a caller that reads and clears it.
+    pub left: Vec<Left> = []
+    pub keep_left: bool = false
     zone: Option<jslib.date.Zone> = .None   // local time, read once
     fonts: Option<raster.Fonts> = .None     // of a closed document, to save reading them again
 }
@@ -179,8 +214,16 @@ fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io } 
         p.fonts.settings.cache_dir = b.settings.cache_dir.clone()
         p.fonts.open()
     }
+    if b.views.get_view(context) is .Some(v) {
+        p.env.width = v.width
+        p.env.height = v.height
+        p.env.dark = v.dark
+        p.env.reduced_motion = v.reduced_motion
+        p.dialog_default = page.DialogAnswer { accept: v.answer.accept, text: v.answer.text.clone() }
+    }
     let rt = js.Rt.new(move p)
     rt.set_clock(std.sys.Clock.wall().ns.to_f64() / 1e6)
+    b.start_clock(context, mut rt)
     if b.zone is .None { b.zone = .Some(local_zone()) }
     if b.zone is .Some(z) { rt.zone = z.clone() }
     web.install(mut rt)

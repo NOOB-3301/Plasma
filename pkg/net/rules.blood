@@ -125,6 +125,8 @@ pub struct LogEntry {
     /// Counts up forever, so a reader can ask for "everything since".
     seq: u64
     id: u64
+    /// The browser context it was made in.
+    context: u32 = 0
     method: str
     url: str
     dest: Dest

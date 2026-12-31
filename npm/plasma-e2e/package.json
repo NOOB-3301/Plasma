@@ -1,0 +1,13 @@
+{
+  "name": "plasma-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runs e2e tests in Plasma, a small headless browser",
+  "type": "module",
+  "license": "UNLICENSED",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist", "bin", "README.md"],
+  "scripts": { "build": "tsc -p tsconfig.json" },
+  "peerDependencies": { "@e2e-dev/core": ">=0.27.0-beta.2 <0.28", "e2e": ">=0.27.0-beta.2 <0.28" },
+  "engines": { "node": ">=22" }
+}

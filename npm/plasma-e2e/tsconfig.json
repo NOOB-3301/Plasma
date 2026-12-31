@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "module": "NodeNext", "moduleResolution": "NodeNext", "strict": true, "declaration": true, "skipLibCheck": true,
+    "rootDir": "src", "outDir": "dist", "types": ["node"], "typeRoots": ["../../testapp/shop/node_modules/@types"], "rewriteRelativeImportExtensions": true,
+    "paths": { "@e2e-dev/core/engine": ["../../testapp/shop/node_modules/@e2e-dev/core/dist/engine/index.d.ts"] }
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,477 @@
+/// Finds elements the way end-to-end tests name them, and says everything about one as JSON.
+///
+/// An expression is e2e's `LocatorExpression` as JSON. The answer is every match, in document order. Text means the
+/// text content, never the accessible name; names and roles come from `agent.names`.
+namespace agent.query
+
+/// `code` is one of e2e's: INVALID_LOCATOR for an expression that says nothing, UNSUPPORTED_CAPABILITY for one that
+/// Plasma can't answer. An empty list always means that nothing matches.
+pub struct Fail { pub code: str, pub text: str }
+
+const HIDDEN: u8 = 1                 // not in the accessibility tree
+const NO_TEXT: u8 = 2                // head, script, style: never matched by text
+
+/// The elements of a document in order, with where each one's subtree ends, and their text side by side.
+struct Order {
+    n: Vec<u32> = []
+    end: Vec<u64> = []
+    flags: Vec<u8> = []
+    from: Vec<u64> = []
+    to: Vec<u64> = []
+    text: str = ""
+}
+
+enum Pattern { Exact(str), Part(str), Re(u32) }
+
+fn walk(mut o: Order, d: dom.Doc, s: css.Styles, n: u32, flags: u8) {
+    if !d.is_element(n) {
+        if d.kind(n) == dom.Kind.Text && flags & NO_TEXT == 0 { o.text.push(d.data(n)) }
+        return
+    }
+    let f = flags
+    // Options of a closed select have no boxes, yet they are there to be chosen.
+    let option = d.is_html(n, dom.names.OPTION) || d.is_html(n, dom.names.OPTGROUP)
+    if !option && !agent.names.shown(s, n) || d.attr_is(n, dom.names.ARIA_HIDDEN, "true") { f |= HIDDEN }
+    if d.is_html(n, dom.names.SCRIPT) || d.is_html(n, dom.names.STYLE) || d.is_html(n, dom.names.NOSCRIPT) || d.is_html(n, dom.names.HEAD) { f |= NO_TEXT | HIDDEN }
+    let k = o.n.len()
+    o.n.push(n)
+    o.end.push(0)
+    // `visibility` can be undone further in, so it counts for the element alone.
+    o.flags.push(if f & HIDDEN == 0 && s.has(n) && s.get(n).inh.visibility != css.Visibility.Visible { f | HIDDEN } else { f })
+    o.from.push(o.text.len())
+    o.to.push(0)
+    let closed = d.is_html(n, dom.names.DETAILS) && !d.has_attr(n, dom.names.OPEN)
+    let c = d.flat_first(n)
+    while c != 0 {
+        walk(mut o, d, s, c, if closed && !d.is_html(c, dom.names.SUMMARY) { f | HIDDEN } else { f })
+        c = d.flat_next(c)
+    }
+    o.end[k] = o.n.len()
+    o.to[k] = o.text.len()
+}
+
+fn order_of(rt: js.Rt) -> Order {
+    let o = Order {}
+    let top = rt.page.doc.html()
+    if top != 0 { walk(mut o, rt.page.doc, rt.page.styles, top, 0) }
+    o
+}
+
+fn str_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+fn bad(text: str) -> Fail { Fail { code: "INVALID_LOCATOR", text: text.clone() } }
+fn lacks(text: str) -> Fail { Fail { code: "UNSUPPORTED_CAPABILITY", text: "unsupported: $text" } }
+
+fn pattern(mut rt: js.Rt, v: Option<view std.json.Value>) -> Result<Pattern, Fail> {
+    let .Some(p) = v else { return .Err(bad("a text pattern is missing")) }
+    if str_of(p, "kind") == "regexp" {
+        let s = rt.str(str_of(p, "source"))
+        let f = rt.str(str_of(p, "flags"))
+        let id = rt.regex_compile(s, f)
+        if id == js.NONE { let e = rt.take_exc(); return .Err(bad(rt.error_text(e))) }
+        return .Ok(.Re(id))
+    }
+    let t = agent.names.squash(str_of(p, "value"))
+    let exact = if p.get_view("exact") is .Some(x) { x.as_bool() ?? true } else { true }
+    .Ok(if exact { .Exact(t) } else { .Part(std.text.lower(t)) })
+}
+
+/// `text` as written; white space is made plain here unless `raw`.
+fn fits(mut rt: js.Rt, p: Pattern, text: str, raw: bool) -> bool {
+    let t = if raw { text.clone() } else { agent.names.squash(text) }
+    match p {
+        .Exact(w) => t == w
+        .Part(w) => std.text.lower(t).contains(w)
+        .Re(id) => { let s = rt.str(t); let r = rt.regex_exec(id, s, 0, false); if r < 0 { let _ = rt.take_exc() }; r == 1 }
+    }
+}
+
+/// Whether `n` can't be seen: no box, an empty one, or `visibility: hidden`. Needs layout.
+pub fn is_hidden(mut rt: js.Rt, n: u32) -> bool {
+    rt.page.refresh()
+    if rt.page.doc.is_html(n, dom.names.OPTION) || rt.page.doc.is_html(n, dom.names.OPTGROUP) {
+        let s = rt.page.doc.select_of(n)
+        if s != 0 { return is_hidden(mut rt, s) }
+    }
+    if !rt.page.is_visible(n) { return true }
+    if rt.page.styles.get(n).display == css.Display.Contents { return false }
+    let r = rt.page.rect_of(n)
+    r.w <= 0.0 || r.h <= 0.0
+}
+
+/// Disabled itself or by `aria-disabled` around it.
+pub fn is_off(d: dom.Doc, n: u32) -> bool {
+    if d.is_disabled(n) { return true }
+    let x = n
+    while x != 0 { if d.is_element(x) && d.attr_is(x, dom.names.ARIA_DISABLED, "true") { return true }; x = d.flat_parent(x) }
+    false
+}
+
+/// A yes, a no, or neither: `mixed`, or a state the element doesn't have.
+fn state(rt: js.Rt, n: u32, role: u8, name: str) -> Option<bool> {
+    let d: view dom.Doc = rt.page.doc
+    let f = agent.ax.states(d, rt.page.styles, n, role)
+    match name {
+        "checked" => if f & agent.ax.MIXED != 0 { .None } else { .Some(f & agent.ax.CHECKED != 0) }
+        "pressed" => if f & agent.ax.MIXED != 0 { .None } else { .Some(f & agent.ax.PRESSED != 0) }
+        "disabled" => .Some(is_off(d, n))
+        "selected" => .Some(f & agent.ax.SELECTED != 0 || d.is_html(n, dom.names.OPTION) && d.is_selected(n))
+        "expanded" => if f & agent.ax.EXPANDED != 0 { .Some(true) } else if f & agent.ax.COLLAPSED != 0 { .Some(false) } else { .None }
+        _ => .None
+    }
+}
+
+/// The texts that label `n`: the first present of `aria-labelledby`, `aria-label` and its `<label>`s.
+fn labels(d: dom.Doc, s: css.Styles, n: u32) -> Vec<str> {
+    if d.attr(n, dom.names.ARIA_LABELLEDBY) is .Some(ids) {
+        let out: Vec<str> = []
+        let words: str = ids.to_owned()
+        for w in words.split(" ") {
+            if w.is_empty() { continue }
+            if d.atoms.lookup(w) is .Some(a) { let e = d.id_in_tree(n, a); if e != 0 { out.push(d.text_content(e)) } }
+        }
+        if out.len() > 0 { return [std.text.join(out, " ")] }
+    }
+    if d.attr(n, dom.names.ARIA_LABEL) is .Some(v) { if v.trim().len() > 0 { return [v.to_owned()] } }
+    if !d.is_labelable(n) { return [] }
+    let out: Vec<str> = []
+    for l in d.labels_of(n) { out.push(agent.names.content(d, s, l, true, n)) }
+    out
+}
+
+fn shown_value(d: dom.Doc, n: u32) -> Option<str> {
+    if d.is_html(n, dom.names.SELECT) { let o = d.selected_option(n); return if o == 0 { .None } else { .Some(d.option_text(o)) } }
+    if d.is_html(n, dom.names.TEXTAREA) { return .Some(d.value(n)) }
+    if d.is_html(n, dom.names.INPUT) && !(d.input_type(n) is .Hidden | .Checkbox | .Radio | .File | .Password) { return .Some(d.value(n)) }
+    .None
+}
+
+fn by_text(mut rt: js.Rt, o: Order, p: Pattern) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for k in 0..o.n.len() {
+        if o.flags[k] & NO_TEXT != 0 { continue }
+        let n = o.n[k]
+        let hit = if rt.page.doc.is_html(n, dom.names.INPUT) {
+            let t = rt.page.doc.input_type(n)
+            if t is .Submit | .Button | .Reset { let v = rt.page.doc.value(n); fits(mut rt, p, v, false) } else { false }
+        } else if o.to[k] > o.from[k] { fits(mut rt, p, o.text[o.from[k]..o.to[k]], false) } else { false }
+        if hit { all.push(k) }
+    }
+    // Only the innermost: what holds another match gives way to it.
+    let out: Vec<u64> = []
+    for x in 0..all.len() { if x + 1 == all.len() || all[x + 1] >= o.end[all[x]] { out.push(all[x]) } }
+    out
+}
+
+fn query(mut rt: js.Rt, o: Order, q: std.json.Value) -> Result<Vec<u64>, Fail> {
+    let kind = str_of(q, "kind")
+    let p = pattern(mut rt, q.get_view("value"))?
+    let found: Vec<u64> = []
+    if kind == "text" { found = by_text(mut rt, o, p) }
+    else {
+        let role = agent.role.NONE
+        let name: Option<Pattern> = .None
+        if kind == "role" {
+            if p is .Exact(w) { role = agent.role.of(w) ?? agent.role.NONE; if role == agent.role.NONE { return .Err(lacks("the role $w")) } }
+            else { return .Err(bad("a role is named by a word")) }
+            if q.get_view("name").is_some() { name = .Some(pattern(mut rt, q.get_view("name"))?) }
+        }
+        let level = if q.get_view("level") is .Some(l) { l.as_u64() ?? 0 } else { 0u64 }
+        for k in 0..o.n.len() {
+            let n = o.n[k]
+            let hit = match kind {
+                "role" => {
+                    if o.flags[k] & HIDDEN != 0 || agent.names.role_of(rt.page.doc, rt.page.styles, n) != role { continue }
+                    if level != 0 && agent.ax.level_of(rt.page.doc, n, role).to_u64() != level { continue }
+                    if name is .Some(w) { let t = agent.names.of(rt.page.doc, rt.page.styles, n, role); fits(mut rt, w, t, false) } else { true }
+                }
+                "label" => {
+                    let any = false
+                    if o.flags[k] & NO_TEXT == 0 { for t in labels(rt.page.doc, rt.page.styles, n) { if !any && fits(mut rt, p, t, false) { any = true } } }
+                    any
+                }
+                "placeholder" => {
+                    let v = rt.page.doc.attr_or_empty(n, dom.names.PLACEHOLDER).to_owned()
+                    v.len() > 0 && fits(mut rt, p, v, p is .Re(_))
+                }
+                "testId" => {
+                    let v = rt.page.doc.attr_or_empty(n, dom.names.DATA_TESTID).to_owned()
+                    v.len() > 0 && fits(mut rt, p, v, p is .Re(_))
+                }
+                "displayValue" => { let v = shown_value(rt.page.doc, n); if v is .Some(t) { fits(mut rt, p, t, false) } else { false } }
+                _ => return .Err(lacks("queries by $kind"))
+            }
+            if hit { found.push(k) }
+        }
+    }
+    let out: Vec<u64> = []
+    for k in found {
+        let n = o.n[k]
+        let ok = true
+        if q.get_view("states") is .Some(st) {
+            let role = agent.names.role_of(rt.page.doc, rt.page.styles, n)
+            for w in ["checked", "disabled", "selected", "expanded", "pressed"] {
+                if st.get_view(w) is .Some(x) { if x.as_bool() is .Some(want) { if state(rt, n, role, w) != .Some(want) { ok = false } } }
+            }
+        }
+        if ok && q.get_view("visible") is .Some(x) { if x.as_bool() is .Some(want) { ok = is_hidden(mut rt, n) != want } }
+        if ok { out.push(k) }
+    }
+    .Ok(out)
+}
+
+/// Splits `a >> b` outside quotes and brackets.
+fn chain(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quote: u8 = 0
+    let deep: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+        else if c is '"' | '\'' { quote = c }
+        else if c is '[' | '(' { deep += 1 }
+        else if c is ']' | ')' { deep -= 1 }
+        else if deep == 0 && c == '>' && i + 1 < s.len() && s.byte(i + 1) == '>' { out.push(s[from..i].trim().clone()); from = i + 2; i += 1 }
+        i += 1
+    }
+    out.push(s[std.num.min(from, s.len())..].trim().clone())
+    out
+}
+
+/// One part of a selector, inside each of `base` (none = the whole document).
+fn select(mut rt: js.Rt, o: Order, part: str, base: Option<Vec<u64>>) -> Result<Vec<u64>, Fail> {
+    if part.starts_with("nth=") {
+        let l: Vec<u64> = base ?? []
+        let i = std.num.parse_i64(part[4..]) catch { _ => return .Err(bad("bad selector $part")) }
+        let at = if i < 0 { l.len().to_i64() + i } else { i }
+        return .Ok(if at >= 0 && at < l.len().to_i64() { [l[at.to_u64()]] } else { [] })
+    }
+    if part.starts_with("xpath=") || part.starts_with("//") || part.starts_with("..") { return .Err(lacks("XPath selectors")) }
+    let found: Vec<u64> = []
+    if part.starts_with("text=") {
+        let t = part[5..].trim().clone()
+        if t.starts_with("/") { return .Err(lacks("text=/regular expression/ selectors; use getByText")) }
+        let p: Pattern = if t.len() >= 2 && t.byte(0) is '"' | '\'' && t.byte(t.len() - 1) == t.byte(0) { .Exact(agent.names.squash(t[1..t.len() - 1])) } else { .Part(std.text.lower(agent.names.squash(t))) }
+        found = by_text(mut rt, o, p)
+    } else {
+        let c = if part.starts_with("css=") { part[4..].clone() } else { part.clone() }
+        for other in ["role=", "id=", "data-testid=", "react=", "vue=", "label="] { if part.starts_with(other) { return .Err(lacks("$other selectors")) } }
+        let .Some(sel) = css.parse_selectors(c, mut rt.page.doc.atoms) else { return .Err(bad("bad selector $c")) }
+        for k in 0..o.n.len() { if css.matches(rt.page.doc, sel, o.n[k], css.Where {}) { found.push(k) } }
+    }
+    .Ok(inside(o, found, base))
+}
+
+/// Those of `found` that lie below one of `base`.
+fn inside(o: Order, found: Vec<u64>, base: Option<Vec<u64>>) -> Vec<u64> {
+    let .Some(b) = base else { return found.clone() }
+    let out: Vec<u64> = []
+    for k in found { let ok = false; for x in b { if k > x && k < o.end[x] { ok = true; break } }; if ok { out.push(k) } }
+    out
+}
+
+fn union_of(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let all = a.clone()
+    for x in b { all.push(x) }
+    all.sort()
+    let out: Vec<u64> = []
+    for x in all { if out.len() == 0 || out[out.len() - 1] != x { out.push(x) } }
+    out
+}
+
+fn eval(mut rt: js.Rt, o: Order, e: std.json.Value, within: Option<u64>) -> Result<Vec<u64>, Fail> {
+    let base: Option<Vec<u64>> = if within is .Some(w) { .Some([w]) } else { .None }
+    match str_of(e, "kind") {
+        "query" => {
+            let .Some(q) = e.get_view("query") else { return .Err(bad("a query is missing")) }
+            if e.get_view("scope") is .Some(s) { base = .Some(eval(mut rt, o, s, within)?) }
+            let found = query(mut rt, o, q)?
+            .Ok(inside(o, found, base))
+        }
+        "union" => {
+            let (.Some(l), .Some(r)) = (e.get_view("left"), e.get_view("right")) else { return .Err(bad("a union has two sides")) }
+            let a = eval(mut rt, o, l, within)?
+            let b = eval(mut rt, o, r, within)?
+            .Ok(union_of(a, b))
+        }
+        "index" => {
+            let .Some(s) = e.get_view("source") else { return .Err(bad("an index has a source")) }
+            let l = eval(mut rt, o, s, within)?
+            if l.len() == 0 { return .Ok([]) }
+            let .Some(x) = e.get_view("index") else { return .Err(bad("an index is missing")) }
+            let at: i64 = if x.as_str() is .Some(w) { if w == "first" { 0 } else { l.len().to_i64() - 1 } } else { x.as_i64() ?? 0 }
+            if at < 0 { at += l.len().to_i64() }
+            .Ok(if at >= 0 && at < l.len().to_i64() { [l[at.to_u64()]] } else { [] })
+        }
+        "filter" => {
+            let .Some(s) = e.get_view("source") else { return .Err(bad("a filter has a source")) }
+            let l = eval(mut rt, o, s, within)?
+            let yes = if e.get_view("hasText").is_some() { Option<Pattern>.Some(pattern(mut rt, e.get_view("hasText"))?) } else { Option<Pattern>.None }
+            let no = if e.get_view("hasNotText").is_some() { Option<Pattern>.Some(pattern(mut rt, e.get_view("hasNotText"))?) } else { Option<Pattern>.None }
+            let out: Vec<u64> = []
+            for k in l {
+                if yes is .Some(p) { if !fits(mut rt, p, o.text[o.from[k]..o.to[k]], false) { continue } }
+                if no is .Some(p) { if fits(mut rt, p, o.text[o.from[k]..o.to[k]], false) { continue } }
+                if e.get_view("has") is .Some(h) { let r = eval(mut rt, o, h, .Some(k))?; if r.len() == 0 { continue } }
+                if e.get_view("hasNot") is .Some(h) { let r = eval(mut rt, o, h, .Some(k))?; if r.len() > 0 { continue } }
+                out.push(k)
+            }
+            .Ok(out)
+        }
+        "custom" => {
+            let ty = str_of(e, "type")
+            if ty != "selector" { return .Err(lacks(if ty == "frame" { "frames" } else { "$ty locators" })) }
+            if e.get_view("source") is .Some(s) { base = .Some(eval(mut rt, o, s, within)?) } else if e.get_view("scope") is .Some(s) { base = .Some(eval(mut rt, o, s, within)?) }
+            for part in chain(str_of(e, "value")) { base = .Some(select(mut rt, o, part, base)?) }
+            .Ok(base ?? [])
+        }
+        _ => .Err(lacks("${str_of(e, "kind")} locators"))
+    }
+}
+
+/// Every element `e` names now.
+pub fn run(mut rt: js.Rt, e: std.json.Value) -> Result<Vec<u32>, Fail> {
+    rt.page.refresh_styles()
+    let o = order_of(rt)
+    match eval(mut rt, o, e, .None) {
+        .Err(f) => .Err(Fail { code: f.code.clone(), text: f.text.clone() })
+        .Ok(l) => { let out: Vec<u32> = []; for k in l { out.push(o.n[k]) }; .Ok(out) }
+    }
+}
+
+// ---- Saying what an element is
+
+pub fn quote(s: str) -> str { let b = std.bytes.Bytes.with_capacity(s.len() + 2); std.json.push_str(mut b, s); b.to_str() ?? "\"\"" }
+
+fn cut(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[..s.floor_char_boundary(most)].clone() } }
+
+fn round(v: f32) -> str { let r = (v.to_f64() * 100.0).round() / 100.0; "$r" }
+
+/// A selector that will still fit when the page around has changed: from an id or another naming attribute. `""` when
+/// only its place would tell the element apart.
+pub fn selector_of(d: dom.Doc, n: u32) -> str {
+    let tail = ""
+    let x = n
+    while x != 0 && d.is_element(x) && !d.is_html(x, dom.names.BODY) {
+        let own = ""
+        if d.attr(x, dom.names.DATA_TESTID) is .Some(v) { own = "[data-testid=${quote(v.to_owned())}]" }
+        else if d.attr(x, dom.names.ID) is .Some(v) { if v.len() > 0 && !v.contains(":") && !v.contains("\u{ab}") { own = "#${web.escape_ident(v.to_owned())}" } }
+        else if d.attr(x, dom.names.NAME) is .Some(v) { own = "${d.tag(x)}[name=${quote(v.to_owned())}]" }
+        if own.len() > 0 { return "$own$tail" }
+        let same: u64 = 1
+        let p = d.flat_parent(x)
+        let k = if p != 0 { d.flat_first(p) } else { 0u32 }
+        while k != 0 && k != x { if d.is_element(k) && d.tag(k) == d.tag(x) { same += 1 }; k = d.flat_next(k) }
+        tail = " > ${d.tag(x)}:nth-of-type($same)$tail"
+        x = p
+    }
+    ""
+}
+
+/// How `find` later knows the element again: its number, and which life of that number it is.
+pub fn ref_of(d: dom.Doc, n: u32, page_id: str) -> str { "$page_id-$n-${d.nodes[n].gen}" }
+
+fn is_empty(d: dom.Doc, n: u32) -> bool {
+    if d.is_text_control(n) || d.is_html(n, dom.names.INPUT) || d.is_html(n, dom.names.SELECT) { return d.value(n).is_empty() }
+    d.text_content(n).trim().is_empty()
+}
+
+/// One element as e2e's `SemanticNode`, without its children. `seen` cuts long texts, as an observation has to.
+pub fn node_json(mut rt: js.Rt, n: u32, page_id: str, seen: bool) -> str {
+    let hidden = is_hidden(mut rt, n)
+    let d: view dom.Doc = rt.page.doc
+    let role = agent.names.role_of(d, rt.page.styles, n)
+    let out = "{\"ref\":{\"id\":${quote(ref_of(d, n, page_id))},\"revision\":\"\"}"
+    if role != agent.role.NONE && role != agent.role.GENERIC { out.push(",\"role\":${quote(role_name(role))}") }
+    let name = agent.names.of(d, rt.page.styles, n, role)
+    out.push(",\"name\":${quote(if seen { cut(name, 256) } else { name })}")
+    let script = d.is_html(n, dom.names.SCRIPT) || d.is_html(n, dom.names.STYLE)
+    let text = if script { "" } else { visible_text(d, n) }
+    if !seen || text.len() > 0 { out.push(",\"text\":${quote(if seen { cut(agent.names.squash(text), 512) } else { text })}") }
+    let secret = d.is_input(n, .Password)
+    let ticks = d.is_html(n, dom.names.INPUT) && d.input_type(n) is .Checkbox | .Radio
+    if !secret && (d.is_text_control(n) || d.is_html(n, dom.names.SELECT) || d.is_html(n, dom.names.INPUT) && !ticks && !(d.input_type(n) is .File)) {
+        let v = d.value(n)
+        out.push(",\"value\":${quote(if seen { cut(v, 512) } else { v })}")
+        if d.is_html(n, dom.names.SELECT) { let o = d.selected_option(n); if o != 0 { out.push(",\"selection\":${quote(agent.names.squash(d.option_text(o)))}") } }
+    }
+    if d.attr(n, dom.names.DATA_TESTID) is .Some(v) { out.push(",\"testId\":${quote(v.to_owned())}") }
+    let level = agent.ax.level_of(d, n, role)
+    if role == agent.role.HEADING && level > 0 { out.push(",\"level\":$level") }
+    out.push(",\"states\":{\"hidden\":$hidden,\"focused\":${d.focus == n}")
+    if secret { out.push(",\"secure\":true") }
+    if !seen { out.push(",\"empty\":${is_empty(d, n)}") }
+    let readonly = d.has_attr(n, dom.names.READONLY) && d.takes_readonly(n) || d.attr_is(n, dom.names.ARIA_READONLY, "true")
+    if readonly { out.push(",\"readonly\":true") }
+    let f = agent.ax.states(d, rt.page.styles, n, role)
+    let checkable = f & (agent.ax.CHECKED | agent.ax.UNCHECKED | agent.ax.MIXED) != 0
+    for w in ["checked", "disabled", "selected", "expanded", "pressed"] {
+        if w == "checked" && !checkable || w == "pressed" && f & (agent.ax.PRESSED | agent.ax.UNPRESSED) == 0 { continue }
+        if w == "selected" && f & agent.ax.SELECTED == 0 && !d.is_html(n, dom.names.OPTION) && !d.has_attr(n, dom.names.ARIA_SELECTED) { continue }
+        if state(rt, n, role, w) is .Some(on) { out.push(",\"$w\":$on") }
+    }
+    out.push("}")
+    if !seen {
+        out.push(",\"attributes\":{")
+        let first = true
+        let e: view dom.Elem = d.elem(n)
+        for a in e.attrs {
+            // The live state shows elsewhere; an attribute is what the markup or `setAttribute` says.
+            if secret && a.name == dom.names.VALUE { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("${quote(d.atoms.text(a.name).to_owned())}:${quote(a.value)}")
+        }
+        out.push("}")
+    } else { let s = selector_of(d, n); if s.len() > 0 { out.push(",\"selector\":${quote(s)}") } }
+    if !hidden {
+        let r = rt.page.rect_of(n)
+        out.push(",\"rect\":{\"x\":${round(r.x)},\"y\":${round(r.y)},\"width\":${round(r.w)},\"height\":${round(r.h)}}")
+        let c = rt.page.client_rect(n)
+        if !seen { out.push(",\"origin\":{\"x\":${round(r.x + c.x)},\"y\":${round(r.y + c.y)}}") }
+    }
+    out
+}
+
+/// Text content without what scripts and styles hold.
+fn visible_text(d: dom.Doc, n: u32) -> str { let out = ""; push_text(d, n, mut out); out }
+fn push_text(d: dom.Doc, n: u32, mut out: str) {
+    let c = d.flat_first(n)
+    while c != 0 {
+        if d.kind(c) == dom.Kind.Text { out.push(d.data(c)) }
+        else if d.is_element(c) && !d.is_html(c, dom.names.SCRIPT) && !d.is_html(c, dom.names.STYLE) { push_text(d, c, mut out) }
+        c = d.flat_next(c)
+    }
+}
+
+fn role_name(r: u8) -> str { if r == agent.role.IMG { "image" } else { agent.role.name(r) } }
+
+/// The page for a model: the accessibility tree without what an open dialog makes unreachable.
+pub fn page_json(mut rt: js.Rt, t: agent.ax.Tree, page_id: str) -> str {
+    rt.page.refresh()
+    let out = "{\"ref\":{\"id\":\"root\",\"revision\":\"\"},\"role\":\"document\",\"name\":${quote(cut(web.title_of(rt), 256))},\"children\":["
+    push_entries(mut rt, t, 0, page_id, mut out)
+    out.push("]}")
+    out
+}
+fn push_entries(mut rt: js.Rt, t: agent.ax.Tree, at: u32, page_id: str, mut out: str) {
+    let k = t.n[at].first
+    let first = true
+    while k != 0 {
+        if !t.has(k, agent.ax.BEHIND) || t.modal != 0 && holds(t, k, t.modal) {
+            if !first { out.push(",") }
+            first = false
+            let n = t.n[k].node
+            if t.n[k].role == agent.role.TEXT || !rt.page.doc.is_element(n) {
+                out.push("{\"ref\":{\"id\":${quote(ref_of(rt.page.doc, n, page_id))},\"revision\":\"\"},\"role\":\"text\",\"name\":${quote(cut(t.n[k].name, 256))},\"text\":${quote(cut(t.n[k].name, 512))}}")
+            } else {
+                out.push(node_json(mut rt, n, page_id, true))
+                if t.n[k].first != 0 { out.push(",\"children\":["); push_entries(mut rt, t, k, page_id, mut out); out.push("]") }
+                out.push("}")
+            }
+        }
+        k = t.n[k].next
+    }
+}
+fn holds(t: agent.ax.Tree, a: u32, b: u32) -> bool { let x = b; while x != 0 { if x == a { return true }; x = t.n[x].parent }; false }

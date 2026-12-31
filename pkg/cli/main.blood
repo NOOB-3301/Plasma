@@ -27,7 +27,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         "run" => run_file(rest, json)
         "debug" => debug(rest)
         "mcp" => mcp()
-        "serve" => { serve(name); return 0 }
+        "serve" => { if rest.len() == 3 && rest[1] == "--connect" { return worker(rest[2]) }; serve(name); return 0 }
         _ => { if known(rest[0]) { ask(name, rest) } else { Answer { text: "there is no command ${rest[0]}; plasma help lists them\n", code: 2 } } }
     }
     say(if json { in_json(a) } else { a.text.clone() })

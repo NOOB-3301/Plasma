@@ -61,7 +61,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
             }
             .CloseTab => { b.tabs[i].closed = true; b.news.push("tab $tab closed itself") }
             .Download { req, name, bytes } => {
-                if bytes is .Some(data) { b.save_download(name, req.url, data) }
+                if bytes is .Some(data) { { let ctx = b.tabs[i].context; b.save_download(ctx, name, req.url, data) } }
                 else {
                     req.context = b.tabs[i].context
                     let u = req.url.clone()
@@ -107,19 +107,24 @@ pub fn Browser.reload(mut b: Browser, i: u64) needs { Io } {
     b.navigate(i, move r, true, .Some(at))
 }
 
-fn Browser.save_download(mut b: Browser, name: str, url: str, move bytes: Vec<u8>) needs { Io } {
+fn Browser.save_download(mut b: Browser, context: u32, name: str, url: str, move bytes: Vec<u8>) needs { Io } {
     let dir = b.settings.downloads.clone()
     if dir.is_empty() { dir = "plasma-downloads" }
     let clean = file_name(if name.is_empty() { "" } else { "filename=$name" }, url)
     let path = std.path.join(dir, clean)
     let n = bytes.len()
-    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(path, bytes)?; b.downloads.push(path.clone()); b.news.push("downloaded $path ($n bytes)") }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(path, bytes)?; b.downloads.push(path.clone()); b.saved.push((context, clean, path.clone())); b.news.push("downloaded $path ($n bytes)") }
     catch { std.sys.IoError { .. } => b.news.push("could not save the download $path") }
 }
 
 fn kind_name(k: net.FailKind, text: str) -> str { if text.len() > 0 { text.clone() } else { "$k" } }
 
 fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
+    if e is .Asked { id, url, method, headers, body } {
+        let at = b.req_at(id)
+        if at < b.reqs.len() { if b.index_of(b.reqs[at].tab) is .Some(i) { b.asked.push(Asked { id: id, context: b.tabs[i].context, url: url.clone(), method: method.clone(), headers: headers.clone(), body: body.clone() }) } }
+        return
+    }
     let id: u64 = match e {
         .Head { head } => head.id, .Data { id, .. } => id, .Done { id } => id, .Failed { id, .. } => id, .Asked { id, .. } => id
         .WsOpen { id, .. } => id, .WsMessage { id, .. } => id, .WsClose { id, .. } => id, .Watched { .. } => 0
@@ -177,7 +182,7 @@ fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
         .Font { id: pid, face } => { let _ = face; if error.is_empty() { web.on_font(mut b.tabs[i].rt, pid, r.body) } else { web.on_load_failed(mut b.tabs[i].rt, pid, error) } }
         .Preload { id: pid } => web.on_preload(mut b.tabs[i].rt, pid, error.is_empty())
         .Picture => { if error.is_empty() { b.tabs[i].pictures.insert(r.name, r.body) } }
-        .Download => { if error.is_empty() { b.save_download(r.name, final_url, r.body) } else { b.news.push("the download of $final_url failed: $error") } }
+        .Download => { if error.is_empty() { { let ctx = b.tabs[i].context; b.save_download(ctx, r.name, final_url, r.body) } } else { b.news.push("the download of $final_url failed: $error") } }
         _ => {}
     }
     b.after_script(i)

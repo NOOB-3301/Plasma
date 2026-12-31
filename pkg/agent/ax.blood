@@ -296,7 +296,7 @@ fn holds_controls(d: dom.Doc, s: css.Styles, n: u32) -> bool {
     false
 }
 
-fn level_of(d: dom.Doc, n: u32, role: u8) -> u8 {
+pub fn level_of(d: dom.Doc, n: u32, role: u8) -> u8 {
     if !(role is agent.role.HEADING | agent.role.TREEITEM | agent.role.ROW | agent.role.LISTITEM) { return 0 }
     if d.attr(n, dom.names.ARIA_LEVEL) is .Some(v) { return (std.num.parse_u64(v.trim()) ?? 2).to_u8() }
     if role != agent.role.HEADING { return 0 }
@@ -309,7 +309,8 @@ fn tri(d: dom.Doc, n: u32, name: u32, yes: u32, no: u32, mixed: u32) -> u32 {
     match v.trim() { "true" => yes, "false" => no, "mixed" => mixed, _ => 0 }
 }
 
-fn states(d: dom.Doc, s: css.Styles, n: u32, role: u8) -> u32 {
+/// State flags of an element in the role `names.role_of` gave it.
+pub fn states(d: dom.Doc, s: css.Styles, n: u32, role: u8) -> u32 {
     let f: u32 = 0
     if d.focus == n { f |= FOCUSED }
     if d.is_disabled(n) || d.attr_is(n, dom.names.ARIA_DISABLED, "true") { f |= DISABLED }

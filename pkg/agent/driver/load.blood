@@ -47,6 +47,9 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     if b.tabs[i].doc > 0 { web.on_unload(mut b.tabs[i].rt) }
     let old_origin = origin_of(b.tabs[i].rt.page.url)
     let context = b.tabs[i].context
+    if b.keep_left {
+        b.left.push(Left { tab: b.tabs[i].id, doc: b.tabs[i].doc, context: context, console: std.mem.take(mut b.tabs[i].rt.page.console), errors: std.mem.take(mut b.tabs[i].rt.page.errors), dialogs: std.mem.take(mut b.tabs[i].rt.page.dialogs), missing: std.mem.take(mut b.tabs[i].rt.page.missing) })
+    }
     if old_origin != "null" {
         b.local.insert((context, old_origin.clone()), std.mem.replace(mut b.tabs[i].rt.page.local, page.Storage {}))
         b.tabs[i].session.insert(old_origin, std.mem.replace(mut b.tabs[i].rt.page.session, page.Storage {}))
@@ -55,6 +58,15 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     let rt = b.new_rt(context, url)
     let o = origin_of(url)
     if b.local.remove((context, o.clone())) is .Some(s) { rt.page.local = s }
+    else {
+        // Another tab of the origin has it open: both see the same items.
+        for j in 0..b.tabs.len() {
+            if j == i || b.tabs[j].context != context || o == "null" || origin_of(b.tabs[j].rt.page.url) != o { continue }
+            let s: view page.Storage = b.tabs[j].rt.page.local
+            rt.page.local = page.Storage { items: s.items.clone(), version: s.version, used: s.used }
+            break
+        }
+    }
     if b.tabs[i].session.remove(o) is .Some(s) { rt.page.session = s }
     // History goes on across documents.
     let old = std.mem.replace(mut b.tabs[i].rt.page.history, page.History {})
@@ -102,6 +114,9 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     b.tabs[i].loaded = false
     b.tabs[i].refs.new_document()
     b.tabs[i].scroll_to = if net.url_parse(url) is .Some(u) { u.fragment ?? "" } else { "" }
+    if b.views.get_view(context) is .Some(v) {
+        for s in v.first_scripts.clone() { if b.tabs[i].rt.run_script(s, "init script") == js.EXC { report(mut b.tabs[i].rt) } }
+    }
 }
 
 fn Browser.refresh_cookies(mut b: Browser, i: u64) needs { Io } {

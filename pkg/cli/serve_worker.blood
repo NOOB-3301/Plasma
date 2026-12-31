@@ -1,0 +1,609 @@
+/// `plasma serve --connect <socket>`: the browser for one test worker.
+///
+/// Connects to a Unix socket that the test runner listens on and speaks JSON lines. A request is
+/// `{"id":1,"m":"act","ctx":1,"tab":2,"t":5000,...}`; its answer `{"id":1,"ok":...}` or
+/// `{"id":1,"error":{"code","message","retryable"}}`. What pages do by themselves comes as `{"ctx":1,"event":{...}}`,
+/// before the answer to the request that caused it. Several contexts, with cookies and storage of their own, are open at
+/// once, and requests of all of them go on side by side: one that has to wait is looked at again whenever the network
+/// or a timer moved something, never after a fixed sleep. The program ends when the socket closes.
+namespace plasma
+
+struct Context { id: u32, net: u32, first: u32 = 0, active: u32 = 0, watch: bool = false }
+
+/// How much of a tab has been told.
+struct Told { tab: u32, doc: u32 = 0, console: u64 = 0, repeats: u32 = 0, errors: u64 = 0, dialogs: u64 = 0, missing: u64 = 0, url: str = "" }
+
+struct Job {
+    id: u64
+    m: str
+    ctx: u32
+    tab: u32
+    msg: std.json.Value
+    start: u64
+    end: u64
+    stage: u8 = 0                    // 0 = looks whether it can, 1 = done, waits for what it led to
+    since: u64 = 0
+    doc: u32 = 0
+    epoch: u64 = 0
+    last: layout.Rect = layout.Rect { x: -1.0e9, y: 0.0, w: 0.0, h: 0.0 }
+    held: u32 = 0
+}
+
+struct Worker {
+    b: agent.driver.Browser
+    contexts: Vec<Context> = []
+    free: Vec<u32> = []
+    next: u32 = 1
+    jobs: Vec<Job> = []
+    told: Vec<Told> = []
+    seq: u64 = 0
+    going: Vec<u64> = []             // log entries that have not ended
+    out: str = ""
+    answers: str = ""
+    folders: u64 = 0
+    root: str = ""
+}
+
+struct Reply { ok: bool = true, body: str = "null" }
+
+fn ms_now() -> u64 { std.perf.now_ns() / 1_000_000 }
+fn text_at(v: std.json.Value, k: str) -> str { if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" } }
+fn num_at(v: std.json.Value, k: str, other: f64) -> f64 { if v.get_view(k) is .Some(x) { x.as_f64() ?? other } else { other } }
+fn is_on(v: std.json.Value, k: str) -> bool { if v.get_view(k) is .Some(x) { x.as_bool() ?? false } else { false } }
+fn ok(body: str) -> Option<Reply> { .Some(Reply { body: body.clone() }) }
+fn refuse(code: str, why: str) -> Option<Reply> { .Some(Reply { ok: false, body: "{\"code\":${json_str(code)},\"message\":${json_str(why)},\"retryable\":${code == "NODE_STALE"}}" }) }
+fn base64(b: [u8]) -> str { std.enc.base64_str(b, .Standard) }
+fn unbase64(s: str) -> Vec<u8> { net.base64_decode(std.bytes.of_str(s)) ?? [] }
+
+fn worker(path: str) -> u8 needs { std.sys.Host } {
+    let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => { say("can't connect to $path\n"); return 1 } }
+    let b = agent.driver.Browser.open(agent.driver.Settings {}) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return 1 } }
+    b.keep_left = true
+    b.net.watch(fd.borrow(), 1) catch { std.sys.IoError { .. } => {} }
+    let w = Worker { b: move b, root: std.path.parent(path) ?? "/tmp" }
+    let got = std.bytes.Bytes.new()
+    let open = true
+    let spins: u64 = 0
+    while open {
+        let left = w.b.next_due()
+        let nap: u64 = if left <= 0.0 { spins += 1; if spins > 50 { 1 } else { 0 } } else { spins = 0; if left > 1000.0 { 1000 } else { left.ceil().to_u64() } }
+        for j in w.jobs { let to = if j.end > ms_now() { j.end - ms_now() } else { 0 }; let most = std.num.min(to, if j.m == "locate" { 40 } else { 100 }); if most < nap { nap = most } }
+        if w.b.idle(nap) {
+            let n = std.sys.Net.recv(fd, mut got) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { open = false }
+            w.take_lines(mut got)
+        }
+        w.advance()
+        w.tell()
+        if w.answers.len() > 0 { w.out.push(w.answers); w.answers = "" }
+        if w.out.len() > 0 {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(w.out)
+            w.out = ""
+            let at: u64 = 0
+            try { while at < bytes.len() { at += std.sys.Net.send_from(fd, bytes, at)? } } catch { std.sys.IoError { .. } => { open = false } }
+        }
+    }
+    let Worker { b: browser, .. } = move w
+    agent.driver.Browser.close(move browser)
+    std.sys.Net.close_quiet(move fd)
+    0
+}
+
+fn Worker.take_lines(mut w: Worker, mut got: std.bytes.Bytes) needs { Io } {
+    let from: u64 = 0
+    let end = got.len()
+    let lines: Vec<Vec<u8>> = []
+    for i in 0..end { if got.view_of()[i] == '\n' { lines.push(got.view_of()[from..i].to_vec()); from = i + 1 } }
+    if from > 0 { let rest = got.view_of()[from..end].to_vec(); got.clear(); got.push_bytes(rest) }
+    for l in lines {
+        let v = std.json.Value.parse_bytes(l) catch { _ => { continue } }
+        let id = num_at(v, "id", 0.0).to_u64()
+        let m = text_at(v, "m")
+        let now = ms_now()
+        if m == "cancel" { let job = num_at(v, "job", 0.0).to_u64(); w.jobs.retain { j => j.id != job }; continue }
+        let ctx = num_at(v, "ctx", 0.0).to_u32()
+        w.jobs.push(Job { id: id, m: m, ctx: ctx, tab: num_at(v, "tab", 0.0).to_u32(), start: now, end: now + num_at(v, "t", 30000.0).to_u64(), msg: move v })
+    }
+}
+
+/// Looks at every request once.
+fn Worker.advance(mut w: Worker) needs { Io } {
+    let left: Vec<Job> = []
+    for j in move std.mem.take(mut w.jobs) {
+        let job = move j
+        match w.step(mut job) {
+            .Some(r) => { w.answers.push("{\"id\":${job.id},\"${if r.ok { "ok" } else { "error" }}\":${r.body}}\n") }
+            .None => left.push(move job)
+        }
+    }
+    w.jobs = left
+}
+
+fn Worker.context_at(w: Worker, id: u32) -> Option<u64> { for k in 0..w.contexts.len() { if w.contexts[k].id == id { return .Some(k) } }; .None }
+
+/// Index of the tab a request is for: the one it names, else the context's current one.
+fn Worker.tab_of(mut w: Worker, k: u64, wanted: u32) -> Option<u64> {
+    let c = w.contexts[k].net
+    let id = if wanted != 0 { wanted } else { w.contexts[k].active }
+    let first: Option<u64> = .None
+    for i in 0..w.b.tabs.len() {
+        if w.b.tabs[i].context != c || w.b.tabs[i].closed { continue }
+        if w.b.tabs[i].id == id { return .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    if wanted != 0 { return .None }
+    if first is .Some(i) { w.contexts[k].active = w.b.tabs[i].id }
+    first
+}
+
+fn Worker.open_tab(mut w: Worker, k: u64) -> u64 needs { Io } {
+    let c = w.contexts[k].net
+    let none = w.tab_of(k, 0).is_none()
+    let i = w.b.new_tab(c, 0)
+    let id = w.b.tabs[i].id
+    if none { w.contexts[k].first = id }
+    w.contexts[k].active = id
+    i
+}
+
+fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io } {
+    if j.m == "open" {
+        let c = if w.free.len() > 0 { let x = w.free[w.free.len() - 1]; w.free.truncate(w.free.len() - 1); x } else { w.b.net.add_context() }
+        let id = w.next
+        w.next += 1
+        w.contexts.push(Context { id: id, net: c })
+        w.b.views.insert(c, agent.driver.ContextView { width: num_at(j.msg, "width", 1280.0).to_f32(), height: num_at(j.msg, "height", 720.0).to_f32() })
+        return ok("$id")
+    }
+    let .Some(k) = w.context_at(j.ctx) else { return refuse("INVALID_STATE", "the context is closed") }
+    if text_at(j.msg, "tab") == "first" && j.tab == 0 { j.tab = w.contexts[k].first }
+    if w.settle_context(k, j) is .Some(r) { return .Some(r) }
+    if j.m == "tab.open" { let i = w.open_tab(k); return ok("${w.b.tabs[i].id}") }
+    let at = w.tab_of(k, j.tab)
+    if j.m == "navigate" && at.is_none() && j.tab == 0 { at = .Some(w.open_tab(k)) }
+    let .Some(i) = at else {
+        if j.stage == 1 && j.m == "act" { return ok("null") }
+        return refuse("INVALID_STATE", if j.tab == 0 { "no page is open: navigate first" } else { "the tab is closed" })
+    }
+    if j.tab == 0 { j.tab = w.b.tabs[i].id }
+    match j.m {
+        "locate" => w.locate(mut j, i)
+        "act" | "type" | "press" | "key" | "insert" | "mouse" => w.act(mut j, i)
+        "navigate" | "back" | "forward" | "reload" => w.go(mut j, i)
+        "eval" => w.eval(mut j, i)
+        "observe" => {
+            let t = w.b.tabs[i].tree()
+            let page_id = w.b.tabs[i].page_id()
+            let tree = agent.query.page_json(mut w.b.tabs[i].rt, t, page_id)
+            ok("{\"location\":${json_str(w.b.tabs[i].rt.page.url)},\"width\":${w.b.tabs[i].rt.page.env.width},\"height\":${w.b.tabs[i].rt.page.env.height},\"root\":$tree}")
+        }
+        "look" => { let t = w.b.tabs[i].tree(); ok(json_str(w.b.tabs[i].view(t, 0, agent.ViewOptions { all: is_on(j.msg, "all") }))) }
+        "shot" => w.picture(j, i)
+        "tab.focus" => { w.contexts[k].active = w.b.tabs[i].id; ok("null") }
+        "tab.close" => { w.b.close_tab(i); ok("null") }
+        "ratio" => {
+            let n = w.b.tabs[i].node_at(text_at(j.msg, "ref"))
+            if n == 0 { return refuse("NODE_STALE", "the element is gone from the page") }
+            w.b.tabs[i].lay()
+            let r = w.b.tabs[i].rt.page.rect_of(n)
+            let e: view css.Env = w.b.tabs[i].rt.page.env
+            let x = layout.fmin(r.x + r.w, e.width) - layout.fmax(r.x, 0.0)
+            let y = layout.fmin(r.y + r.h, e.height) - layout.fmax(r.y, 0.0)
+            ok(if x < 0.0 || y < 0.0 || agent.query.is_hidden(mut w.b.tabs[i].rt, n) { "0" } else if r.w * r.h <= 0.0 { "1" } else { "${x * y / (r.w * r.h)}" })
+        }
+        _ => refuse("UNSUPPORTED_CAPABILITY", "unsupported: ${j.m}")
+    }
+}
+
+/// Requests about a context as a whole.
+fn Worker.settle_context(mut w: Worker, k: u64, j: Job) -> Option<Reply> needs { Io } {
+    let c = w.contexts[k].net
+    match j.m {
+        "close" => {
+            w.b.clear_context(c)
+            let _ = w.b.views.remove(c)
+            let _ = try w.contexts.swap_remove(k)
+            w.free.push(c)
+            ok("null")
+        }
+        "reset" => {
+            w.b.close_tabs(c)
+            w.contexts[k].first = 0
+            w.b.forget_storage(c)
+            w.b.net.contexts[c].jar.clear()
+            w.b.net.contexts[c].jar_version += 1
+            w.b.net.contexts[c].cache.clear()
+            ok("null")
+        }
+        "tabs.close" => { w.b.close_tabs(c); w.contexts[k].first = 0; ok("null") }
+        "tabs" => {
+            let _ = w.tab_of(k, 0)
+            let out = "{\"first\":${w.contexts[k].first},\"active\":${w.contexts[k].active},\"tabs\":["
+            let any = false
+            for i in 0..w.b.tabs.len() {
+                if w.b.tabs[i].context != c || w.b.tabs[i].closed { continue }
+                if any { out.push(",") }
+                any = true
+                out.push("{\"id\":${w.b.tabs[i].id},\"title\":${json_str(web.title_of(w.b.tabs[i].rt))},\"location\":${json_str(w.b.tabs[i].rt.page.url)}}")
+            }
+            out.push("]}")
+            ok(out)
+        }
+        "view" => {
+            if w.b.views.remove(c) is .Some(v) {
+                v.width = num_at(j.msg, "width", v.width.to_f64()).to_f32()
+                v.height = num_at(j.msg, "height", v.height.to_f64()).to_f32()
+                if j.msg.get_view("dark").is_some() { v.dark = is_on(j.msg, "dark") }
+                if j.msg.get_view("still").is_some() { v.reduced_motion = is_on(j.msg, "still") }
+                w.b.views.insert(c, v)
+            }
+            w.b.media_changed(c)
+            ok("null")
+        }
+        "init" => { if w.b.views.remove(c) is .Some(v) { v.first_scripts.push(text_at(j.msg, "code")); w.b.views.insert(c, v) }; ok("null") }
+        "offline" => { w.b.net.contexts[c].offline = is_on(j.msg, "on"); for t in mut w.b.tabs { if t.context == c { t.rt.page.online = !is_on(j.msg, "on") } }; ok("null") }
+        "dialogs" => { w.b.answer_dialogs(c, is_on(j.msg, "accept"), if j.msg.get_view("text").is_some() { .Some(text_at(j.msg, "text")) } else { .None }); ok("null") }
+        "clock" => { match w.b.set_clock(c, text_at(j.msg, "method"), num_at(j.msg, "ms", 0.0)) { .Ok(_) => ok("null"), .Err(e) => refuse("INVALID_STATE", e) } }
+        "watch" => { w.contexts[k].watch = is_on(j.msg, "on"); ok("null") }
+        "route" => { w.b.net.contexts[c].rules.clear(); if is_on(j.msg, "on") { let _ = w.b.net.contexts[c].rules.add("**", "", 0, .Ask) }; ok("null") }
+        "resolve" => {
+            let req = num_at(j.msg, "req", 0.0).to_u64()
+            let body = if j.msg.get_view("body").is_some() { Option<Vec<u8>>.Some(unbase64(text_at(j.msg, "body"))) } else { Option<Vec<u8>>.None }
+            let h: Option<net.Headers> = .None
+            if j.msg.get_view("headers") is .Some(l) { let x = net.Headers.new(); for q in 0..l.len() { if l.at_view(q) is .Some(p) { if p.at_view(0) is .Some(a) { if p.at_view(1) is .Some(v) { x.append(a.as_str() ?? "", v.as_str() ?? "") } } } }; h = .Some(x) }
+            match text_at(j.msg, "do") {
+                "fulfill" => w.b.net.fulfill(req, num_at(j.msg, "status", 200.0).to_u16(), h ?? net.Headers.new(), body ?? [])
+                "abort" => w.b.net.abort(req, .Connect)
+                _ => {
+                    let u = text_at(j.msg, "url")
+                    let m = text_at(j.msg, "method")
+                    w.b.net.resume(req, if u.len() > 0 { .Some(u) } else { .None }, if m.len() > 0 { .Some(m) } else { .None }, h, body)
+                }
+            }
+            ok("null")
+        }
+        "cookies" => ok(w.b.net.contexts[c].jar.to_json())
+        "cookies.set" => {
+            if is_on(j.msg, "clear") { w.b.net.contexts[c].jar.clear() }
+            let bad = false
+            let _ = w.b.net.contexts[c].jar.add_json(text_at(j.msg, "list"), std.sys.Clock.wall().ns / 1_000_000) catch { _ => { bad = true; 0u64 } }
+            w.b.cookies_changed(c)
+            if bad { refuse("ENGINE_FAILURE", "the cookies can't be read") } else { ok("null") }
+        }
+        "storage" => {
+            let out = "["
+            for (o, items) in w.b.stored(c) {
+                if out.len() > 1 { out.push(",") }
+                out.push("{\"origin\":${json_str(o)},\"items\":[")
+                for q in 0..items.len() { out.push("${if q > 0 { "," } else { "" }}[${json_str(items[q].0)},${json_str(items[q].1)}]") }
+                out.push("]}")
+            }
+            out.push("]")
+            ok(out)
+        }
+        "storage.set" => {
+            w.b.forget_storage(c)
+            if j.msg.get_view("origins") is .Some(l) {
+                for q in 0..l.len() {
+                    let .Some(o) = l.at_view(q) else { continue }
+                    let items: Vec<(str, str)> = []
+                    if o.get_view("items") is .Some(x) { for y in 0..x.len() { if x.at_view(y) is .Some(p) { if p.at_view(0) is .Some(a) { if p.at_view(1) is .Some(v) { items.push((a.as_str() ?? "", v.as_str() ?? "")) } } } } }
+                    w.b.store(c, text_at(o, "origin"), items)
+                }
+            }
+            ok("null")
+        }
+        _ => .None
+    }
+}
+
+fn Worker.locate(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+    let epoch = w.b.tabs[i].rt.page.doc.epoch
+    let late = ms_now() - j.start >= 40 || !w.b.tab_busy(i)
+    if j.stage == 1 && !late && j.doc == w.b.tabs[i].doc && j.epoch == epoch { return .None }
+    let .Some(e) = j.msg.get_view("expr") else { return refuse("INVALID_LOCATOR", "an expression is missing") }
+    match agent.query.run(mut w.b.tabs[i].rt, e) {
+        .Err(f) => refuse(f.code, f.text)
+        .Ok(l) => {
+            // What isn't there yet is often a moment away. Saying so then beats the runner's next look.
+            if l.len() == 0 && !late { j.stage = 1; j.doc = w.b.tabs[i].doc; j.epoch = epoch; return .None }
+            if l.len() > 0 { w.b.tabs[i].lay() }
+            let page_id = w.b.tabs[i].page_id()
+            let out = "["
+            for n in l { if out.len() > 1 { out.push(",") }; out.push(agent.query.node_json(mut w.b.tabs[i].rt, n, page_id, false)); out.push("}") }
+            out.push("]")
+            ok(out)
+        }
+    }
+}
+
+fn Worker.act(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+    if j.stage == 0 {
+        match w.try_input(mut j, i) {
+            .Fail(code, why) => return refuse(code, why)
+            .Wait(why) => {
+                if ms_now() < j.end && w.b.can_change(i) { return .None }
+                return refuse("NOT_ACTIONABLE", why)
+            }
+            .Done => { j.stage = 1; j.since = ms_now() }
+        }
+    }
+    // What the input led to: a new document, or scripts that go on at once (that is how React renders).
+    if w.b.is_leaving(i) && ms_now() < j.end { return .None }
+    let spent = ms_now() - j.since
+    if w.b.has_due(i) && spent < 100 { return .None }
+    if is_on(j.msg, "agent") && spent < 3000 && w.b.tab_busy(i) { return .None }
+    if j.msg.get_view("action") is .Some(a) {
+        let kind = text_at(a, "kind")
+        if kind is "check" | "uncheck" {
+            let n = w.b.tabs[i].node_at(text_at(j.msg, "ref"))
+            if n != 0 { let (box_, on) = w.b.checkable(i, n); if box_ != 0 && on != (kind == "check") { return refuse("NOT_ACTIONABLE", "the click did not change its checked state") } }
+        }
+        if kind == "longPress" && j.held == 1 {
+            if spent < num_at(a, "durationMs", 500.0).to_u64() && ms_now() < j.end { return .None }
+            w.b.mouse(i, "up", 0.0, 0.0)
+        }
+    }
+    ok("null")
+}
+
+fn mods_of(a: std.json.Value) -> u32 {
+    let m: u32 = 0
+    if a.get_view("modifiers") is .Some(l) { for q in 0..l.len() { if l.at_view(q) is .Some(x) { m |= match x.as_str() ?? "" { "Control" => agent.driver.CTRL, "Shift" => agent.driver.SHIFT, "Alt" => agent.driver.ALT, "Meta" => agent.driver.META, "ControlOrMeta" => if std.os.target() is .MacOs { agent.driver.META } else { agent.driver.CTRL }, _ => 0 } } } }
+    m
+}
+
+fn pressed(r: Result<(), str>) -> agent.driver.Try { match r { .Ok(_) => .Done, .Err(e) => .Fail("INVALID_ARGUMENT", e.clone()) } }
+
+/// Gives the input of one request, if the page can take it now.
+fn Worker.try_input(mut w: Worker, mut j: Job, i: u64) -> agent.driver.Try needs { Io } {
+    match j.m {
+        "press" => return pressed(w.b.press_combo(i, text_at(j.msg, "key")))
+        "key" => return if w.b.half_key(i, text_at(j.msg, "key"), is_on(j.msg, "down")) { .Done } else { .Fail("INVALID_ARGUMENT", "unknown key ${text_at(j.msg, "key")}") }
+        "type" | "insert" => {
+            if !w.b.tabs[i].is_writing() { return .Fail("NOT_ACTIONABLE", "nothing that takes text has the focus") }
+            if is_on(j.msg, "replace") { let _ = w.b.press_combo(i, "ControlOrMeta+A") }
+            if j.m == "insert" { let _ = w.b.insert_text(i, text_at(j.msg, "text")) } else { w.b.type_keys(i, text_at(j.msg, "text")) }
+            return .Done
+        }
+        "mouse" => {
+            let (x, y) = (num_at(j.msg, "x", 0.0), num_at(j.msg, "y", 0.0))
+            let what = text_at(j.msg, "do")
+            if what == "tap" { w.b.mouse(i, "move", x, y); w.b.mouse(i, "down", x, y); w.b.mouse(i, "up", x, y) } else { w.b.mouse(i, what, x, y) }
+            return .Done
+        }
+        _ => {}
+    }
+    let n = w.b.tabs[i].node_at(text_at(j.msg, "ref"))
+    if n == 0 { return .Fail("NODE_STALE", "the element is gone from the page") }
+    let .Some(a) = j.msg.get_view("action") else { return .Fail("INVALID_ARGUMENT", "an action is missing") }
+    let mods = mods_of(a)
+    let kind = text_at(a, "kind")
+    match kind {
+        "tap" => w.b.try_click(i, n, 0, 1, mods, mut j.last, true)
+        "doubleTap" => w.b.try_click(i, n, 0, 2, mods, mut j.last, true)
+        "multiTap" => w.b.try_click(i, n, 0, num_at(a, "count", 1.0).to_u32(), mods, mut j.last, true)
+        "secondaryTap" => w.b.try_click(i, n, 2, 1, mods, mut j.last, true)
+        "longPress" => { j.held = 1; w.b.try_click(i, n, 0, 1, mods, mut j.last, false) }
+        "hover" => w.b.try_hover(i, n, mut j.last)
+        "fill" => w.b.try_fill(i, n, text_at(a, "value"))
+        "clear" => w.b.try_fill(i, n, "")
+        "focus" => w.b.try_focus(i, n)
+        "blur" => { w.b.blur(i, n); .Done }
+        "press" => { let f = w.b.try_focus(i, n); if f is .Done { pressed(w.b.press_combo(i, text_at(a, "key"))) } else { f } }
+        "check" | "uncheck" => {
+            let (target, on) = w.b.checkable(i, n)
+            if target == 0 { return .Fail("NOT_ACTIONABLE", "it is not a checkbox, radio button or switch") }
+            if on == (kind == "check") { return .Done }
+            if kind == "uncheck" && w.b.is_radio(i, target) { return .Fail("NOT_ACTIONABLE", "a radio button can't be unchecked") }
+            w.b.try_click(i, n, 0, 1, mods, mut j.last, true)
+        }
+        "selectOption" => {
+            let by = "label"
+            let want = ""
+            if a.get_view("value") is .Some(v) {
+                if v.as_str() is .Some(s) { want = s }
+                else { for q in ["label", "value", "index"] { if v.get_view(q) is .Some(x) { by = q.clone(); want = x.as_str() ?? "${x.as_u64() ?? 0}" } } }
+            }
+            w.b.try_select(i, n, by, want)
+        }
+        "setInputFiles" | "setInputFilePayloads" => {
+            let files: Vec<dom.File> = []
+            if a.get_view("paths") is .Some(l) { for q in 0..l.len() { if l.at_view(q) is .Some(x) {
+                let p = x.as_str() ?? ""
+                let bytes = std.sys.Fs.read(p) catch { _ => return .Fail("INVALID_ARGUMENT", "can't read the file $p") }
+                files.push(dom.File { name: std.path.file_name(p) ?? p, mime: "", bytes: bytes })
+            } } }
+            if a.get_view("files") is .Some(l) { for q in 0..l.len() { if l.at_view(q) is .Some(x) { files.push(dom.File { name: text_at(x, "name"), mime: text_at(x, "mimeType"), bytes: unbase64(text_at(x, "buffer")) }) } } }
+            w.b.try_files(i, n, files)
+        }
+        "dragTo" => {
+            let to = w.b.tabs[i].node_at(text_at(a, "target"))
+            if to == 0 { return .Fail("NODE_STALE", "the element to drop on is gone from the page") }
+            w.b.try_drag(i, n, to, mut j.last)
+        }
+        "scrollIntoView" => { w.b.tabs[i].lay(); if agent.query.is_hidden(mut w.b.tabs[i].rt, n) { return .Wait("it is not visible") }; agent.driver.reveal(mut w.b.tabs[i].rt, n); w.b.after_script(i); .Done }
+        "scrollTo" => { w.b.scroll_to_edge(i, n, text_at(a, "edge")); .Done }
+        "swipe" => { w.b.swipe(i, n, text_at(a, "direction"), num_at(a, "distance", 0.6).to_f32()); .Done }
+        _ => .Fail("UNSUPPORTED_CAPABILITY", "unsupported: the action $kind")
+    }
+}
+
+/// Loading, and steps through the history.
+fn Worker.go(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+    let wait = if j.m == "navigate" { text_at(j.msg, "wait") } else { "load" }
+    if j.stage == 0 {
+        j.stage = 1
+        j.doc = w.b.tabs[i].doc
+        match j.m {
+            "navigate" => w.b.goto(i, text_at(j.msg, "url"))
+            "reload" => w.b.reload(i)
+            _ => {
+                if !w.b.traverse(i, if j.m == "back" { -1 } else { 1 }) { return refuse("INVALID_STATE", "there is no page to go ${j.m} to") }
+                if !w.b.is_leaving(i) { j.stage = 3 }
+            }
+        }
+    }
+    let now = ms_now()
+    if w.b.is_leaving(i) { if now < j.end { return .None }; return refuse("OPERATION_TIMEOUT", "the page did not answer in time") }
+    if j.stage == 1 {
+        if w.b.tabs[i].doc == j.doc { return refuse("INVALID_STATE", "no page came: the answer was empty or a download") }
+        if w.b.tabs[i].failed.len() > 0 { return refuse("APP_UNREACHABLE", "can't open ${w.b.tabs[i].rt.page.url}: ${w.b.tabs[i].failed}") }
+        let there = if wait is "load" | "networkidle" { w.b.tabs[i].is_loaded() } else { w.b.tabs[i].is_ready() }
+        if there && wait == "networkidle" {
+            if w.b.requests_of(i) > 0 { j.since = 0; there = false }
+            else { if j.since == 0 { j.since = now }; there = now - j.since >= 500 }
+        }
+        if !there { if now < j.end { return .None }; return refuse("OPERATION_TIMEOUT", "the page did not finish loading in time") }
+        j.stage = 3
+        j.since = 0
+    }
+    if j.since == 0 { j.since = now }
+    if w.b.has_due(i) && now - j.since < 100 { return .None }
+    ok("null")
+}
+
+fn Worker.eval(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+    if j.stage == 0 {
+        j.stage = 1
+        j.doc = w.b.tabs[i].doc
+        match w.b.start_eval(i, text_at(j.msg, "code")) { .Err(e) => return refuse("EVALUATE_FAILED", e), .Ok(h) => { j.held = h } }
+    }
+    if w.b.tabs[i].doc != j.doc { return refuse("EVALUATE_FAILED", "the page went away while the script ran") }
+    match w.b.take_value(i, j.held) {
+        .None => if ms_now() < j.end { .None } else { refuse("OPERATION_TIMEOUT", "the promise is still pending") }
+        .Some(.Err(e)) => refuse("EVALUATE_FAILED", e)
+        .Some(.Ok(t)) => ok(json_str(t))
+    }
+}
+
+fn Worker.picture(mut w: Worker, j: Job, i: u64) -> Option<Reply> needs { Io } {
+    w.b.load_pictures(i)
+    w.b.tabs[i].lay()
+    let area = layout.Rect { x: 0.0, y: 0.0, w: w.b.tabs[i].rt.page.env.width, h: w.b.tabs[i].rt.page.env.height }
+    if is_on(j.msg, "full") {
+        let html = w.b.tabs[i].rt.page.doc.html()
+        let (sw, sh) = w.b.tabs[i].rt.page.scroll_size(html)
+        let r = w.b.tabs[i].rt.page.rect_of(html)
+        area = layout.Rect { x: r.x, y: r.y, w: layout.fmax(sw, area.w), h: layout.fmin(layout.fmax(sh, area.h), 16000.0) }
+    } else if j.msg.get_view("clip") is .Some(c) { area = layout.Rect { x: num_at(c, "x", 0.0).to_f32(), y: num_at(c, "y", 0.0).to_f32(), w: num_at(c, "width", 1.0).to_f32(), h: num_at(c, "height", 1.0).to_f32() } }
+    if area.w <= 0.0 || area.h <= 0.0 { return refuse("INVALID_ARGUMENT", "there is nothing to picture") }
+    let px = w.b.tabs[i].picture(area, 1.0)
+    ok(json_str(base64(px.png())))
+}
+
+// ---- What pages do by themselves
+
+fn Worker.event(mut w: Worker, net_: u32, body: str) { for c in w.contexts { if c.net == net_ { w.out.push("{\"ctx\":${c.id},\"first\":${c.first},\"event\":$body}\n") } } }
+
+fn Worker.tell_console(mut w: Worker, net_: u32, tab: u32, c: page.ConsoleLine) {
+    let level = match c.level { .Debug => "debug", .Log | .Info => "info", .Warn => "warning", .Error => "error" }
+    w.event(net_, "{\"type\":\"console\",\"level\":\"$level\",\"text\":${json_str(c.text)},\"url\":${json_str(c.url)},\"line\":${c.line},\"column\":${c.col},\"tab\":$tab}")
+}
+fn Worker.tell_rest(mut w: Worker, net_: u32, tab: u32, errors: [page.PageError], dialogs: [page.Dialog], missing: [str]) {
+    for e in errors { w.event(net_, "{\"type\":\"pageError\",\"text\":${json_str(e.text)},\"stack\":${json_str(e.stack)},\"url\":${json_str(e.url)},\"line\":${e.line},\"tab\":$tab}") }
+    for d in dialogs {
+        let kind = match d.kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .BeforeUnload => "beforeunload" }
+        w.event(net_, "{\"type\":\"dialog\",\"kind\":\"$kind\",\"message\":${json_str(d.message)},\"accepted\":${d.accepted},\"tab\":$tab}")
+    }
+    for m in missing { w.event(net_, "{\"type\":\"unsupported\",\"name\":${json_str(m)},\"tab\":$tab}") }
+}
+
+fn Worker.tell(mut w: Worker) needs { Io } {
+    for l in move std.mem.take(mut w.b.left) {
+        let at = Told { tab: l.tab }
+        for t in w.told { if t.tab == l.tab && t.doc == l.doc { at = Told { tab: t.tab, console: t.console, errors: t.errors, dialogs: t.dialogs, missing: t.missing } } }
+        for q in at.console..l.console.len() { w.tell_console(l.context, l.tab, l.console[q]) }
+        w.tell_rest(l.context, l.tab, l.errors.view_of()[std.num.min(at.errors, l.errors.len())..], l.dialogs.view_of()[std.num.min(at.dialogs, l.dialogs.len())..], l.missing.view_of()[std.num.min(at.missing, l.missing.len())..])
+    }
+    for i in 0..w.b.tabs.len() {
+        let id = w.b.tabs[i].id
+        let c = w.b.tabs[i].context
+        let k = w.told.len()
+        for q in 0..w.told.len() { if w.told[q].tab == id { k = q } }
+        if k == w.told.len() { w.told.push(Told { tab: id }) }
+        if w.told[k].doc != w.b.tabs[i].doc { let u = w.told[k].url.clone(); w.told[k] = Told { tab: id, doc: w.b.tabs[i].doc, url: u } }
+        let p: view page.Page = w.b.tabs[i].rt.page
+        let (lines, errors, dialogs, missing) = (p.console.len(), p.errors.len(), p.dialogs.len(), p.missing.len())
+        let last: u32 = if lines > 0 { p.console[lines - 1].repeats } else { 0 }
+        if w.b.tabs[i].rt.page.url != w.told[k].url {
+            w.told[k].url = w.b.tabs[i].rt.page.url.clone()
+            w.event(c, "{\"type\":\"url\",\"url\":${json_str(w.told[k].url)},\"tab\":$id}")
+        }
+        if w.told[k].console > 0 && w.told[k].console <= lines {
+            // Equal lines in a row are kept once, with a count.
+            let q = w.told[k].console - 1
+            let line = page.ConsoleLine { level: w.b.tabs[i].rt.page.console[q].level, text: w.b.tabs[i].rt.page.console[q].text.clone(), url: w.b.tabs[i].rt.page.console[q].url.clone(), line: w.b.tabs[i].rt.page.console[q].line, col: w.b.tabs[i].rt.page.console[q].col }
+            let more = w.b.tabs[i].rt.page.console[q].repeats
+            for _ in w.told[k].repeats..std.num.max(more, w.told[k].repeats) { w.tell_console(c, id, line) }
+        }
+        for q in w.told[k].console..lines {
+            let o: view page.ConsoleLine = w.b.tabs[i].rt.page.console[q]
+            let line = page.ConsoleLine { level: o.level, text: o.text.clone(), url: o.url.clone(), line: o.line, col: o.col }
+            for _ in 0..o.repeats { w.tell_console(c, id, line) }
+        }
+        if errors > w.told[k].errors || dialogs > w.told[k].dialogs || missing > w.told[k].missing {
+            let e = [page.PageError { text: x.text.clone(), stack: x.stack.clone(), url: x.url.clone(), line: x.line } for x in w.b.tabs[i].rt.page.errors.view_of()[std.num.min(w.told[k].errors, errors)..]]
+            let d = [page.Dialog { kind: x.kind, message: x.message.clone(), accepted: x.accepted } for x in w.b.tabs[i].rt.page.dialogs.view_of()[std.num.min(w.told[k].dialogs, dialogs)..]]
+            let m = [x.clone() for x in w.b.tabs[i].rt.page.missing.view_of()[std.num.min(w.told[k].missing, missing)..]]
+            w.tell_rest(c, id, e, d, m)
+        }
+        w.told[k].console = lines
+        w.told[k].repeats = last
+        w.told[k].errors = errors
+        w.told[k].dialogs = dialogs
+        w.told[k].missing = missing
+    }
+    if w.told.len() > w.b.tabs.len() { let ids = [t.id for t in w.b.tabs]; w.told.retain { t => ids.contains(t.tab) } }
+    for a in move std.mem.take(mut w.b.asked) {
+        w.event(a.context, "{\"type\":\"asked\",\"req\":${a.id},\"url\":${json_str(a.url)},\"method\":${json_str(a.method)},\"headers\":${headers_json(a.headers)},\"body\":${json_str(base64(a.body))}}")
+    }
+    if w.b.saved.len() > 0 {
+        for (c, name, path) in move std.mem.take(mut w.b.saved) { w.event(c, "{\"type\":\"download\",\"name\":${json_str(name)},\"path\":${json_str(path)}}") }
+        w.folders += 1
+    }
+    w.b.settings.downloads = std.path.join(w.root, "downloads-${w.folders}")
+    w.b.news.clear()
+    w.b.downloads.clear()
+    w.tell_requests()
+}
+
+fn headers_json(h: net.Headers) -> str { let out = "["; for (k, v) in h.list { if out.len() > 1 { out.push(",") }; out.push("[${json_str(k)},${json_str(v)}]") }; out.push("]"); out }
+
+/// Failed requests always, all of them for a context that watches.
+fn Worker.tell_requests(mut w: Worker) needs { Io } {
+    let end = w.b.net.log.next_seq()
+    for q in w.seq..end {
+        w.going.push(q)
+        let line = ""
+        let c: u32 = 0
+        if w.b.net.log.at(q) is .Some(e) {
+            c = e.context
+            let watch = false
+            for x in w.contexts { if x.net == c && x.watch { watch = true } }
+            if watch && !e.preflight { line = "{\"type\":\"request\",\"seq\":$q,\"method\":${json_str(e.method)},\"url\":${json_str(e.url)},\"headers\":${headers_json(e.request_headers)},\"body\":${json_str(base64(e.request_body))}}" }
+        }
+        if line.len() > 0 { w.event(c, line) }
+    }
+    w.seq = end
+    let left: Vec<u64> = []
+    for q in move std.mem.take(mut w.going) {
+        let line = ""
+        let c: u32 = 0
+        if w.b.net.log.at(q) is .Some(e) {
+            if e.state is .Pending | .Streaming { left.push(q); continue }
+            c = e.context
+            let watch = false
+            for x in w.contexts { if x.net == c && x.watch { watch = true } }
+            let bad = e.state is .Failed || e.status >= 400
+            if (watch || bad) && !(e.state is .Aborted) && !e.preflight || bad && e.preflight {
+                line = "{\"type\":\"response\",\"seq\":$q,\"method\":${json_str(e.method)},\"url\":${json_str(e.url)},\"status\":${e.status},\"error\":${json_str(e.error)},\"kind\":${json_str("${e.dest}")},\"ms\":${e.end_ms},\"mime\":${json_str(e.mime)},\"size\":${e.size},\"cut\":${e.cut}"
+                if watch { line.push(",\"headers\":${headers_json(e.response_headers)}") }
+                line.push(",\"body\":${json_str(base64(e.response_body))}}")
+            }
+        }
+        if line.len() > 0 { w.event(c, line) }
+    }
+    w.going = left
+}
