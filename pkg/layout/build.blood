@@ -26,7 +26,7 @@ pub fn sync<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node:
     if t.b[b].kind == .Inline {
         return dirty || light_dirty(doc, node) || sync_children(mut t, doc, s, mut f, node)
     }
-    if !s.has(node) || s.get(node).display == css.Display.None { return true }
+    if !s.has(node) || s.get(node).display is .None | .Contents { return true }
     let old = t.b[b]
     let light = light_dirty(doc, node)
     if dirty || light || old.kind == .Replaced || has(old.flags, CONTROL) {
@@ -71,13 +71,14 @@ priv fn light_dirty(doc: dom.Doc, node: u32) -> bool {
 priv fn rebuild<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32, like: Bx) {
     let x = t.b[b]
     t.changed.push(Changed { b, old: x })
+    let was = x.flags
     drop_children(mut t, b)
     x = t.b[b]
     x.kind = like.kind
     x.flags = like.flags & ~(FOUND | INLINES)
     x.stamp = t.epoch
     t.b[b] = x
-    if has(x.flags, CB | CB_FIXED | OOF) || has(like.flags, CB | CB_FIXED | OOF) { t.relink = true }
+    if has(was | x.flags, CB | CB_FIXED | OOF) || t.oofs.len() > 0 { t.relink = true }
     if x.kind is .Table | .RowGroup | .Row | .Cell | .Column {
         let p = b
         while p != 0 && t.b[p].kind != .Table { p = t.b[p].parent }
@@ -132,6 +133,8 @@ pub fn Tree.sweep(mut t: Tree) {
         let x = t.b[b]
         if x.node != 0 && !has(x.flags, ANON) && x.pseudo == .None && t.box_of(x.node) == b { t.of[x.node] = 0 }
         if x.kind == .Table { t.tables[x.extra] = Table {} }
+        if has(x.flags, OOF | CB | CB_FIXED) { t.relink = true }
+        if has(x.flags, OOF) { t.b[x.rel].oof_first = 0 }
         if x.kind == .Text && x.extra != 0 {
             t.gen[x.extra] = ""
             let _ = t.placeholders.remove(b)
@@ -154,10 +157,8 @@ fn new_box(mut t: Tree, x: Bx) -> u32 {
         t.b.push(x)
     }
     t.b[b].stamp = t.epoch
-    if has(x.flags, OOF) {
-        t.oofs.push(b)
-        t.relink = true
-    }
+    if has(x.flags, OOF) { t.oofs.push(b) }
+    if has(x.flags, OOF | CB | CB_FIXED) { t.relink = true }
     if x.kind == .Table {
         t.b[b].extra = t.tables.len().to_u32()
         t.tables.push(Table {})
@@ -181,7 +182,7 @@ fn attach(mut t: Tree, p: u32, c: u32) {
     let last = t.b[p].last
     t.b[c].parent = p
     t.b[c].prev = last
-    t.b[c].rel = if t.b[p].kind == .Inline { t.b[p].rel } else { p }
+    if has(t.b[c].flags, OOF) { t.relink = true } else { t.b[c].rel = if t.b[p].kind == .Inline { t.b[p].rel } else { p } }
     if last != 0 { t.b[last].next = c } else { t.b[p].first = c }
     t.b[p].last = c
 }
@@ -190,7 +191,7 @@ priv fn attach_before(mut t: Tree, p: u32, c: u32, at: u32) {
     unlink(mut t, c)
     let prev = t.b[at].prev
     t.b[c].parent = p
-    t.b[c].rel = p
+    if has(t.b[c].flags, OOF) { t.relink = true } else { t.b[c].rel = p }
     t.b[c].prev = prev
     t.b[c].next = at
     t.b[at].prev = c
@@ -517,7 +518,11 @@ pub fn all_space(s: str) -> bool {
 /// Wraps children as the box's kind requires, then prepares its lines if it has any.
 priv fn finish<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
     match t.b[b].kind {
-        .Inline => {}
+        .Inline => {
+            let c = t.b[b].first
+            while c != 0 && !(t.b[c].kind is .Row | .RowGroup | .Cell | .Caption | .Column) { c = t.b[c].next }
+            if c != 0 { wrap_orphans(mut t, doc, s, mut f, b) }
+        }
         .Flex | .Grid => finish_items(mut t, doc, s, mut f, b)
         .Table | .RowGroup => finish_rows(mut t, doc, s, mut f, b)
         .Row => finish_cells(mut t, doc, s, mut f, b)
@@ -605,7 +610,7 @@ priv fn wrap_orphans<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f:
         }
         let end = c
         while end != 0 && (t.b[end].kind is .Row | .RowGroup | .Cell | .Caption | .Column || ignorable(t, doc, s, end)) { end = t.b[end].next }
-        let w = anon(mut t, s, mut f, b, .Table, BFC | SHRINK)
+        let w = anon(mut t, s, mut f, b, .Table, BFC | SHRINK | (if t.b[b].kind == .Inline { INLINE } else { 0 }))
         attach_before(mut t, b, w, c)
         take_run(mut t, w, t.b[w].next, end)
         finish_rows(mut t, doc, s, mut f, w)

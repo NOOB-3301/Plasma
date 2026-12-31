@@ -1,28 +1,31 @@
 /// Absolute and fixed boxes, laid out once their containing block has its size.
 namespace layout
 
-/// Rebuilds the list of out-of-flow boxes each containing block has.
-pub fn link_oofs(mut t: Tree) {
+/// Rebuilds the list of out-of-flow boxes each containing block has. True when one is new or changed hands.
+pub fn link_oofs(mut t: Tree) -> bool {
+    let moved = false
     let live: Vec<u32> = []
+    for o in t.oofs { t.b[t.b[o].rel].oof_first = 0 }
     t.oofs.sort_unstable()
     let last: u32 = 0
     for o in t.oofs {
         if o != last && t.b[o].kind != .Free && has(t.b[o].flags, OOF) && t.b[o].parent != 0 { live.push(o) }
         last = o
     }
-    for i in 1..t.b.len() { t.b[i].oof_first = 0 }
     for i in 0..live.len() {
         let o = live[live.len() - 1 - i]
         let want = if has(t.b[o].flags, FIXED) { CB_FIXED } else { CB }
         let p = t.b[o].parent
         while p != 1 && p != 0 && !has(t.b[p].flags, want) { p = t.b[p].parent }
         if p == 0 { continue }
+        if t.b[o].rel != p || t.b[o].stamp == t.epoch { moved = true }
         t.b[o].rel = p
         t.b[o].oof_next = t.b[p].oof_first
         t.b[p].oof_first = o
     }
     t.oofs = move live
     t.relink = false
+    moved
 }
 
 /// The offset of box `b`'s border box from that of its ancestor `up`.

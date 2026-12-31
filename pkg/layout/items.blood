@@ -107,7 +107,13 @@ priv fn text_item<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F,
         collapse(raw, ws, mut i.text, mut st.space)
     }
     let to = i.text.len()
-    if to == from { return }
+    if to == from {
+        t.b[c].x = 0.0
+        t.b[c].y = 0.0
+        t.b[c].w = 0.0
+        t.b[c].h = 0.0
+        return
+    }
     let it = Item {
         b: c, fm: x.fm, start: from.to_u32(), end: to.to_u32(), wrap: wraps(ws), keep
         anywhere: inh.overflow_wrap != .Normal || inh.word_break == .BreakWord

@@ -1,0 +1,128 @@
+/// Random pages and random edits: an update must end where a fresh layout ends, and queries must hold up.
+namespace layout
+
+priv struct Dice { pub s: u64 }
+
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.s = d.s ^ (d.s << 13)
+    d.s = d.s ^ (d.s >> 7)
+    d.s = d.s ^ (d.s << 17)
+    (d.s >> 11) % n
+}
+
+priv const STYLES: [str; 44] = [
+    "", "", "", "display:flex", "display:flex;flex-direction:column;h:80", "display:flex;flex-wrap:wrap;gap:3", "display:grid;columns-tpl:1fr auto 30px",
+    "display:grid;columns-tpl:repeat(auto-fill,minmax(40px,1fr));gap:2", "display:inline-block;padding:2", "display:inline", "display:contents", "display:none",
+    "position:relative;top:1", "position:absolute;left:3;top:4", "position:absolute;right:0;bottom:0;w:20", "position:fixed;inset:0", "float:left;w:30;h:14", "float:right;margin:2",
+    "clear:both", "overflow:hidden;h:20", "overflow:auto;w:90;h:30", "margin:5 0", "margin:-3 0 4 0", "padding:4;border:1", "w:50%;height:50%", "min-width:40;max-width:70",
+    "display:table", "display:table-cell;padding:1", "display:inline-flex;align-items:center", "flex:1", "flex:0 0 40;align-self:center", "col:span 2", "text-align:center", "white-space:nowrap",
+    "white-space:pre-wrap", "word-break:break-all", "font-size:20;line-height:1", "vertical-align:top;display:inline-block;h:9;w:9", "translate:5px 5px", "aspect-ratio:2;w:30", "columns:2",
+    "position:sticky;top:0", "display:flow-root", "direction:rtl",
+]
+
+priv const TAGS: [str; 12] = ["div", "div", "div", "span", "span", "b", "p", "table", "tr", "td", "li", "button"]
+priv const WORDS: [str; 8] = ["a", "some words here", " ", "\n  ", "longerword", "x y", "\u{4e00}\u{4e8c}", "tail "]
+
+priv fn grow(mut p: Page, mut d: Dice, parent: u32, depth: u64, mut all: Vec<u32>) {
+    let n = d.roll(4) + 1
+    for _ in 0..n {
+        if d.roll(3) == 0 {
+            let x = p.doc.new_text(WORDS[d.roll(8)].clone())
+            p.doc.append(parent, x)
+            continue
+        }
+        let x = add(mut p, mut d, parent)
+        all.push(x)
+        if depth > 0 { grow(mut p, mut d, x, depth - 1, mut all) }
+    }
+}
+
+priv fn add(mut p: Page, mut d: Dice, parent: u32) -> u32 {
+    let tag = TAGS[d.roll(12)].clone()
+    let x = p.doc.new_element(p.doc.atoms.intern(tag), .Html)
+    p.style(x, parent, tag, STYLES[d.roll(44)].clone())
+    p.doc.append(parent, x)
+    x
+}
+
+/// Children inherit when their parent's style changes, as the cascade would see to.
+priv fn restyle_below(mut p: Page, n: u32) {
+    let c = p.doc.next_in(n, n)
+    while c != 0 {
+        if p.doc.is_element(c) && p.styles.has(c) {
+            let up = p.styles.get(p.doc.nodes[c].parent).inh
+            let s = p.styles.get(c).to_owned()
+            if s.inh != up {
+                s.inh = up
+                p.styles.set(c, s)
+                p.doc.mark_layout(c)
+                let b = p.t.box_of(c)
+                if b != 0 { p.t.b[b].flags = p.t.b[b].flags | RESTYLED }
+            }
+        }
+        c = p.doc.next_in(c, n)
+    }
+}
+
+priv fn run(seed: u64, steps: u64) -> str {
+    let d = Dice { s: seed * 7919 + 1 }
+    let p = page_at("", 300.0, 200.0)
+    let all: Vec<u32> = [p.doc.body()]
+    grow(mut p, mut d, p.doc.body(), 3, mut all)
+    p.relayout()
+    let log = ""
+    for step in 0..steps {
+        let n = all[d.roll(all.len())]
+        if !p.doc.is_connected(n) { continue }
+        let what = d.roll(6)
+        log.push("$step: $what on ${p.doc.tag(n)} $n\n")
+        match what {
+            0 => {
+                let x = add(mut p, mut d, n)
+                all.push(x)
+                if d.roll(2) == 0 { grow(mut p, mut d, x, 1, mut all) }
+            }
+            1 => { if n != p.doc.body() { p.doc.remove(n) } }
+            2 | 3 => {
+                if n != p.doc.body() {
+                    let st = STYLES[d.roll(44)].clone()
+                    log.push("restyle ${p.doc.tag(n)} '$st'\n")
+                    p.restyle(n, st)
+                    restyle_below(mut p, n)
+                }
+            }
+            4 => {
+                let c = p.doc.nodes[n].first
+                if c != 0 && p.doc.kind(c) == dom.Kind.Text { p.doc.set_data(c, WORDS[d.roll(8)].clone()) } else {
+                    let x = p.doc.new_text(WORDS[d.roll(8)].clone())
+                    p.doc.insert_before(n, x, c)
+                }
+            }
+            _ => {
+                let m = all[d.roll(all.len())]
+                if n != p.doc.body() && p.doc.is_connected(m) && !p.doc.contains(n, m) {
+                    p.doc.append(m, n)
+                    restyle_below(mut p, m)
+                }
+            }
+        }
+        if d.roll(3) == 0 { continue }
+        p.relayout()
+        let a = p.t.dump(p.doc)
+        p.t.fonts_changed()
+        p.relayout()
+        let b = p.t.dump(p.doc)
+        if a != b {
+            return "seed $seed step $step\n$log--- updated\n$a--- fresh\n$b"
+        }
+        let e = env(p.doc, p.styles, p.init)
+        let h = p.t.hit(e, d.roll(300).to_f32(), d.roll(200).to_f32())
+        if h == 0 { return "seed $seed step $step: nothing under a point" }
+        let _ = p.t.scroll_size(e, p.doc.html())
+    }
+    ""
+}
+
+test "random edits end where a fresh layout ends" {
+    for seed in 1u64..150 { assert run(seed, 16) == "" }
+}

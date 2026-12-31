@@ -106,6 +106,7 @@ priv fn break_lines(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32, top: f32, mut
             let w = used_width(mut t, e, k, cw, cw, false, ch)
             let cons = height_cons(mut t, e, k, w, ch)
             cons.measure = c.measure
+            if height_pct(e, t.b[k]) { t.b[b].flags = t.b[b].flags | PCT_H }
             let z = t.b[k]
             let kx = cx + z.m.l
             if has(z.flags, AUTO_L) { kx += fmax(cw - w - z.mh(), 0.0) * (if has(z.flags, AUTO_R) { 0.5 } else { 1.0 }) }

@@ -46,12 +46,12 @@ pub fn Tree.update<F: Shaper>(mut t: Tree, mut doc: dom.Doc, s: css.Styles, mut 
     t.force = false
     t.sweep()
     clear_flags(mut doc, doc.root)
-    let news = t.relink
-    if t.relink { link_oofs(mut t) }
+    // An absolute box that is new, or belongs to another containing block than before, is placed from above.
+    let moved = if t.relink { link_oofs(mut t) } else { false }
     let init = css.Computed.initial()
     let e = Env { doc, styles: s, init }
     let changed = std.mem.take(mut t.changed)
-    if !whole && changed.len() <= 24 && relay_changed(mut t, e, changed, news) { return }
+    if !whole && !moved && changed.len() <= 24 && relay_changed(mut t, e, changed) { return }
     for c in changed {
         let p = c.b
         while p != 0 {
@@ -97,21 +97,19 @@ priv fn lay_document(mut t: Tree, e: Env) {
 
 /// Lays out changed containers in place. True when no change got further than some container whose size
 /// and baselines stayed the same; false when the document has to be laid out from the top.
-priv fn relay_changed(mut t: Tree, e: Env, changed: Vec<Changed>, news: bool) -> bool {
+priv fn relay_changed(mut t: Tree, e: Env, changed: Vec<Changed>) -> bool {
     let list: Vec<(u32, Changed)> = []
     for c in changed {
         if t.b[c.b].kind == .Free { continue }
         list.push((depth(t, c.b), c))
-    }
-    if news {
-        // A new absolute box may belong to a containing block further up.
-        for o in t.oofs { if t.b[o].stamp == t.epoch { return false } }
     }
     list.sort_by { a, b => b.0.cmp(a.0) }
     let budget: u32 = 40
     for q in list {
         let b = q.1.b
         let old = q.1.old
+        // Laid out already on behalf of a container above it.
+        if t.b[b].laid == t.epoch { continue }
         while !settles(mut t, e, b, old) {
             if budget == 0 { return false }
             budget -= 1
@@ -120,14 +118,33 @@ priv fn relay_changed(mut t: Tree, e: Env, changed: Vec<Changed>, news: bool) ->
             if p <= 1 { return false }
             // Above waits a changed container of its own, which will be looked at later.
             let waiting = false
-            for k in list { if k.1.b == p { waiting = true } }
+            if t.b[p].laid != t.epoch && !has(t.b[p].flags, FINAL) { for k in list { if k.1.b == p { waiting = true } } }
             if waiting { break }
             b = p
             old = t.b[b]
             t.forget(b)
+            // Other changes still waiting below it make what lies between stale as well.
+            for k in list {
+                if t.b[k.1.b].laid == t.epoch || !above(t, b, k.1.b) { continue }
+                let c = t.b[k.1.b].parent
+                while c != b {
+                    t.forget(c)
+                    c = t.b[c].parent
+                }
+            }
         }
     }
     true
+}
+
+/// Is `a` an ancestor of `b`?
+priv fn above(t: Tree, a: u32, b: u32) -> bool {
+    let c = t.b[b].parent
+    while c != 0 {
+        if c == a { return true }
+        c = t.b[c].parent
+    }
+    false
 }
 
 priv fn depth(t: Tree, b: u32) -> u32 {
@@ -154,11 +171,20 @@ priv fn settles(mut t: Tree, e: Env, b: u32, old: Bx) -> bool {
     }
     if !has(x.flags, BFC) && top_of(mut t, e, b, old.edge_w) != old.top { return false }
     let bf = Bfc {}
-    lay(mut t, e, b, old.l_cons, mut bf, 0.0, 0.0)
+    if !nan(old.n_w) && !nan(old.l_cons.h) {
+        // Its parent once asked how tall it wants to be: that answer has to stay the same too.
+        lay(mut t, e, b, Cons { w: old.n_w, measure: true }, mut bf, 0.0, 0.0)
+        if t.b[b].auto_h != old.n_h { return false }
+    }
+    // For good this time, whatever the pass was that got there last.
+    let c = old.l_cons
+    c.measure = false
+    lay(mut t, e, b, c, mut bf, 0.0, 0.0)
+    if !has(t.b[b].flags, FINAL) { return false }
     x = t.b[b]
+    // Percentages in an anonymous box are of its parent's height, which is asked for both ways.
+    if has(x.flags, ANON) && has(x.flags | old.flags, PCT_H) { return false }
     if has(x.flags, FLOATS_OUT) || x.h != old.h || x.auto_h != old.auto_h || x.mb_pos != old.mb_pos || x.mb_neg != old.mb_neg { return false }
     if old.shift != 0.0 && x.kind == .Cell { shift_content(mut t, b, old.shift) }
-    same_base(t.b[b].base, old.base) && same_base(t.b[b].last_base, old.last_base)
+    same_len(t.b[b].base, old.base) && same_len(t.b[b].last_base, old.last_base)
 }
-
-@inline priv fn same_base(a: f32, b: f32) -> bool { a == b || (nan(a) && nan(b)) }

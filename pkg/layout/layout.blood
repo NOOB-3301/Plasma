@@ -121,12 +121,16 @@ pub struct Bx {
     pub top_gen: u32 = 0
     pub stamp: u32 = 0               // epoch in which it was last built or found clean
     pub l_cons: Cons = Cons { w: 0.0 }
+    /// The `Tree.epoch` in which it was last laid out completely, not just measured.
+    pub laid: u32 = 0
     pub m_cons: Cons = Cons { w: 0.0 }
     pub l_h: f32 = 0.0
     pub m_h: f32 = 0.0
     pub m_auto: f32 = 0.0
     pub m_base: f32 = 0.0
     pub m_last: f32 = 0.0
+    pub n_w: f32 = std.f32.NAN       // width at which the height was last left to the content
+    pub n_h: f32 = 0.0               // and what it asked for then
 }
 
 /// Margins that meet: the largest positive and the most negative one add up.
@@ -381,7 +385,10 @@ pub fn Tree.space(t: Tree, b: u32) -> u32 {
 
 /// Forget what was computed for a box, not its place in the tree.
 @inline
-pub fn Tree.forget(mut t: Tree, b: u32) { t.b[b].flags = t.b[b].flags & ~FOUND }
+pub fn Tree.forget(mut t: Tree, b: u32) {
+    t.b[b].flags = t.b[b].flags & ~FOUND
+    t.b[b].laid = 0
+}
 
 /// The result of `a` as an owned description, for error messages and tests.
 pub fn Tree.live(t: Tree) -> u64 { t.b.len() - 1 - t.free.len() }
