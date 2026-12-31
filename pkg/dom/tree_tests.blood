@@ -1,0 +1,320 @@
+namespace dom
+
+/// Builds a small tree from a nested spec: `div#a.x(span,"text",p)`; returns the top.
+priv fn el(mut d: Doc, name: str, id: str) -> u32 {
+    let atom = d.atoms.intern(name)
+    let n = d.new_element(atom, .Html)
+    if id.len() > 0 { d.set_attr(n, dom.names.ID, id.clone()) }
+    n
+}
+
+priv fn kids(d: Doc, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    d.push_children(n, mut out)
+    out
+}
+
+test "insert, move and remove keep links, flags and the id index" {
+    let d = Doc.new()
+    let html = el(mut d, "html", "")
+    d.append(d.root, html)
+    let a = el(mut d, "div", "one")
+    let b = el(mut d, "p", "two")
+    let c = el(mut d, "p", "two")
+    d.append(a, b)
+    d.append(a, c)
+    assert !d.has_flag(b, CONNECTED)
+    let two = d.atoms.intern("two")
+    assert d.by_id(two) == 0
+    d.append(html, a)
+    assert d.has_flag(b, CONNECTED) && d.has_flag(html, DIRTY_STYLE_BELOW) && d.has_flag(a, DIRTY_SUBTREE)
+    assert d.by_id(two) == b && d.peek_id(two) == b
+    d.insert_before(a, c, b)
+    assert kids(d, a) == [c, b]
+    assert d.by_id(two) == c
+    d.insert_before(a, b, b)
+    assert kids(d, a) == [c, b]
+    d.remove(c)
+    assert d.by_id(two) == b && !d.has_flag(c, CONNECTED)
+    d.set_attr(b, dom.names.ID, "three")
+    assert d.by_id(two) == 0
+    d.remove(a)
+    let three = d.atoms.intern("three")
+    assert d.by_id(three) == 0
+    assert d.child_count(html) == 0 && d.nodes[html].last == 0
+}
+
+test "a fragment gives up its children" {
+    let d = Doc.new()
+    let top = el(mut d, "div", "")
+    let end = el(mut d, "b", "")
+    d.append(top, end)
+    let f = d.new_fragment()
+    let x = d.new_text("x")
+    let y = el(mut d, "i", "")
+    d.append(f, x)
+    d.append(f, y)
+    d.insert_before(top, f, end)
+    assert kids(d, top) == [x, y, end] && d.nodes[f].first == 0 && d.nodes[x].parent == top
+}
+
+test "position and order" {
+    let d = Doc.new()
+    let a = el(mut d, "div", "")
+    let b = el(mut d, "div", "")
+    let c = el(mut d, "div", "")
+    let e = el(mut d, "div", "")
+    d.append(a, b)
+    d.append(a, c)
+    d.append(b, e)
+    assert d.position(a, e) == POS_CONTAINED_BY | POS_FOLLOWING
+    assert d.position(e, a) == POS_CONTAINS | POS_PRECEDING
+    assert d.position(e, c) == POS_FOLLOWING && d.position(c, e) == POS_PRECEDING
+    let lone = el(mut d, "div", "")
+    assert d.position(a, lone) & POS_DISCONNECTED != 0
+    assert d.contains(a, e) && !d.contains(c, e)
+    assert d.next_in(a, a) == b && d.next_in(b, a) == e && d.next_in(e, a) == c && d.next_in(c, a) == 0
+    assert d.prev_in(c, a) == e && d.prev_in(e, a) == b && d.prev_in(b, a) == a && d.prev_in(a, a) == 0
+}
+
+test "insertion rules" {
+    let d = Doc.new()
+    let html = el(mut d, "html", "")
+    let t = d.new_text("x")
+    assert d.check_insert(d.root, t, 0, 0) == .Some(Error.HierarchyRequest)
+    assert d.check_insert(d.root, html, 0, 0) == .None
+    d.append(d.root, html)
+    let other = el(mut d, "html", "")
+    assert d.check_insert(d.root, other, 0, 0) == .Some(Error.HierarchyRequest)
+    assert d.check_insert(d.root, other, 0, html) == .None
+    let type = d.new_doctype(dom.names.HTML, "", "")
+    assert d.check_insert(d.root, type, 0, 0) == .Some(Error.HierarchyRequest)
+    assert d.check_insert(d.root, type, html, 0) == .None
+    let a = el(mut d, "div", "")
+    d.append(html, a)
+    assert d.check_insert(a, html, 0, 0) == .Some(Error.HierarchyRequest)
+    assert d.check_insert(a, a, 0, 0) == .Some(Error.HierarchyRequest)
+    assert d.check_insert(html, t, t, 0) == .Some(Error.NotFound)
+    assert d.check_insert(t, a, 0, 0) == .Some(Error.HierarchyRequest)
+    let template = el(mut d, "template", "")
+    assert d.check_insert(d.elem(template).content, template, 0, 0) == .Some(Error.HierarchyRequest)
+}
+
+test "attributes, classes and toggles" {
+    let d = Doc.new()
+    let n = el(mut d, "div", "")
+    d.set_attr(n, dom.names.CLASS, "  a b\ta c ")
+    let b = d.atoms.intern("b")
+    assert d.elem(n).classes.len() == 3 && d.has_class(n, b)
+    d.remove_class(n, "b")
+    assert d.attr_or_empty(n, dom.names.CLASS) == "a c" && !d.has_class(n, b)
+    d.add_class(n, "a")
+    assert d.attr_or_empty(n, dom.names.CLASS) == "a c"
+    d.add_class(n, "z")
+    assert d.attr_or_empty(n, dom.names.CLASS) == "a c z"
+    assert d.toggle_attr(n, dom.names.HIDDEN, .None) && d.has_attr(n, dom.names.HIDDEN)
+    assert d.toggle_attr(n, dom.names.HIDDEN, .Some(true)) && d.has_attr(n, dom.names.HIDDEN)
+    assert !d.toggle_attr(n, dom.names.HIDDEN, .None) && !d.has_attr(n, dom.names.HIDDEN)
+    assert d.remove_attr(n, dom.names.CLASS) == .Some("a c z") && d.elem(n).classes.len() == 0
+    assert d.remove_attr(n, dom.names.CLASS) == .None
+}
+
+test "only watched attributes dirty style once a list exists" {
+    let d = Doc.new()
+    let n = el(mut d, "div", "")
+    d.append(d.root, n)
+    d.nodes[n].flags = CONNECTED
+    d.set_attr(n, dom.names.TITLE, "x")
+    assert d.has_flag(n, DIRTY_STYLE)
+    d.nodes[n].flags = CONNECTED
+    d.watch_attr(dom.names.HIDDEN)
+    d.set_attr(n, dom.names.TITLE, "y")
+    assert !d.has_flag(n, DIRTY_STYLE)
+    d.set_attr(n, dom.names.HIDDEN, "")
+    assert d.has_flag(n, DIRTY_STYLE)
+    d.nodes[n].flags = CONNECTED
+    d.set_attr(n, dom.names.CLASS, "k")
+    assert d.has_flag(n, DIRTY_SUBTREE)
+}
+
+test "text offsets count UTF-16 units" {
+    let s = "aé\u{1f600}z"
+    assert len16(s) == 5
+    assert spot16(s, 2).byte == 3 && spot16(s, 3).mid && spot16(s, 4).byte == 7 && spot16(s, 99).byte == 8
+    assert slice16(s, 1, 1) == "é" && slice16(s, 2, 2) == "\u{1f600}" && slice16(s, 3, 2) == "\u{fffd}z"
+    assert slice16(s, 0, 3) == "aé\u{fffd}" && slice16(s, 3, 0) == ""
+    assert splice16(s, 1, 3, "-") == "a-z" && splice16(s, 3, 1, "") == "aé\u{fffd}z"
+    assert splice16("abc", 1, 1, "XY") == "aXYc" && len16("") == 0
+}
+
+test "character data edits, split and normalize" {
+    let d = Doc.new()
+    let p = el(mut d, "p", "")
+    let t = d.new_text("hello")
+    d.append(p, t)
+    d.replace_data(t, 1, 3, "EY")?
+    assert d.data(t) == "hEYo"
+    let bad = false
+    d.replace_data(t, 9, 0, "") catch { Error.IndexSize => { bad = true }, _ => {} }
+    assert bad
+    let rest = d.split_text(t, 2)?
+    assert d.data(t) == "hE" && d.data(rest) == "Yo" && d.nodes[t].next == rest
+    d.append(p, d.new_text(""))
+    d.append(p, d.new_text("!"))
+    d.normalize(p)
+    assert kids(d, p) == [t] && d.data(t) == "hEYo!"
+    assert d.text_content(p) == "hEYo!"
+    d.set_text_content(p, "")
+    assert d.nodes[p].first == 0
+}
+
+test "mutation records" {
+    let d = Doc.new()
+    let p = el(mut d, "p", "")
+    let a = d.new_text("a")
+    let b = el(mut d, "b", "")
+    d.append(p, a)
+    d.record = true
+    d.append(p, b)
+    d.set_attr(b, dom.names.TITLE, "1")
+    d.set_attr(b, dom.names.TITLE, "2")
+    d.set_data(a, "z")
+    d.remove(a)
+    assert d.records.len() == 5
+    assert d.records[0].added == [b] && d.records[0].prev == a && d.records[0].next == 0
+    assert d.records[1].old == .None && d.records[2].old == .Some("1") && d.records[2].attr == dom.names.TITLE
+    assert d.records[3].kind == RecordKind.CharacterData && d.records[3].old == .Some("a")
+    assert d.records[4].removed == [a] && d.records[4].next == b
+    d.records.clear()
+    d.set_text_content(p, "new")
+    assert d.records.len() == 1 && d.records[0].removed == [b] && d.records[0].added.len() == 1
+    d.records.clear()
+    let t = d.nodes[p].first
+    d.replace(p, b, t)
+    assert d.records.len() == 1 && d.records[0].removed == [t] && d.records[0].added == [b]
+}
+
+test "events tell of scripts, styles and custom elements" {
+    let d = Doc.new()
+    let html = el(mut d, "html", "")
+    d.append(d.root, html)
+    let box = el(mut d, "div", "")
+    let s = el(mut d, "script", "")
+    let w = el(mut d, "my-widget", "")
+    d.append(box, s)
+    d.append(box, w)
+    assert d.events.len() == 0
+    d.append(html, box)
+    assert d.events.len() == 2 && d.events[0].node == s && d.events[1].kind == EventKind.Connected
+    d.events.clear()
+    d.append(s, d.new_text("x()"))
+    assert d.events.len() == 1 && d.events[0].kind == EventKind.Children
+    d.events.clear()
+    d.set_attr(w, dom.names.TITLE, "a")
+    d.set_attr(w, dom.names.TITLE, "b")
+    assert d.events[1].old == .Some("a")
+    d.events.clear()
+    d.remove(box)
+    assert d.events.len() == 2 && d.events[0].kind == EventKind.Disconnected
+}
+
+test "clone copies attributes, templates and children" {
+    let d = Doc.new()
+    let top = el(mut d, "div", "k")
+    d.set_attr(top, dom.names.CLASS, "a b")
+    let t = el(mut d, "template", "")
+    d.append(top, t)
+    d.append(d.elem(t).content, d.new_text("in"))
+    let deep = el(mut d, "i", "")
+    d.append(top, deep)
+    d.append(deep, d.new_text("x"))
+    d.append(top, d.new_comment("c"))
+    let copy = d.clone_node(top, true)
+    assert copy != top && d.nodes[copy].parent == 0 && d.child_count(copy) == 3
+    assert d.attr_or_empty(copy, dom.names.ID) == "k" && d.elem(copy).classes.len() == 2
+    let t2 = d.first_elem(copy)
+    assert t2 != t && d.text_content(d.elem(t2).content) == "in" && d.text_content(copy) == "x"
+    assert d.nodes[d.clone_node(top, false)].first == 0
+}
+
+test "freed ids come back only after recycle, with a new generation" {
+    let d = Doc.new()
+    let html = el(mut d, "html", "")
+    d.append(d.root, html)
+    let a = el(mut d, "div", "")
+    let b = d.new_text("x")
+    d.append(a, b)
+    d.append(html, a)
+    d.remove(a)
+    d.nodes[b].wrapper = 9
+    assert d.free_loose() == 0
+    d.nodes[b].wrapper = 0
+    d.note_loose(b)
+    assert d.free_loose() == 2 && d.nodes[a].kind == Kind.Free
+    let c = d.new_text("y")
+    assert c != a && c != b
+    d.recycle()
+    let gen = d.nodes[b].gen
+    let e = d.new_text("z")
+    assert e == a || e == b
+    assert gen == 1 && d.is_live(e, 1) && !d.is_live(e, 0) && d.data(e) == "z"
+}
+
+test "ranges and iterators follow edits" {
+    let d = Doc.new()
+    let p = el(mut d, "p", "")
+    let a = d.new_text("abcdef")
+    let b = el(mut d, "b", "")
+    d.append(p, a)
+    d.append(p, b)
+    let r = d.add_range(Range { start: a, start_at: 4, end: p, end_at: 2 })
+    d.insert_before(p, el(mut d, "i", ""), a)
+    assert d.ranges[r].end_at == 3
+    d.replace_data(a, 0, 2, "")?
+    assert d.ranges[r].start_at == 2
+    let rest = d.split_text(a, 1)?
+    assert d.ranges[r].start == rest && d.ranges[r].start_at == 1 && d.ranges[r].end_at == 4
+    d.normalize(p)
+    assert d.ranges[r].start == a && d.ranges[r].start_at == 2 && d.ranges[r].end_at == 3
+    let it = d.add_iter(Iter { root: p, at: a })
+    d.remove(a)
+    assert d.ranges[r].start == p && d.ranges[r].start_at == 1 && d.ranges[r].end_at == 2
+    assert d.iters[it].at == b
+    assert d.compare_points(p, 0, b, 0) < 0 && d.compare_points(p, 2, b, 0) > 0
+    d.drop_range(r)
+    assert d.ranges.len() == 0
+}
+
+test "slots and the flat tree" {
+    let d = Doc.new()
+    let host = el(mut d, "x-card", "")
+    let light = el(mut d, "b", "")
+    let named = el(mut d, "i", "")
+    let lost = el(mut d, "u", "")
+    d.set_attr(named, dom.names.SLOT, "side")
+    d.set_attr(lost, dom.names.SLOT, "nowhere")
+    d.append(host, light)
+    d.append(host, named)
+    d.append(host, lost)
+    let root = d.attach_shadow(host, SHADOW_CLOSED)
+    let box = el(mut d, "div", "in")
+    let main = el(mut d, "slot", "")
+    let side = el(mut d, "slot", "")
+    let empty = el(mut d, "slot", "")
+    d.set_attr(side, dom.names.NAME, "side")
+    d.set_attr(empty, dom.names.NAME, "none")
+    let spare = d.new_text("spare")
+    d.append(empty, spare)
+    d.append(root, box)
+    d.append(box, side)
+    d.append(box, main)
+    d.append(box, empty)
+    d.append(d.root, host)
+    assert d.has_flag(box, IN_SHADOW) && d.has_flag(box, CONNECTED)
+    let inside = d.atoms.intern("in")
+    assert d.by_id(inside) == 0 && d.find_id(root, inside) == box
+    assert d.flat_first(host) == box && d.flat_first(side) == named && d.flat_next(named) == 0
+    assert d.flat_first(main) == light && d.flat_next(light) == 0 && d.flat_first(empty) == spare
+    assert d.flat_parent(light) == main && d.flat_parent(lost) == 0 && d.flat_parent(box) == host
+    assert d.root_of(side) == root && d.contains_shadow(host, side) && !d.contains(host, side)
+}

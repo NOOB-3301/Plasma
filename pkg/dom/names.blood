@@ -1,0 +1,792 @@
+/// Well-known names with fixed atom ids: HTML, SVG and MathML tags, common attributes and values.
+///
+/// `dom.names.DIV` is the atom of "div" in every document, so a comparison with a tag or attribute is one
+/// integer compare. One word has one atom, whatever it is used for: `names.TITLE` is the tag and the
+/// attribute. A name with a dash or colon has an underscore here (`ARIA_LABEL`, `XLINK_HREF`).
+///
+/// To add a name, append a constant and add the word at the same place in `words_in`, then raise `COUNT`. Ids are not stable
+/// across builds; never store one in a file.
+namespace dom.names
+
+pub const COUNT: u64 = 783
+/// Length of the text in `words_in`.
+priv const TEXT_LEN: u64 = 7283
+
+pub const HTML: u32 = 1
+pub const HEAD: u32 = 2
+pub const BODY: u32 = 3
+pub const DIV: u32 = 4
+pub const SPAN: u32 = 5
+pub const A: u32 = 6
+pub const P: u32 = 7
+pub const LI: u32 = 8
+pub const UL: u32 = 9
+pub const OL: u32 = 10
+pub const DL: u32 = 11
+pub const DT: u32 = 12
+pub const DD: u32 = 13
+pub const BR: u32 = 14
+pub const IMG: u32 = 15
+pub const INPUT: u32 = 16
+pub const BUTTON: u32 = 17
+pub const FORM: u32 = 18
+pub const LABEL: u32 = 19
+pub const SELECT: u32 = 20
+pub const OPTION: u32 = 21
+pub const OPTGROUP: u32 = 22
+pub const TEXTAREA: u32 = 23
+pub const DATALIST: u32 = 24
+pub const FIELDSET: u32 = 25
+pub const LEGEND: u32 = 26
+pub const TABLE: u32 = 27
+pub const THEAD: u32 = 28
+pub const TBODY: u32 = 29
+pub const TFOOT: u32 = 30
+pub const TR: u32 = 31
+pub const TD: u32 = 32
+pub const TH: u32 = 33
+pub const CAPTION: u32 = 34
+pub const COL: u32 = 35
+pub const COLGROUP: u32 = 36
+pub const H1: u32 = 37
+pub const H2: u32 = 38
+pub const H3: u32 = 39
+pub const H4: u32 = 40
+pub const H5: u32 = 41
+pub const H6: u32 = 42
+pub const HEADER: u32 = 43
+pub const FOOTER: u32 = 44
+pub const MAIN: u32 = 45
+pub const NAV: u32 = 46
+pub const SECTION: u32 = 47
+pub const ARTICLE: u32 = 48
+pub const ASIDE: u32 = 49
+pub const ADDRESS: u32 = 50
+pub const HGROUP: u32 = 51
+pub const SEARCH: u32 = 52
+pub const B: u32 = 53
+pub const I: u32 = 54
+pub const U: u32 = 55
+pub const S: u32 = 56
+pub const EM: u32 = 57
+pub const STRONG: u32 = 58
+pub const SMALL: u32 = 59
+pub const CODE: u32 = 60
+pub const PRE: u32 = 61
+pub const KBD: u32 = 62
+pub const SAMP: u32 = 63
+pub const VAR: u32 = 64
+pub const TT: u32 = 65
+pub const BIG: u32 = 66
+pub const FONT: u32 = 67
+pub const STRIKE: u32 = 68
+pub const NOBR: u32 = 69
+pub const MARK: u32 = 70
+pub const SUB: u32 = 71
+pub const SUP: u32 = 72
+pub const Q: u32 = 73
+pub const CITE: u32 = 74
+pub const DFN: u32 = 75
+pub const ABBR: u32 = 76
+pub const ACRONYM: u32 = 77
+pub const TIME: u32 = 78
+pub const DATA: u32 = 79
+pub const INS: u32 = 80
+pub const DEL: u32 = 81
+pub const BDI: u32 = 82
+pub const BDO: u32 = 83
+pub const RUBY: u32 = 84
+pub const RT: u32 = 85
+pub const RP: u32 = 86
+pub const RB: u32 = 87
+pub const RTC: u32 = 88
+pub const WBR: u32 = 89
+pub const SCRIPT: u32 = 90
+pub const STYLE: u32 = 91
+pub const LINK: u32 = 92
+pub const META: u32 = 93
+pub const TITLE: u32 = 94
+pub const BASE: u32 = 95
+pub const NOSCRIPT: u32 = 96
+pub const TEMPLATE: u32 = 97
+pub const SLOT: u32 = 98
+pub const IFRAME: u32 = 99
+pub const OBJECT: u32 = 100
+pub const EMBED: u32 = 101
+pub const PARAM: u32 = 102
+pub const VIDEO: u32 = 103
+pub const AUDIO: u32 = 104
+pub const SOURCE: u32 = 105
+pub const TRACK: u32 = 106
+pub const PICTURE: u32 = 107
+pub const CANVAS: u32 = 108
+pub const MAP: u32 = 109
+pub const AREA: u32 = 110
+pub const SVG: u32 = 111
+pub const MATH: u32 = 112
+pub const DIALOG: u32 = 113
+pub const DETAILS: u32 = 114
+pub const SUMMARY: u32 = 115
+pub const MENU: u32 = 116
+pub const FIGURE: u32 = 117
+pub const FIGCAPTION: u32 = 118
+pub const PROGRESS: u32 = 119
+pub const METER: u32 = 120
+pub const OUTPUT: u32 = 121
+pub const HR: u32 = 122
+pub const BLOCKQUOTE: u32 = 123
+pub const CENTER: u32 = 124
+pub const DIR: u32 = 125
+pub const APPLET: u32 = 126
+pub const FRAME: u32 = 127
+pub const FRAMESET: u32 = 128
+pub const NOFRAMES: u32 = 129
+pub const NOEMBED: u32 = 130
+pub const PLAINTEXT: u32 = 131
+pub const XMP: u32 = 132
+pub const LISTING: u32 = 133
+pub const MARQUEE: u32 = 134
+pub const IMAGE: u32 = 135
+pub const ISINDEX: u32 = 136
+pub const KEYGEN: u32 = 137
+pub const BGSOUND: u32 = 138
+pub const BASEFONT: u32 = 139
+pub const BLINK: u32 = 140
+pub const MENUITEM: u32 = 141
+pub const SELECTEDCONTENT: u32 = 142
+pub const PORTAL: u32 = 143
+pub const FENCEDFRAME: u32 = 144
+pub const PATH: u32 = 145
+pub const G: u32 = 146
+pub const RECT: u32 = 147
+pub const CIRCLE: u32 = 148
+pub const ELLIPSE: u32 = 149
+pub const LINE: u32 = 150
+pub const POLYLINE: u32 = 151
+pub const POLYGON: u32 = 152
+pub const TEXT: u32 = 153
+pub const TSPAN: u32 = 154
+pub const TEXTPATH: u32 = 155
+pub const DEFS: u32 = 156
+pub const USE: u32 = 157
+pub const SYMBOL: u32 = 158
+pub const CLIPPATH: u32 = 159
+pub const MASK: u32 = 160
+pub const PATTERN: u32 = 161
+pub const MARKER: u32 = 162
+pub const LINEARGRADIENT: u32 = 163
+pub const RADIALGRADIENT: u32 = 164
+pub const STOP: u32 = 165
+pub const FILTER: u32 = 166
+pub const FOREIGNOBJECT: u32 = 167
+pub const DESC: u32 = 168
+pub const METADATA: u32 = 169
+pub const SWITCH: u32 = 170
+pub const VIEW: u32 = 171
+pub const ANIMATE: u32 = 172
+pub const ANIMATECOLOR: u32 = 173
+pub const ANIMATEMOTION: u32 = 174
+pub const ANIMATETRANSFORM: u32 = 175
+pub const SET: u32 = 176
+pub const MPATH: u32 = 177
+pub const ALTGLYPH: u32 = 178
+pub const ALTGLYPHDEF: u32 = 179
+pub const ALTGLYPHITEM: u32 = 180
+pub const GLYPH: u32 = 181
+pub const GLYPHREF: u32 = 182
+pub const FEBLEND: u32 = 183
+pub const FECOLORMATRIX: u32 = 184
+pub const FECOMPONENTTRANSFER: u32 = 185
+pub const FECOMPOSITE: u32 = 186
+pub const FECONVOLVEMATRIX: u32 = 187
+pub const FEDIFFUSELIGHTING: u32 = 188
+pub const FEDISPLACEMENTMAP: u32 = 189
+pub const FEDISTANTLIGHT: u32 = 190
+pub const FEDROPSHADOW: u32 = 191
+pub const FEFLOOD: u32 = 192
+pub const FEFUNCA: u32 = 193
+pub const FEFUNCB: u32 = 194
+pub const FEFUNCG: u32 = 195
+pub const FEFUNCR: u32 = 196
+pub const FEGAUSSIANBLUR: u32 = 197
+pub const FEIMAGE: u32 = 198
+pub const FEMERGE: u32 = 199
+pub const FEMERGENODE: u32 = 200
+pub const FEMORPHOLOGY: u32 = 201
+pub const FEOFFSET: u32 = 202
+pub const FEPOINTLIGHT: u32 = 203
+pub const FESPECULARLIGHTING: u32 = 204
+pub const FESPOTLIGHT: u32 = 205
+pub const FETILE: u32 = 206
+pub const FETURBULENCE: u32 = 207
+pub const MI: u32 = 208
+pub const MO: u32 = 209
+pub const MN: u32 = 210
+pub const MS: u32 = 211
+pub const MTEXT: u32 = 212
+pub const MROW: u32 = 213
+pub const MFRAC: u32 = 214
+pub const MSQRT: u32 = 215
+pub const MROOT: u32 = 216
+pub const MSUB: u32 = 217
+pub const MSUP: u32 = 218
+pub const MSUBSUP: u32 = 219
+pub const MUNDER: u32 = 220
+pub const MOVER: u32 = 221
+pub const MUNDEROVER: u32 = 222
+pub const MTABLE: u32 = 223
+pub const MTR: u32 = 224
+pub const MTD: u32 = 225
+pub const MSPACE: u32 = 226
+pub const MSTYLE: u32 = 227
+pub const MPADDED: u32 = 228
+pub const MPHANTOM: u32 = 229
+pub const MERROR: u32 = 230
+pub const MGLYPH: u32 = 231
+pub const MALIGNMARK: u32 = 232
+pub const ANNOTATION: u32 = 233
+pub const ANNOTATION_XML: u32 = 234
+pub const SEMANTICS: u32 = 235
+pub const MACTION: u32 = 236
+pub const MENCLOSE: u32 = 237
+pub const MFENCED: u32 = 238
+pub const ID: u32 = 239
+pub const CLASS: u32 = 240
+pub const HREF: u32 = 241
+pub const SRC: u32 = 242
+pub const TYPE: u32 = 243
+pub const NAME: u32 = 244
+pub const VALUE: u32 = 245
+pub const PLACEHOLDER: u32 = 246
+pub const CHECKED: u32 = 247
+pub const DISABLED: u32 = 248
+pub const SELECTED: u32 = 249
+pub const READONLY: u32 = 250
+pub const REQUIRED: u32 = 251
+pub const MULTIPLE: u32 = 252
+pub const HIDDEN: u32 = 253
+pub const TABINDEX: u32 = 254
+pub const ROLE: u32 = 255
+pub const ALT: u32 = 256
+pub const WIDTH: u32 = 257
+pub const HEIGHT: u32 = 258
+pub const REL: u32 = 259
+pub const TARGET: u32 = 260
+pub const ACTION: u32 = 261
+pub const METHOD: u32 = 262
+pub const ENCTYPE: u32 = 263
+pub const FOR: u32 = 264
+pub const MIN: u32 = 265
+pub const MAX: u32 = 266
+pub const STEP: u32 = 267
+pub const MINLENGTH: u32 = 268
+pub const MAXLENGTH: u32 = 269
+pub const AUTOCOMPLETE: u32 = 270
+pub const AUTOFOCUS: u32 = 271
+pub const ACCEPT: u32 = 272
+pub const ACCEPT_CHARSET: u32 = 273
+pub const CONTENT: u32 = 274
+pub const CHARSET: u32 = 275
+pub const HTTP_EQUIV: u32 = 276
+pub const MEDIA: u32 = 277
+pub const LANG: u32 = 278
+pub const XML_LANG: u32 = 279
+pub const COLSPAN: u32 = 280
+pub const ROWSPAN: u32 = 281
+pub const HEADERS: u32 = 282
+pub const SCOPE: u32 = 283
+pub const ROWS: u32 = 284
+pub const COLS: u32 = 285
+pub const WRAP: u32 = 286
+pub const DATA_TESTID: u32 = 287
+pub const DATA_TEST: u32 = 288
+pub const DATA_ID: u32 = 289
+pub const DATA_STATE: u32 = 290
+pub const DATA_VALUE: u32 = 291
+pub const DATA_KEY: u32 = 292
+pub const DATA_INDEX: u32 = 293
+pub const DATA_CY: u32 = 294
+pub const DATA_SLOT: u32 = 295
+pub const DATA_THEME: u32 = 296
+pub const DATA_TYPE: u32 = 297
+pub const DATA_SIDE: u32 = 298
+pub const DATA_ALIGN: u32 = 299
+pub const DATA_ORIENTATION: u32 = 300
+pub const DATA_DISABLED: u32 = 301
+pub const DATA_SELECTED: u32 = 302
+pub const DATA_ACTIVE: u32 = 303
+pub const DATA_OPEN: u32 = 304
+pub const DATA_NAME: u32 = 305
+pub const ARIA_LABEL: u32 = 306
+pub const ARIA_LABELLEDBY: u32 = 307
+pub const ARIA_DESCRIBEDBY: u32 = 308
+pub const ARIA_HIDDEN: u32 = 309
+pub const ARIA_EXPANDED: u32 = 310
+pub const ARIA_CONTROLS: u32 = 311
+pub const ARIA_HASPOPUP: u32 = 312
+pub const ARIA_SELECTED: u32 = 313
+pub const ARIA_CHECKED: u32 = 314
+pub const ARIA_DISABLED: u32 = 315
+pub const ARIA_PRESSED: u32 = 316
+pub const ARIA_CURRENT: u32 = 317
+pub const ARIA_LIVE: u32 = 318
+pub const ARIA_ATOMIC: u32 = 319
+pub const ARIA_BUSY: u32 = 320
+pub const ARIA_MODAL: u32 = 321
+pub const ARIA_LEVEL: u32 = 322
+pub const ARIA_VALUENOW: u32 = 323
+pub const ARIA_VALUEMIN: u32 = 324
+pub const ARIA_VALUEMAX: u32 = 325
+pub const ARIA_VALUETEXT: u32 = 326
+pub const ARIA_INVALID: u32 = 327
+pub const ARIA_REQUIRED: u32 = 328
+pub const ARIA_READONLY: u32 = 329
+pub const ARIA_MULTISELECTABLE: u32 = 330
+pub const ARIA_ORIENTATION: u32 = 331
+pub const ARIA_ACTIVEDESCENDANT: u32 = 332
+pub const ARIA_AUTOCOMPLETE: u32 = 333
+pub const ARIA_OWNS: u32 = 334
+pub const ARIA_SORT: u32 = 335
+pub const ARIA_ROWCOUNT: u32 = 336
+pub const ARIA_COLCOUNT: u32 = 337
+pub const ARIA_ROWINDEX: u32 = 338
+pub const ARIA_COLINDEX: u32 = 339
+pub const ARIA_ROWSPAN: u32 = 340
+pub const ARIA_COLSPAN: u32 = 341
+pub const ARIA_POSINSET: u32 = 342
+pub const ARIA_SETSIZE: u32 = 343
+pub const ARIA_ERRORMESSAGE: u32 = 344
+pub const ARIA_DETAILS: u32 = 345
+pub const ARIA_KEYSHORTCUTS: u32 = 346
+pub const ARIA_ROLEDESCRIPTION: u32 = 347
+pub const ARIA_RELEVANT: u32 = 348
+pub const ARIA_FLOWTO: u32 = 349
+pub const ARIA_PLACEHOLDER: u32 = 350
+pub const ARIA_MULTILINE: u32 = 351
+pub const ARIA_DESCRIPTION: u32 = 352
+pub const SRCSET: u32 = 353
+pub const SIZES: u32 = 354
+pub const LOADING: u32 = 355
+pub const DECODING: u32 = 356
+pub const CROSSORIGIN: u32 = 357
+pub const INTEGRITY: u32 = 358
+pub const REFERRERPOLICY: u32 = 359
+pub const FETCHPRIORITY: u32 = 360
+pub const ASYNC: u32 = 361
+pub const DEFER: u32 = 362
+pub const NOMODULE: u32 = 363
+pub const NONCE: u32 = 364
+pub const AS: u32 = 365
+pub const BLOCKING: u32 = 366
+pub const IMAGESIZES: u32 = 367
+pub const IMAGESRCSET: u32 = 368
+pub const FORMACTION: u32 = 369
+pub const FORMENCTYPE: u32 = 370
+pub const FORMMETHOD: u32 = 371
+pub const FORMNOVALIDATE: u32 = 372
+pub const FORMTARGET: u32 = 373
+pub const NOVALIDATE: u32 = 374
+pub const LIST: u32 = 375
+pub const SIZE: u32 = 376
+pub const OPEN: u32 = 377
+pub const REVERSED: u32 = 378
+pub const START: u32 = 379
+pub const DOWNLOAD: u32 = 380
+pub const PING: u32 = 381
+pub const HREFLANG: u32 = 382
+pub const CONTENTEDITABLE: u32 = 383
+pub const DRAGGABLE: u32 = 384
+pub const SPELLCHECK: u32 = 385
+pub const TRANSLATE: u32 = 386
+pub const INERT: u32 = 387
+pub const POPOVER: u32 = 388
+pub const POPOVERTARGET: u32 = 389
+pub const POPOVERTARGETACTION: u32 = 390
+pub const ENTERKEYHINT: u32 = 391
+pub const INPUTMODE: u32 = 392
+pub const AUTOCAPITALIZE: u32 = 393
+pub const AUTOCORRECT: u32 = 394
+pub const IS: u32 = 395
+pub const ITEMID: u32 = 396
+pub const ITEMPROP: u32 = 397
+pub const ITEMREF: u32 = 398
+pub const ITEMSCOPE: u32 = 399
+pub const ITEMTYPE: u32 = 400
+pub const ACCESSKEY: u32 = 401
+pub const DIRNAME: u32 = 402
+pub const PART: u32 = 403
+pub const EXPORTPARTS: u32 = 404
+pub const SLOTCHANGE: u32 = 405
+pub const SHADOWROOTMODE: u32 = 406
+pub const SHADOWROOTDELEGATESFOCUS: u32 = 407
+pub const SHADOWROOTCLONABLE: u32 = 408
+pub const SHADOWROOTSERIALIZABLE: u32 = 409
+pub const SHADOWROOTCUSTOMELEMENTREGISTRY: u32 = 410
+pub const SHADOWROOTSLOTASSIGNMENT: u32 = 411
+pub const ALIGN: u32 = 412
+pub const VALIGN: u32 = 413
+pub const BGCOLOR: u32 = 414
+pub const BORDER: u32 = 415
+pub const CELLPADDING: u32 = 416
+pub const CELLSPACING: u32 = 417
+pub const BACKGROUND: u32 = 418
+pub const COLOR: u32 = 419
+pub const FACE: u32 = 420
+pub const CLEAR: u32 = 421
+pub const COMPACT: u32 = 422
+pub const NOSHADE: u32 = 423
+pub const NOWRAP: u32 = 424
+pub const FRAMEBORDER: u32 = 425
+pub const MARGINHEIGHT: u32 = 426
+pub const MARGINWIDTH: u32 = 427
+pub const SCROLLING: u32 = 428
+pub const ALLOW: u32 = 429
+pub const ALLOWFULLSCREEN: u32 = 430
+pub const SANDBOX: u32 = 431
+pub const SRCDOC: u32 = 432
+pub const USEMAP: u32 = 433
+pub const ISMAP: u32 = 434
+pub const SHAPE: u32 = 435
+pub const COORDS: u32 = 436
+pub const HSPACE: u32 = 437
+pub const VSPACE: u32 = 438
+pub const VLINK: u32 = 439
+pub const ALINK: u32 = 440
+pub const LEFTMARGIN: u32 = 441
+pub const TOPMARGIN: u32 = 442
+pub const TEXT_ALIGN: u32 = 443
+pub const LOW: u32 = 444
+pub const HIGH: u32 = 445
+pub const OPTIMUM: u32 = 446
+pub const DATETIME: u32 = 447
+pub const DEFAULT: u32 = 448
+pub const KIND: u32 = 449
+pub const SRCLANG: u32 = 450
+pub const CONTROLS: u32 = 451
+pub const AUTOPLAY: u32 = 452
+pub const LOOP: u32 = 453
+pub const MUTED: u32 = 454
+pub const PLAYSINLINE: u32 = 455
+pub const POSTER: u32 = 456
+pub const PRELOAD: u32 = 457
+pub const ONCLICK: u32 = 458
+pub const ONLOAD: u32 = 459
+pub const ONERROR: u32 = 460
+pub const ONCHANGE: u32 = 461
+pub const ONINPUT: u32 = 462
+pub const ONSUBMIT: u32 = 463
+pub const ONKEYDOWN: u32 = 464
+pub const ONKEYUP: u32 = 465
+pub const ONFOCUS: u32 = 466
+pub const ONBLUR: u32 = 467
+pub const ONMOUSEDOWN: u32 = 468
+pub const ONMOUSEUP: u32 = 469
+pub const ONMOUSEOVER: u32 = 470
+pub const ONMOUSEOUT: u32 = 471
+pub const ONMOUSEMOVE: u32 = 472
+pub const CLOSEDBY: u32 = 473
+pub const COMMAND: u32 = 474
+pub const COMMANDFOR: u32 = 475
+pub const XMLNS: u32 = 476
+pub const XMLNS_XLINK: u32 = 477
+pub const XLINK_HREF: u32 = 478
+pub const XLINK_TITLE: u32 = 479
+pub const XLINK_TYPE: u32 = 480
+pub const XLINK_ROLE: u32 = 481
+pub const XLINK_SHOW: u32 = 482
+pub const XLINK_ACTUATE: u32 = 483
+pub const XLINK_ARCROLE: u32 = 484
+pub const XML_SPACE: u32 = 485
+pub const D: u32 = 486
+pub const FILL: u32 = 487
+pub const STROKE: u32 = 488
+pub const VIEWBOX: u32 = 489
+pub const X: u32 = 490
+pub const Y: u32 = 491
+pub const X1: u32 = 492
+pub const Y1: u32 = 493
+pub const X2: u32 = 494
+pub const Y2: u32 = 495
+pub const CX: u32 = 496
+pub const CY: u32 = 497
+pub const R: u32 = 498
+pub const RX: u32 = 499
+pub const RY: u32 = 500
+pub const DX: u32 = 501
+pub const DY: u32 = 502
+pub const FX: u32 = 503
+pub const FY: u32 = 504
+pub const POINTS: u32 = 505
+pub const TRANSFORM: u32 = 506
+pub const OPACITY: u32 = 507
+pub const STROKE_WIDTH: u32 = 508
+pub const STROKE_LINECAP: u32 = 509
+pub const STROKE_LINEJOIN: u32 = 510
+pub const STROKE_DASHARRAY: u32 = 511
+pub const STROKE_DASHOFFSET: u32 = 512
+pub const STROKE_MITERLIMIT: u32 = 513
+pub const STROKE_OPACITY: u32 = 514
+pub const FILL_OPACITY: u32 = 515
+pub const FILL_RULE: u32 = 516
+pub const CLIP_RULE: u32 = 517
+pub const CLIP_PATH: u32 = 518
+pub const PRESERVEASPECTRATIO: u32 = 519
+pub const VERSION: u32 = 520
+pub const OFFSET: u32 = 521
+pub const STOP_COLOR: u32 = 522
+pub const STOP_OPACITY: u32 = 523
+pub const GRADIENTUNITS: u32 = 524
+pub const GRADIENTTRANSFORM: u32 = 525
+pub const SPREADMETHOD: u32 = 526
+pub const PATTERNUNITS: u32 = 527
+pub const PATTERNCONTENTUNITS: u32 = 528
+pub const PATTERNTRANSFORM: u32 = 529
+pub const MASKUNITS: u32 = 530
+pub const MASKCONTENTUNITS: u32 = 531
+pub const CLIPPATHUNITS: u32 = 532
+pub const MARKERWIDTH: u32 = 533
+pub const MARKERHEIGHT: u32 = 534
+pub const MARKERUNITS: u32 = 535
+pub const MARKER_START: u32 = 536
+pub const MARKER_MID: u32 = 537
+pub const MARKER_END: u32 = 538
+pub const REFX: u32 = 539
+pub const REFY: u32 = 540
+pub const ORIENT: u32 = 541
+pub const PATHLENGTH: u32 = 542
+pub const TEXTLENGTH: u32 = 543
+pub const LENGTHADJUST: u32 = 544
+pub const STARTOFFSET: u32 = 545
+pub const FONT_FAMILY: u32 = 546
+pub const FONT_SIZE: u32 = 547
+pub const FONT_WEIGHT: u32 = 548
+pub const TEXT_ANCHOR: u32 = 549
+pub const DOMINANT_BASELINE: u32 = 550
+pub const ALIGNMENT_BASELINE: u32 = 551
+pub const LETTER_SPACING: u32 = 552
+pub const VECTOR_EFFECT: u32 = 553
+pub const FOCUSABLE: u32 = 554
+pub const DISPLAY: u32 = 555
+pub const VISIBILITY: u32 = 556
+pub const OVERFLOW: u32 = 557
+pub const STDDEVIATION: u32 = 558
+pub const IN: u32 = 559
+pub const IN2: u32 = 560
+pub const RESULT: u32 = 561
+pub const FLOOD_COLOR: u32 = 562
+pub const FLOOD_OPACITY: u32 = 563
+pub const FILTERUNITS: u32 = 564
+pub const PRIMITIVEUNITS: u32 = 565
+pub const TABLEVALUES: u32 = 566
+pub const BASEFREQUENCY: u32 = 567
+pub const NUMOCTAVES: u32 = 568
+pub const ATTRIBUTENAME: u32 = 569
+pub const ATTRIBUTETYPE: u32 = 570
+pub const BASEPROFILE: u32 = 571
+pub const CALCMODE: u32 = 572
+pub const DIFFUSECONSTANT: u32 = 573
+pub const EDGEMODE: u32 = 574
+pub const KERNELMATRIX: u32 = 575
+pub const KERNELUNITLENGTH: u32 = 576
+pub const KEYPOINTS: u32 = 577
+pub const KEYSPLINES: u32 = 578
+pub const KEYTIMES: u32 = 579
+pub const LIMITINGCONEANGLE: u32 = 580
+pub const POINTSATX: u32 = 581
+pub const POINTSATY: u32 = 582
+pub const POINTSATZ: u32 = 583
+pub const PRESERVEALPHA: u32 = 584
+pub const REPEATCOUNT: u32 = 585
+pub const REPEATDUR: u32 = 586
+pub const REQUIREDEXTENSIONS: u32 = 587
+pub const REQUIREDFEATURES: u32 = 588
+pub const SPECULARCONSTANT: u32 = 589
+pub const SPECULAREXPONENT: u32 = 590
+pub const STITCHTILES: u32 = 591
+pub const SURFACESCALE: u32 = 592
+pub const SYSTEMLANGUAGE: u32 = 593
+pub const TARGETX: u32 = 594
+pub const TARGETY: u32 = 595
+pub const VIEWTARGET: u32 = 596
+pub const XCHANNELSELECTOR: u32 = 597
+pub const YCHANNELSELECTOR: u32 = 598
+pub const ZOOMANDPAN: u32 = 599
+pub const DEFINITIONURL: u32 = 600
+pub const ENCODING: u32 = 601
+pub const VALUES: u32 = 602
+pub const FROM: u32 = 603
+pub const TO: u32 = 604
+pub const DUR: u32 = 605
+pub const BEGIN: u32 = 606
+pub const END: u32 = 607
+pub const BY: u32 = 608
+pub const CHECKBOX: u32 = 609
+pub const RADIO: u32 = 610
+pub const PASSWORD: u32 = 611
+pub const EMAIL: u32 = 612
+pub const URL: u32 = 613
+pub const TEL: u32 = 614
+pub const NUMBER: u32 = 615
+pub const RANGE: u32 = 616
+pub const DATE: u32 = 617
+pub const MONTH: u32 = 618
+pub const WEEK: u32 = 619
+pub const DATETIME_LOCAL: u32 = 620
+pub const FILE: u32 = 621
+pub const SUBMIT: u32 = 622
+pub const RESET: u32 = 623
+pub const GET: u32 = 624
+pub const POST: u32 = 625
+pub const TRUE: u32 = 626
+pub const FALSE: u32 = 627
+pub const AUTO: u32 = 628
+pub const NONE: u32 = 629
+pub const ON: u32 = 630
+pub const OFF: u32 = 631
+pub const MIXED: u32 = 632
+pub const LTR: u32 = 633
+pub const RTL: u32 = 634
+pub const PRESENTATION: u32 = 635
+pub const ALERT: u32 = 636
+pub const ALERTDIALOG: u32 = 637
+pub const COMBOBOX: u32 = 638
+pub const LISTBOX: u32 = 639
+pub const MENUITEMCHECKBOX: u32 = 640
+pub const MENUITEMRADIO: u32 = 641
+pub const NAVIGATION: u32 = 642
+pub const STATUS: u32 = 643
+pub const TAB: u32 = 644
+pub const TABLIST: u32 = 645
+pub const TABPANEL: u32 = 646
+pub const TEXTBOX: u32 = 647
+pub const TOOLTIP: u32 = 648
+pub const TREE: u32 = 649
+pub const TREEITEM: u32 = 650
+pub const GRID: u32 = 651
+pub const GRIDCELL: u32 = 652
+pub const ROW: u32 = 653
+pub const ROWGROUP: u32 = 654
+pub const ROWHEADER: u32 = 655
+pub const COLUMNHEADER: u32 = 656
+pub const CELL: u32 = 657
+pub const SEPARATOR: u32 = 658
+pub const SLIDER: u32 = 659
+pub const SPINBUTTON: u32 = 660
+pub const TOOLBAR: u32 = 661
+pub const REGION: u32 = 662
+pub const COMPLEMENTARY: u32 = 663
+pub const CONTENTINFO: u32 = 664
+pub const BANNER: u32 = 665
+pub const GROUP: u32 = 666
+pub const HEADING: u32 = 667
+pub const LOG: u32 = 668
+pub const TIMER: u32 = 669
+pub const PAGE: u32 = 670
+pub const ACTIVE: u32 = 671
+pub const CONTAINER: u32 = 672
+pub const BTN: u32 = 673
+pub const TEXT_CENTER: u32 = 674
+pub const FLEX: u32 = 675
+pub const ITEMS_CENTER: u32 = 676
+pub const JUSTIFY_BETWEEN: u32 = 677
+pub const W_FULL: u32 = 678
+pub const RELATIVE: u32 = 679
+pub const ABSOLUTE: u32 = 680
+pub const BLOCK: u32 = 681
+pub const INLINE_FLEX: u32 = 682
+pub const ROUNDED: u32 = 683
+pub const FONT_MEDIUM: u32 = 684
+pub const TEXT_SM: u32 = 685
+pub const HASH_TEXT: u32 = 686
+pub const HASH_COMMENT: u32 = 687
+pub const HASH_DOCUMENT: u32 = 688
+// The lower-case spellings of SVG names follow at the end of `words_in`, without constants.
+
+/// Every well-known name in id order, with one space or line break between them.
+/// A function, since only a literal in a function body can be lent out as a view that never ends.
+@inline
+priv fn words_in(from: u64, to: u64) -> view str {
+    let text: view str = """
+html head body div span a p li ul ol dl dt dd br img input button form label select option optgroup
+textarea datalist fieldset legend table thead tbody tfoot tr td th caption col colgroup h1 h2 h3 h4 h5
+h6 header footer main nav section article aside address hgroup search b i u s em strong small code pre
+kbd samp var tt big font strike nobr mark sub sup q cite dfn abbr acronym time data ins del bdi bdo ruby
+rt rp rb rtc wbr script style link meta title base noscript template slot iframe object embed param
+video audio source track picture canvas map area svg math dialog details summary menu figure figcaption
+progress meter output hr blockquote center dir applet frame frameset noframes noembed plaintext xmp
+listing marquee image isindex keygen bgsound basefont blink menuitem selectedcontent portal fencedframe
+path g rect circle ellipse line polyline polygon text tspan textPath defs use symbol clipPath mask
+pattern marker linearGradient radialGradient stop filter foreignObject desc metadata switch view animate
+animateColor animateMotion animateTransform set mpath altGlyph altGlyphDef altGlyphItem glyph glyphRef
+feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting
+feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur
+feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile
+feTurbulence mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable
+mtr mtd mspace mstyle mpadded mphantom merror mglyph malignmark annotation annotation-xml semantics
+maction menclose mfenced id class href src type name value placeholder checked disabled selected
+readonly required multiple hidden tabindex role alt width height rel target action method enctype for
+min max step minlength maxlength autocomplete autofocus accept accept-charset content charset http-equiv
+media lang xml:lang colspan rowspan headers scope rows cols wrap data-testid data-test data-id
+data-state data-value data-key data-index data-cy data-slot data-theme data-type data-side data-align
+data-orientation data-disabled data-selected data-active data-open data-name aria-label aria-labelledby
+aria-describedby aria-hidden aria-expanded aria-controls aria-haspopup aria-selected aria-checked
+aria-disabled aria-pressed aria-current aria-live aria-atomic aria-busy aria-modal aria-level
+aria-valuenow aria-valuemin aria-valuemax aria-valuetext aria-invalid aria-required aria-readonly
+aria-multiselectable aria-orientation aria-activedescendant aria-autocomplete aria-owns aria-sort
+aria-rowcount aria-colcount aria-rowindex aria-colindex aria-rowspan aria-colspan aria-posinset
+aria-setsize aria-errormessage aria-details aria-keyshortcuts aria-roledescription aria-relevant
+aria-flowto aria-placeholder aria-multiline aria-description srcset sizes loading decoding crossorigin
+integrity referrerpolicy fetchpriority async defer nomodule nonce as blocking imagesizes imagesrcset
+formaction formenctype formmethod formnovalidate formtarget novalidate list size open reversed start
+download ping hreflang contenteditable draggable spellcheck translate inert popover popovertarget
+popovertargetaction enterkeyhint inputmode autocapitalize autocorrect is itemid itemprop itemref
+itemscope itemtype accesskey dirname part exportparts slotchange shadowrootmode shadowrootdelegatesfocus
+shadowrootclonable shadowrootserializable shadowrootcustomelementregistry shadowrootslotassignment align
+valign bgcolor border cellpadding cellspacing background color face clear compact noshade nowrap
+frameborder marginheight marginwidth scrolling allow allowfullscreen sandbox srcdoc usemap ismap shape
+coords hspace vspace vlink alink leftmargin topmargin text-align low high optimum datetime default kind
+srclang controls autoplay loop muted playsinline poster preload onclick onload onerror onchange oninput
+onsubmit onkeydown onkeyup onfocus onblur onmousedown onmouseup onmouseover onmouseout onmousemove
+closedby command commandfor xmlns xmlns:xlink xlink:href xlink:title xlink:type xlink:role xlink:show
+xlink:actuate xlink:arcrole xml:space d fill stroke viewBox x y x1 y1 x2 y2 cx cy r rx ry dx dy fx fy
+points transform opacity stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset
+stroke-miterlimit stroke-opacity fill-opacity fill-rule clip-rule clip-path preserveAspectRatio version
+offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod patternUnits
+patternContentUnits patternTransform maskUnits maskContentUnits clipPathUnits markerWidth markerHeight
+markerUnits marker-start marker-mid marker-end refX refY orient pathLength textLength lengthAdjust
+startOffset font-family font-size font-weight text-anchor dominant-baseline alignment-baseline
+letter-spacing vector-effect focusable display visibility overflow stdDeviation in in2 result
+flood-color flood-opacity filterUnits primitiveUnits tableValues baseFrequency numOctaves attributeName
+attributeType baseProfile calcMode diffuseConstant edgeMode kernelMatrix kernelUnitLength keyPoints
+keySplines keyTimes limitingConeAngle pointsAtX pointsAtY pointsAtZ preserveAlpha repeatCount repeatDur
+requiredExtensions requiredFeatures specularConstant specularExponent stitchTiles surfaceScale
+systemLanguage targetX targetY viewTarget xChannelSelector yChannelSelector zoomAndPan definitionURL
+encoding values from to dur begin end by checkbox radio password email url tel number range date month
+week datetime-local file submit reset get post true false auto none on off mixed ltr rtl presentation
+alert alertdialog combobox listbox menuitemcheckbox menuitemradio navigation status tab tablist tabpanel
+textbox tooltip tree treeitem grid gridcell row rowgroup rowheader columnheader cell separator slider
+spinbutton toolbar region complementary contentinfo banner group heading log timer page active container
+btn text-center flex items-center justify-between w-full relative absolute block inline-flex rounded
+font-medium text-sm #text #comment #document textpath clippath lineargradient radialgradient
+foreignobject animatecolor animatemotion animatetransform altglyph altglyphdef altglyphitem glyphref
+feblend fecolormatrix fecomponenttransfer fecomposite feconvolvematrix fediffuselighting
+fedisplacementmap fedistantlight fedropshadow feflood fefunca fefuncb fefuncg fefuncr fegaussianblur
+feimage femerge femergenode femorphology feoffset fepointlight fespecularlighting fespotlight fetile
+feturbulence attributename attributetype basefrequency baseprofile calcmode clippathunits
+diffuseconstant edgemode filterunits gradienttransform gradientunits kernelmatrix kernelunitlength
+keypoints keysplines keytimes lengthadjust limitingconeangle markerheight markerunits markerwidth
+maskcontentunits maskunits numoctaves pathlength patterncontentunits patterntransform patternunits
+pointsatx pointsaty pointsatz preservealpha preserveaspectratio primitiveunits refx refy repeatcount
+repeatdur requiredextensions requiredfeatures specularconstant specularexponent spreadmethod startoffset
+stddeviation stitchtiles surfacescale systemlanguage tablevalues targetx targety textlength viewbox
+viewtarget xchannelselector ychannelselector zoomandpan definitionurl
+"""
+    text[from..to]
+}
+
+/// The text of atom `id`, which must be from 1 to `COUNT`.
+@inline
+pub fn word(id: u32) -> view str {
+    let i = id.to_u64()
+    words_in(STARTS[i - 1].to_u64(), STARTS[i].to_u64() - 1)
+}

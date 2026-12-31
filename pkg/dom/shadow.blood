@@ -1,0 +1,131 @@
+/// Shadow trees and slots, and the flat tree that style, layout and the accessibility tree walk.
+namespace dom
+
+const SHADOW_BITS: u32 = 31744   // the SHADOW_* flags
+
+/// `attachShadow`. `flags` are SHADOW_* bits. Returns the shadow root; the host must not have one yet.
+pub fn Doc.attach_shadow(mut d: Doc, host: u32, flags: u32) -> u32 {
+    let connected = d.nodes[host].flags & CONNECTED
+    let inside = if connected != 0 { CONNECTED | IN_SHADOW } else { 0 }
+    let root = d.new_node(Node { kind: .ShadowRoot, data: host, flags: (flags & SHADOW_BITS) | inside })
+    d.elems[d.nodes[host].data].shadow = root
+    if connected != 0 {
+        d.mark_style(host, true)
+        d.mark_layout(host)
+    }
+    root
+}
+
+/// The shadow root of an element, or 0. `n` may be any node.
+@inline
+pub fn Doc.shadow_of(d: Doc, n: u32) -> u32 {
+    if d.nodes[n].kind == Kind.Element { d.elems[d.nodes[n].data].shadow } else { 0 }
+}
+
+/// Elements that `attachShadow` accepts: some plain HTML ones and custom elements.
+pub fn Doc.can_host_shadow(d: Doc, n: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element || d.nodes[n].ns != Ns.Html { return false }
+    let name = d.nodes[n].name
+    if d.atoms.is_custom(name) { return true }
+    for ok in [
+        dom.names.ARTICLE, dom.names.ASIDE, dom.names.BLOCKQUOTE, dom.names.BODY, dom.names.DIV, dom.names.FOOTER,
+        dom.names.H1, dom.names.H2, dom.names.H3, dom.names.H4, dom.names.H5, dom.names.H6, dom.names.HEADER,
+        dom.names.MAIN, dom.names.NAV, dom.names.P, dom.names.SECTION, dom.names.SPAN,
+    ] {
+        if name == ok { return true }
+    }
+    false
+}
+
+/// A slot element inside a shadow tree.
+@inline
+pub fn Doc.is_slot(d: Doc, n: u32) -> bool {
+    d.nodes[n].name == dom.names.SLOT && d.nodes[n].kind == Kind.Element && d.nodes[n].ns == Ns.Html
+        && d.nodes[d.root_of(n)].kind == Kind.ShadowRoot
+}
+
+/// The slot that a child of a shadow host shows in, or 0.
+pub fn Doc.assigned_slot(d: Doc, n: u32) -> u32 {
+    let host = d.nodes[n].parent
+    if host == 0 { return 0 }
+    let root = d.shadow_of(host)
+    if root == 0 { return 0 }
+    if d.nodes[n].kind != Kind.Element && d.nodes[n].kind != Kind.Text { return 0 }
+    d.slot_named(root, d.attr_or_empty(n, dom.names.SLOT))
+}
+
+/// The first slot with this name in a shadow tree.
+priv fn Doc.slot_named(d: Doc, root: u32, name: str) -> u32 {
+    let at = d.next_elem_in(root, root)
+    while at != 0 {
+        if d.is_html(at, dom.names.SLOT) && d.attr_or_empty(at, dom.names.NAME) == name { return at }
+        at = d.next_elem_in(at, root)
+    }
+    0
+}
+
+/// The first node assigned to a slot, or 0 when it shows its own children.
+pub fn Doc.first_assigned(d: Doc, slot: u32) -> u32 {
+    if !d.is_html(slot, dom.names.SLOT) { return 0 }
+    let root = d.root_of(slot)
+    if d.nodes[root].kind != Kind.ShadowRoot { return 0 }
+    let name: view str = d.attr_or_empty(slot, dom.names.NAME)
+    let at = d.assigned_from(d.nodes[d.nodes[root].data].first, name)
+    if at == 0 || d.slot_named(root, name) != slot { return 0 }
+    at
+}
+
+/// The next node assigned to the same slot as `n`, a child of a shadow host.
+pub fn Doc.next_assigned(d: Doc, n: u32) -> u32 {
+    d.assigned_from(d.nodes[n].next, d.attr_or_empty(n, dom.names.SLOT))
+}
+
+priv fn Doc.assigned_from(d: Doc, n: u32, name: str) -> u32 {
+    let at = n
+    while at != 0 {
+        match d.nodes[at].kind {
+            .Element | .Text => { if d.attr_or_empty(at, dom.names.SLOT) == name { return at } }
+            _ => {}
+        }
+        at = d.nodes[at].next
+    }
+    0
+}
+
+/// The first child in the flat tree: a host shows its shadow tree, a slot the nodes assigned to it.
+@inline
+pub fn Doc.flat_first(d: Doc, n: u32) -> u32 {
+    if d.nodes[n].kind == Kind.Element {
+        let root = d.elems[d.nodes[n].data].shadow
+        if root != 0 { return d.nodes[root].first }
+        if d.nodes[n].name == dom.names.SLOT {
+            let at = d.first_assigned(n)
+            if at != 0 { return at }
+        }
+    }
+    d.nodes[n].first
+}
+
+/// The next sibling in the flat tree.
+@inline
+pub fn Doc.flat_next(d: Doc, n: u32) -> u32 {
+    let p = d.nodes[n].parent
+    if p != 0 && d.nodes[p].kind == Kind.Element && d.elems[d.nodes[p].data].shadow != 0 { return d.next_assigned(n) }
+    d.nodes[n].next
+}
+
+/// The parent in the flat tree: 0 for a child of a host that no slot takes, and at the top. A shadow root is
+/// skipped. Climbing out of a host's child searches the shadow tree, so walk downwards where you can.
+pub fn Doc.flat_parent(d: Doc, n: u32) -> u32 {
+    let p = d.nodes[n].parent
+    if p == 0 { return 0 }
+    match d.nodes[p].kind {
+        .ShadowRoot => { return d.nodes[p].data }
+        .Element => {}
+        _ => { return p }
+    }
+    if d.elems[d.nodes[p].data].shadow != 0 { return d.assigned_slot(n) }
+    // Fallback content of a slot that has nodes assigned isn't shown.
+    if d.nodes[p].name == dom.names.SLOT && d.first_assigned(p) != 0 { return 0 }
+    p
+}

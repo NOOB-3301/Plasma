@@ -1,0 +1,125 @@
+/// String interner. Well-known names have the fixed ids in `names.blood`, shared by every document, so a new
+/// document's interner is empty and costs nothing to make.
+namespace dom
+
+pub struct Atoms {
+    pub strs: Vec<str> = []        // atom `names.COUNT + 1 + i`
+    priv hashes: Vec<u32> = []
+    priv table: Vec<u32> = []      // open addressing: index into `strs` + 1, 0 = empty
+}
+
+pub fn Atoms.new() -> Atoms { Atoms {} }
+
+/// Number of ids in use; every atom is at most this.
+pub fn Atoms.len(a: Atoms) -> u64 { dom.names.COUNT + a.strs.len() }
+
+/// The atom of `s`, made if new. The empty string is 0.
+pub fn Atoms.intern(mut a: Atoms, s: str) -> u32 {
+    let b: [u8] = s
+    let h = hash_bytes(b)
+    let known = well_known(b, h)
+    if known != 0 || b.len() == 0 { return known }
+    let old = a.find_own(b, h)
+    if old != 0 { return old }
+    a.add(s.clone(), h)
+}
+
+/// The atom of `s` if some name or `intern` already made it. A selector or lookup by a name no document
+/// has seen can stop here.
+pub fn Atoms.lookup(a: Atoms, s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() == 0 { return .Some(0) }
+    let h = hash_bytes(b)
+    let known = well_known(b, h)
+    if known != 0 { return .Some(known) }
+    let old = a.find_own(b, h)
+    if old != 0 { .Some(old) } else { .None }
+}
+
+/// `intern` of `s` in ASCII lower case; no copy is made when the lower-case name already exists.
+pub fn Atoms.intern_lower(mut a: Atoms, s: str) -> u32 {
+    let b: [u8] = s
+    let h: u32 = dom.names.HASH_SEED
+    let upper = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { upper = true }
+        h = dom.names.hash_step(h, std.text.ascii_lower(c))
+    }
+    if !upper { return a.intern(s) }
+    let low = std.text.ascii_lower_str(s)
+    a.intern(low)
+}
+
+@inline
+pub fn Atoms.text(a: Atoms, id: u32) -> view str {
+    if id == 0 { return "" }
+    if id.to_u64() <= dom.names.COUNT { return dom.names.word(id) }
+    a.strs[id.to_u64() - dom.names.COUNT - 1]
+}
+
+/// A possible custom element name: not well known, and with a dash.
+pub fn Atoms.is_custom(a: Atoms, id: u32) -> bool {
+    id.to_u64() > dom.names.COUNT && std.bytes.find_byte_opt(a.text(id), '-').is_some()
+}
+
+priv fn hash_bytes(b: [u8]) -> u32 {
+    let h: u32 = dom.names.HASH_SEED
+    for i in 0..b.len() { h = dom.names.hash_step(h, b[i]) }
+    h
+}
+
+/// The well-known atom spelled exactly `b`, whose hash is `h`, or 0.
+@inline
+priv fn well_known(b: [u8], h: u32) -> u32 {
+    let slot = dom.names.hash_slot(h, dom.names.SLOT_MASK)
+    loop {
+        let id = dom.names.SLOTS[slot]
+        if id == 0 { return 0 }
+        if same_bytes(dom.names.word(id.to_u32()), b) { return id.to_u32() }
+        slot = (slot + 1) & dom.names.SLOT_MASK
+    }
+}
+
+@inline
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn Atoms.find_own(a: Atoms, b: [u8], h: u32) -> u32 {
+    if a.table.len() == 0 { return 0 }
+    let mask = a.table.len() - 1
+    let slot = dom.names.hash_slot(h, mask)
+    loop {
+        let e = a.table[slot]
+        if e == 0 { return 0 }
+        let i = e.to_u64() - 1
+        if a.hashes[i] == h && std.bytes.eq(a.strs[i], b) { return dom.names.COUNT.to_u32() + e }
+        slot = (slot + 1) & mask
+    }
+}
+
+priv fn Atoms.add(mut a: Atoms, move s: str, h: u32) -> u32 {
+    if (a.strs.len() + 1) * 2 > a.table.len() {
+        let size = if a.table.len() == 0 { 64 } else { a.table.len() * 2 }
+        let table: Vec<u32> = Vec.filled(size, 0)
+        for i in 0..a.hashes.len() {
+            let slot = dom.names.hash_slot(a.hashes[i], size - 1)
+            while table[slot] != 0 { slot = (slot + 1) & (size - 1) }
+            table[slot] = i.to_u32() + 1
+        }
+        a.table = table
+    }
+    a.strs.push(move s)
+    a.hashes.push(h)
+    let n = a.strs.len().to_u32()
+    let mask = a.table.len() - 1
+    let slot = dom.names.hash_slot(h, mask)
+    while a.table[slot] != 0 { slot = (slot + 1) & mask }
+    a.table[slot] = n
+    dom.names.COUNT.to_u32() + n
+}

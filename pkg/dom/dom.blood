@@ -20,6 +20,7 @@ pub enum Kind {
     Comment
     Fragment
     ShadowRoot
+    ProcessingInstruction
 }
 
 @derive(Copy, Eq, Show)
@@ -35,24 +36,36 @@ pub enum Ns {
 pub struct Node {
     pub kind: Kind = .Free
     pub ns: Ns = .Html
+    pub gen: u16 = 0           // raised each time the id is freed, so `(id, gen)` tells an old reference from a new node
     pub flags: u32 = 0
-    pub name: u32 = 0         // element: local name (lower case for HTML); doctype: name
+    pub name: u32 = 0         // element: local name (lower case for HTML); doctype: name; processing instruction: target
     pub parent: u32 = 0
     pub first: u32 = 0
     pub last: u32 = 0
     pub prev: u32 = 0
     pub next: u32 = 0
-    pub data: u32 = 0          // element: index into Doc.elems; text/comment: index into Doc.texts
+    pub data: u32 = 0          // element: index into Doc.elems; text/comment/processing instruction: into Doc.texts;
+                               // doctype: into Doc.doctypes; shadow root: its host node
     pub wrapper: u32 = 0       // JavaScript wrapper object (heap reference), 0 = none yet
 }
 
 // Node.flags
-pub const CONNECTED: u32 = 1          // reachable from the document root
+pub const CONNECTED: u32 = 1          // reachable from the main document root, through shadow roots too
 pub const DIRTY_STYLE: u32 = 2        // this element's own style must be recomputed
-pub const DIRTY_STYLE_BELOW: u32 = 4  // some descendant has DIRTY_STYLE
+pub const DIRTY_STYLE_BELOW: u32 = 4  // some descendant has DIRTY_STYLE or DIRTY_CHILDREN
 pub const DIRTY_LAYOUT: u32 = 8       // its box or text changed
 pub const DIRTY_LAYOUT_BELOW: u32 = 16
 pub const DIRTY_SUBTREE: u32 = 32     // the whole subtree needs new style (class/id/structure change that selectors may see)
+pub const DIRTY_CHILDREN: u32 = 64    // an element child came or went: `:first-child`, `+`, `:empty` and the like may differ
+pub const IN_SHADOW: u32 = 128        // connected inside a shadow tree
+pub const SCRIPT_STARTED: u32 = 256   // a script that must not run (again)
+pub const PARSER_INSERTED: u32 = 512  // a script or stylesheet the parser put in the page
+// ShadowRoot only
+pub const SHADOW_CLOSED: u32 = 1024
+pub const SHADOW_DELEGATES_FOCUS: u32 = 2048
+pub const SHADOW_CLONABLE: u32 = 4096
+pub const SHADOW_SERIALIZABLE: u32 = 8192
+pub const SHADOW_DECLARATIVE: u32 = 16384
 
 pub struct Attr {
     pub name: u32             // qualified name as written (`xlink:href`), lower case for HTML
@@ -86,6 +99,12 @@ pub struct FormState {
     pub custom_validity: str = ""
     pub files: Vec<File> = []  // input type=file
     pub modal: bool = false    // dialog.showModal
+    pub owner: u32 = 0         // form given by the parser when the markup put the control outside it (`<table><form><tr>..`)
+}
+
+pub struct Doctype {
+    pub public_id: str = ""
+    pub system_id: str = ""
 }
 
 pub struct File {
@@ -95,24 +114,95 @@ pub struct File {
     pub modified_ms: f64 = 0.0
 }
 
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum EventKind {
+    Connected
+    Disconnected
+    Attribute       // `name` changed on a connected element
+    Children        // the text or children of a connected element changed (style, script, title, slot fallback)
+    Slotted         // children of a shadow host, or their `slot`, changed
+}
+
+/// Something that happened to an element pages act on: a script to run, a stylesheet or image to load, a
+/// custom element. See `Doc.events`.
+pub struct Event {
+    pub kind: EventKind
+    pub node: u32
+    pub name: u32 = 0
+    pub old: Option<str> = .None   // the attribute's earlier value, for custom elements only
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum RecordKind {
+    ChildList
+    Attributes
+    CharacterData
+}
+
+/// One change, as a MutationObserver reports it. Written only while `Doc.record` is on.
+pub struct Record {
+    pub kind: RecordKind
+    pub target: u32
+    pub added: Vec<u32> = []
+    pub removed: Vec<u32> = []
+    pub prev: u32 = 0
+    pub next: u32 = 0
+    pub attr: u32 = 0
+    pub old: Option<str> = .None
+}
+
+/// Why an edit was refused; the DOM API throws the DOMException of the same name.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    HierarchyRequest
+    NotFound
+    IndexSize
+    InvalidCharacter
+}
+
 pub struct Doc {
-    pub nodes: Vec<Node> = []
+    pub nodes: Vec<Node> = []  // index 0 is unused
     pub elems: Vec<Elem> = []
     pub texts: Vec<str> = []
+    pub doctypes: Vec<Doctype> = []
     pub atoms: Atoms = Atoms.new()
     pub root: u32 = 0          // the Document node
     pub epoch: u64 = 0         // bumped by every mutation that can change style, layout or the accessibility tree
     pub quirks: bool = false
+    pub limited_quirks: bool = false
     pub focus: u32 = 0
     pub hover: u32 = 0
     pub active: u32 = 0
     pub url: str = "about:blank"
+    /// Arrivals, departures and changes of elements that make a page do something. The page's owner takes
+    /// this list after each script-visible operation and clears it.
+    pub events: Vec<Event> = []
+    /// Turn on while any MutationObserver exists.
+    pub record: bool = false
+    pub records: Vec<Record> = []
+    pub ranges: Vec<Range> = []
+    pub iters: Vec<Iter> = []
+    /// Attributes (bit per atom) that some selector or style rule reads. Used only once `watch_attr` was
+    /// called; until then any attribute change dirties style.
+    priv watched: Vec<u64> = []
+    priv watching: bool = false
+    priv ids: Map<u32, u64> = Map.new()   // id atom -> count in the document << 32 | first element (0 = look again)
+    priv other_ns: Map<u32, u32> = Map.new()   // element of Ns.Other -> namespace URI atom
+    priv prefixes: Map<u32, u32> = Map.new()   // element made with a prefix -> prefix atom
+    priv loose: Vec<u32> = []             // roots of trees taken out of a document, candidates for freeing
+    priv parked: Vec<u32> = []            // freed ids waiting for `recycle`
+    priv free_nodes: Vec<u32> = []
+    priv free_elems: Vec<u32> = []
+    priv free_texts: Vec<u32> = []
 }
 
-/// String interner. Common names get fixed ids at start-up, see `names.blood`.
-pub struct Atoms {
-    pub strs: Vec<str> = []
-    pub index: Map<str, u32> = Map.new()
+/// A document with just its Document node.
+pub fn Doc.new() -> Doc {
+    let d = Doc {}
+    d.nodes.push(Node {})
+    d.root = d.new_document()
+    d.nodes[d.root].flags = CONNECTED
+    d
 }
-
-pub fn Atoms.new() -> Atoms { Atoms {} }

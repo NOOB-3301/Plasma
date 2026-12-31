@@ -1,0 +1,235 @@
+/// Attributes, and the class and id lists kept in step with them.
+namespace dom
+
+/// The value of an attribute, if the element has it. `n` may be any node.
+@inline
+pub fn Doc.attr(d: Doc, n: u32, name: u32) -> Option<view str> {
+    if d.nodes[n].kind != Kind.Element { return .None }
+    let e = d.nodes[n].data
+    for i in 0..d.elems[e].attrs.len() {
+        if d.elems[e].attrs[i].name == name { return .Some(d.elems[e].attrs[i].value) }
+    }
+    .None
+}
+
+@inline
+pub fn Doc.has_attr(d: Doc, n: u32, name: u32) -> bool {
+    if d.nodes[n].kind != Kind.Element { return false }
+    let e = d.nodes[n].data
+    for i in 0..d.elems[e].attrs.len() {
+        if d.elems[e].attrs[i].name == name { return true }
+    }
+    false
+}
+
+/// The value, or "" when absent.
+pub fn Doc.attr_or_empty(d: Doc, n: u32, name: u32) -> view str {
+    if d.attr(n, name) is .Some(v) { return v }
+    ""
+}
+
+/// `attr` by text, for names that may not exist as atoms.
+pub fn Doc.attr_named(d: Doc, n: u32, name: str) -> Option<view str> {
+    let .Some(atom) = d.atoms.lookup(name) else { return .None }
+    d.attr(n, atom)
+}
+
+/// The value compared with `lower` (which is lower case), ignoring ASCII case: for keyword attributes.
+pub fn Doc.attr_is(d: Doc, n: u32, name: u32, lower: str) -> bool {
+    if d.attr(n, name) is .Some(v) { return std.text.eq_ignore_ascii_case(v, lower) }
+    false
+}
+
+/// Sets an attribute; `name` is the atom of the qualified name, already lowered for an HTML element.
+pub fn Doc.set_attr(mut d: Doc, n: u32, name: u32, move value: str) {
+    let e = d.nodes[n].data
+    let old: Option<str> = .None
+    let at = d.elems[e].attrs.len()
+    for i in 0..d.elems[e].attrs.len() {
+        if d.elems[e].attrs[i].name == name { at = i }
+    }
+    d.attr_index(n, name, value)
+    if at < d.elems[e].attrs.len() {
+        let was = std.mem.replace(mut d.elems[e].attrs[at].value, move value)
+        // The same value again still counts for observers, but moves nothing on the page.
+        let same = was == d.elems[e].attrs[at].value
+        d.attr_changed(n, name, .Some(was), same)
+    } else {
+        d.elems[e].attrs.push(Attr { name, value })
+        d.attr_changed(n, name, move old, false)
+    }
+}
+
+/// Removes an attribute and returns its value.
+pub fn Doc.remove_attr(mut d: Doc, n: u32, name: u32) -> Option<str> {
+    let e = d.nodes[n].data
+    for i in 0..d.elems[e].attrs.len() {
+        if d.elems[e].attrs[i].name != name { continue }
+        d.attr_index(n, name, "")
+        let .Some(gone) = d.elems[e].attrs.try_remove(i) else { return .None }
+        let value = gone.value
+        d.attr_changed(n, name, .Some(value.clone()), false)
+        return .Some(value)
+    }
+    .None
+}
+
+/// `toggleAttribute`. `force` limits it to adding or removing. Returns whether the attribute is there now.
+pub fn Doc.toggle_attr(mut d: Doc, n: u32, name: u32, force: Option<bool>) -> bool {
+    let has = d.has_attr(n, name)
+    let want = if force is .Some(f) { f } else { !has }
+    if want && !has { d.set_attr(n, name, "") }
+    if !want && has { let _ = d.remove_attr(n, name) }
+    want
+}
+
+/// Says which attributes selectors and style rules read, so that changing others leaves style alone. After the first
+/// call, only watched attributes (and always `class`, `id` and `style`) dirty style.
+pub fn Doc.watch_attr(mut d: Doc, name: u32) {
+    d.watching = true
+    let word = name.to_u64() / 64
+    while d.watched.len() <= word { d.watched.push(0) }
+    d.watched[word] = d.watched[word] | (1u64 << (name.to_u64() % 64))
+}
+
+/// Forgets the watched attributes, as when stylesheets are read again. `watch_attr` starts a new list.
+pub fn Doc.unwatch_attrs(mut d: Doc) {
+    d.watched.clear()
+    d.watching = false
+}
+
+@inline
+priv fn Doc.is_watched(d: Doc, name: u32) -> bool {
+    if !d.watching { return true }
+    let word = name.to_u64() / 64
+    word < d.watched.len() && (d.watched[word] >> (name.to_u64() % 64)) & 1 == 1
+}
+
+/// Whether the element's class list has this atom.
+@inline
+pub fn Doc.has_class(d: Doc, n: u32, class: u32) -> bool {
+    let e = d.nodes[n].data
+    for i in 0..d.elems[e].classes.len() {
+        if d.elems[e].classes[i] == class { return true }
+    }
+    false
+}
+
+// `classList` edits write the attribute, as the DOM says.
+
+pub fn Doc.add_class(mut d: Doc, n: u32, class: str) {
+    let atom = d.atoms.intern(class)
+    if d.has_class(n, atom) && d.has_attr(n, dom.names.CLASS) { return }
+    let text = d.class_text(n, 0)
+    if text.len() > 0 { text.push(" ") }
+    text.push(class)
+    d.set_attr(n, dom.names.CLASS, move text)
+}
+
+pub fn Doc.remove_class(mut d: Doc, n: u32, class: str) {
+    let .Some(atom) = d.atoms.lookup(class) else { return }
+    if atom == 0 || !d.has_class(n, atom) { return }
+    let text = d.class_text(n, atom)
+    d.set_attr(n, dom.names.CLASS, move text)
+}
+
+/// The class list as text, leaving one out.
+priv fn Doc.class_text(d: Doc, n: u32, without: u32) -> str {
+    let out = ""
+    for c in d.elems[d.nodes[n].data].classes {
+        if c == without { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(d.atoms.text(c))
+    }
+    out
+}
+
+/// Atoms of the distinct words of a class-like value, in order.
+pub fn split_words(mut atoms: Atoms, s: str, mut out: Vec<u32>) {
+    let b: [u8] = s
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        while i < n && is_space(b[i]) { i += 1 }
+        let from = i
+        while i < n && !is_space(b[i]) { i += 1 }
+        if i > from {
+            let word: view str = s[from..i]
+            let atom = atoms.intern(word)
+            if !out.contains(atom) { out.push(atom) }
+        }
+    }
+}
+
+/// Updates the id or class list for a value about to be stored ("" when about to be removed).
+priv fn Doc.attr_index(mut d: Doc, n: u32, name: u32, value: str) {
+    let e = d.nodes[n].data
+    if name == dom.names.ID {
+        let atom = d.atoms.intern(value)
+        let old = d.elems[e].id
+        if atom == old { return }
+        let listed = d.nodes[n].flags & (CONNECTED | IN_SHADOW) == CONNECTED
+        if listed && old != 0 { d.id_gone(old, n) }
+        d.elems[e].id = atom
+        if listed && atom != 0 { d.id_here(atom, n, false) }
+    } else if name == dom.names.CLASS {
+        d.elems[e].classes.clear()
+        split_words(mut d.atoms, value, mut d.elems[e].classes)
+    }
+}
+
+/// `last` says that `n` comes after every element listed so far, as it does while parsing.
+fn Doc.id_here(mut d: Doc, id: u32, n: u32, last: bool) {
+    let slot = if d.ids.get_cloned(id) is .Some(s) { s } else { 0u64 }
+    let count = (slot >> 32) + 1
+    let first = if count == 1 { n.to_u64() } else if last { slot & 0xFFFF_FFFF } else { 0 }
+    d.ids.insert(id, (count << 32) | first)
+}
+
+fn Doc.id_gone(mut d: Doc, id: u32, n: u32) {
+    let .Some(slot) = d.ids.get_cloned(id) else { return }
+    let count = slot >> 32
+    if count <= 1 {
+        let _ = d.ids.remove(id)
+        return
+    }
+    let first = slot & 0xFFFF_FFFF
+    d.ids.insert(id, ((count - 1) << 32) | (if first == n { 0 } else { first }))
+}
+
+priv fn Doc.attr_changed(mut d: Doc, n: u32, name: u32, move old: Option<str>, same: bool) {
+    let flags = d.nodes[n].flags
+    if d.record {
+        d.records.push(Record { kind: .Attributes, target: n, attr: name, old: old.clone() })
+    }
+    if !same || d.is_custom(n) {
+        if flags & CONNECTED != 0 && d.notifies(n) || d.is_custom(n) {
+            let custom = d.is_custom(n)
+            d.events.push(Event { kind: .Attribute, node: n, name, old: if custom { old } else { .None } })
+        }
+    }
+    if same { return }
+    if name == dom.names.SLOT {
+        let p = d.nodes[n].parent
+        if p != 0 { d.child_slots_changed(p) }
+    }
+    d.epoch += 1
+    if name == dom.names.STYLE {
+        d.mark_style(n, false)
+        return
+    }
+    if name == dom.names.CLASS || name == dom.names.ID || d.is_watched(name) { d.mark_style(n, true) }
+    // The text of a placeholder, a value or an image size changes the box itself.
+    if d.nodes[n].flags & CONNECTED != 0 { d.mark_layout(n) }
+}
+
+/// A custom element by its name, or by `is` at creation.
+pub fn Doc.is_custom(d: Doc, n: u32) -> bool {
+    d.nodes[n].kind == Kind.Element && d.nodes[n].ns == Ns.Html && d.atoms.is_custom(d.nodes[n].name)
+}
+
+/// Whether arrivals and changes of `n` go into `events`.
+@inline
+fn Doc.notifies(d: Doc, n: u32) -> bool {
+    dom.names.bits_of(d.nodes[n].name) & dom.names.NOTIFY != 0 || d.is_custom(n)
+}

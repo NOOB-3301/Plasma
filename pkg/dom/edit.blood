@@ -1,0 +1,605 @@
+/// Tree edits. They keep the connected flags, the id index, dirty flags, live ranges and mutation records right.
+/// The plain edits trust their arguments; `check_insert` has the DOM's rules on what may go where.
+namespace dom
+
+const BELOW: u32 = 20         // DIRTY_STYLE_BELOW | DIRTY_LAYOUT_BELOW
+
+/// Sets `bits` (the BELOW flags) on `n` and everything above it, stopping where they are set already.
+@inline
+priv fn Doc.mark_up(mut d: Doc, n: u32, bits: u32) {
+    let at = n
+    while at != 0 && d.nodes[at].flags & bits != bits {
+        d.nodes[at].flags = d.nodes[at].flags | bits
+        at = d.up(at)
+    }
+}
+
+/// This element (and with `subtree` everything in it) needs new style.
+pub fn Doc.mark_style(mut d: Doc, n: u32, subtree: bool) {
+    d.epoch += 1
+    let bits = if subtree { DIRTY_STYLE | DIRTY_SUBTREE } else { DIRTY_STYLE }
+    d.nodes[n].flags = d.nodes[n].flags | bits
+    d.mark_up(d.up(n), DIRTY_STYLE_BELOW)
+}
+
+/// The box or text of `n` changed.
+pub fn Doc.mark_layout(mut d: Doc, n: u32) {
+    d.epoch += 1
+    d.nodes[n].flags = d.nodes[n].flags | DIRTY_LAYOUT
+    d.mark_up(d.up(n), DIRTY_LAYOUT_BELOW)
+}
+
+/// Whether `node` may be inserted into `parent` before `before` (0 = at the end), as "ensure pre-insert validity"
+/// decides. `replacing` is the child that a replace would take out, or 0.
+pub fn Doc.check_insert(d: Doc, parent: u32, node: u32, before: u32, replacing: u32) -> Option<Error> {
+    match d.nodes[parent].kind {
+        .Document | .Fragment | .ShadowRoot | .Element => {}
+        _ => { return .Some(.HierarchyRequest) }
+    }
+    if d.holds(node, parent) { return .Some(.HierarchyRequest) }
+    if before != 0 && d.nodes[before].parent != parent { return .Some(.NotFound) }
+    if replacing != 0 && d.nodes[replacing].parent != parent { return .Some(.NotFound) }
+    let kind = d.nodes[node].kind
+    match kind {
+        .Document | .ShadowRoot | .Free => { return .Some(.HierarchyRequest) }
+        _ => {}
+    }
+    if d.nodes[parent].kind != Kind.Document {
+        return if kind == Kind.Doctype { .Some(.HierarchyRequest) } else { .None }
+    }
+    if kind == Kind.Text { return .Some(.HierarchyRequest) }
+    // A document holds one element, and one doctype before it.
+    let elems: u32 = 0
+    if kind == Kind.Element { elems = 1 }
+    if kind == Kind.Fragment {
+        elems = d.elem_count(node)
+        let at = d.nodes[node].first
+        while at != 0 {
+            if d.nodes[at].kind == Kind.Text { return .Some(.HierarchyRequest) }
+            at = d.nodes[at].next
+        }
+        if elems == 0 { return .None }
+    }
+    if elems > 1 { return .Some(.HierarchyRequest) }
+    let place = if replacing != 0 { replacing } else { before }
+    let passed = false
+    let at = d.nodes[parent].first
+    while at != 0 {
+        if at == place { passed = true }
+        if at != replacing {
+            let k = d.nodes[at].kind
+            if elems == 1 && k == Kind.Element { return .Some(.HierarchyRequest) }
+            if elems == 1 && k == Kind.Doctype && passed { return .Some(.HierarchyRequest) }
+            if kind == Kind.Doctype && k == Kind.Doctype { return .Some(.HierarchyRequest) }
+            if kind == Kind.Doctype && k == Kind.Element && !passed { return .Some(.HierarchyRequest) }
+        }
+        at = d.nodes[at].next
+    }
+    .None
+}
+
+/// Host-including inclusive ancestor: also through shadow roots and template contents.
+priv fn Doc.holds(d: Doc, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if d.nodes[a].first == 0 && d.nodes[a].kind != Kind.Element { return false }
+    let at = b
+    loop {
+        let up = d.up(at)
+        if up == 0 { break }
+        if up == a { return true }
+        at = up
+    }
+    if d.nodes[at].kind != Kind.Fragment { return false }
+    // The top may be the contents of a template inside `a`; the search is rare and goes down from `a`.
+    let e = d.next_elem_in(a, a)
+    if d.nodes[a].kind == Kind.Element && d.elems[d.nodes[a].data].content != 0
+        && d.holds(d.elems[d.nodes[a].data].content, at) { return true }
+    while e != 0 {
+        let content = d.elems[d.nodes[e].data].content
+        if content != 0 && (content == at || d.holds(content, at)) { return true }
+        e = d.next_elem_in(e, a)
+    }
+    false
+}
+
+pub fn Doc.append(mut d: Doc, parent: u32, node: u32) { d.insert_before(parent, node, 0) }
+
+/// Puts `node` into `parent` before its child `before`, or last when that is 0. A node that has a parent leaves it first;
+/// a Fragment gives up its children instead.
+pub fn Doc.insert_before(mut d: Doc, parent: u32, node: u32, before: u32) {
+    let before = if before == node { d.nodes[node].next } else { before }
+    if d.nodes[node].kind != Kind.Fragment {
+        if d.nodes[node].parent != 0 { d.remove(node) }
+        let prev = if before == 0 { d.nodes[parent].last } else { d.nodes[before].prev }
+        d.put(parent, node, before)
+        if d.record {
+            d.records.push(Record { kind: .ChildList, target: parent, added: [node], prev, next: before })
+        }
+        return
+    }
+    let first = d.nodes[node].first
+    if first == 0 { return }
+    let prev = if before == 0 { d.nodes[parent].last } else { d.nodes[before].prev }
+    let moved: Vec<u32> = []
+    let at = first
+    while at != 0 {
+        let next = d.nodes[at].next
+        if d.record { moved.push(at) }
+        if d.ranges.len() + d.iters.len() > 0 { d.ranges_removing(at) }
+        d.nodes[at].parent = 0
+        d.nodes[at].prev = 0
+        d.nodes[at].next = 0
+        d.put(parent, at, before)
+        at = next
+    }
+    d.nodes[node].first = 0
+    d.nodes[node].last = 0
+    if d.record {
+        d.records.push(Record { kind: .ChildList, target: node, removed: moved.clone() })
+        d.records.push(Record { kind: .ChildList, target: parent, added: move moved, prev, next: before })
+    }
+}
+
+/// Links a parentless node into place.
+priv fn Doc.put(mut d: Doc, parent: u32, node: u32, before: u32) {
+    let prev = if before == 0 { d.nodes[parent].last } else { d.nodes[before].prev }
+    d.nodes[node].parent = parent
+    d.nodes[node].prev = prev
+    d.nodes[node].next = before
+    if prev == 0 { d.nodes[parent].first = node } else { d.nodes[prev].next = node }
+    if before == 0 { d.nodes[parent].last = node } else { d.nodes[before].prev = node }
+    if d.ranges.len() > 0 { d.ranges_inserted(parent, node) }
+    let pf = d.nodes[parent].flags
+    if pf & CONNECTED == 0 { return }
+    d.epoch += 1
+    let element = d.nodes[node].kind == Kind.Element
+    let bits = CONNECTED | DIRTY_LAYOUT | (pf & IN_SHADOW)
+        | (if element { DIRTY_STYLE | DIRTY_SUBTREE } else { 0 })
+    d.nodes[node].flags = d.nodes[node].flags | bits
+    let only = prev == 0 && before == 0
+    let touched = if element || only { DIRTY_LAYOUT | DIRTY_CHILDREN } else { DIRTY_LAYOUT }
+    d.nodes[parent].flags = d.nodes[parent].flags | touched
+    d.mark_up(parent, BELOW)
+    if element { d.arrive(node, before == 0) }
+    d.children_changed(parent)
+}
+
+/// Marks a subtree whose top was just linked into the document. `last` as for `id_here`.
+priv fn Doc.arrive(mut d: Doc, top: u32, last: bool) {
+    let shadow = d.nodes[top].flags & IN_SHADOW
+    let at = top
+    while at != 0 {
+        d.nodes[at].flags = d.nodes[at].flags | CONNECTED | shadow
+        if d.nodes[at].kind == Kind.Element {
+            let e = d.nodes[at].data
+            let id = d.elems[e].id
+            if id != 0 && shadow == 0 { d.id_here(id, at, last && at == top && d.nodes[top].first == 0) }
+            if d.notifies(at) { d.events.push(Event { kind: .Connected, node: at }) }
+            let tree = d.elems[e].shadow
+            if tree != 0 {
+                d.nodes[tree].flags = d.nodes[tree].flags | CONNECTED | IN_SHADOW | DIRTY_LAYOUT | BELOW
+                let child = d.nodes[tree].first
+                while child != 0 {
+                    d.nodes[child].flags = d.nodes[child].flags | IN_SHADOW
+                    d.arrive(child, false)
+                    child = d.nodes[child].next
+                }
+            }
+        }
+        at = d.next_in(at, top)
+    }
+}
+
+/// Takes `node` out of its parent. Nothing happens when it has none.
+pub fn Doc.remove(mut d: Doc, node: u32) {
+    let parent = d.nodes[node].parent
+    if parent == 0 { return }
+    let prev = d.nodes[node].prev
+    let next = d.nodes[node].next
+    d.take_out(node)
+    if d.record {
+        d.records.push(Record { kind: .ChildList, target: parent, removed: [node], prev, next })
+    }
+}
+
+/// `remove` without the mutation record.
+priv fn Doc.take_out(mut d: Doc, node: u32) {
+    let parent = d.nodes[node].parent
+    let prev = d.nodes[node].prev
+    let next = d.nodes[node].next
+    if d.ranges.len() + d.iters.len() > 0 { d.ranges_removing(node) }
+    if prev == 0 { d.nodes[parent].first = next } else { d.nodes[prev].next = next }
+    if next == 0 { d.nodes[parent].last = prev } else { d.nodes[next].prev = prev }
+    d.nodes[node].parent = 0
+    d.nodes[node].prev = 0
+    d.nodes[node].next = 0
+    d.loose.push(node)
+    if d.nodes[node].flags & CONNECTED == 0 { return }
+    d.epoch += 1
+    let empty = prev == 0 && next == 0
+    let touched = if empty || d.nodes[node].kind == Kind.Element { DIRTY_LAYOUT | DIRTY_CHILDREN } else { DIRTY_LAYOUT }
+    d.nodes[parent].flags = d.nodes[parent].flags | touched
+    d.mark_up(parent, BELOW)
+    d.leave(node)
+    d.children_changed(parent)
+}
+
+/// Undoes `arrive` for a subtree that was just unlinked.
+priv fn Doc.leave(mut d: Doc, top: u32) {
+    let shadow = d.nodes[top].flags & IN_SHADOW
+    let at = top
+    while at != 0 {
+        d.nodes[at].flags = d.nodes[at].flags & ~(CONNECTED | IN_SHADOW)
+        if at == d.focus { d.focus = 0 }
+        if at == d.hover { d.hover = 0 }
+        if at == d.active { d.active = 0 }
+        if d.nodes[at].kind == Kind.Element {
+            let e = d.nodes[at].data
+            let id = d.elems[e].id
+            if id != 0 && shadow == 0 { d.id_gone(id, at) }
+            if d.notifies(at) { d.events.push(Event { kind: .Disconnected, node: at }) }
+            let tree = d.elems[e].shadow
+            if tree != 0 {
+                d.nodes[tree].flags = d.nodes[tree].flags & ~(CONNECTED | IN_SHADOW)
+                let child = d.nodes[tree].first
+                while child != 0 {
+                    d.leave(child)
+                    child = d.nodes[child].next
+                }
+            }
+        }
+        at = d.next_in(at, top)
+    }
+}
+
+/// Reports a change of the children or text of a connected node, for the elements that care.
+@inline
+priv fn Doc.children_changed(mut d: Doc, parent: u32) {
+    if d.nodes[parent].kind != Kind.Element { return }
+    if dom.names.bits_of(d.nodes[parent].name) & dom.names.NOTIFY != 0 {
+        d.events.push(Event { kind: .Children, node: parent })
+    }
+    if d.elems[d.nodes[parent].data].shadow != 0 { d.child_slots_changed(parent) }
+}
+
+/// Children of `host` may have moved to other slots.
+fn Doc.child_slots_changed(mut d: Doc, host: u32) {
+    if d.nodes[host].kind != Kind.Element || d.elems[d.nodes[host].data].shadow == 0 { return }
+    if d.nodes[host].flags & CONNECTED != 0 { d.mark_layout(host) }
+    d.events.push(Event { kind: .Slotted, node: host })
+}
+
+/// `parent.replaceChild(node, old)`; `old` ends up without a parent.
+pub fn Doc.replace(mut d: Doc, parent: u32, node: u32, old: u32) {
+    if node == old { return }
+    let before = d.nodes[old].next
+    if before == node { before = d.nodes[node].next }
+    let record = d.record
+    let prev = d.nodes[old].prev
+    if d.nodes[node].parent != 0 && d.nodes[node].kind != Kind.Fragment {
+        if prev == node { prev = d.nodes[node].prev }
+        d.remove(node)
+    }
+    // One record for the exchange, not two.
+    let added: Vec<u32> = []
+    if record {
+        if d.nodes[node].kind == Kind.Fragment { d.push_children(node, mut added) } else { added.push(node) }
+        if d.nodes[node].kind == Kind.Fragment && added.len() > 0 {
+            d.records.push(Record { kind: .ChildList, target: node, removed: added.clone() })
+        }
+    }
+    d.record = false
+    d.take_out(old)
+    d.insert_before(parent, node, before)
+    d.record = record
+    if record {
+        d.records.push(Record { kind: .ChildList, target: parent, added, removed: [old], prev, next: before })
+    }
+}
+
+/// "Replace all": empties `parent`, then puts `node` (0 = nothing) there.
+pub fn Doc.replace_children(mut d: Doc, parent: u32, node: u32) {
+    if d.record {
+        let removed: Vec<u32> = []
+        let added: Vec<u32> = []
+        d.push_children(parent, mut removed)
+        if node != 0 {
+            if d.nodes[node].kind == Kind.Fragment { d.push_children(node, mut added) } else { added.push(node) }
+        }
+        if node != 0 && d.nodes[node].kind != Kind.Fragment && d.nodes[node].parent != 0 { d.remove(node) }
+        d.record = false
+        d.clear_children(parent)
+        if node != 0 { d.insert_before(parent, node, 0) }
+        d.record = true
+        if removed.len() + added.len() > 0 {
+            d.records.push(Record { kind: .ChildList, target: parent, added, removed })
+        }
+        return
+    }
+    d.clear_children(parent)
+    if node != 0 { d.insert_before(parent, node, 0) }
+}
+
+priv fn Doc.clear_children(mut d: Doc, parent: u32) {
+    while d.nodes[parent].first != 0 { d.take_out(d.nodes[parent].first) }
+}
+
+pub fn Doc.push_children(d: Doc, n: u32, mut out: Vec<u32>) {
+    let at = d.nodes[n].first
+    while at != 0 {
+        out.push(at)
+        at = d.nodes[at].next
+    }
+}
+
+/// `textContent = s`.
+pub fn Doc.set_text_content(mut d: Doc, n: u32, move s: str) {
+    match d.nodes[n].kind {
+        .Text | .Comment | .ProcessingInstruction => {
+            d.set_data(n, move s)
+            return
+        }
+        .Element | .Fragment | .ShadowRoot => {}
+        _ => { return }
+    }
+    let text = if s.len() == 0 { 0 } else { d.new_text(move s) }
+    d.replace_children(n, text)
+}
+
+/// `node.data = s` on character data.
+pub fn Doc.set_data(mut d: Doc, n: u32, move s: str) {
+    if d.ranges.len() > 0 { d.ranges_data(n, 0, len16(d.texts[d.nodes[n].data]), len16(s)) }
+    d.store_data(n, move s)
+}
+
+/// `replaceData`, and with an empty `with` or `count` 0 also `deleteData`, `insertData` and `appendData`.
+/// Offsets are UTF-16 units; `count` stops at the end.
+pub fn Doc.replace_data(mut d: Doc, n: u32, offset: u32, count: u32, with: str) fails { Error } {
+    let size = len16(d.texts[d.nodes[n].data])
+    if offset > size { fail .IndexSize }
+    let count = if count > size - offset { size - offset } else { count }
+    if d.ranges.len() > 0 { d.ranges_data(n, offset, count, len16(with)) }
+    if offset == size && !d.record {
+        d.texts[d.nodes[n].data].push(with)
+        d.data_changed(n)
+        return
+    }
+    let new = splice16(d.texts[d.nodes[n].data], offset, count, with)
+    d.store_data(n, move new)
+}
+
+priv fn Doc.store_data(mut d: Doc, n: u32, move s: str) {
+    let old = std.mem.replace(mut d.texts[d.nodes[n].data], move s)
+    if d.record { d.records.push(Record { kind: .CharacterData, target: n, old: .Some(old) }) }
+    d.data_changed(n)
+}
+
+priv fn Doc.data_changed(mut d: Doc, n: u32) {
+    if d.nodes[n].flags & CONNECTED == 0 || d.nodes[n].kind != Kind.Text { return }
+    d.mark_layout(n)
+    let p = d.nodes[n].parent
+    d.children_changed(p)
+}
+
+/// `splitText`: keeps the part before `offset` in `n` and returns the new node after it with the rest.
+pub fn Doc.split_text(mut d: Doc, n: u32, offset: u32) -> u32 fails { Error } {
+    let data = d.nodes[n].data
+    let size = len16(d.texts[data])
+    if offset > size { fail .IndexSize }
+    let rest = slice16(d.texts[data], offset, size - offset)
+    let new = d.new_text(move rest)
+    let parent = d.nodes[n].parent
+    if parent != 0 {
+        d.insert_before(parent, new, d.nodes[n].next)
+        if d.ranges.len() > 0 { d.ranges_split(n, new, offset) }
+    }
+    d.replace_data(n, offset, size - offset, "")?
+    new
+}
+
+/// `normalize()`: joins neighbouring texts below `n` and drops empty ones.
+pub fn Doc.normalize(mut d: Doc, n: u32) {
+    let at = d.next_in(n, n)
+    while at != 0 {
+        if d.nodes[at].kind != Kind.Text {
+            at = d.next_in(at, n)
+            continue
+        }
+        if d.texts[d.nodes[at].data].len() == 0 {
+            let gone = at
+            at = d.skip_in(at, n)
+            d.remove(gone)
+            continue
+        }
+        let more = ""
+        let last = d.nodes[at].next
+        while last != 0 && d.nodes[last].kind == Kind.Text {
+            more.push(d.texts[d.nodes[last].data])
+            last = d.nodes[last].next
+        }
+        if more.len() > 0 {
+            let size = len16(d.texts[d.nodes[at].data])
+            d.replace_data(at, size, 0, more) catch { _ => {} }
+        }
+        while d.nodes[at].next != 0 && d.nodes[d.nodes[at].next].kind == Kind.Text {
+            let gone = d.nodes[at].next
+            if d.ranges.len() > 0 { d.ranges_joined(at, gone) }
+            d.remove(gone)
+        }
+        at = d.skip_in(at, n)
+    }
+}
+
+// ---- Copies
+
+/// `cloneNode`. The copy has no parent. Template contents are copied when `deep`, and a shadow tree when it
+/// was made clonable. Form controls keep their current value and checkedness; script elements that ran stay done.
+pub fn Doc.clone_node(mut d: Doc, n: u32, deep: bool) -> u32 {
+    let top = d.clone_one(n)
+    if !deep { return top }
+    let from = n
+    let to = top
+    loop {
+        d.clone_inner(from, to)
+        if d.nodes[from].first != 0 {
+            from = d.nodes[from].first
+        } else {
+            while from != n && d.nodes[from].next == 0 {
+                from = d.nodes[from].parent
+                to = d.nodes[to].parent
+            }
+            if from == n { return top }
+            from = d.nodes[from].next
+            to = d.nodes[to].parent
+        }
+        let copy = d.clone_one(from)
+        d.put(to, copy, 0)
+        to = copy
+    }
+}
+
+/// Copies what hangs beside an element's children: template contents and a clonable shadow tree.
+priv fn Doc.clone_inner(mut d: Doc, from: u32, to: u32) {
+    if d.nodes[from].kind != Kind.Element { return }
+    let a = d.nodes[from].data
+    let b = d.nodes[to].data
+    if d.elems[a].content != 0 && d.nodes[d.elems[a].content].first != 0 {
+        let copy = d.clone_node(d.elems[a].content, true)
+        d.insert_before(d.elems[b].content, copy, 0)
+    }
+    let tree = d.elems[a].shadow
+    if tree != 0 && d.nodes[tree].flags & SHADOW_CLONABLE != 0 {
+        let root = d.attach_shadow(to, d.nodes[tree].flags & SHADOW_BITS)
+        let at = d.nodes[tree].first
+        while at != 0 {
+            let copy = d.clone_node(at, true)
+            d.put(root, copy, 0)
+            at = d.nodes[at].next
+        }
+    }
+}
+
+/// A copy of one node, without its children.
+priv fn Doc.clone_one(mut d: Doc, n: u32) -> u32 {
+    let old = d.nodes[n]
+    match old.kind {
+        .Text => { return d.new_text(d.texts[old.data].clone()) }
+        .Comment => { return d.new_comment(d.texts[old.data].clone()) }
+        .ProcessingInstruction => { return d.new_instruction(old.name, d.texts[old.data].clone()) }
+        .Doctype => {
+            return d.new_doctype(old.name, d.doctypes[old.data].public_id.clone(), d.doctypes[old.data].system_id.clone())
+        }
+        .Element => {}
+        kind => { return d.new_node(Node { kind }) }
+    }
+    let new = d.new_element(old.name, old.ns)
+    let e = d.nodes[new].data
+    d.elems[e].attrs = d.elems[old.data].attrs.clone()
+    d.elems[e].classes = d.elems[old.data].classes.clone()
+    d.elems[e].id = d.elems[old.data].id
+    d.nodes[new].flags = d.nodes[new].flags | (old.flags & SCRIPT_STARTED)
+    if d.elems[old.data].form.is_some() { d.clone_form(old.data, e) }
+    if d.other_ns.get_cloned(n) is .Some(uri) { d.other_ns.insert(new, uri) }
+    if d.prefixes.get_cloned(n) is .Some(prefix) { d.prefixes.insert(new, prefix) }
+    new
+}
+
+// ---- Freeing
+
+/// Frees a tree that has no parent, with its shadow trees and template contents. The ids stay unused until `recycle`,
+/// so tables beside the document can drop their entries first. The caller must hold no other reference to it.
+pub fn Doc.free_subtree(mut d: Doc, top: u32) {
+    if top == 0 || top == d.root || d.nodes[top].parent != 0 || d.nodes[top].kind == Kind.Free { return }
+    let at = top
+    while at != 0 {
+        // Read the way on before the node loses its links; children first would need a stack.
+        let next = d.next_in(at, top)
+        let node = d.nodes[at]
+        match node.kind {
+            .Element => {
+                let e = std.mem.replace(mut d.elems[node.data], Elem {})
+                d.free_elems.push(node.data)
+                if e.content != 0 { d.free_subtree(e.content) }
+                if e.shadow != 0 { d.free_subtree(e.shadow) }
+                if node.ns == Ns.Other { let _ = d.other_ns.remove(at) }
+                if !d.prefixes.is_empty() { let _ = d.prefixes.remove(at) }
+            }
+            .Text | .Comment | .ProcessingInstruction => {
+                d.texts[node.data] = ""
+                d.free_texts.push(node.data)
+            }
+            _ => {}
+        }
+        // Links stay until the walk is over, so that `next_in` can climb out.
+        d.nodes[at].kind = Kind.Free
+        d.parked.push(at)
+        at = next
+    }
+    let i = d.parked.len()
+    while i > 0 {
+        i -= 1
+        let id = d.parked[i]
+        let gen = d.nodes[id].gen
+        d.nodes[id] = Node { gen: if gen == 65535 { 0 } else { gen + 1 } }
+        if id == top { break }
+    }
+}
+
+/// Frees every tree that left the document, has not come back, and that neither JavaScript (`Node.wrapper`), a range,
+/// nor an unread record or event refers to. Returns how many nodes went.
+pub fn Doc.free_loose(mut d: Doc) -> u64 {
+    let before = d.parked.len()
+    if d.records.len() + d.events.len() > 0 { return 0 }
+    let list = std.mem.replace(mut d.loose, [])
+    for n in list {
+        if d.nodes[n].kind == Kind.Free || d.nodes[n].parent != 0 || n == d.root { continue }
+        if d.nodes[n].kind == Kind.ShadowRoot { continue }
+        if d.is_held(n) {
+            if !d.loose.contains(n) { d.loose.push(n) }
+        } else {
+            d.free_subtree(n)
+        }
+    }
+    d.parked.len() - before
+}
+
+/// Adds a node with no parent to the trees `free_loose` looks at: one that JavaScript made, never inserted, and
+/// dropped. A node inside a detached tree adds the top of that tree.
+pub fn Doc.note_loose(mut d: Doc, n: u32) {
+    if n == 0 || d.nodes[n].kind == Kind.Free || d.nodes[n].flags & CONNECTED != 0 { return }
+    let top = n
+    loop {
+        let up = d.up(top)
+        if up == 0 { break }
+        top = up
+    }
+    if d.nodes[top].kind != Kind.Document { d.loose.push(top) }
+}
+
+/// Whether a wrapper or range holds any node of this tree.
+priv fn Doc.is_held(d: Doc, top: u32) -> bool {
+    for r in d.ranges {
+        if r.live && (d.contains_shadow(top, r.start) || d.contains_shadow(top, r.end)) { return true }
+    }
+    for i in d.iters {
+        if i.live && (d.contains_shadow(top, i.at) || d.contains_shadow(top, i.root)) { return true }
+    }
+    let at = top
+    while at != 0 {
+        if d.nodes[at].wrapper != 0 { return true }
+        if d.nodes[at].kind == Kind.Element {
+            let content = d.elems[d.nodes[at].data].content
+            if content != 0 && d.is_held(content) { return true }
+            let shadow = d.elems[d.nodes[at].data].shadow
+            if shadow != 0 && d.is_held(shadow) { return true }
+        }
+        at = d.next_in(at, top)
+    }
+    false
+}
+
+/// Makes freed ids usable again. Call it once style, layout and other tables keyed by node id have dropped them.
+pub fn Doc.recycle(mut d: Doc) {
+    let list = std.mem.replace(mut d.parked, [])
+    for id in list { d.free_nodes.push(id) }
+}

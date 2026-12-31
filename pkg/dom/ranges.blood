@@ -1,0 +1,184 @@
+/// Live ranges and node iterators, kept right through every edit. JavaScript objects hold an index into
+/// `Doc.ranges` or `Doc.iters`; `drop_range` and `drop_iter` make the place free again.
+namespace dom
+
+/// Two boundary points: a node and an offset in it (a child index, or UTF-16 units in text).
+@derive(Copy)
+pub struct Range {
+    pub start: u32
+    pub start_at: u32 = 0
+    pub end: u32
+    pub end_at: u32 = 0
+    pub live: bool = true
+}
+
+/// The reference point of a NodeIterator.
+@derive(Copy)
+pub struct Iter {
+    pub root: u32
+    pub at: u32
+    pub before: bool = true
+    pub live: bool = true
+}
+
+pub fn Doc.add_range(mut d: Doc, move r: Range) -> u32 {
+    for i in 0..d.ranges.len() {
+        if !d.ranges[i].live {
+            d.ranges[i] = r
+            return i.to_u32()
+        }
+    }
+    d.ranges.push(r)
+    d.ranges.len().to_u32() - 1
+}
+
+pub fn Doc.drop_range(mut d: Doc, i: u32) {
+    d.ranges[i].live = false
+    while d.ranges.len() > 0 && !d.ranges[d.ranges.len() - 1].live { let _ = d.ranges.try_pop() }
+}
+
+pub fn Doc.add_iter(mut d: Doc, move it: Iter) -> u32 {
+    for i in 0..d.iters.len() {
+        if !d.iters[i].live {
+            d.iters[i] = it
+            return i.to_u32()
+        }
+    }
+    d.iters.push(it)
+    d.iters.len().to_u32() - 1
+}
+
+pub fn Doc.drop_iter(mut d: Doc, i: u32) {
+    d.iters[i].live = false
+    while d.iters.len() > 0 && !d.iters[d.iters.len() - 1].live { let _ = d.iters.try_pop() }
+}
+
+/// The length of a node as a range boundary sees it.
+pub fn Doc.node_length(d: Doc, n: u32) -> u32 {
+    match d.nodes[n].kind {
+        .Text | .Comment | .ProcessingInstruction => len16(d.texts[d.nodes[n].data]),
+        .Doctype => 0,
+        _ => d.child_count(n),
+    }
+}
+
+/// Order of two boundary points in one tree: below 0, 0 or above 0.
+pub fn Doc.compare_points(d: Doc, a: u32, a_at: u32, b: u32, b_at: u32) -> i32 {
+    if a == b { return if a_at < b_at { -1 } else if a_at > b_at { 1 } else { 0 } }
+    let pos = d.position(a, b)
+    if pos & POS_PRECEDING != 0 { return 0 - d.compare_points(b, b_at, a, a_at) }
+    if pos & POS_CONTAINED_BY != 0 {
+        let child = b
+        while d.nodes[child].parent != a { child = d.nodes[child].parent }
+        if d.index(child) < a_at { return 1 }
+    }
+    -1
+}
+
+/// `node` was just linked under `parent`.
+fn Doc.ranges_inserted(mut d: Doc, parent: u32, node: u32) {
+    let index: u32 = 0xFFFF_FFFF
+    for i in 0..d.ranges.len() {
+        let r = d.ranges[i]
+        if !r.live || (r.start != parent && r.end != parent) { continue }
+        if index == 0xFFFF_FFFF { index = d.index(node) }
+        if r.start == parent && r.start_at > index { d.ranges[i].start_at = r.start_at + 1 }
+        if r.end == parent && r.end_at > index { d.ranges[i].end_at = r.end_at + 1 }
+    }
+}
+
+/// `node` is about to leave its parent.
+fn Doc.ranges_removing(mut d: Doc, node: u32) {
+    let parent = d.nodes[node].parent
+    if d.ranges.len() > 0 {
+        let index = d.index(node)
+        for i in 0..d.ranges.len() {
+            let r = d.ranges[i]
+            if !r.live { continue }
+            if d.contains(node, r.start) {
+                d.ranges[i].start = parent
+                d.ranges[i].start_at = index
+            } else if r.start == parent && r.start_at > index {
+                d.ranges[i].start_at = r.start_at - 1
+            }
+            if d.contains(node, r.end) {
+                d.ranges[i].end = parent
+                d.ranges[i].end_at = index
+            } else if r.end == parent && r.end_at > index {
+                d.ranges[i].end_at = r.end_at - 1
+            }
+        }
+    }
+    for i in 0..d.iters.len() {
+        let it = d.iters[i]
+        if !it.live || node == it.root || !d.contains(node, it.at) || !d.contains(it.root, node) { continue }
+        if it.before {
+            let next = d.skip_in(node, it.root)
+            if next != 0 {
+                d.iters[i].at = next
+                continue
+            }
+            d.iters[i].before = false
+        }
+        let prev = d.nodes[node].prev
+        d.iters[i].at = if prev == 0 { parent } else { d.last_inside(prev) }
+    }
+}
+
+/// `count` units at `offset` of `n` become `size` units.
+fn Doc.ranges_data(mut d: Doc, n: u32, offset: u32, count: u32, size: u32) {
+    for i in 0..d.ranges.len() {
+        let r = d.ranges[i]
+        if !r.live { continue }
+        if r.start == n { d.ranges[i].start_at = moved_offset(r.start_at, offset, count, size) }
+        if r.end == n { d.ranges[i].end_at = moved_offset(r.end_at, offset, count, size) }
+    }
+}
+
+priv fn moved_offset(at: u32, offset: u32, count: u32, size: u32) -> u32 {
+    if at <= offset { return at }
+    if at <= offset + count { return offset }
+    at - count + size
+}
+
+/// `new` got the text of `n` from `offset` on.
+fn Doc.ranges_split(mut d: Doc, n: u32, new: u32, offset: u32) {
+    for i in 0..d.ranges.len() {
+        let r = d.ranges[i]
+        if !r.live { continue }
+        if r.start == n && r.start_at > offset {
+            d.ranges[i].start = new
+            d.ranges[i].start_at = r.start_at - offset
+        }
+        if r.end == n && r.end_at > offset {
+            d.ranges[i].end = new
+            d.ranges[i].end_at = r.end_at - offset
+        }
+    }
+}
+
+/// The text of `gone`, the sibling after `into`, was already added to the end of `into`.
+fn Doc.ranges_joined(mut d: Doc, into: u32, gone: u32) {
+    // Later siblings' texts were added too, so count back from the end.
+    let after: u32 = 0
+    let at = gone
+    while at != 0 && d.nodes[at].kind == Kind.Text {
+        after += len16(d.texts[d.nodes[at].data])
+        at = d.nodes[at].next
+    }
+    let base = len16(d.texts[d.nodes[into].data]) - after
+    let parent = d.nodes[gone].parent
+    let index = d.index(gone)
+    for i in 0..d.ranges.len() {
+        let r = d.ranges[i]
+        if !r.live { continue }
+        if r.start == gone || (r.start == parent && r.start_at == index) {
+            d.ranges[i].start_at = if r.start == gone { base + r.start_at } else { base }
+            d.ranges[i].start = into
+        }
+        if r.end == gone || (r.end == parent && r.end_at == index) {
+            d.ranges[i].end_at = if r.end == gone { base + r.end_at } else { base }
+            d.ranges[i].end = into
+        }
+    }
+}

@@ -1,0 +1,438 @@
+/// Making nodes, reading the tree and walking it. Nothing here allocates except the creators.
+namespace dom
+
+const NEW_ELEMENT: u32 = 42   // DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_SUBTREE
+
+fn Doc.new_node(mut d: Doc, move n: Node) -> u32 {
+    if d.free_nodes.try_pop() is .Some(id) {
+        let gen = d.nodes[id].gen
+        d.nodes[id] = n
+        d.nodes[id].gen = gen
+        return id
+    }
+    d.nodes.push(n)
+    d.nodes.len().to_u32() - 1
+}
+
+/// Another Document node in the same arena, for `DOMParser` and `createHTMLDocument`. Its tree never has
+/// CONNECTED set: it gets no style, runs nothing and loads nothing.
+pub fn Doc.new_document(mut d: Doc) -> u32 { d.new_node(Node { kind: .Document }) }
+
+/// `name` is the atom of the local name, already in lower case for HTML.
+pub fn Doc.new_element(mut d: Doc, name: u32, ns: Ns) -> u32 {
+    let data: u32 = 0
+    if d.free_elems.try_pop() is .Some(e) {
+        data = e
+    } else {
+        data = d.elems.len().to_u32()
+        d.elems.push(Elem {})
+    }
+    let id = d.new_node(Node { kind: .Element, ns, name, data, flags: NEW_ELEMENT })
+    if name == dom.names.TEMPLATE && ns == Ns.Html {
+        let content = d.new_node(Node { kind: .Fragment })
+        d.elems[data].content = content
+    }
+    id
+}
+
+/// `createElementNS`. An unknown namespace URI is kept beside the node, as is a prefix.
+pub fn Doc.new_element_ns(mut d: Doc, uri: str, prefix: str, local: str) -> u32 {
+    let ns = ns_of_uri(uri)
+    let name = d.atoms.intern(local)
+    let id = d.new_element(name, ns)
+    if ns == Ns.Other && uri.len() > 0 {
+        let atom = d.atoms.intern(uri)
+        d.other_ns.insert(id, atom)
+    }
+    if prefix.len() > 0 {
+        let atom = d.atoms.intern(prefix)
+        d.prefixes.insert(id, atom)
+    }
+    id
+}
+
+pub fn Doc.new_text(mut d: Doc, move s: str) -> u32 {
+    let data = d.new_data(move s)
+    d.new_node(Node { kind: .Text, data, flags: DIRTY_LAYOUT })
+}
+
+pub fn Doc.new_comment(mut d: Doc, move s: str) -> u32 {
+    let data = d.new_data(move s)
+    d.new_node(Node { kind: .Comment, data })
+}
+
+pub fn Doc.new_instruction(mut d: Doc, target: u32, move s: str) -> u32 {
+    let data = d.new_data(move s)
+    d.new_node(Node { kind: .ProcessingInstruction, name: target, data })
+}
+
+pub fn Doc.new_doctype(mut d: Doc, name: u32, move public_id: str, move system_id: str) -> u32 {
+    d.doctypes.push(Doctype { public_id, system_id })
+    d.new_node(Node { kind: .Doctype, name, data: d.doctypes.len().to_u32() - 1 })
+}
+
+pub fn Doc.new_fragment(mut d: Doc) -> u32 { d.new_node(Node { kind: .Fragment }) }
+
+priv fn Doc.new_data(mut d: Doc, move s: str) -> u32 {
+    if d.free_texts.try_pop() is .Some(t) {
+        d.texts[t] = s
+        return t
+    }
+    d.texts.push(move s)
+    d.texts.len().to_u32() - 1
+}
+
+pub const HTML_URI: str = "http://www.w3.org/1999/xhtml"
+pub const SVG_URI: str = "http://www.w3.org/2000/svg"
+pub const MATHML_URI: str = "http://www.w3.org/1998/Math/MathML"
+
+pub fn ns_of_uri(uri: str) -> Ns {
+    if uri == HTML_URI { return .Html }
+    if uri == SVG_URI { return .Svg }
+    if uri == MATHML_URI { return .MathMl }
+    .Other
+}
+
+/// `namespaceURI`; empty when the element has none.
+pub fn Doc.ns_uri(d: Doc, n: u32) -> str {
+    match d.nodes[n].ns {
+        .Html => HTML_URI,
+        .Svg => SVG_URI,
+        .MathMl => MATHML_URI,
+        .Other => if d.other_ns.get_view(n) is .Some(a) { d.atoms.text(a).to_owned() } else { "" },
+    }
+}
+
+/// The prefix atom given at creation, usually 0.
+pub fn Doc.prefix(d: Doc, n: u32) -> u32 {
+    if d.prefixes.is_empty() { return 0 }
+    if d.prefixes.get_view(n) is .Some(p) { return p }
+    0
+}
+
+@inline
+pub fn Doc.kind(d: Doc, n: u32) -> Kind { d.nodes[n].kind }
+
+@inline
+pub fn Doc.is_element(d: Doc, n: u32) -> bool { d.nodes[n].kind == Kind.Element }
+
+/// An HTML element with this name.
+@inline
+pub fn Doc.is_html(d: Doc, n: u32, name: u32) -> bool {
+    d.nodes[n].name == name && d.nodes[n].kind == Kind.Element && d.nodes[n].ns == Ns.Html
+}
+
+/// The element-only data. Traps when `n` is no element.
+@inline
+pub fn Doc.elem(d: Doc, n: u32) -> view Elem {
+    assert d.nodes[n].kind == Kind.Element
+    d.elems[d.nodes[n].data]
+}
+
+pub fn Doc.tag(d: Doc, n: u32) -> view str { d.atoms.text(d.nodes[n].name) }
+
+/// The text of a Text, Comment or processing instruction; empty for others.
+@inline
+pub fn Doc.data(d: Doc, n: u32) -> view str {
+    match d.nodes[n].kind {
+        .Text | .Comment | .ProcessingInstruction => { return d.texts[d.nodes[n].data] }
+        _ => {}
+    }
+    ""
+}
+
+@inline
+pub fn Doc.has_flag(d: Doc, n: u32, flag: u32) -> bool { d.nodes[n].flags & flag != 0 }
+
+/// Whether the id still names the node it named when its `gen` was read.
+pub fn Doc.is_live(d: Doc, n: u32, gen: u16) -> bool {
+    n != 0 && n < d.nodes.len() && d.nodes[n].kind != Kind.Free && d.nodes[n].gen == gen
+}
+
+// ---- Walking
+
+/// The node after `n` in tree order inside the subtree of `within`, or 0. Shadow trees and template
+/// contents are not entered. Start with `n = within`.
+@inline
+pub fn Doc.next_in(d: Doc, n: u32, within: u32) -> u32 {
+    let first = d.nodes[n].first
+    if first != 0 { return first }
+    d.skip_in(n, within)
+}
+
+/// Like `next_in`, past the children of `n`.
+pub fn Doc.skip_in(d: Doc, n: u32, within: u32) -> u32 {
+    let at = n
+    while at != within && at != 0 {
+        let next = d.nodes[at].next
+        if next != 0 { return next }
+        at = d.nodes[at].parent
+    }
+    0
+}
+
+/// The node before `n` in tree order inside `within`; `within` itself comes last, then 0.
+pub fn Doc.prev_in(d: Doc, n: u32, within: u32) -> u32 {
+    if n == within { return 0 }
+    let prev = d.nodes[n].prev
+    if prev == 0 { return d.nodes[n].parent }
+    d.last_inside(prev)
+}
+
+/// The last node in the subtree of `n`, which may be `n`.
+pub fn Doc.last_inside(d: Doc, n: u32) -> u32 {
+    let at = n
+    while d.nodes[at].last != 0 { at = d.nodes[at].last }
+    at
+}
+
+/// `next_in` that stops only at elements.
+@inline
+pub fn Doc.next_elem_in(d: Doc, n: u32, within: u32) -> u32 {
+    let at = d.next_in(n, within)
+    while at != 0 && d.nodes[at].kind != Kind.Element { at = d.skip_in(at, within) }
+    at
+}
+
+@inline
+pub fn Doc.first_elem(d: Doc, n: u32) -> u32 { d.elem_from(d.nodes[n].first) }
+
+@inline
+pub fn Doc.next_elem(d: Doc, n: u32) -> u32 { d.elem_from(d.nodes[n].next) }
+
+priv fn Doc.elem_from(d: Doc, n: u32) -> u32 {
+    let at = n
+    while at != 0 && d.nodes[at].kind != Kind.Element { at = d.nodes[at].next }
+    at
+}
+
+pub fn Doc.last_elem(d: Doc, n: u32) -> u32 { d.elem_back(d.nodes[n].last) }
+
+pub fn Doc.prev_elem(d: Doc, n: u32) -> u32 { d.elem_back(d.nodes[n].prev) }
+
+priv fn Doc.elem_back(d: Doc, n: u32) -> u32 {
+    let at = n
+    while at != 0 && d.nodes[at].kind != Kind.Element { at = d.nodes[at].prev }
+    at
+}
+
+/// The parent if it is an element, else 0.
+@inline
+pub fn Doc.parent_elem(d: Doc, n: u32) -> u32 {
+    let p = d.nodes[n].parent
+    if p != 0 && d.nodes[p].kind == Kind.Element { p } else { 0 }
+}
+
+/// The parent, or for a shadow root its host.
+@inline
+pub fn Doc.up(d: Doc, n: u32) -> u32 {
+    if d.nodes[n].kind == Kind.ShadowRoot { d.nodes[n].data } else { d.nodes[n].parent }
+}
+
+/// `getRootNode()`: the top of the tree `n` is in; a shadow root is a top.
+pub fn Doc.root_of(d: Doc, n: u32) -> u32 {
+    let at = n
+    while d.nodes[at].parent != 0 { at = d.nodes[at].parent }
+    at
+}
+
+/// `isConnected`, true also in documents other than the main one.
+pub fn Doc.is_connected(d: Doc, n: u32) -> bool {
+    if d.nodes[n].flags & CONNECTED != 0 { return true }
+    let at = n
+    loop {
+        let up = d.up(at)
+        if up == 0 { return d.nodes[at].kind == Kind.Document }
+        at = up
+    }
+}
+
+/// `a.contains(b)`; a node contains itself.
+pub fn Doc.contains(d: Doc, a: u32, b: u32) -> bool {
+    let at = b
+    while at != 0 {
+        if at == a { return true }
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+/// `contains` that also climbs from a shadow root to its host.
+pub fn Doc.contains_shadow(d: Doc, a: u32, b: u32) -> bool {
+    let at = b
+    while at != 0 {
+        if at == a { return true }
+        at = d.up(at)
+    }
+    false
+}
+
+/// Position among the parent's children.
+pub fn Doc.index(d: Doc, n: u32) -> u32 {
+    let count: u32 = 0
+    let at = d.nodes[n].prev
+    while at != 0 {
+        count += 1
+        at = d.nodes[at].prev
+    }
+    count
+}
+
+pub fn Doc.child_count(d: Doc, n: u32) -> u32 {
+    let count: u32 = 0
+    let at = d.nodes[n].first
+    while at != 0 {
+        count += 1
+        at = d.nodes[at].next
+    }
+    count
+}
+
+pub fn Doc.child_at(d: Doc, n: u32, index: u32) -> u32 {
+    let left = index
+    let at = d.nodes[n].first
+    while at != 0 && left > 0 {
+        left -= 1
+        at = d.nodes[at].next
+    }
+    at
+}
+
+pub fn Doc.elem_count(d: Doc, n: u32) -> u32 {
+    let count: u32 = 0
+    let at = d.first_elem(n)
+    while at != 0 {
+        count += 1
+        at = d.next_elem(at)
+    }
+    count
+}
+
+pub fn Doc.depth(d: Doc, n: u32) -> u32 {
+    let count: u32 = 0
+    let at = d.nodes[n].parent
+    while at != 0 {
+        count += 1
+        at = d.nodes[at].parent
+    }
+    count
+}
+
+// `compareDocumentPosition` bits.
+pub const POS_DISCONNECTED: u32 = 1
+pub const POS_PRECEDING: u32 = 2
+pub const POS_FOLLOWING: u32 = 4
+pub const POS_CONTAINS: u32 = 8
+pub const POS_CONTAINED_BY: u32 = 16
+
+/// `a.compareDocumentPosition(b)`: where `b` is, seen from `a`.
+pub fn Doc.position(d: Doc, a: u32, b: u32) -> u32 {
+    if a == b { return 0 }
+    let da = d.depth(a)
+    let db = d.depth(b)
+    let x = a
+    let y = b
+    for _ in db..da { x = d.nodes[x].parent }
+    for _ in da..db { y = d.nodes[y].parent }
+    if x == y { return if da < db { POS_CONTAINED_BY | POS_FOLLOWING } else { POS_CONTAINS | POS_PRECEDING } }
+    while d.nodes[x].parent != d.nodes[y].parent {
+        x = d.nodes[x].parent
+        y = d.nodes[y].parent
+    }
+    if d.nodes[x].parent == 0 {
+        let order = if a < b { POS_FOLLOWING } else { POS_PRECEDING }
+        return POS_DISCONNECTED | 32 | order
+    }
+    let after = d.nodes[x].next
+    let before = d.nodes[x].prev
+    loop {
+        if after == y { return POS_FOLLOWING }
+        if before == y { return POS_PRECEDING }
+        if after == 0 { return POS_PRECEDING }
+        if before == 0 { return POS_FOLLOWING }
+        after = d.nodes[after].next
+        before = d.nodes[before].prev
+    }
+}
+
+/// Tree order of two nodes in one tree.
+pub fn Doc.is_before(d: Doc, a: u32, b: u32) -> bool { d.position(a, b) & POS_FOLLOWING != 0 }
+
+// ---- Finding
+
+/// `document.documentElement` of the main document.
+pub fn Doc.html(d: Doc) -> u32 { d.first_elem(d.root) }
+
+pub fn Doc.body(d: Doc) -> u32 { d.body_of(d.root) }
+
+/// The `body` (or `frameset`) of a Document node.
+pub fn Doc.body_of(d: Doc, document: u32) -> u32 {
+    let html = d.first_elem(document)
+    if html == 0 || !d.is_html(html, dom.names.HTML) { return 0 }
+    let at = d.first_elem(html)
+    while at != 0 {
+        if d.is_html(at, dom.names.BODY) || d.is_html(at, dom.names.FRAMESET) { return at }
+        at = d.next_elem(at)
+    }
+    0
+}
+
+pub fn Doc.head(d: Doc) -> u32 {
+    let html = d.html()
+    if html == 0 || !d.is_html(html, dom.names.HTML) { return 0 }
+    let at = d.first_elem(html)
+    while at != 0 && !d.is_html(at, dom.names.HEAD) { at = d.next_elem(at) }
+    at
+}
+
+/// The first element in tree order with this id in the main document, not counting shadow trees. Fast:
+/// one map lookup unless the id is there twice.
+pub fn Doc.by_id(mut d: Doc, id: u32) -> u32 {
+    let .Some(slot) = d.ids.get_cloned(id) else { return 0 }
+    let first = slot.to_u32()
+    if first != 0 { return first }
+    let found = d.find_id(d.root, id)
+    d.ids.insert(id, (slot >> 32 << 32) | found.to_u64())
+    found
+}
+
+/// `by_id` for a shared borrow: walks the document when the id is there twice.
+pub fn Doc.peek_id(d: Doc, id: u32) -> u32 {
+    let .Some(slot) = d.ids.get_view(id) else { return 0 }
+    let first = slot.to_u32()
+    if first != 0 { first } else { d.find_id(d.root, id) }
+}
+
+/// The first element with this id below `within`, by walking.
+pub fn Doc.find_id(d: Doc, within: u32, id: u32) -> u32 {
+    if id == 0 { return 0 }
+    let at = d.next_elem_in(within, within)
+    while at != 0 {
+        if d.elems[d.nodes[at].data].id == id { return at }
+        at = d.next_elem_in(at, within)
+    }
+    0
+}
+
+/// Appends the text of `n` and everything below it, as `textContent` gives it.
+pub fn Doc.push_text(d: Doc, n: u32, mut out: str) {
+    match d.nodes[n].kind {
+        .Text | .Comment | .ProcessingInstruction => {
+            out.push(d.texts[d.nodes[n].data])
+            return
+        }
+        _ => {}
+    }
+    let at = d.next_in(n, n)
+    while at != 0 {
+        if d.nodes[at].kind == Kind.Text { out.push(d.texts[d.nodes[at].data]) }
+        at = d.next_in(at, n)
+    }
+}
+
+/// `textContent`. A Document or doctype gives "" here, where the API gives null.
+pub fn Doc.text_content(d: Doc, n: u32) -> str {
+    let out = ""
+    if d.nodes[n].kind != Kind.Document { d.push_text(n, mut out) }
+    out
+}

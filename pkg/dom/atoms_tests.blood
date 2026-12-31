@@ -1,0 +1,35 @@
+namespace dom
+
+test "well-known names have fixed ids" {
+    let a = Atoms.new()
+    assert a.intern("div") == dom.names.DIV
+    assert a.intern("aria-label") == dom.names.ARIA_LABEL
+    assert a.text(dom.names.VIEWBOX) == "viewBox"
+    assert a.intern("") == 0
+    assert a.text(0) == ""
+    for i in 1..=dom.names.COUNT { assert a.intern(dom.names.word(i.to_u32())) == i.to_u32() }
+    assert a.strs.len() == 0
+}
+
+test "other names are kept once, exactly as spelled" {
+    let a = Atoms.new()
+    assert a.lookup("no-such-name").is_none()
+    let x = a.intern("My-Thing")
+    assert a.intern("My-Thing") == x
+    assert a.intern("my-thing") != x
+    assert a.intern_lower("My-THING") == a.intern("my-thing")
+    assert a.intern_lower("DIV") == dom.names.DIV
+    assert a.text(x) == "My-Thing"
+    assert a.is_custom(x) && !a.is_custom(dom.names.ANNOTATION_XML)
+    let ids: Vec<u32> = []
+    for i in 0..500 { ids.push(a.intern("name$i")) }
+    for i in 0..500 { assert a.intern("name$i") == ids[i] && a.text(ids[i]) == "name$i" }
+}
+
+test "tag facts" {
+    assert dom.names.is_void(dom.names.BR) && !dom.names.is_void(dom.names.DIV)
+    let a = Atoms.new()
+    let low = a.intern("foreignobject")
+    assert dom.names.bits_of(low) & dom.names.SVG_TAG != 0
+    assert dom.names.SVG_FIX[low.to_u64()] == dom.names.FOREIGNOBJECT
+}

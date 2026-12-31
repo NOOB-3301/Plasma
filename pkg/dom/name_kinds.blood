@@ -1,0 +1,188 @@
+/// What the HTML rules say about each well-known tag, and the case fixes for SVG.
+/// Atoms outside the well-known set have no bits.
+namespace dom.names
+
+/// No end tag and no children.
+pub const VOID: u16 = 1
+/// "Special" in the tree construction rules.
+pub const SPECIAL: u16 = 2
+/// Ends the search in "has an element in scope".
+pub const SCOPING: u16 = 4
+/// Kept on the list of active formatting elements.
+pub const FORMATTING: u16 = 8
+/// Its text is written without escaping when serialized.
+pub const RAW: u16 = 16
+/// Closed by "generate implied end tags".
+pub const IMPLIED: u16 = 32
+/// Lower-case spelling of an SVG tag (or attribute) that has capitals: see `SVG_FIX`.
+pub const SVG_TAG: u16 = 128
+pub const SVG_ATTR: u16 = 256
+/// Connecting it, or changing it once connected, is reported in `Doc.events`.
+pub const NOTIFY: u16 = 64
+
+/// Void elements, with the obsolete ones the serializer also leaves open.
+priv const VOIDS: [u32; 18] = [
+    AREA, BASE, BR, COL, EMBED, HR, IMG, INPUT, LINK, META, PARAM, SOURCE, TRACK, WBR, BASEFONT, BGSOUND,
+    FRAME, KEYGEN,
+]
+
+/// Special elements.
+priv const SPECIALS: [u32; 83] = [
+    ADDRESS, APPLET, AREA, ARTICLE, ASIDE, BASE, BASEFONT, BGSOUND, BLOCKQUOTE, BODY, BR, BUTTON, CAPTION,
+    CENTER, COL, COLGROUP, DD, DETAILS, DIR, DIV, DL, DT, EMBED, FIELDSET, FIGCAPTION, FIGURE, FOOTER,
+    FORM, FRAME, FRAMESET, H1, H2, H3, H4, H5, H6, HEAD, HEADER, HGROUP, HR, HTML, IFRAME, IMG, INPUT,
+    KEYGEN, LI, LINK, LISTING, MAIN, MARQUEE, MENU, META, NAV, NOEMBED, NOFRAMES, NOSCRIPT, OBJECT, OL, P,
+    PARAM, PLAINTEXT, PRE, SCRIPT, SEARCH, SECTION, SELECT, SOURCE, STYLE, SUMMARY, TABLE, TBODY, TD,
+    TEMPLATE, TEXTAREA, TFOOT, TH, THEAD, TITLE, TR, TRACK, UL, WBR, XMP,
+]
+
+/// Scope boundaries.
+priv const SCOPES: [u32; 10] = [
+    APPLET, CAPTION, HTML, TABLE, TD, TH, MARQUEE, OBJECT, SELECT, TEMPLATE,
+]
+
+/// Formatting elements.
+priv const FORMATTINGS: [u32; 14] = [
+    A, B, BIG, CODE, EM, FONT, I, NOBR, S, SMALL, STRIKE, STRONG, TT, U,
+]
+
+/// Raw text elements.
+priv const RAWS: [u32; 7] = [
+    STYLE, SCRIPT, XMP, IFRAME, NOEMBED, NOFRAMES, PLAINTEXT,
+]
+
+/// Elements an implied end tag closes.
+priv const IMPLIEDS: [u32; 10] = [
+    DD, DT, LI, OPTGROUP, OPTION, P, RB, RP, RT, RTC,
+]
+
+/// Elements whose arrival makes a page do something: load, run, apply.
+priv const NOTIFIES: [u32; 15] = [
+    SCRIPT, STYLE, LINK, IMG, IFRAME, OBJECT, EMBED, VIDEO, AUDIO, SOURCE, BASE, META, TITLE, TEMPLATE,
+    SLOT,
+]
+
+/// SVG tags with a capital letter. The tokenizer lowers tags, so tree construction restores them.
+priv const SVG_TAGS: [u32; 37] = [
+    TEXTPATH, CLIPPATH, LINEARGRADIENT, RADIALGRADIENT, FOREIGNOBJECT, ANIMATECOLOR, ANIMATEMOTION,
+    ANIMATETRANSFORM, ALTGLYPH, ALTGLYPHDEF, ALTGLYPHITEM, GLYPHREF, FEBLEND, FECOLORMATRIX,
+    FECOMPONENTTRANSFER, FECOMPOSITE, FECONVOLVEMATRIX, FEDIFFUSELIGHTING, FEDISPLACEMENTMAP,
+    FEDISTANTLIGHT, FEDROPSHADOW, FEFLOOD, FEFUNCA, FEFUNCB, FEFUNCG, FEFUNCR, FEGAUSSIANBLUR, FEIMAGE,
+    FEMERGE, FEMERGENODE, FEMORPHOLOGY, FEOFFSET, FEPOINTLIGHT, FESPECULARLIGHTING, FESPOTLIGHT, FETILE,
+    FETURBULENCE,
+]
+
+/// SVG attributes with a capital letter.
+priv const SVG_ATTRS: [u32; 58] = [
+    ATTRIBUTENAME, ATTRIBUTETYPE, BASEFREQUENCY, BASEPROFILE, CALCMODE, CLIPPATHUNITS, DIFFUSECONSTANT,
+    EDGEMODE, FILTERUNITS, GLYPHREF, GRADIENTTRANSFORM, GRADIENTUNITS, KERNELMATRIX, KERNELUNITLENGTH,
+    KEYPOINTS, KEYSPLINES, KEYTIMES, LENGTHADJUST, LIMITINGCONEANGLE, MARKERHEIGHT, MARKERUNITS,
+    MARKERWIDTH, MASKCONTENTUNITS, MASKUNITS, NUMOCTAVES, PATHLENGTH, PATTERNCONTENTUNITS,
+    PATTERNTRANSFORM, PATTERNUNITS, POINTSATX, POINTSATY, POINTSATZ, PRESERVEALPHA, PRESERVEASPECTRATIO,
+    PRIMITIVEUNITS, REFX, REFY, REPEATCOUNT, REPEATDUR, REQUIREDEXTENSIONS, REQUIREDFEATURES,
+    SPECULARCONSTANT, SPECULAREXPONENT, SPREADMETHOD, STARTOFFSET, STDDEVIATION, STITCHTILES, SURFACESCALE,
+    SYSTEMLANGUAGE, TABLEVALUES, TARGETX, TARGETY, TEXTLENGTH, VIEWBOX, VIEWTARGET, XCHANNELSELECTOR,
+    YCHANNELSELECTOR, ZOOMANDPAN,
+]
+
+priv fn mark(mut bits: [u16], ids: [u32], bit: u16) {
+    for id in ids { bits[id.to_u64()] = bits[id.to_u64()] | bit }
+}
+
+/// The well-known atom spelled `word` in lower case.
+priv fn lower_of(starts: [u16], word: str) -> u64 {
+    for i in 0..COUNT {
+        let other: view str = words_in(starts[i].to_u64(), starts[i + 1].to_u64() - 1)
+        if other.len() != word.len() || other == word { continue }
+        let same = true
+        for j in 0..word.len() {
+            if other.byte(j) != std.text.ascii_lower(word.byte(j)) {
+                same = false
+                break
+            }
+        }
+        if same { return i + 1 }
+    }
+    0
+}
+
+priv struct Built {
+    starts: [u16; 784]
+    bits: [u16; 784]
+    svg: [u16; 784]
+    table: [u16; 2048]
+}
+
+@budget(max_steps: 60000000)
+priv fn build() -> Built {
+    assert COUNT + 1 == 784
+    let starts: [u16; 784] = [0; 784]
+    let text: view str = words_in(0, TEXT_LEN)
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' || text.byte(i) == '\n' {
+            n += 1
+            starts[n] = (i + 1).to_u16()
+        }
+    }
+    assert n + 1 == COUNT
+    starts[COUNT] = (text.len() + 1).to_u16()
+    let bits: [u16; 784] = [0; 784]
+    let svg: [u16; 784] = [0; 784]
+    let table: [u16; 2048] = [0; 2048]
+    mark(mut bits, VOIDS, VOID)
+    mark(mut bits, SPECIALS, SPECIAL)
+    mark(mut bits, SCOPES, SCOPING)
+    mark(mut bits, FORMATTINGS, FORMATTING)
+    mark(mut bits, RAWS, RAW)
+    mark(mut bits, IMPLIEDS, IMPLIED)
+    mark(mut bits, NOTIFIES, NOTIFY)
+    for id in SVG_TAGS {
+        let low = lower_of(starts, words_in(starts[id.to_u64() - 1].to_u64(), starts[id.to_u64()].to_u64() - 1))
+        assert low != 0
+        bits[low] = bits[low] | SVG_TAG
+        svg[low] = id.to_u16()
+    }
+    for id in SVG_ATTRS {
+        let low = lower_of(starts, words_in(starts[id.to_u64() - 1].to_u64(), starts[id.to_u64()].to_u64() - 1))
+        assert low != 0
+        bits[low] = bits[low] | SVG_ATTR
+        svg[low] = id.to_u16()
+    }
+    for i in 0..COUNT {
+        let word: view str = words_in(starts[i].to_u64(), starts[i + 1].to_u64() - 1)
+        let h: u32 = HASH_SEED
+        for j in 0..word.len() { h = hash_step(h, word.byte(j)) }
+        let slot = hash_slot(h, SLOT_MASK)
+        while table[slot] != 0 { slot = (slot + 1) & SLOT_MASK }
+        table[slot] = (i + 1).to_u16()
+    }
+    Built { starts, bits, svg, table }
+}
+
+priv const BUILT: Built = build()
+
+/// Where word `i + 1` starts in `words_in`, and one past the separator after the last.
+priv const STARTS: [u16; 784] = BUILT.starts
+/// The bits above, by atom. Index 0 is the empty name.
+pub const BITS: [u16; 784] = BUILT.bits
+/// For a lower-case spelling, the atom of the SVG spelling, else 0.
+pub const SVG_FIX: [u16; 784] = BUILT.svg
+/// Open-addressing table from `hash_slot(hash, SLOT_MASK)` to atom.
+pub const SLOTS: [u16; 2048] = BUILT.table
+pub const SLOT_MASK: u64 = 2047
+
+pub const HASH_SEED: u32 = 2166136261
+
+@inline(always) @overflow(wrap)
+pub fn hash_step(h: u32, b: u8) -> u32 { (h ^ b.to_u32()) * 16777619 }
+
+@inline(always)
+pub fn hash_slot(h: u32, mask: u64) -> u64 { (h ^ (h >> 15)).to_u64() & mask }
+
+@inline
+pub fn bits_of(atom: u32) -> u16 {
+    if atom.to_u64() <= COUNT { BITS[atom.to_u64()] } else { 0 }
+}
+
+pub fn is_void(atom: u32) -> bool { bits_of(atom) & VOID != 0 }

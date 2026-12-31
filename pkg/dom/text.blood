@@ -1,0 +1,95 @@
+/// Text by UTF-16 offset. The DOM counts UTF-16 units and the tree stores UTF-8; for ASCII text the two agree
+/// and these cost one fast scan.
+///
+/// The tree can't hold half of a surrogate pair. An edit that cuts a pair apart leaves U+FFFD in place of each half.
+namespace dom
+
+pub fn len16(s: str) -> u32 {
+    let b: [u8] = s
+    let start = std.bytes.find_non_ascii(b, 0, b.len())
+    let n = start
+    for i in start..b.len() {
+        let c = b[i]
+        // Every lead byte is one unit, and a four-byte lead one more.
+        if c < 0x80 || c >= 0xC0 { n += 1 }
+        if c >= 0xF0 { n += 1 }
+    }
+    n.to_u32()
+}
+
+/// A place in a string: the byte offset of the character boundary at or before a UTF-16 offset.
+@derive(Copy)
+pub struct Spot {
+    pub byte: u64
+    pub mid: bool     // the offset falls between the halves of the pair that starts at `byte`
+}
+
+/// Where UTF-16 offset `at` is in `s`; past the end counts as the end.
+pub fn spot16(s: str, at: u32) -> Spot {
+    let b: [u8] = s
+    let left = at.to_u64()
+    let i = std.bytes.find_non_ascii(b, 0, b.len())
+    if left <= i { return Spot { byte: left, mid: false } }
+    left -= i
+    while i < b.len() && left > 0 {
+        let c = b[i]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if size == 4 {
+            if left == 1 { return Spot { byte: i, mid: true } }
+            left -= 1
+        }
+        left -= 1
+        i += size
+    }
+    Spot { byte: i, mid: false }
+}
+
+/// UTF-16 offset of a byte offset on a character boundary.
+pub fn offset16(s: str, byte: u64) -> u32 { len16(s[..byte]) }
+
+/// `substringData`: `count` units from `from`, both clamped.
+pub fn slice16(s: str, from: u32, count: u32) -> str {
+    let a = spot16(s, from)
+    let end = from.to_u64() + count.to_u64()
+    let b = spot16(s, if end > 0xFFFF_FFFF { 0xFFFF_FFFF } else { end.to_u32() })
+    if !a.mid && !b.mid { return s[a.byte..b.byte].clone() }
+    let out = ""
+    if count == 0 { return out }
+    let start = a.byte
+    if a.mid {
+        out.push("\u{fffd}")
+        start += 4
+    }
+    if b.byte > start { out.push(s[start..b.byte]) }
+    if b.mid && !(a.mid && a.byte == b.byte) { out.push("\u{fffd}") }
+    out
+}
+
+/// `s` with `count` units from `from` replaced by `with`. Offsets are clamped.
+pub fn splice16(s: str, from: u32, count: u32, with: str) -> str {
+    let a = spot16(s, from)
+    let end = from.to_u64() + count.to_u64()
+    let b = spot16(s, if end > 0xFFFF_FFFF { 0xFFFF_FFFF } else { end.to_u32() })
+    let out: str = std.text.with_capacity(s.len() + with.len())
+    out.push(s[..a.byte])
+    if a.mid { out.push("\u{fffd}") }
+    out.push(with)
+    let tail = b.byte
+    if b.mid {
+        out.push("\u{fffd}")
+        tail += 4
+    }
+    out.push(s[tail..])
+    out
+}
+
+@inline
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\x0C' }
+
+pub fn is_blank(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !is_space(b[i]) { return false }
+    }
+    true
+}
