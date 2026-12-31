@@ -1,5 +1,7 @@
 /// `domtest tree DIR`   tree construction tests (`*.dat`)
 /// `domtest tokens DIR` tokenizer tests (`*.test`)
+/// `domtest empty -`      cost of an empty document
+/// `domtest once FILE`   parses a file one time, for a profiler
 /// `domtest speed FILE...` parse speed and size of the tree
 namespace domtest
 
@@ -13,6 +15,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         match args[0] {
             "tree" => trees(args[1], args.len() > 2)?,
             "tokens" => tokens(args[1], args.len() > 2)?,
+            "empty" => {
+                let nodes: u64 = 0
+                let start = std.perf.now_ns()
+                for _ in 0u32..10000 { nodes += dom.Doc.new().nodes.len() }
+                let took = std.perf.now_ns() - start
+                std.sys.Stdio.write_out("an empty document: ${took / 10000} ns\n")?
+                nodes > 0
+            }
+            "once" => {
+                let d = dom.Doc.new()
+                d.parse_document(d.root, std.sys.Fs.read_text(args[1])?, true)
+                d.nodes.len() > 0
+            }
             _ => {
                 for i in 1..args.len() { speed(args[i])? }
                 true
@@ -231,8 +246,19 @@ fn speed(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
         nodes = d.nodes.len()
         heap = size_of(d)
     }
+    let scan: u64 = std.u64.MAX
+    for _ in 0u32..20 {
+        let atoms = dom.Atoms.new()
+        let lx = dom.Lexer.new()
+        let start = std.perf.now_ns()
+        loop {
+            if !lx.scan(text, bytes, true, mut atoms) || lx.kind == dom.TokenKind.Eof { break }
+        }
+        let took = std.perf.now_ns() - start
+        if took < scan { scan = took }
+    }
     let mb = bytes.to_f64() * 1000.0 / best.to_f64()
-    std.sys.Stdio.write_out("$path: $bytes bytes, $nodes nodes, ${best / 1000} us, ${mb.to_u64()} MB/s, ${heap / nodes} heap bytes a node\n")?
+    std.sys.Stdio.write_out("$path: $bytes bytes, $nodes nodes, ${best / 1000} us (tokens alone ${scan / 1000}), ${mb.to_u64()} MB/s, ${heap / nodes} heap bytes a node\n")?
 }
 
 /// Bytes the document holds, counted from its parts.

@@ -129,7 +129,7 @@ priv fn Parser.feed_whole(mut p: Parser, bytes: [u8]) {
 }
 
 /// Where the last complete sequence ends.
-priv fn cut_point(b: [u8], from: u64) -> u64 {
+fn cut_point(b: [u8], from: u64) -> u64 {
     let n = b.len()
     let i = n
     // At most three continuation bytes back is the lead byte.

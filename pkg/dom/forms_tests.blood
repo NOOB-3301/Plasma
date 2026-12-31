@@ -1,0 +1,179 @@
+namespace dom
+
+priv fn page(html: str) -> Doc {
+    let d = Doc.new()
+    d.parse_document(d.root, "<!doctype html><body>$html", true)
+    d
+}
+
+priv fn at(d: Doc, id: str) -> u32 {
+    let .Some(atom) = d.atoms.lookup(id) else { return 0 }
+    d.peek_id(atom)
+}
+
+priv fn any(_pattern: str, _value: str) -> bool { true }
+
+priv fn entries(d: Doc, form: str, button: str) -> str {
+    encode_url(d.form_entries(at(d, form), at(d, button), 3, 4))
+}
+
+test "input values: attribute, then state, sanitized by type" {
+    let d = page("<input id=t value=a><input id=n type=number value=x><input id=c type=checkbox><input id=h type=hidden value=1><input id=k type=color value=red><input id=e type=email multiple value=' a@b , c@d '><textarea id=x>\n1\r\n2</textarea>")
+    assert d.value(at(d, "t")) == "a" && d.value(at(d, "n")) == "" && d.value(at(d, "c")) == "on"
+    assert d.value(at(d, "k")) == "#000000" && d.value(at(d, "e")) == "a@b,c@d" && d.value(at(d, "x")) == "1\n2"
+    d.set_value(at(d, "t"), "li\nne")
+    assert d.value(at(d, "t")) == "line" && d.attr_or_empty(at(d, "t"), dom.names.VALUE) == "a"
+    d.set_attr(at(d, "t"), dom.names.VALUE, "later")
+    assert d.value(at(d, "t")) == "line"
+    d.set_value(at(d, "h"), "2")
+    assert d.attr_or_empty(at(d, "h"), dom.names.VALUE) == "2"
+    d.set_value(at(d, "n"), "1e3")
+    assert d.value(at(d, "n")) == "1e3"
+    d.set_attr(at(d, "t"), dom.names.TYPE, "hidden")
+    assert d.value(at(d, "t")) == "line"
+}
+
+test "ranges stay in their limits and on their steps" {
+    let d = page("<input id=a type=range><input id=b type=range min=0 max=1 step=0.1 value=0.33><input id=c type=range min=10 max=5><input id=d type=range max=50 value=90>")
+    assert d.value(at(d, "a")) == "50" && d.value(at(d, "b")) == "0.3" && d.value(at(d, "c")) == "10"
+    assert d.value(at(d, "d")) == "50"
+    d.set_value(at(d, "a"), "12.6")
+    assert d.value(at(d, "a")) == "13"
+}
+
+test "stepping" {
+    let d = page("<input id=a type=number step=0.1 value=0.2><input id=b type=number min=1 max=10 step=4 value=3><input id=c type=date value=2024-02-28><input id=e type=number step=any>")
+    assert d.step_by(at(d, "a"), 1) && d.value(at(d, "a")) == "0.3"
+    assert d.step_by(at(d, "b"), 1) && d.value(at(d, "b")) == "5"
+    assert d.step_by(at(d, "b"), 9) && d.value(at(d, "b")) == "9"
+    assert d.step_by(at(d, "c"), 2) && d.value(at(d, "c")) == "2024-03-01"
+    assert !d.step_by(at(d, "e"), 1)
+}
+
+test "dates and numbers convert both ways" {
+    let cases: [(InputType, str, f64); 9] = [
+        (.Date, "1970-01-02", 86400000.0), (.Date, "2024-02-29", 1709164800000.0), (.Date, "1969-12-31", -86400000.0),
+        (.Month, "1971-03", 14.0), (.Time, "01:02", 3720000.0), (.Time, "23:59:58.007", 86398007.0),
+        (.DateTimeLocal, "2000-01-01T00:00", 946684800000.0), (.Week, "1970-W01", -259200000.0),
+        (.Week, "2020-W53", 1609113600000.0),
+    ]
+    for (t, s, v) in cases { assert to_number(t, s) == .Some(v) && from_number(t, v) == s }
+    for (t, s) in [
+        (InputType.Date, "2023-02-29"), (InputType.Date, "2023-2-01"), (InputType.Month, "2023-13"), (InputType.Time, "24:00"),
+        (InputType.Week, "2021-W53"), (InputType.Number, "+1"), (InputType.Number, "1."), (InputType.Number, " 1"),
+        (InputType.Number, "0x1"), (InputType.Date, "é-01-01-01"),
+    ] { assert to_number(t, s) == .None }
+    assert parse_float("-.5e2") == .Some(-50.0)
+}
+
+test "checking a radio button unchecks its group only" {
+    let d = page("<form><input id=a type=radio name=r checked><input id=b type=radio name=r><input id=c type=radio name=s checked></form><input id=o type=radio name=r checked>")
+    assert d.is_checked(at(d, "a")) && d.is_checked(at(d, "o"))
+    d.set_checked(at(d, "b"), true)
+    assert !d.is_checked(at(d, "a")) && d.is_checked(at(d, "b")) && d.is_checked(at(d, "c")) && d.is_checked(at(d, "o"))
+    let two = page("<input id=a type=radio name=r checked><input id=b type=radio name=r checked>")
+    assert !two.is_checked(at(two, "a")) && two.is_checked(at(two, "b"))
+}
+
+test "a select shows one option" {
+    let d = page("<select id=s><option disabled>x<option id=b value=2>two  words<optgroup><option id=c>3</optgroup></select><select id=m multiple><option selected>1<option selected>2</select><select id=l size=3><option>1</select>")
+    let s = at(d, "s")
+    assert d.value(s) == "2" && d.selected_index(s) == 1 && d.is_selected(at(d, "b")) && d.option_text(at(d, "b")) == "two words"
+    d.set_selected(at(d, "c"), true)
+    assert d.value(s) == "3" && !d.is_selected(at(d, "b"))
+    d.set_value(s, "2")
+    assert d.selected_index(s) == 1
+    d.set_value(s, "nothing")
+    assert d.selected_index(s) == -1 && d.value(s) == ""
+    // New options bring the choice back.
+    let o = d.new_element(dom.names.OPTION, .Html)
+    d.append(s, o)
+    assert d.selected_index(s) == 1
+    assert d.selected_index(at(d, "l")) == -1 && d.selected_index(at(d, "m")) == 0
+}
+
+test "labels and owners" {
+    let d = page("<form id=f></form><label id=l for=a>A</label><input id=a form=f><label id=m>B <b><input id=b></b></label><input type=hidden id=h>")
+    assert d.labeled_control(at(d, "l")) == at(d, "a") && d.labeled_control(at(d, "m")) == at(d, "b")
+    assert d.labels_of(at(d, "a")) == [at(d, "l")] && d.labels_of(at(d, "h")).len() == 0
+    assert d.form_owner(at(d, "a")) == at(d, "f") && d.form_owner(at(d, "b")) == 0
+}
+
+test "a disabled fieldset spares its first legend" {
+    let d = page("<fieldset disabled><legend><input id=a></legend><legend><input id=b></legend><input id=c><select id=s><optgroup disabled><option id=o></select></fieldset>")
+    assert !d.is_disabled(at(d, "a")) && d.is_disabled(at(d, "b")) && d.is_disabled(at(d, "c")) && d.is_disabled(at(d, "o"))
+}
+
+test "entries and their encodings" {
+    let d = page("<form id=f><input name=a value='1 2'><input name=b type=checkbox><input name=c type=checkbox checked><input name=d disabled value=x><textarea name=e>é\nz</textarea><select name=s multiple><option selected>1<option>2<option selected>3</select><button id=go name=go value=y></button><button name=no></button><input type=image id=i name=i><input value=unnamed><input type=file name=u></form>")
+    assert entries(d, "f", "go") == "a=1+2&c=on&e=%C3%A9%0D%0Az&s=1&s=3&go=y&u="
+    assert entries(d, "f", "i") == "a=1+2&c=on&e=%C3%A9%0D%0Az&s=1&s=3&i.x=3&i.y=4&u="
+    let file = File { name: "a\"b.txt", mime: "text/plain", bytes: b"hi" }
+    let list: Vec<Entry> = [Entry { name: "t", value: .Text("a\nb") }, Entry { name: "f", value: .File(file) }]
+    assert std.bytes.to_str(encode_multipart(list, "B"))? == "--B\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\na\r\nb\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a%22b.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n"
+    assert encode_plain(list) == "t=a\r\nb\r\nf=a\"b.txt\r\n"
+}
+
+test "where a form goes" {
+    let d = page("<form id=f action=' /a ' method=POST enctype='multipart/form-data'><input id=q><button id=b formaction=/b formmethod=get formnovalidate></form><form id=g><input><input></form>")
+    let s = d.submission(at(d, "f"), 0)
+    assert s.action == "/a" && s.method == Method.Post && s.encoding == Encoding.Multipart && !s.no_validate
+    let t = d.submission(at(d, "f"), at(d, "b"))
+    assert t.action == "/b" && t.method == Method.Get && t.no_validate
+    assert d.default_button(at(d, "f")) == at(d, "b") && d.enter_submits(at(d, "f")) && !d.enter_submits(at(d, "g"))
+}
+
+test "validity" {
+    let d = page("<input id=a required><input id=b type=email value=x><input id=c type=url value='http:///'><input id=e type=number min=5 max=9 step=2 value=6><input id=f type=radio name=r required><input id=g type=radio name=r><select id=s required><option value=''>pick<option>1</select><input id=l minlength=3 maxlength=4 value=toolong><input id=p pattern=x value=y><input id=o required disabled>")
+    assert d.validity(at(d, "a"), any) == VALUE_MISSING
+    assert d.validity(at(d, "b"), any) == TYPE_MISMATCH && d.validity(at(d, "c"), any) == TYPE_MISMATCH
+    assert d.validity(at(d, "e"), any) == STEP_MISMATCH
+    d.set_value(at(d, "e"), "3")
+    assert d.validity(at(d, "e"), any) == RANGE_UNDERFLOW
+    d.set_value(at(d, "e"), "11")
+    assert d.validity(at(d, "e"), any) == RANGE_OVERFLOW
+    assert d.validity(at(d, "g"), any) == VALUE_MISSING
+    d.set_checked(at(d, "g"), true)
+    assert d.validity(at(d, "f"), any) == 0
+    assert d.validity(at(d, "s"), any) == VALUE_MISSING
+    assert d.validity(at(d, "l"), any) == 0
+    d.set_typed_value(at(d, "l"), "ab")
+    assert d.validity(at(d, "l"), any) == TOO_SHORT
+    assert d.validity(at(d, "p"), { p, v => p == v }) == PATTERN_MISMATCH
+    assert !d.will_validate(at(d, "o")) && d.will_validate(at(d, "a"))
+    assert d.validation_message(at(d, "a"), VALUE_MISSING) == "Please fill out this field."
+    for good in ["a@b", "a.b+c@d-e.f"] { assert is_email(good) }
+    for bad in ["a", "@b", "a@", "a@-b", "a@b..c", "a b@c"] { assert !is_email(bad) }
+}
+
+test "typing obeys the selection and maxlength" {
+    let d = page("<input id=a maxlength=5 value=abc><textarea id=t></textarea>")
+    let a = at(d, "a")
+    d.set_selection(a, 1, 2, false)
+    assert d.type_text(a, "XYZW") == "XYZ" && d.value(a) == "aXYZc"
+    let (s, e) = d.selection(a)
+    assert s == 4 && e == 4
+    assert d.delete_text(a, true) && d.value(a) == "aXYc"
+    assert d.delete_text(a, false) && d.value(a) == "aXY" && !d.delete_text(a, false)
+    let t = at(d, "t")
+    let _ = d.type_text(t, "a\r\n\u{1f600}")
+    assert d.value(t) == "a\n\u{1f600}"
+    assert d.delete_text(t, true) && d.value(t) == "a\n"
+}
+
+test "reset goes back to the attributes" {
+    let d = page("<form id=f><input id=a value=1><input id=b type=checkbox checked><select id=s><option>1<option selected>2</select><textarea id=t>x</textarea></form>")
+    d.set_value(at(d, "a"), "9")
+    d.set_checked(at(d, "b"), false)
+    d.set_selected_index(at(d, "s"), 0)
+    d.set_value(at(d, "t"), "y")
+    d.reset_form(at(d, "f"))
+    assert d.value(at(d, "a")) == "1" && d.is_checked(at(d, "b")) && d.value(at(d, "s")) == "2" && d.value(at(d, "t")) == "x"
+}
+
+test "a clone keeps the current value" {
+    let d = page("<input id=a value=1><input id=c type=checkbox>")
+    d.set_value(at(d, "a"), "2")
+    d.set_checked(at(d, "c"), true)
+    assert d.value(d.clone_node(at(d, "a"), false)) == "2" && d.is_checked(d.clone_node(at(d, "c"), false))
+}

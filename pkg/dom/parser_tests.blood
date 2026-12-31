@@ -1,0 +1,178 @@
+namespace dom
+
+priv fn parsed(html: str) -> Doc {
+    let d = Doc.new()
+    d.parse_document(d.root, html.clone(), true)
+    d
+}
+
+priv fn body_html(d: Doc) -> str { d.inner_html(d.body()) }
+
+priv fn round(html: str) -> str { body_html(parsed("<!doctype html><body>$html")) }
+
+test "a page round trips" {
+    let page = "<!DOCTYPE html><html lang=\"en\"><head><title>a &amp; b</title></head><body><p class=\"x\">1 &lt; 2<br>é&nbsp;</p><!--c--></body></html>"
+    let d = parsed(page)
+    let out = ""
+    let at = d.nodes[d.root].first
+    while at != 0 {
+        out.push(d.outer_html(at))
+        at = d.nodes[at].next
+    }
+    assert out == page
+    assert !d.quirks && d.html() != 0 && d.head() != 0
+    assert parsed("<p>x").quirks
+}
+
+test "serializing escapes, raw text, templates and void elements" {
+    assert round("<a title='\"&amp;<>&nbsp;'>&amp;&lt;&gt;\"</a>")
+        == "<a title=\"&quot;&amp;&lt;&gt;&nbsp;\">&amp;&lt;&gt;\"</a>"
+    assert round("<style>a > b</style><template><i>x</i></template><input disabled>")
+        == "<style>a > b</style><template><i>x</i></template><input disabled=\"\">"
+    assert round("<svg viewbox='0 0 1 1'><lineargradient/><foreignobject><div>x</div></foreignobject></svg>")
+        == "<svg viewBox=\"0 0 1 1\"><linearGradient></linearGradient><foreignObject><div>x</div></foreignObject></svg>"
+    assert round("<?go x?>") == "<?go x?>"
+}
+
+test "XML serialization names namespaces" {
+    let d = parsed("<!doctype html><body><svg width=1><use xlink:href='#a'/><text>a&amp;b</text></svg><p>x<br></p>")
+    let svg = d.first_elem(d.body())
+    assert d.to_xml(svg) == "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\"><use xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"#a\"/><text>a&amp;b</text></svg>"
+    assert d.to_xml(d.next_elem(svg)) == "<p xmlns=\"http://www.w3.org/1999/xhtml\">x<br /></p>"
+}
+
+test "fragments follow their context" {
+    let d = Doc.new()
+    let row = d.new_element(dom.names.TR, .Html)
+    let f = d.parse_fragment(row, "<td>1<td>2")
+    assert d.elem_count(f) == 2
+    d.replace_children(row, f)
+    assert d.inner_html(row) == "<td>1</td><td>2</td>"
+    let div = d.new_element(dom.names.DIV, .Html)
+    let g = d.parse_fragment(div, "<td>1</td><script>x()</script>")
+    assert d.inner_html(g) == "1<script>x()</script>"
+    assert d.has_flag(d.first_elem(g), SCRIPT_STARTED)
+    let area = d.new_element(dom.names.TEXTAREA, .Html)
+    let t = d.parse_fragment(area, "<b>&amp;")
+    assert d.text_content(t) == "<b>&"
+}
+
+test "parsing stops at each script, in any chunking" {
+    let page = "<!doctype html><p id=a>é1</p><script>one</script><p>2</p><script src=x></script><p>3</p>"
+    let whole = parsed(page)
+    for size in [1u64, 2, 7, 1000] {
+        let d = Doc.new()
+        let p = Parser.new(d.root)
+        let bytes = std.bytes.of_str(page)
+        let seen: Vec<str> = []
+        let at: u64 = 0
+        loop {
+            match p.next(mut d) {
+                .Script(n) => {
+                    // What comes after the script isn't there yet.
+                    assert d.nodes[n].next == 0 && d.has_flag(n, PARSER_INSERTED) && !d.has_flag(n, SCRIPT_STARTED)
+                    seen.push(d.child_text(n))
+                    p.script_done()
+                }
+                .NeedMore => {
+                    if at == bytes.len() {
+                        p.finish()
+                    } else {
+                        let end = if at + size > bytes.len() { bytes.len() } else { at + size }
+                        p.feed(bytes.view_of()[at..end])
+                        at = end
+                    }
+                }
+                .Done => { break }
+            }
+        }
+        assert seen == ["one", ""]
+        assert body_html(d) == body_html(whole)
+    }
+}
+
+test "document.write goes in after its script" {
+    let d = Doc.new()
+    let p = Parser.new(d.root)
+    p.feed_str("<!doctype html><body><script><i>a</i><script>b</script>c</script>d")
+    p.finish()
+    // Each script writes its own text.
+    while p.next(mut d) is .Script(n) {
+        p.write(d.child_text(n))
+        assert p.next(mut d) == Step.NeedMore
+        p.script_done()
+    }
+    assert body_html(d) == "<script><i>a</i><script>b</script><i>a</i><script>bc</script>bcd"
+}
+
+test "a script written by a script runs, and writes, before the rest of what was written" {
+    let d = Doc.new()
+    let p = Parser.new(d.root)
+    p.feed_str("<!doctype html><body><script>1</script>end")
+    p.finish()
+    assert p.next(mut d) is .Script(_)
+    p.write("<script>2</script>after ")
+    assert p.next(mut d) is .Script(_)
+    p.write("inner ")
+    assert p.next(mut d) == Step.NeedMore
+    p.script_done()
+    assert p.is_in_script()
+    p.write("late ")
+    assert p.next(mut d) == Step.NeedMore
+    p.script_done()
+    assert p.next(mut d) == Step.Done
+    assert body_html(d) == "<script>1</script><script>2</script>inner after late end"
+}
+
+test "a tag cut in two by document.write" {
+    let d = Doc.new()
+    let p = Parser.new(d.root)
+    p.feed_str("<!doctype html><body><script></script> c='1'>x</p>")
+    p.finish()
+    assert p.next(mut d) is .Script(_)
+    p.write("<p a")
+    assert p.next(mut d) == Step.NeedMore
+    p.write("='2' b\r")
+    p.write("\n")
+    assert p.next(mut d) == Step.NeedMore
+    p.script_done()
+    assert p.next(mut d) == Step.Done
+    assert body_html(d) == "<script></script><p a=\"2\" b=\"\" c=\"1\">x</p>"
+}
+
+test "a control put outside its form by table markup still belongs to it" {
+    let d = parsed("<!doctype html><table><form id=f><tr><td><input name=a></td></tr></form></table>")
+    let form = d.first_elem(d.first_elem(d.body()))
+    assert d.is_html(form, dom.names.FORM)
+    let list = d.form_elements(form)
+    assert list.len() == 1 && d.form_owner(list[0]) == form
+}
+
+test "declarative shadow roots" {
+    let html = "<div><template shadowrootmode=open shadowrootserializable><slot></slot></template>hi</div>"
+    let d = parsed("<!doctype html><body>$html")
+    let host = d.first_elem(d.body())
+    let root = d.shadow_of(host)
+    assert root != 0 && d.has_flag(root, SHADOW_DECLARATIVE) && !d.has_flag(root, SHADOW_CLOSED)
+    let slot = d.first_elem(root)
+    assert d.has_flag(slot, IN_SHADOW) && d.data(d.flat_first(slot)) == "hi" && d.child_count(host) == 1
+    assert d.inner_html(host) == "hi"
+    assert d.inner_html(host, HtmlOptions { serializable_shadow: true })
+        == "<template shadowrootmode=\"open\" shadowrootserializable=\"\"><slot></slot></template>hi"
+    // innerHTML leaves the template alone.
+    let f = d.parse_fragment(host, html.clone())
+    assert d.shadow_of(d.first_elem(f)) == 0
+}
+
+test "encodings" {
+    assert detect_charset(b"\xef\xbb\xbfabc", "text/html; charset=latin1", true) == Result.Ok(Charset.Utf8)
+    assert detect_charset(b"abc", "text/html; Charset=\"ISO-8859-1\"", true) == Result.Ok(Charset.Windows1252)
+    assert detect_charset(b"<!doctype html><title><meta charset=x></title><meta charset=latin1>", "text/html", true)
+        == Result.Ok(Charset.Windows1252)
+    assert detect_charset(b"<meta http-equiv=content-type content='text/html; charset=utf-8'>", "", true) == Result.Ok(Charset.Utf8)
+    assert detect_charset(b"<p>\xe9", "", true) == Result.Ok(Charset.Windows1252)
+    assert detect_charset(b"x", "text/html;charset=shift_jis", true) == Result.Err("shift_jis")
+    assert decode_text(b"\x80\xe9", .Windows1252) == "€é"
+    assert decode_text(b"\xff\xfea\x00=\xd8\x00\xde\x00", .Utf16Le) == "a\u{1f600}\u{fffd}"
+    assert decode_text(b"\xfe\xff\x00a", .Utf16Be) == "a"
+}
