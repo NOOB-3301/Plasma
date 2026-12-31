@@ -133,8 +133,15 @@ test "only watched attributes dirty style once a list exists" {
     d.set_attr(n, dom.names.HIDDEN, "")
     assert d.has_flag(n, DIRTY_STYLE)
     d.nodes[n].flags = CONNECTED
-    d.set_attr(n, dom.names.CLASS, "k")
-    assert d.has_flag(n, DIRTY_SUBTREE)
+    d.style_notes.clear()
+    d.set_attr(n, dom.names.CLASS, "k j")
+    d.set_attr(n, dom.names.CLASS, "j i")
+    assert d.has_flag(n, DIRTY_STYLE)
+    let k = d.atoms.intern("k")
+    let j = d.atoms.intern("j")
+    let i = d.atoms.intern("i")
+    let atoms: Vec<u32> = [x.atom for x in d.style_notes]
+    assert atoms == [k, j, k, i]
 }
 
 test "text offsets count UTF-16 units" {

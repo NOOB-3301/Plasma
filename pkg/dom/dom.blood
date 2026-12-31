@@ -66,6 +66,7 @@ pub const SHADOW_DELEGATES_FOCUS: u32 = 2048
 pub const SHADOW_CLONABLE: u32 = 4096
 pub const SHADOW_SERIALIZABLE: u32 = 8192
 pub const SHADOW_DECLARATIVE: u32 = 16384
+pub const DEFINED: u32 = 32768        // a custom element whose definition ran: `:defined` matches
 
 pub struct Attr {
     pub name: u32             // qualified name as written (`xlink:href`), lower case for HTML
@@ -99,6 +100,9 @@ pub struct FormState {
     pub custom_validity: str = ""
     pub files: Vec<File> = []  // input type=file
     pub modal: bool = false    // dialog.showModal
+    pub popover_open: bool = false
+    pub interacted: bool = false   // the user changed it or tried to submit it: `:user-valid` and `:user-invalid` count from then on
+    pub bad_pattern: bool = false  // the value fails the `pattern` attribute; whoever has a regular expression engine sets it
     pub owner: u32 = 0         // form given by the parser when the markup put the control outside it (`<table><form><tr>..`)
 }
 
@@ -153,6 +157,19 @@ pub struct Record {
     pub old: Option<str> = .None
 }
 
+/// `Class` and `Id` have a note for each atom that came or went, `Attr` one per attribute. `State` says that
+/// something in `FormState` changed.
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum NoteKind { Class, Id, Attr, State }
+
+@derive(Copy, Eq, Show)
+pub struct StyleNote {
+    pub kind: NoteKind
+    pub node: u32
+    pub atom: u32 = 0
+}
+
 /// Why an edit was refused; the DOM API throws the DOMException of the same name.
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -175,6 +192,8 @@ pub struct Doc {
     pub focus: u32 = 0
     pub hover: u32 = 0
     pub active: u32 = 0
+    pub focus_visible: bool = false   // the focus came from the keyboard or sits in a text field: `:focus-visible`
+    pub target: u32 = 0        // element the URL's fragment names: `:target`
     pub url: str = "about:blank"
     /// Arrivals, departures and changes of elements that make a page do something. The page's owner takes
     /// this list after each script-visible operation and clears it.
@@ -184,6 +203,9 @@ pub struct Doc {
     pub records: Vec<Record> = []
     pub ranges: Vec<Range> = []
     pub iters: Vec<Iter> = []
+    /// Which classes, ids, attributes and states changed on connected elements since styles were last brought up
+    /// to date, so that style can tell who else a change touches. `css` reads and clears it.
+    pub style_notes: Vec<StyleNote> = []
     /// Attributes (bit per atom) that some selector or style rule reads. Used only once `watch_attr` was
     /// called; until then any attribute change dirties style.
     priv watched: Vec<u64> = []

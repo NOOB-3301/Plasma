@@ -161,6 +161,25 @@ pub fn split_words(mut atoms: Atoms, s: str, mut out: Vec<u32>) {
     }
 }
 
+/// Leaves a note in `style_notes`, unless the whole subtree gets new style anyway.
+fn Doc.style_note(mut d: Doc, kind: NoteKind, n: u32, atom: u32) {
+    if d.nodes[n].flags & (CONNECTED | DIRTY_SUBTREE) != CONNECTED { return }
+    if d.style_notes.len() >= 20000 {
+        // Nobody reads the notes, as in a page without styles: start over.
+        d.style_notes.clear()
+        d.mark_style(d.html(), true)
+        return
+    }
+    d.style_notes.push(StyleNote { kind, node: n, atom })
+}
+
+/// Call after `FormState` of `n` changed (checked, value, selected, indeterminate, modal and so on), and for an
+/// option also on its select: `:checked`, `:placeholder-shown`, `:invalid` and the like may differ now.
+pub fn Doc.state_changed(mut d: Doc, n: u32) {
+    d.style_note(.State, n, 0)
+    d.mark_style(n, false)
+}
+
 /// Updates the id or class list for a value about to be stored ("" when about to be removed).
 priv fn Doc.attr_index(mut d: Doc, n: u32, name: u32, value: str) {
     let e = d.nodes[n].data
@@ -171,10 +190,19 @@ priv fn Doc.attr_index(mut d: Doc, n: u32, name: u32, value: str) {
         let listed = d.nodes[n].flags & (CONNECTED | IN_SHADOW) == CONNECTED
         if listed && old != 0 { d.id_gone(old, n) }
         d.elems[e].id = atom
+        if old != 0 { d.style_note(.Id, n, old) }
+        if atom != 0 { d.style_note(.Id, n, atom) }
         if listed && atom != 0 { d.id_here(atom, n, false) }
     } else if name == dom.names.CLASS {
-        d.elems[e].classes.clear()
+        let was = std.mem.take(mut d.elems[e].classes)
         split_words(mut d.atoms, value, mut d.elems[e].classes)
+        if d.nodes[n].flags & (CONNECTED | DIRTY_SUBTREE) == CONNECTED {
+            for c in was { if !d.has_class(n, c) { d.style_note(.Class, n, c) } }
+            for i in 0..d.elems[e].classes.len() {
+                let c = d.elems[e].classes[i]
+                if !was.contains(c) { d.style_note(.Class, n, c) }
+            }
+        }
     }
 }
 
@@ -218,7 +246,11 @@ priv fn Doc.attr_changed(mut d: Doc, n: u32, name: u32, move old: Option<str>, s
         d.mark_style(n, false)
         return
     }
-    if name == dom.names.CLASS || name == dom.names.ID || d.is_watched(name) { d.mark_style(n, true) }
+    if name == dom.names.CLASS || name == dom.names.ID { d.mark_style(n, false) }
+    else if d.is_watched(name) {
+        d.style_note(.Attr, n, name)
+        d.mark_style(n, false)
+    }
     // The text of a placeholder, a value or an image size changes the box itself.
     if d.nodes[n].flags & CONNECTED != 0 { d.mark_layout(n) }
 }

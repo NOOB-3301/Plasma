@@ -365,10 +365,12 @@ pub fn eq_ci(a: [u8], lower: [u8]) -> bool {
     true
 }
 
-pub fn lower(s: str) -> str {
+pub fn lower(s: view str) -> str {
     let b: [u8] = s
-    for c in b { if c >= 'A' && c <= 'Z' { return std.text.ascii_lower_str(s) } }
-    s.clone()
+    let upper = false
+    for c in b { if c >= 'A' && c <= 'Z' { upper = true } }
+    let own: str = s.to_owned()
+    if upper { std.text.ascii_lower_str(own) } else { own }
 }
 
 /// A cursor over the tokens of one value, prelude or selector.

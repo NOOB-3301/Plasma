@@ -1,0 +1,381 @@
+/// Selector matching and `querySelector`.
+namespace css
+
+/// What a selector is matched for.
+@derive(Copy, Eq)
+pub struct Where {
+    pub scope: u32 = 0         // `:scope`; 0 = the document element
+    pub anchor: u32 = 0        // the element `:has()` is asked about
+    pub host: u32 = 0          // host of the shadow tree the rule belongs to, for `:host`; 0 = the document's own rules
+}
+
+/// Does the element match the list? Pseudo-elements never do.
+pub fn matches(d: dom.Doc, s: Selectors, n: u32, w: Where) -> bool {
+    for x in s.sels { if x.pseudo is .None && match_from(d, s, x.from, x.to, n, w) { return true } }
+    false
+}
+
+/// Matches `parts[i..end]`, the first compound against `n`.
+fn match_from(d: dom.Doc, s: Selectors, from: u32, end: u32, n: u32, w: Where) -> bool {
+    let i = from
+    while i < end {
+        let p = s.parts[i]
+        if p is .Comb(k) { return step(d, s, k, i + 1, end, n, w) }
+        if !match_part(d, s, p, n, w) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn step(d: dom.Doc, s: Selectors, k: Comb, i: u32, end: u32, n: u32, w: Where) -> bool {
+    match k {
+        .Desc => {
+            let p = above(d, n, w)
+            while p != 0 {
+                if match_from(d, s, i, end, p, w) { return true }
+                p = above(d, p, w)
+            }
+            false
+        }
+        .Child => {
+            let p = above(d, n, w)
+            p != 0 && match_from(d, s, i, end, p, w)
+        }
+        .Next => {
+            let p = d.prev_elem(n)
+            p != 0 && match_from(d, s, i, end, p, w)
+        }
+        .Later => {
+            let p = d.prev_elem(n)
+            while p != 0 {
+                if match_from(d, s, i, end, p, w) { return true }
+                p = d.prev_elem(p)
+            }
+            false
+        }
+    }
+}
+
+/// The parent element; from the top of a shadow tree its host, when the rule belongs to that tree.
+@inline
+priv fn above(d: dom.Doc, n: u32, w: Where) -> u32 {
+    let p = d.nodes[n].parent
+    if p == 0 { return 0 }
+    match d.nodes[p].kind {
+        .Element => p
+        .ShadowRoot => { let h = d.up(p); if h == w.host { h } else { 0 } }
+        _ => 0
+    }
+}
+
+@inline
+priv fn match_part(d: dom.Doc, s: Selectors, p: Part, n: u32, w: Where) -> bool {
+    // Inside its own shadow tree a host has no features but `:host`.
+    if w.host != 0 && n == w.host {
+        return match p {
+            .Host => true
+            .HostFn(k) => matches(d, s.subs[k], n, Where {})
+            .HostContext(k) => {
+                let a = n
+                while a != 0 {
+                    if matches(d, s.subs[k], a, Where {}) { return true }
+                    a = d.flat_parent(a)
+                }
+                false
+            }
+            .Is(k) | .Where(k) | .Amp(k) => matches(d, s.subs[k], n, w)
+            .Not(k) => !matches(d, s.subs[k], n, w)
+            .Has(k) => has(d, s.subs[k], n, w)
+            .Anchor => n == w.anchor
+            _ => false
+        }
+    }
+    match p {
+        .Any => true
+        .Class(c) => {
+            let e: view dom.Elem = d.elems[d.nodes[n].data]
+            for i in 0..e.classes.len() { if e.classes[i] == c { return true } }
+            false
+        }
+        .Tag(low, exact) => d.nodes[n].name == (if d.nodes[n].ns == dom.Ns.Html { low } else { exact })
+        .Id(a) => d.elems[d.nodes[n].data].id == a
+        .Attr(k) => match_attr(d, s.attrs[k], n)
+        .Is(k) | .Where(k) | .Amp(k) => matches(d, s.subs[k], n, w)
+        .Not(k) => !matches(d, s.subs[k], n, w)
+        .Has(k) => has(d, s.subs[k], n, w)
+        .AmpScope => has_state(d, n, .Scope, w.scope)
+        .Nth(k) => match_nth(d, s, s.nths[k], n, w)
+        .State(x) => has_state(d, n, x, w.scope)
+        .Host | .HostFn(_) | .HostContext(_) | .Never(_) => false
+        .Slotted(k) => d.assigned_slot(n) != 0 && matches(d, s.subs[k], n, Where {})
+        .PartName(k) => {
+            if d.attr(n, dom.names.PART) is .Some(v) {
+                let all = true
+                for want in s.strs[k].split(" ") { if !has_word(v, want) { all = false } }
+                return all
+            }
+            false
+        }
+        .Lang(k) => match_lang(d, s.strs[k], n)
+        .Dir(rtl) => is_rtl(d, n) == rtl
+        .Anchor => n == w.anchor
+        .Comb(_) => false
+    }
+}
+
+priv fn has_word(v: [u8], w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    let i: u64 = 0
+    while i < v.len() {
+        while i < v.len() && is_ws(v[i]) { i += 1 }
+        let e = i
+        while e < v.len() && !is_ws(v[e]) { e += 1 }
+        if e - i == w.len() && v[i..e] == w { return true }
+        i = e
+    }
+    false
+}
+priv fn has_word_ci(v: [u8], w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    let i: u64 = 0
+    while i < v.len() {
+        while i < v.len() && is_ws(v[i]) { i += 1 }
+        let e = i
+        while e < v.len() && !is_ws(v[e]) { e += 1 }
+        if e - i == w.len() && same_ci(v[i..e], w) { return true }
+        i = e
+    }
+    false
+}
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn same_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if low(a[i]) != low(b[i]) { return false } }
+    true
+}
+priv fn same(a: [u8], b: [u8], ci: bool) -> bool { if ci { same_ci(a, b) } else { a == b } }
+
+priv fn match_attr(d: dom.Doc, a: AttrSel, n: u32) -> bool {
+    let html = d.nodes[n].ns == dom.Ns.Html
+    let e: view dom.Elem = d.elems[d.nodes[n].data]
+    let name = if html { a.name } else { a.exact }
+    for i in 0..e.attrs.len() {
+        let hit = e.attrs[i].name == name || (a.any_ns && local_is(d, e.attrs[i].name, name))
+        if !hit { continue }
+        if test_value(e.attrs[i].value, a.val, a.op, a.ci && (html || a.flag == 'i')) { return true }
+        if !a.any_ns { return false }
+    }
+    false
+}
+priv fn local_is(d: dom.Doc, full: u32, name: u32) -> bool {
+    let f = d.atoms.text(full)
+    let n = d.atoms.text(name)
+    f.len() > n.len() && f.ends_with(n) && f.byte(f.len() - n.len() - 1) == ':'
+}
+
+priv fn test_value(v: [u8], w: [u8], op: AttrOp, ci: bool) -> bool {
+    match op {
+        .Has => true
+        .Equals => same(v, w, ci)
+        .Word => if ci { has_word_ci(v, w) } else { has_word(v, w) }
+        .Dash => v.len() >= w.len() && same(v[..w.len()], w, ci) && (v.len() == w.len() || v[w.len()] == '-')
+        .Prefix => w.len() > 0 && v.len() >= w.len() && same(v[..w.len()], w, ci)
+        .Suffix => w.len() > 0 && v.len() >= w.len() && same(v[v.len() - w.len()..], w, ci)
+        .Contains => {
+            if w.len() == 0 || v.len() < w.len() { return false }
+            for i in 0..v.len() - w.len() + 1 { if same(v[i..i + w.len()], w, ci) { return true } }
+            false
+        }
+    }
+}
+
+priv fn match_nth(d: dom.Doc, s: Selectors, x: Nth, n: u32, w: Where) -> bool {
+    if d.nodes[n].parent == 0 { return false }
+    if x.of is .Some(k) && !matches(d, s.subs[k], n, w) { return false }
+    let pos: i32 = 1
+    let at = if x.last { d.next_elem(n) } else { d.prev_elem(n) }
+    while at != 0 {
+        let counts = if x.of is .Some(k) { matches(d, s.subs[k], at, w) }
+            else if x.of_type { d.nodes[at].name == d.nodes[n].name && d.nodes[at].ns == d.nodes[n].ns } else { true }
+        if counts { pos += 1 }
+        at = if x.last { d.next_elem(at) } else { d.prev_elem(at) }
+    }
+    let r = pos - x.b
+    if x.a == 0 { r == 0 } else { r % x.a == 0 && r / x.a >= 0 }
+}
+
+/// `:has()`: some element placed relative to `n` matches one of the selectors.
+priv fn has(d: dom.Doc, s: Selectors, n: u32, w: Where) -> bool {
+    let inner = Where { anchor: n, ..w }
+    for x in s.sels {
+        // The combinator next to the anchor says where to look.
+        let lead = if s.parts[x.to - 2] is .Comb(k) { k } else { Comb.Desc }
+        let combs: u32 = 0
+        for i in x.from..x.to { if s.parts[i] is .Comb(_) { combs += 1 } }
+        match lead {
+            .Child if combs == 1 => {
+                let c = d.first_elem(n)
+                while c != 0 {
+                    if match_from(d, s, x.from, x.to, c, inner) { return true }
+                    c = d.next_elem(c)
+                }
+            }
+            .Desc | .Child => {
+                let c = d.next_elem_in(n, n)
+                while c != 0 {
+                    if match_from(d, s, x.from, x.to, c, inner) { return true }
+                    c = d.next_elem_in(c, n)
+                }
+            }
+            .Next | .Later => {
+                let sib = d.next_elem(n)
+                while sib != 0 {
+                    if match_from(d, s, x.from, x.to, sib, inner) { return true }
+                    if combs > 1 {
+                        let c = d.next_elem_in(sib, sib)
+                        while c != 0 {
+                            if match_from(d, s, x.from, x.to, c, inner) { return true }
+                            c = d.next_elem_in(c, sib)
+                        }
+                    }
+                    if lead is .Next && combs == 1 { break }
+                    sib = d.next_elem(sib)
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn match_lang(d: dom.Doc, ranges: str, n: u32) -> bool {
+    let p = n
+    while p != 0 {
+        let v = if d.attr(p, dom.names.XML_LANG) is .Some(x) { Option<view str>.Some(x) } else { d.attr(p, dom.names.LANG) }
+        if v is .Some(found) {
+            let lang: str = found.to_owned()
+            for r in ranges.split(" ") {
+                if r == "*" && lang.len() > 0 { return true }
+                let want = if r.starts_with("*-") { r[2..].clone() } else { r.clone() }
+                if r.starts_with("*-") {
+                    for part in lang.split("-") { if same_ci(part, want) { return true } }
+                } else if test_value(lang, want, .Dash, true) && want.len() > 0 { return true }
+            }
+            return false
+        }
+        p = d.parent_elem(p)
+    }
+    false
+}
+
+/// The direction the `dir` attributes give, as `:dir()` sees it.
+pub fn is_rtl(d: dom.Doc, n: u32) -> bool {
+    let p = n
+    while p != 0 {
+        if d.attr(p, dom.names.DIR) is .Some(v) {
+            if same_ci(v, "rtl") { return true }
+            if same_ci(v, "ltr") { return false }
+            if same_ci(v, "auto") { return text_rtl(d.text_content(p)) }
+        }
+        p = d.parent_elem(p)
+    }
+    false
+}
+/// Is the first strong character a right-to-left one?
+priv fn text_rtl(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if (c >= 0x590 && c < 0x900) || (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00) { return true }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xc0 && c < 0x590) || c >= 0x900 { return false }
+    }
+    false
+}
+
+/// Parsed selectors by text, for `querySelector` and its kin.
+pub struct SelectorCache {
+    priv index: Map<str, u32> = Map.new()
+    priv lists: Vec<Option<Selectors>> = []
+}
+pub fn SelectorCache.new() -> SelectorCache { SelectorCache {} }
+
+/// Position of the parsed text in the cache, for `selectors`. None if it isn't a valid selector list.
+pub fn SelectorCache.id(mut c: SelectorCache, text: str, mut atoms: dom.Atoms) -> Option<u32> {
+    if c.index.get_view_str(text) is .Some(i) { return if c.lists[i].is_some() { .Some(i) } else { .None } }
+    if c.lists.len() >= 2000 {
+        c.lists = []
+        c.index = Map.new()
+    }
+    let i = c.lists.len().to_u32()
+    let p = parse_selectors(text, mut atoms)
+    let ok = p.is_some()
+    c.lists.push(move p)
+    c.index.insert(text.clone(), i)
+    if ok { .Some(i) } else { .None }
+}
+pub fn SelectorCache.selectors(c: SelectorCache, id: u32) -> Option<view Selectors> {
+    if c.lists[id] is .Some(s) { .Some(s) } else { .None }
+}
+
+/// The one simple test a selector consists of, if so.
+priv fn only_part(s: Selectors) -> Option<Part> {
+    if s.sels.len() == 1 && s.parts.len() == 1 && s.sels[0].pseudo is .None { .Some(s.parts[0]) } else { .None }
+}
+
+/// All elements below `root` that match, in tree order. `:scope` is `root` when that is an element.
+pub fn query_all(d: dom.Doc, root: u32, s: Selectors, mut out: Vec<u32>) {
+    query(d, root, s, false, mut out)
+}
+
+/// The first match below `root` in tree order, or 0.
+pub fn query_first(d: dom.Doc, root: u32, s: Selectors) -> u32 {
+    if only_part(s) is .Some(.Id(a)) && root == d.root { return d.peek_id(a) }
+    let out: Vec<u32> = []
+    query(d, root, s, true, mut out)
+    if out.len() > 0 { out[0] } else { 0 }
+}
+
+priv fn query(d: dom.Doc, root: u32, s: Selectors, first: bool, mut out: Vec<u32>) {
+    let host = if d.nodes[root].kind == dom.Kind.ShadowRoot { d.up(root) } else { 0 }
+    let w = Where { scope: if d.is_element(root) { root } else { 0 }, host: host }
+    let at = d.next_elem_in(root, root)
+    match only_part(s) {
+        .Some(.Class(c)) => {
+            while at != 0 {
+                if d.has_class(at, c) {
+                    out.push(at)
+                    if first { return }
+                }
+                at = d.next_elem_in(at, root)
+            }
+        }
+        .Some(.Tag(l, e)) => {
+            while at != 0 {
+                if d.nodes[at].name == (if d.nodes[at].ns == dom.Ns.Html { l } else { e }) {
+                    out.push(at)
+                    if first { return }
+                }
+                at = d.next_elem_in(at, root)
+            }
+        }
+        _ => {
+            while at != 0 {
+                if matches(d, s, at, w) {
+                    out.push(at)
+                    if first { return }
+                }
+                at = d.next_elem_in(at, root)
+            }
+        }
+    }
+}
+
+/// The element itself or its nearest ancestor that matches, or 0.
+pub fn closest(d: dom.Doc, n: u32, s: Selectors) -> u32 {
+    let w = Where { scope: n }
+    let p = n
+    while p != 0 {
+        if matches(d, s, p, w) { return p }
+        p = d.parent_elem(p)
+    }
+    0
+}

@@ -1,0 +1,92 @@
+namespace css
+
+priv fn text_of(sel: str) -> str {
+    let a = dom.Atoms.new()
+    let .Some(s) = parse_selectors(sel, mut a) else { return "!" }
+    let out = ""
+    push_selectors(mut out, s, a)
+    out
+}
+priv fn spec_of(sel: str) -> u32 {
+    let a = dom.Atoms.new()
+    let .Some(s) = parse_selectors(sel, mut a) else { return 0 }
+    s.sels[0].spec
+}
+
+const PAGE: str = r#"<html id="h"><body id="b"><div id="a" class="x y" data-k="one two"><p id="p1" lang="en-US">t</p><p id="p2" class="x"></p><span id="s1"><a id="l" href="/x">go</a></span><p id="p3"></p></div><form id="f"><input id="i1" type="checkbox" checked/><input id="i2" placeholder="p"/><input id="i3" required value="v" disabled/><fieldset id="fs" disabled><legend id="lg"><input id="i4"/></legend><input id="i5"/></fieldset><select id="se"><option id="o1" selected>1</option><option id="o2">2</option></select></form><svg id="sv" viewBox="0"><path id="pa"/></svg></body></html>"#
+
+test "combinators, classes and attributes" {
+    let d = test_tree(PAGE)
+    assert found(mut d, "div p") == "p1 p2 p3" && found(mut d, "body > p") == "" && found(mut d, "#p1 + p") == "p2"
+    assert found(mut d, "#p1 ~ p") == "p2 p3" && found(mut d, ".x.y") == "a" && found(mut d, "DIV") == "a"
+    assert found(mut d, "[data-k~=two]") == "a" && found(mut d, "[data-k=TWO]") == "" && found(mut d, "[data-k='ONE TWO' i]") == "a"
+    assert found(mut d, "[lang|=en]") == "p1" && found(mut d, "[href^='/'][href$=x][href*='/x']") == "l" && found(mut d, "[href^='']") == ""
+    assert found(mut d, "[type=CHECKBOX]") == "i1" && found(mut d, "[viewBox]") == "sv" && found(mut d, "svg|a") == "!"
+    assert found(mut d, "p, span > a") == "p1 p2 l p3"
+    assert found(mut d, "html body div.x > span a") == "l"
+}
+
+test "structural pseudo-classes" {
+    let d = test_tree(PAGE)
+    assert found(mut d, ":root") == "h" && found(mut d, "#a > :first-child") == "p1" && found(mut d, "#a > :last-child") == "p3"
+    assert found(mut d, "#a > :nth-child(2n+1)") == "p1 s1" && found(mut d, "#a > :nth-child(-n + 2)") == "p1 p2" && found(mut d, "#a > :nth-last-child(1)") == "p3"
+    assert found(mut d, "#a p:nth-of-type(3)") == "p3" && found(mut d, "#a > :nth-child(2 of p)") == "p2" && found(mut d, "#a > span:only-of-type") == "s1"
+    assert found(mut d, "p:empty") == "p2 p3" && found(mut d, "#a :only-child") == "l"
+    assert found(mut d, ":nth-child(n+)") == "!" && found(mut d, ":nth-child(2 n)") == "!" && found(mut d, "#a > :nth-child(EVEN)") == "p2 p3"
+}
+
+test "is, not, where, has" {
+    let d = test_tree(PAGE)
+    assert found(mut d, "#a > :not(p)") == "s1" && found(mut d, ":is(#p1, .x, !!)") == "a p1 p2" && found(mut d, ":not(!!)") == "!"
+    assert found(mut d, "div:has(> span a)") == "a" && found(mut d, "div:has(> a)") == "" && found(mut d, "p:has(+ span)") == "p2" && found(mut d, "p:has(~ span)") == "p1 p2"
+    assert found(mut d, "#a > :not(:last-child)") == "p1 p2 s1" && found(mut d, "form:has(:checked)") == "f" && found(mut d, ":where(div, span)") == "a s1"
+}
+
+test "form states" {
+    let d = test_tree(PAGE)
+    assert found(mut d, ":checked") == "i1 o1" && found(mut d, ":disabled") == "i3 fs i5" && found(mut d, "input:enabled") == "i1 i2 i4"
+    assert found(mut d, ":placeholder-shown") == "i2" && found(mut d, ":required") == "i3" && found(mut d, "a:any-link") == "l" && found(mut d, "a:visited") == ""
+    assert found(mut d, "input:read-write") == "i2 i4" && found(mut d, ":focus") == "" && found(mut d, "input:-webkit-autofill") == ""
+    d.hover = d.peek_id(d.atoms.intern("l"))
+    assert found(mut d, ":hover") == "h b a s1 l"
+    assert found(mut d, ":lang(en)") == "p1 " || found(mut d, ":lang(en)") == "p1"
+}
+
+test "invalid selectors" {
+    for s in ["", "a >", "> a", "a,,b", ".", "#1", "a:unknown", "::nope", "a::before b", ":is", "[a", "[a=]", "a[b!=c]", "::-moz-x", "a:not()", ":nth-child()", "..a", "a..b"] {
+        let r = text_of(s)
+        assert (r == "!") == (s != "[a")
+    }
+}
+
+test "serialization and specificity" {
+    assert text_of("DIV.a#b >p~q  +  r , *") == "DIV.a#b > p ~ q + r, *"
+    assert text_of("a:nth-child( 2n + 1 ):NOT(.b)::BEFORE") == "a:nth-child(2n+1):not(.b)::before"
+    assert text_of("[a='b' i]:has(>c)") == "[a=\"b\" i]:has(> c)" && text_of("a:before") == "a::before"
+    assert text_of(".md\\:w-1\\/2") == ".md\\:w-1\\/2" && text_of(":is()") == ":is()"
+    assert spec_of("#a .b c") == 1048576 + 1024 + 1 && spec_of(":where(#a) c") == 1 && spec_of(":is(#a, b)") == 1048576 && spec_of("a::before") == 2
+    assert spec_of(":nth-child(1 of .a)") == 2048
+}
+
+test "nesting" {
+    let a = dom.Atoms.new()
+    let .Some(p) = parse_selectors(".a, #b", mut a) else { assert false; return }
+    let .Some(s) = parse_rule_selectors("&:hover, .c, > .d, .e &", mut a, .Some(p)) else { assert false; return }
+    let out = ""
+    push_selectors(mut out, s, a)
+    assert out == "&:hover, & .c, & > .d, .e &"
+    assert s.sels[1].spec == 1048576 + 1024
+    let .Some(w) = parse_rule_selectors(":where(& > :not(:last-child))", mut a, .Some(p)) else { assert false; return }
+    assert w.sels[0].spec == 0 && w.parts.len() == 1
+}
+
+test "the selector cache" {
+    let d = test_tree(PAGE)
+    let c = SelectorCache.new()
+    let i = c.id("p", mut d.atoms)
+    assert i == c.id("p", mut d.atoms) && i.is_some() && c.id("p >", mut d.atoms).is_none()
+    let .Some(s) = c.selectors(i ?? 0) else { assert false; return }
+    assert query_first(d, d.root, s) == d.peek_id(d.atoms.intern("p1"))
+    let .Some(q) = parse_selectors("div", mut d.atoms) else { assert false; return }
+    assert closest(d, d.peek_id(d.atoms.intern("l")), q) == d.peek_id(d.atoms.intern("a"))
+}
