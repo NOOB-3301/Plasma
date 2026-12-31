@@ -1,0 +1,78 @@
+/// The techniques current utility frameworks lean on, all in one sheet: layers with a fallback layer, registered
+/// properties, `:host` beside `:root`, colors in Oklch, `color-mix()`, nested rules and media ranges.
+namespace css
+
+const UTILITIES: str = """
+@layer properties;
+@layer theme, base, components, utilities;
+@layer theme { :root, :host { --spacing: 0.25rem; --red: oklch(63.7% 0.237 25.331); --text-sm: 0.875rem; --text-sm--line-height: calc(1.25 / 0.875); --width-md: 28rem; } }
+@layer base {
+  *, ::after, ::before, ::backdrop { box-sizing: border-box; margin: 0; padding: 0; border: 0 solid; }
+  ::placeholder { opacity: 1; color: currentcolor; @supports (color: color-mix(in lab, red, red)) { color: color-mix(in oklab, currentcolor 50%, transparent); } }
+}
+@layer utilities {
+  .m-n1 { margin-top: calc(var(--spacing) * -1); }
+  .p-4 { padding: calc(var(--spacing) * 4); }
+  .stack { :where(& > :not(:last-child)) { --tw-space: 0; margin-block-start: calc(calc(var(--spacing) * 4) * var(--tw-space)); margin-block-end: calc(calc(var(--spacing) * 4) * calc(1 - var(--tw-space))); } }
+  .small { font-size: var(--text-sm); line-height: var(--tw-leading, var(--text-sm--line-height)); }
+  .half { width: calc(1 / 2 * 100%); }
+  .red-50 { background-color: color-mix(in srgb, oklch(63.7% 0.237 25.331) 50%, transparent); @supports (color: color-mix(in lab, red, red)) { background-color: color-mix(in oklab, var(--red) 50%, transparent); } }
+  .shadow { --tw-shadow: 0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)); box-shadow: var(--tw-ring), var(--tw-shadow); }
+  .blur { --tw-blur: blur(8px); filter: var(--tw-blur,) var(--tw-bright,); }
+  .bright { --tw-bright: brightness(50%); filter: var(--tw-blur,) var(--tw-bright,); }
+  .fade { --tw-pos: to right in oklab; background-image: linear-gradient(var(--tw-pos), red, blue 80%); }
+  .hover\\:big { &:hover { @media (hover: hover) { width: 99px; } } }
+  .md\\:wide { @media (width >= 48rem) { width: var(--width-md); } }
+  .xl\\:wide { @media (width >= 80.1rem) { width: 1px; } }
+  .dark\\:ink { &:where(.dark, .dark *) { color: #fff; } }
+  .open\\:turn { &[data-state="open"] { rotate: 180deg; } }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: safe center; }
+}
+@property --tw-space { syntax: "*"; inherits: false; initial-value: 0; }
+@property --tw-ring { syntax: "*"; inherits: false; initial-value: 0 0 #0000; }
+@property --tw-blur { syntax: "*"; inherits: false; }
+@property --tw-bright { syntax: "*"; inherits: false; }
+@layer properties { @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) { *, ::before { --tw-ring: 0 0 #f00; } } }
+"""
+
+/// `property: value` for the first element `sel` finds.
+priv fn look(mut s: Styles, mut d: dom.Doc, sel: str, props: str) -> str {
+    let .Some(q) = parse_selectors(sel, mut d.atoms) else { return "bad selector" }
+    let n = query_first(d, d.root, q)
+    let vs: Vec<str> = []
+    for p in props.split(" ") { vs.push(s.computed_value(mut d, n, .None, p, .None)) }
+    std.text.join(vs, "; ")
+}
+
+test "a utility sheet from end to end" {
+    let d = test_tree("<html><body class=\"dark\"><div id=\"a\" class=\"p-4 m-n1 small half red-50 shadow md:wide xl:wide dark:ink\"></div><div id=\"b\" class=\"stack blur bright fade hover:big\"><p id=\"b1\" class=\"bright\"></p><p id=\"b2\"></p></div><div id=\"c\" class=\"grid-3 open:turn\" data-state=\"open\"></div></body></html>")
+    let s = Styles.new()
+    let id = s.add_sheet(mut d, UTILITIES.clone(), 0, "", "")
+    s.use_sheets(mut d, [id])
+    s.update(mut d, Env {})
+    assert look(mut s, mut d, "#a", "padding margin-top font-size line-height width color") == "16px; -4px; 14px; 20px; 448px; rgb(255, 255, 255)"
+    assert look(mut s, mut d, "#a", "background-color") == "oklab(0.637 0.214213 0.1014 / 0.5)"
+    assert look(mut s, mut d, "#a", "box-shadow") == "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0.1) 0px 1px 3px 0px"
+    assert look(mut s, mut d, "#b", "filter width") == "blur(8px) brightness(0.5); auto"
+    assert look(mut s, mut d, "#b", "background-image") == "linear-gradient(to right in oklab, rgb(255, 0, 0), rgb(0, 0, 255) 80%)"
+    assert look(mut s, mut d, "#b1", "margin-bottom margin-top filter") == "16px; 0px; brightness(0.5)"
+    assert look(mut s, mut d, "#b2", "margin-bottom filter") == "0px; none"
+    assert look(mut s, mut d, "#c", "display grid-template-columns align-items rotate") == "grid; repeat(3, minmax(0px, 1fr)); safe center; 180deg"
+}
+
+test "large integers stay exact" {
+    let d = test_tree("<html><body><i id=\"a\" style=\"z-index: 2147483647; order: 99999999999; outline: auto\"></i></body></html>")
+    let s = Styles.new()
+    s.update(mut d, Env {})
+    assert look(mut s, mut d, "#a", "z-index order outline-style") == "2147483647; 2147483647; auto"
+    let .Some(q) = parse_selectors("#a", mut d.atoms) else { return }
+    assert s.get(query_first(d, d.root, q)).z_index == .Some(2147483647)
+}
+
+test "colors taken apart and mixed" {
+    let d = test_tree("<html><body><i id=\"a\" style=\"color: rgb(from red r g b); background-color: rgb(from currentcolor r 128 b); outline-color: contrast-color(white); caret-color: color-mix(in hsl, hsl(40deg 50% 50%), hsl(60deg 50% 50%))\"></i></body></html>")
+    let s = Styles.new()
+    s.update(mut d, Env {})
+    assert look(mut s, mut d, "#a", "color outline-color caret-color") == "color(srgb 1 0 0); rgb(0, 0, 0); color(srgb 0.75 0.666667 0.25)"
+    assert look(mut s, mut d, "#a", "background-color") == "color(srgb 1 0.501961 0)"
+}

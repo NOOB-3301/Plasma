@@ -668,7 +668,7 @@ pub fn push_colorf(mut out: str, x: ColorF) {
     })
     for i in 0u64..3 {
         if i > 0 { out.push(" ") }
-        if x.none & (1u8 << i.to_u8()) != 0 { out.push("none") } else { push_num_plain(mut out, x.c[i].to_f32().to_f64()) }
+        if x.none & (1u8 << i.to_u8()) != 0 { out.push("none") } else { push_num_plain(mut out, if abs(x.c[i]) < 1e-9 { 0.0 } else { x.c[i].to_f32().to_f64() }) }
     }
     if x.none & 8 != 0 { out.push(" / none") }
     else if x.a != 1.0 {

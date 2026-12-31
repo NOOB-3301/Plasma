@@ -299,6 +299,8 @@ priv fn any_order(ls: Vec<P>, mut c: Cur, mut vs: Vec<Val>) -> bool {
         let hit = false
         for i in 0..ls.len() {
             if got[i].is_some() { continue }
+            // `auto` is the style's before it is the color's.
+            if ls[i] is .OutlineColor && got[1].is_none() && c.peek_ws().kind is .Ident && c.is_ident("auto") { continue }
             if take(ls[i], mut c) is .Some(v) {
                 got[i] = .Some(v)
                 hit = true
