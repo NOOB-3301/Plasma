@@ -28,6 +28,15 @@ pub fn Context.new() -> Context {
     }
 }
 
+/// What `document.cookie` reads on a page at `u`.
+pub fn Context.document_cookie(c: Context, u: std.url.Url, wall_ms: i64) -> str { c.jar.header_for(u, .Script, wall_ms) }
+
+/// An assignment to `document.cookie`. The error says why the cookie was refused.
+pub fn Context.set_document_cookie(mut c: Context, u: std.url.Url, text: str, wall_ms: i64) -> Result<(), str> {
+    c.jar_version += 1
+    c.jar.set_from_header(u, text, wall_ms, false, false)
+}
+
 pub struct Options {
     ignore_tls_errors: bool = false
     /// PEM certificates to trust besides the system's.
@@ -267,7 +276,7 @@ pub fn Loop.poll(mut l: Loop, timeout_ms: u64) -> Vec<Event> needs { Io } {
     }
 }
 
-/// When the loop next has something to do by itself, in [[Loop.now]] milliseconds.
+/// When the loop next has something to do by itself, in milliseconds of `Clock.now()`; `u64.MAX` for never.
 pub fn Loop.next_deadline(l: Loop) -> u64 {
     let out = l.dns.next_deadline()
     for t in l.txs {
