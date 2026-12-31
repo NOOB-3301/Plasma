@@ -129,7 +129,8 @@ pub fn show_value(mut rt: js.Rt, v: u64, depth: u32) -> str {
     let o: u64 = js.ref_of(v)
     let kind: u64 = rt.kind(o)
     if kind == js.K_ERROR { return rt.error_text(v) }
-    if rt.has_flag(o, js.F_CALLABLE) { let s: str = rt.describe(v); return if s == "function" { "f()" } else if s.starts_with("class ") { s } else { "f $s()" } }
+    if rt.has_flag(o, js.F_CALLABLE) { let s: str = rt.describe(v); return if s == "function" { "f()" } else if s.starts_with("class ") { s } else if s.starts_with("f ") || s.ends_with("()") { s } else { "$s()" } }
+    if o == rt.global { return "Window" }
     let n: u32 = node_of(rt, v)
     if n != 0 { return show_node(rt, n) }
     if rt.host_tag(v) == TAG_EVENT { let t: u64 = slot(rt, v, SLOT_TYPE); let name: str = rt.classes[event_class(rt, v)].name.clone(); return "$name(${rt.to_utf8(t)})" }

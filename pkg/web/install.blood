@@ -1,4 +1,14 @@
 /// Every class and global of the bindings, in one list. Class numbers are places in it.
+///
+/// What the driver calls, in the order things happen:
+/// - `install`, then the parser with `touched` after each step and `run_classic` for its scripts; `take_written` after each.
+/// - Answers to `Page.out`: `on_script_text`, `on_module_done`, `on_style`, `on_image`, `on_font`, `on_preload`,
+///   `on_load_failed`, `on_net`; `on_traverse` and `on_storage` for history and other tabs.
+/// - `fire_document`, `fire_window`, `fire_node` for a document's own events; `before_unload` and `on_unload` when it goes.
+/// - Between looks at the network: `run_due` until false, `report_events`, `load_requests`; `next_due` says how long to sleep.
+/// - A person's input, all trusted: `mouse_move`, `mouse_down`, `mouse_up`, `mouse_wheel`, `key_down`, `key_up`, `type_text`,
+///   `fill`, `choose_options`, `choose_files`, `focus_node`, `reveal`, `paste_text`.
+/// `Kit` does all this for documents without a network.
 namespace web
 
 const FIRST: u32 = js.C_LIBRARY_END
