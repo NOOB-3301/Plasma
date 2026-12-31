@@ -12,7 +12,7 @@ const PG_LARGE: u8 = 254       // first page of a cell bigger than any class
 const PG_LARGE_MORE: u8 = 253
 const PG_RESERVED: u8 = 252
 /// The first collection waits until this many words were allocated.
-const GC_MIN: u64 = 4_194_304
+const GC_MIN: u64 = 1_048_576
 
 // Cell kinds that are not objects.
 pub const K_STR: u64 = 1       // payload = length in UTF-16 units, see string.blood

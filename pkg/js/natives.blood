@@ -146,6 +146,11 @@ pub fn Rt.lazy_value(mut rt: Rt, o: u64, name: str, f: fn(mut Rt, Args) -> u64, 
     rt.def(o, k, LAZY0 | LAZY_CALL | (rt.natives.len() - 1), attrs)
 }
 
+/// Adds number constants as WebIDL has them: enumerable, fixed. Call it for the constructor and the prototype.
+pub fn Rt.constants(mut rt: Rt, o: u64, list: [(str, i32)]) {
+    for (name, v) in list { let k: u32 = rt.atom(name); rt.def(o, k, int(v), E) }
+}
+
 /// Sets `o[Symbol.toStringTag]`.
 pub fn Rt.tag(mut rt: Rt, o: u64, name: str) { let v: u64 = rt.str(name); rt.def(o, SYM_toStringTag, v, C) }
 
@@ -301,7 +306,57 @@ pub fn Rt.hook_host(mut rt: Rt, tag: u32, move h: HostHooks) {
     rt.host_hooks[tag] = .Some(h)
 }
 
+/// The wrapper of a DOM node, made on first use. One node has one wrapper for as long as a script can tell:
+/// the collector keeps it while the node is in the document, or while any wrapper of its detached tree is in use.
+pub fn Rt.node_wrapper(mut rt: Rt, node: u32, class: u32, tag: u32) -> u64 {
+    if node == 0 { return NULL }
+    let w: u32 = rt.page.doc.nodes[node].wrapper
+    if w != 0 { return OBJ0 | w.to_u64() }
+    let v: u64 = rt.new_host(class, tag, node)
+    rt.page.doc.nodes[node].wrapper = ref_of(v).to_u32()
+    v
+}
+
+// ---- Calling back
+
+/// Calls a script's callback for the host, as an event or a timer does: an error goes to the `events` list
+/// instead of the caller, and when no script is running below, the queued promise jobs run afterwards.
+/// Answers what the callback returned, UNDEF when it threw.
+pub fn Rt.callback_call(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 {
+    let mark: u64 = rt.root_mark()
+    let v: u64 = rt.call(f, this, args)
+    if v == EXC {
+        v = UNDEF
+        if !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
+    }
+    if rt.depth == 0 {
+        rt.root(v)
+        rt.run_jobs()
+        rt.unroot_to(mark)
+    }
+    v
+}
+
+/// The prototype for iterators of a host class, `Headers Iterator` and the like, with their `next`. Make one per
+/// class, keep it with `persist`, and pass it to `host_iter`.
+pub fn Rt.host_iter_proto(mut rt: Rt, tag: str) -> u64 { rt.iter_proto(tag, host_iter_next) }
+
 // ---- Arguments
+
+/// `options.name`, or UNDEF when `options` is missing. EXC when a getter threw or it isn't an object.
+pub fn Rt.option(mut rt: Rt, options: u64, name: str) -> u64 {
+    if is_nullish(options) { return UNDEF }
+    if !is_obj(options) { return rt.throw_type("The options argument is not an object") }
+    rt.get_named(options, name)
+}
+
+/// Throws the TypeError browsers give when a call has too few arguments. False when it threw.
+pub fn Rt.need_args(mut rt: Rt, a: Args, n: u32, what: str) -> bool {
+    if a.n >= n { return true }
+    let s: str = if n == 1 { "" } else { "s" }
+    rt.throw_type("Failed to execute '$what': $n argument$s required, but only ${a.n} present.")
+    false
+}
 
 /// The object to build in a constructor: the prototype comes from `new.target`. Throws when the
 /// constructor was called without `new`, or reading `prototype` threw; check for 0.

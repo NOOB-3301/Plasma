@@ -213,6 +213,7 @@ pub struct Rt {
     pub steps: u64 = 0             // safepoints passed, in units of POLL
     pub max_steps: u64 = std.u64.MAX // stop with an uncatchable error after this many
     pub stopped: bool = false
+    pub gc_always: bool = false    // collect at every safepoint, to find values that aren't rooted
     pub stack_limit: u64 = 10      // Error.stackTraceLimit
     pub yielded: bool = false      // the last `run` ended at a yield or await, not a return
     pub key_lists: Vec<u32> = []   // count, then keys: object literals and templates

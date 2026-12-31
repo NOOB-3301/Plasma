@@ -899,8 +899,7 @@ fn Rt.is_dda(rt: Rt, v: u64) -> bool { (v >> 48) == TAG_OBJ && (rt.heap[v & 0xFF
 @inline(never)
 fn Rt.safepoint(mut rt: Rt) -> bool {
     if rt.want_gc { rt.collect() }
-    rt.poll = POLL
-    rt.steps += 1
+    rt.poll = if rt.gc_always { rt.want_gc = true; 1 } else { rt.steps += 1; POLL }
     if rt.steps > rt.max_steps { rt.stopped = true; rt.exc = UNDEF; return false }
     true
 }

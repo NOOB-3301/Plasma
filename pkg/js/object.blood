@@ -309,10 +309,10 @@ fn Rt.call_setter(mut rt: Rt, acc: u64, recv: u64, x: u64) -> u64 {
 
 /// CreateDataProperty on an object the caller knows is ordinary and extensible (one it just made).
 @inline
-pub fn Rt.put(mut rt: Rt, o: u64, k: u32, v: u64) { rt.def(ref_of(o), k, v, WEC) }
+pub fn Rt.put(mut rt: Rt, obj: u64, k: u32, v: u64) { rt.def(ref_of(obj), k, v, WEC) }
 
 /// `put` for a name written in Blood.
-pub fn Rt.put_named(mut rt: Rt, o: u64, name: str, v: u64) { let k: u32 = rt.atom(name); rt.def(ref_of(o), k, v, WEC) }
+pub fn Rt.put_named(mut rt: Rt, obj: u64, name: str, v: u64) { let k: u32 = rt.atom(name); rt.def(ref_of(obj), k, v, WEC) }
 
 /// Creates or overwrites an own data property without any checks.
 pub fn Rt.def(mut rt: Rt, o: u64, k: u32, v: u64, attrs: u32) {

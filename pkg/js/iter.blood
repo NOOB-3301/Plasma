@@ -230,7 +230,7 @@ fn Rt.map_iter(mut rt: Rt, class: u64, m: u64) -> u64 { let t: u64 = rt.heap[ref
 /// and answers the next value, ABSENT at the end, or EXC. Make objects with `host_iter`.
 pub fn Rt.add_iterator(mut rt: Rt, step: fn(mut Rt, u64) -> u64) -> u32 { rt.steppers.push(step); (rt.steppers.len() - 1).to_u32() }
 
-/// An iterator for walker `w` with the array iterator's prototype behaviour and its own state.
+/// An iterator for walker `w`. `proto` is an object index, see `host_iter_proto`; `state` lands in the object's [3].
 pub fn Rt.host_iter(mut rt: Rt, w: u32, proto: u64, state: u64) -> u64 { rt.new_iter_with(IT_HOST + w.to_u64(), proto, state, int(0), UNDEF) }
 
 /// One step of a K_ITER object: a value, ABSENT when done, or EXC.

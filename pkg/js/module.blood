@@ -483,8 +483,8 @@ fn Rt.import_kind(mut rt: Rt, o: u64) -> Option<str> {
 /// Completes an `import()`: evaluates `m`, whose graph is loaded, and settles the promise the script holds.
 pub fn Rt.finish_import(mut rt: Rt, ticket: u32, m: u32) {
     let p: u64 = rt.held_value(ticket)
-    rt.release(ticket)
     let done: u64 = rt.evaluate_module(m)
+    rt.release(ticket)
     if done == EXC { let e: u64 = rt.take_exc(); rt.reject_promise(p, e); return }
     let info: u64 = rt.new_array([p, int(m.to_i32())])
     rt.on_settled(done, "import", import_ran, import_threw, info)

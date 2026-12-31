@@ -1,8 +1,8 @@
 /// Runs the test262 suite and prints the pass rate per directory and why tests failed.
 ///
-///     blood run --release jstools.test262.main -- CHECKOUT PATH... [--width N] [--not PATH]... [--all-features]
+///     blood run --release jstools.test262.main -- CHECKOUT PATH... [--width N] [--not PATH]... [--gc]
 ///
-/// A PATH is below `test/`, like `language/statements`. Tests run in child processes, so that one that
+/// `--gc` collects at every safepoint of the tests, which is slow. A PATH is below `test/`, like `language/statements`. Tests run in child processes, so that one that
 /// crashes the engine counts as one failure. Every failure is listed in `/tmp/test262-failures.txt`.
 namespace jstools.test262
 
@@ -104,7 +104,7 @@ fn thrown(mut rt: js.Rt) -> (str, str) {
 }
 
 /// "" when it passed, else why not.
-fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
     let rt: js.Rt = jstools.host.new_rt()
     jstools.host.add_shim(mut rt)
     rt.max_steps = 400
@@ -125,6 +125,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map
             if rt.run_script(s, n) == js.EXC { let (_, t): (str, str) = thrown(mut rt); return "harness $n: $t" }
         }
     }
+    if gc { rt.gc_always = true; rt.poll = 1 }
     let phase: str = "parse"
     let r: u64 = js.UNDEF
     if m.module {
@@ -166,7 +167,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map
     ""
 }
 
-fn worker(root: str, list: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn worker(root: str, list: str, from: u64, to: u64, gc: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let cache: Map<str, str> = Map.new()
     let i: u64 = 0
     let all: str = std.sys.Fs.read_text(list)?
@@ -180,8 +181,8 @@ fn worker(root: str, list: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.
         for f in m.features { for s in SKIPPED { if f == s { why = "skip $f" } } }
         if why == "" {
             let full: str = "$root/test/$path"
-            if m.module || m.raw || !m.only_strict { let w: str = run_one(root, full, src, m, false, mut cache); if w != "" { why = "fail $w" } }
-            if why == "" && !m.module && !m.raw && !m.no_strict { let w: str = run_one(root, full, src, m, true, mut cache); if w != "" { why = "fail strict: $w" } }
+            if m.module || m.raw || !m.only_strict { let w: str = run_one(root, full, src, m, false, gc, mut cache); if w != "" { why = "fail $w" } }
+            if why == "" && !m.module && !m.raw && !m.no_strict { let w: str = run_one(root, full, src, m, true, gc, mut cache); if w != "" { why = "fail strict: $w" } }
         }
         let out: str = if why == "" { "ok" } else { why.replace("\n", " ") }
         std.sys.Stdio.write_out("${i - 1} $out\n")?
@@ -214,18 +215,20 @@ struct Tally { ok: u64 = 0, bad: u64 = 0, skip: u64 = 0 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let args: Vec<str> = std.os.args()
-    if args.len() == 5 && args[0] == "--worker" {
-        worker(args[1], args[2], args[3].parse_u64() ?? 0, args[4].parse_u64() ?? 0)?
+    if args.len() == 6 && args[0] == "--worker" {
+        worker(args[1], args[2], args[3].parse_u64() ?? 0, args[4].parse_u64() ?? 0, args[5] == "gc")?
         return 0
     }
     if args.len() < 2 { std.sys.Stdio.write_out("usage: test262 CHECKOUT PATH... [--width N] [--not PATH]...\n")?; return 2 }
     let root: str = args[0].clone()
     let width: u64 = 2
+    let gc: bool = false
     let not: Vec<str> = []
     let dirs: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--width" { width = args[i + 1].parse_u64() ?? 2; i += 2; continue }
+        if args[i] == "--gc" { gc = true; i += 1; continue }
         if args[i] == "--not" { not.push(args[i + 1].clone()); i += 2; continue }
         dirs.push(args[i].clone())
         i += 1
@@ -243,7 +246,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
         let cmds: Vec<std.sys.Command> = []
         for (a, b) in todo {
             let c: std.sys.Command = std.sys.command(me)
-            c.args = ["--worker", root.clone(), list.clone(), "$a", "$b"]
+            c.args = ["--worker", root.clone(), list.clone(), "$a", "$b", if gc { "gc" } else { "" }]
             c.timeout_ns = 100_000_000_000
             cmds.push(c)
         }

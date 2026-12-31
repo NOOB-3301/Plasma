@@ -11,8 +11,8 @@ test "literals" {
 }
 
 test "templates" {
-    assert sloppy("`a`; `a$${b}c$${`$${d}`}`; f`x\\u`; f`a\\n$${1}`; ``; o.p`q`") == "(template \"a\") (template \"a\" b \"c\" (template \"\" d \"\") \"\") (tag f (template undefined raw \"x\\u\")) (tag f (template \"a\n\" raw \"a\\n\" 1.0 \"\")) (template \"\") (tag (. o p) (template \"q\"))"
-    assert sloppy("`a\r\nb`") == "(template \"a\nb\" raw \"a\nb\")"
+    assert sloppy("`a`; `a$${b}c$${`$${d}`}`; f`x\\u`; f`a\\n$${1}`; ``; o.p`q`") == "\"a\" (template \"a\" b \"c\" (template \"\" d \"\") \"\") (tag f (template undefined raw \"x\\u\")) (tag f (template \"a\n\" raw \"a\\n\" 1.0 \"\")) \"\" (tag (. o p) (template \"q\"))"
+    assert sloppy("`a\r\nb`") == "\"a\nb\""
     assert sloppy("`\\u`") == "error: Invalid Unicode escape sequence @1"
     assert sloppy("`\\01`") == "error: Octal escape sequences are not allowed in template strings @1"
     assert sloppy("`abc") == "error: Unterminated template literal @0"

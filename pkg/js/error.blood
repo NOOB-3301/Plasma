@@ -62,17 +62,23 @@ fn Rt.error_name(mut rt: Rt, start: u64) -> u64 {
     UNDEF
 }
 
-/// The innermost frames, as `function id | source position << 32`; a native is its number with bit 31 set.
+/// The innermost frames, two words each: `function id | source position << 32`, and the receiver's class name
+/// for a method, else UNDEF.
 fn Rt.stack_frames(rt: Rt, max: u64, skip: u32) -> Vec<u64> {
     let out: Vec<u64> = []
     let base: u64 = rt.base
     let pc: u64 = rt.pc
     let left: u32 = skip
-    while base != 0 && out.len() < max {
+    while base != 0 && out.len() < max * 2 {
         let f: u64 = rt.stack[base - 1]
         if rt.is_kind(f, K_FUNC) {
             let id: u64 = rt.fn_of(ref_of(f))
-            if left > 0 { left -= 1 } else { out.push(id | (rt.position_at(id.to_u32(), pc).to_u64() << 32)) }
+            if left > 0 { left -= 1 } else {
+                out.push(id | (rt.position_at(id.to_u32(), pc).to_u64() << 32))
+                let this: u64 = rt.stack[base]
+                let plain: bool = !is_obj(this) || ref_of(this) == rt.global || (rt.fns[id].flags & (FN_CTOR | FN_ARROW)) != 0 || rt.fns[id].node == 1
+                out.push(if plain { UNDEF } else { rt.class_name_of(ref_of(this)) })
+            }
         }
         let r: u64 = rt.stack[base - 4]
         pc = r & 0xFFFF_FFFF
@@ -121,19 +127,22 @@ fn Rt.stack_text(mut rt: Rt, o: u64) -> u64 {
 fn Rt.frames_text(mut rt: Rt, c: u64, head: str) -> u64 {
     let out: str = head.clone()
     let n: u64 = rt.heap[c] & 0xFFFF_FFFF
-    for i in 2..n {
-        let w: u64 = rt.heap[c + 1 + i]
-        out.push(rt.frame_text(w))
+    let i: u64 = 2
+    while i < n {
+        let (w, class): (u64, u64) = (rt.heap[c + 1 + i], rt.heap[c + 2 + i])
+        out.push(rt.frame_text(w, class))
+        i += 2
     }
     rt.str(out)
 }
 
-fn Rt.frame_text(mut rt: Rt, w: u64) -> str {
+fn Rt.frame_text(mut rt: Rt, w: u64, class: u64) -> str {
     let f: FnInfo = rt.fns[w & 0xFFFF_FFFF]
     let (line, col): (u32, u32) = rt.line_col(f.unit, (w >> 32).to_u32())
     let url: str = rt.units[f.unit].url.clone()
     let v: u64 = rt.key_str(f.name)
     let name: str = rt.to_utf8(v)
+    if is_str(class) { name = "${rt.to_utf8(class)}.${if name.len() == 0 { "<anonymous>" } else { name.clone() }}" }
     if f.node == 1 && (f.flags & FN_EVAL) == 0 || name.len() == 0 { return "\n    at $url:$line:$col" }
     let pre: str = if (f.flags & FN_CTOR) != 0 { "new " } else { if (f.flags & FN_ASYNC) != 0 { "async " } else { "" } }
     "\n    at $pre$name ($url:$line:$col)"
@@ -155,25 +164,28 @@ pub fn Rt.describe(mut rt: Rt, v: u64) -> str {
         }
         return "function"
     }
-    // The constructor's name, found without running scripts.
+    let n: u64 = rt.class_name_of(o)
+    if is_str(n) { return "#<${rt.to_utf8(n)}>" }
+    "#<Object>"
+}
+
+/// The name of an object's constructor, found without running scripts; UNDEF when there is none.
+fn Rt.class_name_of(rt: Rt, o: u64) -> u64 {
     let p: u64 = o
     while p != 0 && rt.kind(p) != K_PROXY {
         let i: u32 = rt.find(rt.shape_of(p), A_constructor)
         if i != NONE {
             let c: u64 = rt.heap[rt.slot_at(p, i)]
-            if rt.is_kind(c, K_FUNC) {
-                let n: u64 = rt.key_str(rt.fns[rt.fn_of(ref_of(c))].name)
-                return "#<${rt.to_utf8(n)}>"
-            }
-            if rt.is_kind(c, K_NATIVE) {
-                let n: u64 = rt.key_str(rt.natives[rt.heap[ref_of(c) + 2]].name)
-                return "#<${rt.to_utf8(n)}>"
-            }
-            break
+            // Object's own constructor may not exist yet.
+            let k: u32 = if c >= LAZY0 && c < CELL0 { if (c & LAZY_MASK).to_u32() == C_OBJECT { A_Object } else { A_Function } }
+                else if rt.is_kind(c, K_FUNC) { rt.fns[rt.fn_of(ref_of(c))].name }
+                else if rt.is_kind(c, K_NATIVE) { rt.natives[rt.heap[ref_of(c) + 2]].name }
+                else { return UNDEF }
+            return if is_index(k) || rt.atoms[k].s == 0 { UNDEF } else { STR0 | rt.atoms[k].s.to_u64() }
         }
         p = rt.proto_of(p)
     }
-    "#<Object>"
+    UNDEF
 }
 
 /// An uncaught error as a console shows it: the stack when there is one, else the value.

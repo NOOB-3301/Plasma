@@ -1,0 +1,104 @@
+/// Collections: what must survive, what must go, and wrappers of DOM nodes.
+namespace js
+
+/// Runs a script while collecting at every safepoint.
+fn ev_gc(src: str) -> str { let rt: Rt = fresh(); rt.gc_always = true; rt.poll = 1; ev_in(mut rt, src) }
+
+test "values in use survive a collection at every call" {
+    assert ev_gc("const f = (n) => n ? { n, next: f(n - 1), s: 'x' + n, a: [n, [n]] } : null; let o = f(30), t = ''; for (let p = o; p; p = p.next) t += p.s.length + p.a[1][0]; t.length") == "53"
+    assert ev_gc("function* g(n) { for (let i = 0; i < n; i++) yield { i, s: `$${i}!` } } const m = new Map(); for (const x of g(40)) m.set(x.s, x); [...m.values()].reduce((a, x) => a + x.i, 0)") == "780"
+    assert ev_gc("var out; (async () => { let s = 0; for (let i = 0; i < 20; i++) s += await new Promise((r) => r({ then(f) { f(i) } })); out = s })()") == "190"
+    assert ev_gc("class A { #x = [1]; get x() { return this.#x } } class B extends A { y = super.x.concat(2) } const { y: [a, b] } = new B; new Error(a + '' + b).stack, new Function('return [1].map(x => x + 1)')()[0]") == "2"
+}
+
+test "garbage goes and memory is used again" {
+    let rt: Rt = fresh()
+    assert ev_in(mut rt, "let keep = []; for (let i = 0; i < 400000; i++) { const o = { i, a: [i], s: 'item ' + i }; if (i % 1000 == 0) keep.push(o) } keep.length + keep[399].s") == "400item 399000"
+    assert rt.gc.collections > 0
+    // All of it together would need more than 6 million words.
+    assert rt.heap.len() < 3_000_000
+    assert rt.bytes.len() < 8_000_000
+}
+
+test "strings share, join and compact without changing" {
+    let rt: Rt = fresh()
+    assert ev_in(mut rt, "let s = ''; for (let i = 0; i < 50000; i++) s += i % 10; let parts = []; for (let i = 0; i < 1000; i++) parts.push(s[i] + 'ü' + s[i + 1] + 'long enough to be kept as a rope ' + i); s = parts[999]; parts = null; let junk; for (let k = 0; k < 300000; k++) junk = 'some text that is thrown away ' + k; s") == "9ü0long enough to be kept as a rope 999"
+}
+
+test "weak collections let go of dead keys only" {
+    let rt: Rt = fresh()
+    assert ev_in(mut rt, "globalThis.k = {}; globalThis.w = new WeakMap([[k, 'kept']]); globalThis.chain = new WeakMap(); (() => { let a = {}; w.set(a, 'gone'); chain.set(k, a); globalThis.r = new WeakRef(a); globalThis.d = new WeakRef({}) })(); 0") == "0"
+    rt.collect()
+    // `a` lives through `chain`, whose key lives.
+    assert ev_in(mut rt, "[w.get(k), w.get(chain.get(k)), r.deref() === chain.get(k), d.deref()].join()") == "kept,gone,true,"
+    assert ev_in(mut rt, "chain.delete(k); 1") == "1"
+    rt.collect()
+    assert ev_in(mut rt, "[String(r.deref()), w.get(k)].join()") == "undefined,kept"
+}
+
+test "a finalizer runs after its object is gone" {
+    let rt: Rt = fresh()
+    assert ev_in(mut rt, "globalThis.log = []; globalThis.reg = new FinalizationRegistry((v) => log.push(v)); (() => { reg.register({}, 'a'); const t = {}; reg.register({}, 'b', t); reg.unregister(t); globalThis.live = {}; reg.register(live, 'c') })(); 0") == "0"
+    rt.collect()
+    rt.run_jobs()
+    assert ev_in(mut rt, "log.join()") == "a"
+}
+
+/// A document `<div><p>` with the div connected, and a detached `<ul><li>`.
+fn page_with_trees() -> (Rt, u32, u32, u32, u32) {
+    let rt: Rt = fresh()
+    let html: dom.Ns = .Html
+    let div: u32 = rt.page.doc.new_element(rt.page.doc.atoms.intern("div"), html)
+    let p: u32 = rt.page.doc.new_element(rt.page.doc.atoms.intern("p"), html)
+    let ul: u32 = rt.page.doc.new_element(rt.page.doc.atoms.intern("ul"), html)
+    let li: u32 = rt.page.doc.new_element(rt.page.doc.atoms.intern("li"), html)
+    let root: u32 = rt.page.doc.root
+    rt.page.doc.append(root, div)
+    rt.page.doc.append(div, p)
+    rt.page.doc.append(ul, li)
+    (move rt, div, p, ul, li)
+}
+
+test "wrappers of nodes in the document stay" {
+    let (rt, div, p, ul, li) = page_with_trees()
+    let v: u64 = rt.node_wrapper(p, C_OBJECT, 1)
+    rt.put_named(v, "mine", int(7))
+    let _u: u64 = rt.node_wrapper(ul, C_OBJECT, 1)
+    rt.collect()
+    assert rt.page.doc.nodes[p].wrapper == ref_of(v).to_u32()
+    assert rt.get_named(rt.node_wrapper(p, C_OBJECT, 1), "mine") == int(7)
+    assert rt.host_payload(v) == p
+    // Nothing holds the detached list's wrapper, so it went and the node says so.
+    assert rt.page.doc.nodes[ul].wrapper == 0 && rt.page.doc.nodes[li].wrapper == 0
+    // Once out of the document, the wrapper needs a user as well.
+    rt.page.doc.remove(div)
+    rt.collect()
+    assert rt.page.doc.nodes[p].wrapper == 0
+}
+
+test "one live wrapper keeps those of its whole detached tree" {
+    let (rt, div, p, ul, li) = page_with_trees()
+    let _: (u32, u32) = (div, p)
+    let u: u64 = rt.node_wrapper(ul, C_OBJECT, 1)
+    rt.put_named(u, "mine", int(1))
+    let l: u64 = rt.node_wrapper(li, C_OBJECT, 1)
+    let h: u32 = rt.persist(l)
+    rt.collect()
+    assert rt.page.doc.nodes[ul].wrapper == ref_of(u).to_u32()
+    assert rt.get_named(rt.node_wrapper(ul, C_OBJECT, 1), "mine") == int(1)
+    rt.release(h)
+    rt.collect()
+    assert rt.page.doc.nodes[ul].wrapper == 0 && rt.page.doc.nodes[li].wrapper == 0
+}
+
+test "a listener that points back at its node doesn't keep it" {
+    let (rt, div, p, ul, li) = page_with_trees()
+    let _: (u32, u32, u32) = (div, p, li)
+    let u: u64 = rt.node_wrapper(ul, C_OBJECT, 1)
+    let list: u64 = rt.new_array([u])
+    rt.set_host_value(u, list)
+    let used: u64 = rt.gc.live
+    rt.collect()
+    assert rt.page.doc.nodes[ul].wrapper == 0
+    let _u: u64 = used
+}

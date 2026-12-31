@@ -27,7 +27,7 @@ pub enum Kind {
     Str             // a = index into Ast.strs
     BigInt          // a = index into Ast.strs (decimal digits)
     Regex           // a = strs index of the body, b = strs index of the flags
-    Template        // a = list of cooked strs indexes (u32.MAX = undefined), b = list of raw strs indexes, c = list of expression nodes
+    Template        // (one without ${} that isn't tagged is a Str) a = list of cooked strs indexes (u32.MAX = undefined), b = list of raw strs indexes, c = list of expression nodes
     TaggedTemplate  // a = tag node, b = Template node
     True
     False

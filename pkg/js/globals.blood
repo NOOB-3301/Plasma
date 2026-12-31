@@ -34,6 +34,8 @@ pub const C_SHAREDARRAYBUFFER: u32 = 29
 pub const C_DATAVIEW: u32 = 30
 pub const C_TYPEDARRAY: u32 = 31    // %TypedArray%, not a global
 pub const C_INT8ARRAY: u32 = 32     // then the element types in T_* order
+/// The first number free for classes registered later.
+pub const C_LIBRARY_END: u32 = 44
 
 // Intrinsics: `rt.intrinsic(I_*)` makes one when first asked.
 pub const I_OBJECT_PROTO: u64 = 0

@@ -1,0 +1,157 @@
+/// The examples of docs/natives.md, and the rules they teach.
+namespace js
+
+// ---- A class with state in Blood: `new Counter(5)`
+
+const TAG_COUNTER: u32 = 1
+
+fn counter_ctor(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.ctor_proto(a, COUNTER)
+    if p == 0 { return EXC }
+    let .Some(n) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    rt.new_host_from(p, TAG_COUNTER, n.to_u32())
+}
+fn counter_init(mut rt: Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "add", f: counter_add, len: 1 },
+        .{ name: "value", f: counter_value, kind: GETTER },
+        .{ name: "@@toPrimitive", f: counter_value, len: 1 },
+    ])
+    rt.tag(p, "Counter")
+    rt.constants(c, [("MAX", 100)])
+}
+fn counter_this(mut rt: Rt, a: Args) -> bool {
+    if rt.host_tag(a.this) == TAG_COUNTER { return true }
+    rt.throw_type("Illegal invocation")
+    false
+}
+fn counter_add(mut rt: Rt, a: Args) -> u64 {
+    if !counter_this(mut rt, a) { return EXC }
+    let .Some(n) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let o: u64 = ref_of(a.this)
+    rt.heap[o + 2] = rt.heap[o + 2] + n.to_u64()
+    a.this
+}
+fn counter_value(mut rt: Rt, a: Args) -> u64 {
+    if !counter_this(mut rt, a) { return EXC }
+    uint(rt.host_payload(a.this).to_u64())
+}
+/// The first class registered after the built-in ones.
+const COUNTER: u32 = C_LIBRARY_END
+
+fn with_counter() -> Rt {
+    let rt: Rt = fresh()
+    let id: u32 = rt.add_class(Class.new("Counter", 1, counter_ctor, counter_init))
+    assert id == COUNTER
+    rt
+}
+
+test "a class defined in Blood" {
+    let rt: Rt = with_counter()
+    assert ev_in(mut rt, "const c = new Counter(5); [c.add(2) === c, c.value, c + 1, Counter.MAX, String(Object.prototype.toString.call(c)), Counter.name, Counter.length, c.add.name].join()") == "true,7,8,100,[object Counter],Counter,1,add"
+    assert ev_in(mut rt, "class D extends Counter { twice() { return this.value * 2 } } new D(4).twice()") == "8"
+    assert ev_in(mut rt, "Counter(1)") == "TypeError: Constructor Counter requires 'new'"
+    assert ev_in(mut rt, "Counter.prototype.add.call({}, 1)") == "TypeError: Illegal invocation"
+}
+
+test "the C_ numbers and the registered classes agree" {
+    let rt: Rt = fresh()
+    assert rt.classes[C_PROMISE].name == "Promise"
+    assert rt.classes[C_REGEXP].name == "RegExp"
+    assert rt.classes.len() == C_LIBRARY_END.to_u64()
+}
+
+// ---- Options, calling back, iterating, promises
+
+fn each_twice(mut rt: Rt, a: Args) -> u64 {
+    if !rt.need_args(a, 1, "eachTwice") { return EXC }
+    let limit: u64 = rt.option(rt.arg(a, 2), "limit")
+    if limit == EXC { return EXC }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_callable(f) { return rt.throw_type("The callback is not a function") }
+    // The result lives across calls of the script, so it is rooted. That ends when this function returns.
+    let out: u64 = rt.new_array([])
+    rt.root(out)
+    let left: i64 = if is_int(limit) { as_int(limit).to_i64() } else { std.i64.MAX }
+    let r: u64 = rt.iterate(rt.arg(a, 0)) { rt, x =>
+        if left == 0 { return FALSE }
+        left -= 1
+        let v: u64 = rt.call(f, UNDEF, [x, x])
+        if v == EXC { return EXC }
+        rt.array_push(out, v)
+        TRUE
+    }
+    if r == EXC { EXC } else { out }
+}
+
+test "options, callbacks and iterables" {
+    let rt: Rt = fresh()
+    let g: u64 = rt.global
+    rt.method(g, "eachTwice", 2, each_twice)
+    assert ev_in(mut rt, "eachTwice(new Set([1, 2, 3]), (a, b) => a + b, { limit: 2 }).join()") == "2,4"
+    assert ev_in(mut rt, "eachTwice()") == "TypeError: Failed to execute 'eachTwice': 1 argument required, but only 0 present."
+    assert ev_in(mut rt, "eachTwice([1], () => { throw new RangeError('no') })") == "RangeError: no"
+    assert ev_in(mut rt, "let closed = 0; try { eachTwice({ [Symbol.iterator]: () => ({ next: () => ({ value: 1 }), return() { closed++; return {} } }) }, () => { throw 1 }) } catch {} closed") == "1"
+}
+
+fn later(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    let p: u64 = rt.new_promise()
+    let _h: u32 = rt.persist(p)
+    p
+}
+
+test "a promise the host settles" {
+    let rt: Rt = fresh()
+    let g: u64 = rt.global
+    rt.method(g, "later", 0, later)
+    assert ev_in(mut rt, "var out = 'waiting'; later().then((v) => { out = v })") == "waiting"
+    let p: u64 = rt.held_value(0)
+    rt.release(0)
+    let v: u64 = rt.str("done")
+    rt.resolve_promise(p, v)
+    assert ev_in(mut rt, "1") == "done"
+}
+
+test "callback_call reports errors and runs jobs" {
+    let rt: Rt = fresh()
+    let f: u64 = rt.run_script("var out; (x) => { Promise.resolve().then(() => { out = x }); throw new Error('late') }", "t.js")
+    assert rt.callback_call(f, UNDEF, [int(3)]) == UNDEF
+    assert rt.events.len() == 1 && rt.events[0] is .Uncaught(_)
+    assert ev_in(mut rt, "0") == "3"
+}
+
+fn odd_step(mut rt: Rt, it: u64) -> u64 {
+    let n: i32 = as_int(rt.heap[it + 4])
+    if n >= as_int(rt.heap[it + 3]) { return ABSENT }
+    rt.heap[it + 4] = int(n + 1)
+    int(n * 2 + 1)
+}
+
+test "an iterator walked by Blood" {
+    let rt: Rt = fresh()
+    let w: u32 = rt.add_iterator(odd_step)
+    let p: u64 = rt.host_iter_proto("Odd Iterator")
+    let i: u64 = rt.host_iter(w, ref_of(p), int(4))
+    let _i: u64 = rt.set_named(OBJ0 | rt.global, "odds", i)
+    assert ev_in(mut rt, "[...odds].join() + odds.next().done + odds") == "1,3,5,7true[object Odd Iterator]"
+}
+
+// ---- A live list: `list[0]`, `list.length`
+
+fn list_own(mut rt: Rt, o: u64, k: u32) -> Desc {
+    if is_index(k) && index_of(k) < 3 { return data_desc(uint(index_of(k) * 10), W | E | C) }
+    let _: u64 = rt.top + o
+    Desc {}
+}
+fn list_set(mut rt: Rt, o: u64, k: u32, v: u64) -> u64 { let _: (u64, u64) = (rt.top + o, v); if is_index(k) { FALSE } else { ABSENT } }
+fn list_delete(mut rt: Rt, o: u64, k: u32) -> u64 { let _: u64 = rt.top + o; if is_index(k) { FALSE } else { ABSENT } }
+fn list_keys(mut rt: Rt, o: u64, mut out: Vec<u32>) { let _: u64 = rt.top + o; for i in 0u64..3 { out.push(index_key(i)) } }
+
+test "a host object with its own indexed properties" {
+    let rt: Rt = with_counter()
+    rt.hook_host(7, HostHooks { own: list_own, set: list_set, delete: list_delete, keys: list_keys })
+    let v: u64 = rt.new_host(COUNTER, 7, 0)
+    let _v: u64 = rt.set_named(OBJ0 | rt.global, "list", v)
+    assert ev_in(mut rt, "list[0] = 5; list.extra = 1; [list[2], list[3], 1 in list, 9 in list, delete list[0], Object.keys(list).join('/')].join()") == "20,,true,false,false,0/1/2/extra"
+}

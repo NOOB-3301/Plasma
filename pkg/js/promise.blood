@@ -49,7 +49,12 @@ pub fn Rt.resolve_promise(mut rt: Rt, p: u64, v: u64) {
         rt.settle(p, e, P_REJECTED)
         return
     }
+    // Reading `then` can run a script.
+    let mark: u64 = rt.root_mark()
+    rt.root(p)
+    rt.root(v)
     let t: u64 = rt.get(v, A_then)
+    rt.unroot_to(mark)
     if t == EXC { if rt.stopped { return }; let e: u64 = rt.take_exc(); rt.settle(p, e, P_REJECTED); return }
     if !rt.is_callable(t) { rt.settle(p, v, P_FULFILLED); return }
     rt.push_job(Job { kind: JOB_THENABLE, a: p, b: v, c: t })
