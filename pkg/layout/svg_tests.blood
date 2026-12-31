@@ -1,0 +1,33 @@
+namespace layout
+
+priv fn bounds(d: str) -> str {
+    let p = raster.Path {}
+    parse_path(d, mut p)
+    if path_box(p) is .Some(r) { show_rect(r) } else { "" }
+}
+
+test "path data: relative steps, packed numbers, smooth curves and arcs" {
+    assert bounds("M10 10h20v10H10z") == "10 10 20 10"
+    assert bounds("m1-2 3.5.5l-1 1") == "1 -2 3.5 1.5"
+    assert bounds("M0 0C0 10 10 10 10 0") == "0 0 10 7.5"
+    assert bounds("M0 0Q5 10 10 0T20 0") == "0 -5 20 10"
+    // Two half circles with packed flags.
+    assert bounds("M2 12a10 10 0 1120 0 10 10 0 11-20 0") == "2 2 20 20"
+    assert bounds("M5 5 bad") == "5 5 0 0"
+}
+
+test "transform lists" {
+    let m = parse_transform("translate(10,5) scale(2) rotate(90 1 1)")
+    let (x, y) = m.apply(1.0, 0.0)
+    assert (x - 14.0).abs() < 0.001 && (y - 7.0).abs() < 0.001
+}
+
+test "shapes are placed by the viewBox and answer for rectangles and hits" {
+    let p = page_at("<svg id=s viewBox=\"0 0 24 24\" width=48 height=48 style=\"w:48;h:48\"><g id=g><circle id=c cx=12 cy=12 r=6></circle><rect id=r x=0 y=0 width=4 height=4></rect></g></svg>", 400.0, 300.0)
+    assert p.at("s") == "0 0 48 48"
+    assert p.at("c") == "12 12 24 24"
+    assert p.at("g") == "0 0 36 36"
+    assert p.hit(24.0, 24.0) == "c"
+    assert p.hit(4.0, 4.0) == "r"
+    assert p.hit(13.0, 13.0) == "s"
+}

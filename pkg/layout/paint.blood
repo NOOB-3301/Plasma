@@ -37,7 +37,7 @@ pub struct Clip {
 pub struct Paint {
     pub items: Vec<PaintItem> = []
     pub clips: Vec<Clip> = []
-    pub xfs: Vec<Matrix> = []
+    pub xfs: Vec<raster.Mat> = []
 }
 
 /// Where a box and its content are painted.
@@ -65,7 +65,7 @@ priv struct Painter {
 
 /// The paint order of the whole document.
 pub fn Tree.paint(mut t: Tree, e: Env) -> Paint {
-    let p = Painter { out: Paint { clips: [Clip { parent: 0, xf: 0, r: Rect {}, b: 0 }], xfs: [Matrix {}] }, at: Vec.filled(t.b.len(), Place {}) }
+    let p = Painter { out: Paint { clips: [Clip { parent: 0, xf: 0, r: Rect {}, b: 0 }], xfs: [raster.Mat {}] }, at: Vec.filled(t.b.len(), Place {}) }
     let (sx, sy) = t.scroll_of(e, 1)
     p.at[1] = Place { cx: -sx, cy: -sy }
     let r = t.b[1].first
@@ -128,8 +128,8 @@ priv fn place(mut t: Tree, e: Env, mut p: Painter, b: u32, ctx: u32) {
         me.y += dy
     }
     if transformed(e, x) {
-        let m = Matrix { e: me.x, f: me.y }.times(matrix_of(e, x)).times(Matrix { e: -me.x, f: -me.y })
-        p.out.xfs.push(p.out.xfs[me.xf].times(m))
+        let m = raster.Mat { e: me.x, f: me.y }.mul(matrix_of(e, x)).mul(raster.Mat { e: -me.x, f: -me.y })
+        p.out.xfs.push(p.out.xfs[me.xf].mul(m))
         me.xf = (p.out.xfs.len() - 1).to_u32()
     }
     me.cx = me.x
@@ -397,7 +397,7 @@ fn hit_item(mut t: Tree, e: Env, x: f32, y: f32, text_only: bool) -> Option<Pain
         i -= 1
         let q = p.items[i]
         if q.kind is .Push | .Pop | .Outline | .Marker | .Content { continue }
-        let .Some((lx, ly)) = p.xfs[q.xf].back(x, y) else { continue }
+        let .Some((lx, ly)) = unmap(p.xfs[q.xf], x, y) else { continue }
         let target = q.b
         let inside = false
         if q.kind == .Frag {
@@ -423,7 +423,7 @@ fn clipped_in(t: Tree, e: Env, p: Paint, clip: u32, x: f32, y: f32) -> bool {
     let c = clip
     while c != 0 {
         let q = p.clips[c]
-        let .Some((lx, ly)) = p.xfs[q.xf].back(x, y) else { return false }
+        let .Some((lx, ly)) = unmap(p.xfs[q.xf], x, y) else { return false }
         if !in_rounded(e, t.b[q.b], q.r, true, lx, ly) { return false }
         c = q.parent
     }
@@ -431,15 +431,21 @@ fn clipped_in(t: Tree, e: Env, p: Paint, clip: u32, x: f32, y: f32) -> bool {
 }
 
 /// `elementFromPoint`: the frontmost element at a viewport point, 0 outside the viewport. Text and
-/// pseudo-elements answer with their element. Inside an svg this names the svg, not the shape.
+/// pseudo-elements answer with their element. Inside an svg it is the shape.
 pub fn Tree.hit(mut t: Tree, e: Env, x: f32, y: f32) -> u32 {
     if x < 0.0 || y < 0.0 || x >= t.vw || y >= t.vh { return 0 }
     if hit_item(mut t, e, x, y, false) is .Some(q) {
         if q.kind == .Frag { return t.b[t.ifcs[t.b[q.b].ifc].frags[q.frag].b].own }
+        if t.b[q.b].kind == .Replaced && e.doc.nodes[t.b[q.b].node].ns == dom.Ns.Svg && unmap(xf_of(mut t, e, q.b), x, y) is .Some((lx, ly)) {
+            let n = svg_hit(t, e, q.b, lx, ly)
+            if n != 0 { return n }
+        }
         return t.b[q.b].own
     }
     e.doc.html()
 }
+
+priv fn xf_of(mut t: Tree, e: Env, b: u32) -> raster.Mat { t.box_matrix(e, b) }
 
 /// The element a click on the middle of `node` would land on: `node` itself, something inside it, or what
 /// covers it. 0 when the middle is outside the viewport or `node` has no box.

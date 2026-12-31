@@ -289,6 +289,7 @@ pub struct Tree {
     pub natural: Map<u32, Natural> = Map.new() // loaded image sizes by element, see `set_natural`
     pub controls: Map<u32, Natural> = Map.new() // default content size of form controls, by box
     pub oofs: Vec<u32> = []
+    pub svg_texts: Map<u32, SvgText> = Map.new() // by `<text>` or `<tspan>` element
     pub subs: Map<u32, SubTracks> = Map.new() // tracks subgrids got from their parents, by box
     pub vw: f32 = 0.0
     pub vh: f32 = 0.0

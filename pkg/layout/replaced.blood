@@ -149,6 +149,7 @@ pub fn measure_control<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut 
     if doc.nodes[node].ns == dom.Ns.Svg {
         n = Natural { w: attr_px(doc, node, dom.names.WIDTH), h: attr_px(doc, node, dom.names.HEIGHT) }
         t.controls.insert(b, n)
+        read_svg(mut t, doc, s, mut f, node)
         return
     }
     match doc.nodes[node].name {

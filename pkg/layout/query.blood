@@ -4,22 +4,8 @@
 /// sticky positioning and transforms applied, unless a name says otherwise.
 namespace layout
 
-/// A 2D affine map: x' = a x + c y + e, y' = b x + d y + f.
-@derive(Copy, Eq, Show)
-pub struct Matrix { pub a: f32 = 1.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 1.0, pub e: f32 = 0.0, pub f: f32 = 0.0 }
-
-/// `m` applied after `n`.
-pub fn Matrix.times(m: Matrix, n: Matrix) -> Matrix {
-    Matrix {
-        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
-        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
-    }
-}
-
-pub fn Matrix.at(m: Matrix, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
-
 /// The point `m` maps to (x, y); None when `m` flattens everything.
-pub fn Matrix.back(m: Matrix, x: f32, y: f32) -> Option<(f32, f32)> {
+pub fn unmap(m: raster.Mat, x: f32, y: f32) -> Option<(f32, f32)> {
     let det = m.a * m.d - m.b * m.c
     if det == 0.0 || nan(det) { return .None }
     let p = x - m.e
@@ -28,11 +14,11 @@ pub fn Matrix.back(m: Matrix, x: f32, y: f32) -> Option<(f32, f32)> {
 }
 
 /// The rectangle around `r` mapped by `m`.
-pub fn Matrix.bounds(m: Matrix, r: Rect) -> Rect {
-    let (x0, y0) = m.at(r.x, r.y)
-    let (x1, y1) = m.at(r.x + r.w, r.y)
-    let (x2, y2) = m.at(r.x, r.y + r.h)
-    let (x3, y3) = m.at(r.x + r.w, r.y + r.h)
+pub fn map_rect(m: raster.Mat, r: Rect) -> Rect {
+    let (x0, y0) = m.apply(r.x, r.y)
+    let (x1, y1) = m.apply(r.x + r.w, r.y)
+    let (x2, y2) = m.apply(r.x, r.y + r.h)
+    let (x3, y3) = m.apply(r.x + r.w, r.y + r.h)
     let l = fmin(fmin(x0, x1), fmin(x2, x3))
     let u = fmin(fmin(y0, y1), fmin(y2, y3))
     Rect { x: l, y: u, w: fmax(fmax(x0, x1), fmax(x2, x3)) - l, h: fmax(fmax(y0, y1), fmax(y2, y3)) - u }
@@ -48,27 +34,27 @@ pub fn Rect.union(a: Rect, b: Rect) -> Rect {
 pub fn env(doc: view dom.Doc, styles: view css.Styles, init: view css.Computed) -> Env from { doc, styles, init } { Env { doc, styles, init } }
 
 /// The box's `transform`, about its origin, in its own border-box space.
-pub fn matrix_of(e: Env, x: Bx) -> Matrix {
+pub fn matrix_of(e: Env, x: Bx) -> raster.Mat {
     let s = sty(e, x)
     let ox = or0(px(e, s.transform_x, x.w))
     let oy = or0(px(e, s.transform_y, x.h))
-    let m = Matrix { e: ox, f: oy }
+    let m = raster.Mat { e: ox, f: oy }
     for op in e.styles.pool.transform(s.transform) {
         let n = match op {
-            .Translate(a, b) => Matrix { e: or0(px(e, a, x.w)), f: or0(px(e, b, x.h)) }
-            .Scale(a, b) => Matrix { a, d: b }
+            .Translate(a, b) => raster.Mat { e: or0(px(e, a, x.w)), f: or0(px(e, b, x.h)) }
+            .Scale(a, b) => raster.Mat { a, d: b }
             .Rotate(deg) => {
                 let r = deg.to_f64() * std.f64.PI / 180.0
                 let c = std.f64.cos(r).to_f32()
                 let q = std.f64.sin(r).to_f32()
-                Matrix { a: c, b: q, c: -q, d: c }
+                raster.Mat { a: c, b: q, c: -q, d: c }
             }
-            .Skew(a, b) => Matrix { c: std.f64.tan(a.to_f64() * std.f64.PI / 180.0).to_f32(), b: std.f64.tan(b.to_f64() * std.f64.PI / 180.0).to_f32() }
-            .Matrix(a, b, c, d, p, q) => Matrix { a, b, c, d, e: p, f: q }
+            .Skew(a, b) => raster.Mat { c: std.f64.tan(a.to_f64() * std.f64.PI / 180.0).to_f32(), b: std.f64.tan(b.to_f64() * std.f64.PI / 180.0).to_f32() }
+            .Matrix(a, b, c, d, p, q) => raster.Mat { a, b, c, d, e: p, f: q }
         }
-        m = m.times(n)
+        m = m.mul(n)
     }
-    m.times(Matrix { e: -ox, f: -oy })
+    m.mul(raster.Mat { e: -ox, f: -oy })
 }
 
 @inline fn transformed(e: Env, x: Bx) -> bool { has(x.flags, CB_FIXED) && x.kind != .Viewport && sty(e, x).transform != 0 }
@@ -146,8 +132,8 @@ fn sticky_shift(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
 }
 
 /// The map from the content space of box `b` (where its children's positions count from) to the viewport.
-pub fn Tree.content_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
-    let m = Matrix {}
+pub fn Tree.content_matrix(mut t: Tree, e: Env, b: u32) -> raster.Mat {
+    let m = raster.Mat {}
     let c = b
     let from_child = true
     while true {
@@ -157,7 +143,7 @@ pub fn Tree.content_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
             m.f -= sy
         }
         if c == 1 || c == 0 { return m }
-        if transformed(e, t.b[c]) { m = matrix_of(e, t.b[c]).times(m) }
+        if transformed(e, t.b[c]) { m = matrix_of(e, t.b[c]).mul(m) }
         m.e += t.b[c].x
         m.f += t.b[c].y
         if has(t.b[c].flags, CB) && sty(e, t.b[c]).position == css.Position.Sticky {
@@ -180,27 +166,34 @@ pub fn Tree.content_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
 }
 
 /// The map from the border-box space of `b` to the viewport.
-pub fn Tree.box_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
+pub fn Tree.box_matrix(mut t: Tree, e: Env, b: u32) -> raster.Mat {
     let m = t.content_matrix(e, b)
     let (sx, sy) = t.scroll_of(e, b)
     // The box itself doesn't move with its content.
-    m.times(Matrix { e: sx, f: sy })
+    m.mul(raster.Mat { e: sx, f: sy })
 }
 
 /// `getClientRects()`: one rectangle per line for inline elements, one otherwise.
 pub fn Tree.client_rects(mut t: Tree, e: Env, node: u32) -> Vec<Rect> {
     let out: Vec<Rect> = []
     let b = t.box_of(node)
-    if b == 0 { return out }
+    if b == 0 {
+        let q = t.svg_box(e, node)
+        if q != 0 && svg_bounds(t, e, q, node) is .Some(r) {
+            let m = t.box_matrix(e, q)
+            out.push(map_rect(m, r))
+        }
+        return out
+    }
     if t.b[b].kind is .Inline | .Text | .Br {
         let c = t.space(t.b[b].rel)
         let m = t.content_matrix(e, c)
         let k = t.b[c].ifc
-        for f in t.ifcs[k].frags { if f.b == b { out.push(m.bounds(Rect { x: f.x, y: f.y, w: f.w, h: f.h })) } }
+        for f in t.ifcs[k].frags { if f.b == b { out.push(map_rect(m, Rect { x: f.x, y: f.y, w: f.w, h: f.h })) } }
         return out
     }
     let m = t.box_matrix(e, b)
-    out.push(m.bounds(Rect { w: t.b[b].w, h: t.b[b].h }))
+    out.push(map_rect(m, Rect { w: t.b[b].w, h: t.b[b].h }))
     out
 }
 
@@ -343,7 +336,7 @@ priv fn child_overflow(mut t: Tree, e: Env, c: u32) -> Rect {
         if s.overflow_x == .Clip { r = Rect { x: 0.0, w: x.w, ..r } }
         if s.overflow_y == .Clip { r = Rect { y: 0.0, h: x.h, ..r } }
     }
-    if transformed(e, x) { r = matrix_of(e, x).bounds(r) }
+    if transformed(e, x) { r = map_rect(matrix_of(e, x), r) }
     Rect { x: r.x + x.x, y: r.y + x.y, ..r }
 }
 
@@ -487,7 +480,7 @@ pub fn Tree.text_rects(mut t: Tree, e: Env, node: u32, from: u64, to: u64) -> Ve
             x1 = x
         }
         if nan(x0) { continue }
-        out.push(m.bounds(Rect { x: fmin(x0, x1), y: f.y, w: (x1 - x0).abs(), h: f.h }))
+        out.push(map_rect(m, Rect { x: fmin(x0, x1), y: f.y, w: (x1 - x0).abs(), h: f.h }))
         if a == z { break }
     }
     out
@@ -509,7 +502,7 @@ pub fn Tree.caret_at(mut t: Tree, e: Env, x: f32, y: f32) -> Option<(u32, u64)> 
     let c = t.space(q.b)
     let k = t.b[c].ifc
     if k == 0 { return .None }
-    let .Some((lx, ly)) = t.content_matrix(e, c).back(x, y) else { return .None }
+    let .Some((lx, ly)) = unmap(t.content_matrix(e, c), x, y) else { return .None }
     let best = std.f32.INFINITY
     let r: Option<(u32, u64)> = .None
     for f in t.ifcs[k].frags {
@@ -546,6 +539,10 @@ pub fn Tree.is_visible(mut t: Tree, e: Env, node: u32) -> bool {
     if !e.doc.is_element(node) || !e.styles.has(node) { return false }
     let b = t.box_of(node)
     if b == 0 {
+        if t.svg_box(e, node) != 0 {
+            let l = t.client_rects(e, node)
+            return e.styles.get(node).inh.visibility == css.Visibility.Visible && l.len() > 0 && l[0].w > 0.0 && l[0].h > 0.0
+        }
         if e.styles.get(node).display != css.Display.Contents { return false }
         let c = e.doc.flat_first(node)
         while c != 0 {

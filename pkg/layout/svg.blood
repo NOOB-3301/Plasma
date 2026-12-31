@@ -1,0 +1,667 @@
+/// The inside of an `<svg>`: shapes with their outlines and matrices, for painting, rectangles and hits.
+///
+/// Shapes are found again each time they are asked for: pages have many small icons that are seldom looked
+/// at closely. Geometry comes from attributes. What can't be shown goes to `Tree.unsupported`.
+namespace layout
+
+/// A shape to draw. Fill, stroke and opacity are those of `node`'s style, except inside a `<use>`, where
+/// inherited values that the shape doesn't set should come from `user`.
+pub struct SvgShape {
+    pub node: u32
+    pub user: u32 = 0                // the `<use>` element it was reached through, 0 = none
+    pub path: raster.Path = raster.Path {}
+    pub mat: raster.Mat = raster.Mat {}  // from the shape's units to the border box of the svg
+    pub text: bool = false           // a run of text: `Tree.svg_texts[node]` has its glyphs, `path` its box
+    pub clip: Option<Rect> = .None   // in the border box of the svg
+}
+
+/// Text of a `<text>` or `<tspan>`, shaped when boxes are built.
+pub struct SvgText { pub glyphs: Vec<raster.Glyph> = [], pub text: str = "", pub w: f32 = 0.0, pub fm: u32 = 0 }
+
+/// Every shape of the svg box `b`, back to front.
+pub fn Tree.svg_shapes(t: Tree, e: Env, b: u32) -> Vec<SvgShape> {
+    let out: Vec<SvgShape> = []
+    let x = t.b[b]
+    let w = x.w - x.bph()
+    let h = x.h - x.bpv()
+    let vb = view_box(e.doc, x.node)
+    let m = raster.Mat { e: x.b.l + x.p.l, f: x.b.t + x.p.t }.mul(fit_box(e.doc, x.node, vb, w, h))
+    let _ = walk_svg(t, e, x.node, 0, m, 0, mut out)
+    out
+}
+
+priv fn view_box(doc: dom.Doc, n: u32) -> Vec<f32> {
+    let .Some(v) = doc.attr(n, dom.names.VIEWBOX) else { return [] }
+    let l = numbers(v.to_owned())
+    if l.len() == 4 { l } else { [] }
+}
+
+/// The matrix from viewBox units to a `w` by `h` viewport.
+priv fn fit_box(doc: dom.Doc, n: u32, vb: Vec<f32>, w: f32, h: f32) -> raster.Mat {
+    if vb.len() != 4 || vb[2] <= 0.0 || vb[3] <= 0.0 { return raster.Mat {} }
+    let sx = w / vb[2]
+    let sy = h / vb[3]
+    let how = doc.attr_or_empty(n, dom.names.PRESERVEASPECTRATIO).to_owned()
+    if how.starts_with("none") { return raster.Mat { a: sx, d: sy, e: -vb[0] * sx, f: -vb[1] * sy } }
+    let k = if how.ends_with("slice") { fmax(sx, sy) } else { fmin(sx, sy) }
+    let ax: f32 = if how.contains("xMin") { 0.0 } else if how.contains("xMax") { 1.0 } else { 0.5 }
+    let ay: f32 = if how.contains("YMin") { 0.0 } else if how.contains("YMax") { 1.0 } else { 0.5 }
+    raster.Mat { a: k, d: k, e: (w - vb[2] * k) * ax - vb[0] * k, f: (h - vb[3] * k) * ay - vb[1] * k }
+}
+
+priv fn num_attr(doc: dom.Doc, n: u32, name: u32, of: f32) -> f32 {
+    let .Some(v) = doc.attr(n, name) else { return 0.0 }
+    let s = v.trim()
+    if s.ends_with("%") { return ((std.num.parse_f64(s[0..s.len() - 1]) ?? 0.0) / 100.0).to_f32() * of }
+    let k = s.len()
+    while k > 0 && !(s.byte(k - 1) >= '0' && s.byte(k - 1) <= '9' || s.byte(k - 1) == '.') { k -= 1 }
+    if k == 0 { return 0.0 }
+    (std.num.parse_f64(s[0..k]) ?? 0.0).to_f32()
+}
+
+/// Adds the shapes of `n` and its descendants. `m` maps the user space of `n`'s children.
+priv fn walk_svg(t: Tree, e: Env, n: u32, user: u32, m: raster.Mat, depth: u32, mut out: Vec<SvgShape>) {
+    let c = e.doc.nodes[n].first
+    while c != 0 {
+        if e.doc.is_element(c) && e.doc.nodes[c].ns == dom.Ns.Svg { svg_child(t, e, c, user, m, depth, mut out) }
+        c = e.doc.nodes[c].next
+    }
+}
+
+priv fn svg_child(t: Tree, e: Env, c: u32, user: u32, up: raster.Mat, depth: u32, mut out: Vec<SvgShape>) {
+    if depth > 40 || (e.styles.has(c) && e.styles.get(c).display == css.Display.None) || (!e.styles.has(c) && user == 0) { return }
+    let m = up.mul(own_matrix(e, c))
+    match e.doc.nodes[c].name {
+        dom.names.G | dom.names.A => walk_svg(t, e, c, user, m, depth + 1, mut out)
+        dom.names.SVG => {
+            let vb = view_box(e.doc, c)
+            let w = if e.doc.has_attr(c, dom.names.WIDTH) { num_attr(e.doc, c, dom.names.WIDTH, 100.0) } else if vb.len() == 4 { vb[2] } else { 0.0 }
+            let h = if e.doc.has_attr(c, dom.names.HEIGHT) { num_attr(e.doc, c, dom.names.HEIGHT, 100.0) } else if vb.len() == 4 { vb[3] } else { 0.0 }
+            let k = m.mul(raster.Mat { e: num_attr(e.doc, c, dom.names.X, 0.0), f: num_attr(e.doc, c, dom.names.Y, 0.0) }).mul(fit_box(e.doc, c, vb, w, h))
+            walk_svg(t, e, c, user, k, depth + 1, mut out)
+        }
+        dom.names.USE => {
+            let href = if e.doc.attr(c, dom.names.HREF) is .Some(v) { v.to_owned() } else { e.doc.attr_or_empty(c, dom.names.XLINK_HREF).to_owned() }
+            if !href.starts_with("#") { return }
+            let id = e.doc.atoms.lookup(href[1..]) ?? 0
+            let target = if id == 0 { 0 } else { e.doc.peek_id(id) }
+            if target == 0 { return }
+            let k = m.mul(raster.Mat { e: num_attr(e.doc, c, dom.names.X, 0.0), f: num_attr(e.doc, c, dom.names.Y, 0.0) })
+            if e.doc.nodes[target].name == dom.names.SYMBOL {
+                let vb = view_box(e.doc, target)
+                let w = if e.doc.has_attr(c, dom.names.WIDTH) { num_attr(e.doc, c, dom.names.WIDTH, 100.0) } else if vb.len() == 4 { 0.0 } else { 0.0 }
+                let h = if e.doc.has_attr(c, dom.names.HEIGHT) { num_attr(e.doc, c, dom.names.HEIGHT, 100.0) } else { 0.0 }
+                // Without a size a symbol fills the svg it is in.
+                if w == 0.0 || h == 0.0 {
+                    let (vw, vh) = viewport_of(t, e, c)
+                    if w == 0.0 { w = vw }
+                    if h == 0.0 { h = vh }
+                }
+                walk_svg(t, e, target, c, k.mul(fit_box(e.doc, target, vb, w, h)), depth + 1, mut out)
+            } else {
+                svg_child(t, e, target, c, k, depth + 1, mut out)
+            }
+        }
+        dom.names.TEXT | dom.names.TSPAN => {
+            if t.svg_texts.get_view(c) is .Some(s) {
+                let fl = t.fonts[s.fm]
+                let anchor = if e.styles.has(c) { e.styles.get(c).inh.text_anchor } else { 0 }
+                let x = num_attr(e.doc, c, dom.names.X, 0.0) + num_attr(e.doc, c, dom.names.DX, 0.0) - (if anchor == 1 { s.w / 2.0 } else if anchor == 2 { s.w } else { 0.0 })
+                let y = num_attr(e.doc, c, dom.names.Y, 0.0) + num_attr(e.doc, c, dom.names.DY, 0.0)
+                let q = raster.Path {}
+                q.rect(x, y - fl.ascent, s.w, fl.ascent + fl.descent)
+                if s.glyphs.len() > 0 { out.push(SvgShape { node: c, user, path: move q, mat: m, text: true }) }
+            }
+            walk_svg(t, e, c, user, m, depth + 1, mut out)
+        }
+        _ => {
+            let q = raster.Path {}
+            shape_path(e.doc, c, mut q)
+            if !q.is_empty() { out.push(SvgShape { node: c, user, path: move q, mat: m }) }
+        }
+    }
+}
+
+/// Size of the coordinate system the outer svg sets up.
+priv fn viewport_of(t: Tree, e: Env, n: u32) -> (f32, f32) {
+    let c = n
+    while c != 0 {
+        if e.doc.nodes[c].ns == dom.Ns.Svg && e.doc.nodes[c].name == dom.names.SVG {
+            let vb = view_box(e.doc, c)
+            if vb.len() == 4 { return (vb[2], vb[3]) }
+            let b = t.box_of(c)
+            if b != 0 { return (t.b[b].w - t.b[b].bph(), t.b[b].h - t.b[b].bpv()) }
+        }
+        c = e.doc.nodes[c].parent
+    }
+    (0.0, 0.0)
+}
+
+/// The `transform` attribute, or the CSS transform where one is set.
+priv fn own_matrix(e: Env, c: u32) -> raster.Mat {
+    if e.styles.has(c) && e.styles.get(c).transform != 0 {
+        let s = e.styles.get(c)
+        let x = Bx { kind: .Block, own: c, node: c }
+        // The origin is the svg's corner unless the style moves it by a length.
+        if s.transform_x.kind == .Pct { return matrix_of(e, x) }
+        return matrix_of(e, x)
+    }
+    let .Some(v) = e.doc.attr(c, dom.names.TRANSFORM) else { return raster.Mat {} }
+    parse_transform(v.to_owned())
+}
+
+/// An SVG transform list.
+pub fn parse_transform(s: str) -> raster.Mat {
+    let m = raster.Mat {}
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && !std.text.is_ascii_alpha(s.byte(i)) { i += 1 }
+        let a = i
+        while i < s.len() && std.text.is_ascii_alpha(s.byte(i)) { i += 1 }
+        let name = s[a..i]
+        let z = s.find_from(")", i) ?? s.len()
+        if i >= s.len() || z <= i { break }
+        while i < z && s.byte(i) != '(' { i += 1 }
+        let v = path_numbers(s[std.num.min(i + 1, z)..z])
+        i = z + 1
+        let n = v.len()
+        let k = match name {
+            "translate" => if n > 0 { raster.Mat { e: v[0], f: if n > 1 { v[1] } else { 0.0 } } } else { raster.Mat {} }
+            "scale" => if n > 0 { raster.Mat { a: v[0], d: if n > 1 { v[1] } else { v[0] } } } else { raster.Mat {} }
+            "rotate" => {
+                if n >= 3 { raster.Mat { e: v[1], f: v[2] }.mul(raster.Mat.rotate(v[0])).mul(raster.Mat { e: -v[1], f: -v[2] }) } else if n > 0 { raster.Mat.rotate(v[0]) } else { raster.Mat {} }
+            }
+            "skewX" => if n > 0 { raster.Mat { c: tan_deg(v[0]) } } else { raster.Mat {} }
+            "skewY" => if n > 0 { raster.Mat { b: tan_deg(v[0]) } } else { raster.Mat {} }
+            "matrix" => if n == 6 { raster.Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else { raster.Mat {} }
+            _ => raster.Mat {}
+        }
+        m = m.mul(k)
+    }
+    m
+}
+
+priv fn tan_deg(d: f32) -> f32 { std.f64.tan(d.to_f64() * std.f64.PI / 180.0).to_f32() }
+
+/// The outline of a basic shape or path element; nothing for other elements.
+pub fn shape_path(doc: dom.Doc, c: u32, mut q: raster.Path) {
+    match doc.nodes[c].name {
+        dom.names.PATH => parse_path(doc.attr_or_empty(c, dom.names.D).to_owned(), mut q)
+        dom.names.RECT => {
+            let (x, y) = (num_attr(doc, c, dom.names.X, 0.0), num_attr(doc, c, dom.names.Y, 0.0))
+            let (w, h) = (num_attr(doc, c, dom.names.WIDTH, 0.0), num_attr(doc, c, dom.names.HEIGHT, 0.0))
+            if w <= 0.0 || h <= 0.0 { return }
+            let rx = if doc.has_attr(c, dom.names.RX) { num_attr(doc, c, dom.names.RX, 0.0) } else { num_attr(doc, c, dom.names.RY, 0.0) }
+            let ry = if doc.has_attr(c, dom.names.RY) { num_attr(doc, c, dom.names.RY, 0.0) } else { rx }
+            rx = fmin(rx, w / 2.0)
+            ry = fmin(ry, h / 2.0)
+            if rx > 0.0 && ry > 0.0 { q.round_rect(x, y, w, h, [rx, ry, rx, ry, rx, ry, rx, ry]) } else { q.rect(x, y, w, h) }
+        }
+        dom.names.CIRCLE => {
+            let r = num_attr(doc, c, dom.names.R, 0.0)
+            if r > 0.0 { q.ellipse(num_attr(doc, c, dom.names.CX, 0.0), num_attr(doc, c, dom.names.CY, 0.0), r, r) }
+        }
+        dom.names.ELLIPSE => {
+            let (rx, ry) = (num_attr(doc, c, dom.names.RX, 0.0), num_attr(doc, c, dom.names.RY, 0.0))
+            if rx > 0.0 && ry > 0.0 { q.ellipse(num_attr(doc, c, dom.names.CX, 0.0), num_attr(doc, c, dom.names.CY, 0.0), rx, ry) }
+        }
+        dom.names.LINE => {
+            q.move_to(num_attr(doc, c, dom.names.X1, 0.0), num_attr(doc, c, dom.names.Y1, 0.0))
+            q.line_to(num_attr(doc, c, dom.names.X2, 0.0), num_attr(doc, c, dom.names.Y2, 0.0))
+        }
+        dom.names.POLYGON | dom.names.POLYLINE => {
+            let v = path_numbers(doc.attr_or_empty(c, dom.names.POINTS).to_owned())
+            let i: u64 = 0
+            while i + 1 < v.len() {
+                if i == 0 { q.move_to(v[0], v[1]) } else { q.line_to(v[i], v[i + 1]) }
+                i += 2
+            }
+            if i > 0 && doc.nodes[c].name == dom.names.POLYGON { q.close() }
+        }
+        _ => {}
+    }
+}
+
+/// Numbers as path data writes them: `1-2.5.5e1` is four of them.
+pub fn path_numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let (v, next) = path_number(s, i)
+        if next == i {
+            i += 1
+        } else {
+            out.push(v)
+            i = next
+        }
+    }
+    out
+}
+
+/// One number at or after `at` (separators skipped); the position is unchanged when there is none.
+priv fn path_number(s: str, at: u64) -> (f32, u64) {
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == ',' || s.byte(i) == '\n' || s.byte(i) == '\t' || s.byte(i) == '\r') { i += 1 }
+    let a = i
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let digits = false
+    let v: f64 = 0.0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        v = v * 10.0 + (s.byte(i) - '0').to_f64()
+        i += 1
+        digits = true
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let k: f64 = 0.1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            v += k * (s.byte(i) - '0').to_f64()
+            k = k / 10.0
+            i += 1
+            digits = true
+        }
+    }
+    if !digits { return (0.0, at) }
+    if i + 1 < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') && (s.byte(i + 1) == '-' || s.byte(i + 1) == '+' || s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9') {
+        let j = i + 1
+        let neg = s.byte(j) == '-'
+        if s.byte(j) == '-' || s.byte(j) == '+' { j += 1 }
+        let n: i32 = 0
+        while j < s.len() && s.byte(j) >= '0' && s.byte(j) <= '9' && n < 400 {
+            n = n * 10 + (s.byte(j) - '0').to_i32()
+            j += 1
+        }
+        for _ in 0..n { v = if neg { v / 10.0 } else { v * 10.0 } }
+        i = j
+    }
+    if s.byte(a) == '-' { v = -v }
+    (v.to_f32(), i)
+}
+
+/// Reads path data into `q`. Stops at the first error, as browsers do.
+pub fn parse_path(s: str, mut q: raster.Path) {
+    let i: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0                // start of the subpath
+    let sy: f32 = 0.0
+    let cx: f32 = 0.0                // last control point, for smooth curves
+    let cy: f32 = 0.0
+    let last: u8 = 0
+    let cmd: u8 = 0
+    let v: [f32; 7] = [0.0f32; 7]
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if std.text.is_ascii_alpha(c) {
+            cmd = c
+            i += 1
+        } else if cmd == 0 { return } else if cmd == 'M' { cmd = 'L' } else if cmd == 'm' { cmd = 'l' }
+        let rel = std.text.is_ascii_lower(cmd)
+        let up = std.text.ascii_upper(cmd)
+        if up == 'Z' {
+            q.close()
+            x = sx
+            y = sy
+            last = up
+            cmd = 0
+            continue
+        }
+        let want: u64 = match up { 'M' | 'L' | 'T' => 2, 'H' | 'V' => 1, 'C' => 6, 'S' | 'Q' => 4, 'A' => 7, _ => 0 }
+        if want == 0 { return }
+        for k in 0..want {
+            if up == 'A' && (k == 3 || k == 4) {
+                // Flags may be written without separators.
+                while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == ',' || s.byte(i) == '\n' || s.byte(i) == '\t') { i += 1 }
+                if i >= s.len() || (s.byte(i) != '0' && s.byte(i) != '1') { return }
+                v[k] = if s.byte(i) == '1' { 1.0 } else { 0.0 }
+                i += 1
+                continue
+            }
+            let (n, next) = path_number(s, i)
+            if next == i { return }
+            v[k] = n
+            i = next
+        }
+        let ox = if rel { x } else { 0.0 }
+        let oy = if rel { y } else { 0.0 }
+        match up {
+            'M' => {
+                x = v[0] + ox
+                y = v[1] + oy
+                sx = x
+                sy = y
+                q.move_to(x, y)
+            }
+            'L' => {
+                x = v[0] + ox
+                y = v[1] + oy
+                q.line_to(x, y)
+            }
+            'H' => {
+                x = v[0] + ox
+                q.line_to(x, y)
+            }
+            'V' => {
+                y = v[0] + oy
+                q.line_to(x, y)
+            }
+            'C' => {
+                cx = v[2] + ox
+                cy = v[3] + oy
+                q.cubic_to(v[0] + ox, v[1] + oy, cx, cy, v[4] + ox, v[5] + oy)
+                x = v[4] + ox
+                y = v[5] + oy
+            }
+            'S' => {
+                let ax = if last == 'C' || last == 'S' { 2.0 * x - cx } else { x }
+                let ay = if last == 'C' || last == 'S' { 2.0 * y - cy } else { y }
+                cx = v[0] + ox
+                cy = v[1] + oy
+                q.cubic_to(ax, ay, cx, cy, v[2] + ox, v[3] + oy)
+                x = v[2] + ox
+                y = v[3] + oy
+            }
+            'Q' => {
+                cx = v[0] + ox
+                cy = v[1] + oy
+                q.quad_to(cx, cy, v[2] + ox, v[3] + oy)
+                x = v[2] + ox
+                y = v[3] + oy
+            }
+            'T' => {
+                cx = if last == 'Q' || last == 'T' { 2.0 * x - cx } else { x }
+                cy = if last == 'Q' || last == 'T' { 2.0 * y - cy } else { y }
+                x = v[0] + ox
+                y = v[1] + oy
+                q.quad_to(cx, cy, x, y)
+            }
+            _ => {
+                arc(mut q, x, y, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, v[5] + ox, v[6] + oy)
+                x = v[5] + ox
+                y = v[6] + oy
+            }
+        }
+        last = up
+    }
+}
+
+/// An elliptical arc as cubic curves (SVG 2, appendix B.2.4).
+priv fn arc(mut q: raster.Path, x0: f32, y0: f32, rx0: f32, ry0: f32, turn: f32, large: bool, sweep: bool, x1: f32, y1: f32) {
+    if x0 == x1 && y0 == y1 { return }
+    let rx = rx0.abs().to_f64()
+    let ry = ry0.abs().to_f64()
+    if rx == 0.0 || ry == 0.0 {
+        q.line_to(x1, y1)
+        return
+    }
+    let phi = turn.to_f64() * std.f64.PI / 180.0
+    let co = std.f64.cos(phi)
+    let si = std.f64.sin(phi)
+    let hx = (x0 - x1).to_f64() / 2.0
+    let hy = (y0 - y1).to_f64() / 2.0
+    let xp = co * hx + si * hy
+    let yp = -si * hx + co * hy
+    let l = xp * xp / (rx * rx) + yp * yp / (ry * ry)
+    if l > 1.0 {
+        rx = rx * l.sqrt()
+        ry = ry * l.sqrt()
+    }
+    let top = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp
+    let k = if top <= 0.0 { 0.0 } else { (top / (rx * rx * yp * yp + ry * ry * xp * xp)).sqrt() }
+    if large == sweep { k = -k }
+    let cxp = k * rx * yp / ry
+    let cyp = -k * ry * xp / rx
+    let mx = co * cxp - si * cyp + (x0 + x1).to_f64() / 2.0
+    let my = si * cxp + co * cyp + (y0 + y1).to_f64() / 2.0
+    let a = std.f64.atan2((yp - cyp) / ry, (xp - cxp) / rx)
+    let z = std.f64.atan2((-yp - cyp) / ry, (-xp - cxp) / rx)
+    let span = z - a
+    if sweep && span < 0.0 { span += 2.0 * std.f64.PI }
+    if !sweep && span > 0.0 { span -= 2.0 * std.f64.PI }
+    let parts = std.f64.ceil(span.abs() / (std.f64.PI / 2.0) - 1.0e-9)
+    if parts < 1.0 { parts = 1.0 }
+    let step = span / parts
+    let h = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let u = a
+    let i: f64 = 0.0
+    while i < parts {
+        let w = u + step
+        let (c0, s0, c1, s1) = (std.f64.cos(u), std.f64.sin(u), std.f64.cos(w), std.f64.sin(w))
+        let (ax, ay) = (rx * (c0 - h * s0), ry * (s0 + h * c0))
+        let (bx, by) = (rx * (c1 + h * s1), ry * (s1 - h * c1))
+        let (ex, ey) = (rx * c1, ry * s1)
+        let done = i + 1.0 >= parts
+        q.cubic_to((co * ax - si * ay + mx).to_f32(), (si * ax + co * ay + my).to_f32(), (co * bx - si * by + mx).to_f32(), (si * bx + co * by + my).to_f32()
+            if done { x1 } else { (co * ex - si * ey + mx).to_f32() }, if done { y1 } else { (si * ex + co * ey + my).to_f32() })
+        u = w
+        i += 1.0
+    }
+}
+
+/// Points on the outline: corners as they are, curves as short lines. A break between subpaths is NaN.
+fn flatten(p: raster.Path, m: raster.Mat) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let i: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for v in p.verbs {
+        if v == 0 {
+            if out.len() > 0 { out.push((std.f32.NAN, 0.0)) }
+            x = p.pts[i]
+            y = p.pts[i + 1]
+            sx = x
+            sy = y
+            out.push(m.apply(x, y))
+            i += 2
+        } else if v == 1 {
+            x = p.pts[i]
+            y = p.pts[i + 1]
+            out.push(m.apply(x, y))
+            i += 2
+        } else if v == 4 {
+            x = sx
+            y = sy
+            out.push(m.apply(x, y))
+        } else {
+            let n: u64 = if v == 2 { 4 } else { 6 }
+            let (ex, ey) = (p.pts[i + n - 2], p.pts[i + n - 1])
+            for k in 1..=16 {
+                let t = k.to_f32() / 16.0
+                let s = 1.0 - t
+                if v == 2 {
+                    out.push(m.apply(s * s * x + 2.0 * s * t * p.pts[i] + t * t * ex, s * s * y + 2.0 * s * t * p.pts[i + 1] + t * t * ey))
+                } else {
+                    let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+                    out.push(m.apply(a * x + b * p.pts[i] + c * p.pts[i + 2] + d * ex, a * y + b * p.pts[i + 1] + c * p.pts[i + 3] + d * ey))
+                }
+            }
+            x = ex
+            y = ey
+            i += n
+        }
+    }
+    out
+}
+
+/// The exact box around a path in its own units, without the stroke.
+pub fn path_box(p: raster.Path) -> Option<Rect> {
+    if p.pts.len() < 2 { return .None }
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    let i: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for v in p.verbs {
+        if v == 4 { continue }
+        let n: u64 = if v < 2 { 2 } else if v == 2 { 4 } else { 6 }
+        let (ex, ey) = (p.pts[i + n - 2], p.pts[i + n - 1])
+        let ax = if v == 2 { x + (p.pts[i] - x) * 2.0 / 3.0 } else if v == 3 { p.pts[i] } else { x }
+        let ay = if v == 2 { y + (p.pts[i + 1] - y) * 2.0 / 3.0 } else if v == 3 { p.pts[i + 1] } else { y }
+        let bx = if v == 2 { ex + (p.pts[i] - ex) * 2.0 / 3.0 } else if v == 3 { p.pts[i + 2] } else { ex }
+        let by = if v == 2 { ey + (p.pts[i + 1] - ey) * 2.0 / 3.0 } else if v == 3 { p.pts[i + 3] } else { ey }
+        x0 = fmin(x0, ex)
+        x1 = fmax(x1, ex)
+        y0 = fmin(y0, ey)
+        y1 = fmax(y1, ey)
+        if v >= 2 {
+            let (lx, hx) = reach(x, ax, bx, ex)
+            let (ly, hy) = reach(y, ay, by, ey)
+            x0 = fmin(x0, lx)
+            x1 = fmax(x1, hx)
+            y0 = fmin(y0, ly)
+            y1 = fmax(y1, hy)
+        }
+        x = ex
+        y = ey
+        i += n
+    }
+    .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Least and greatest value of a cubic curve on one axis.
+priv fn reach(a: f32, b: f32, c: f32, d: f32) -> (f32, f32) {
+    let lo = fmin(a, d)
+    let hi = fmax(a, d)
+    if b >= lo && b <= hi && c >= lo && c <= hi { return (lo, hi) }
+    // Roots of the derivative.
+    let p = -a + 3.0 * b - 3.0 * c + d
+    let q = 2.0 * (a - 2.0 * b + c)
+    let r = b - a
+    let roots: [f32; 2] = [-1.0f32, -1.0f32]
+    if p.abs() < 1.0e-6 {
+        if q.abs() > 1.0e-9 { roots[0] = -r / q }
+    } else {
+        let disc = q * q - 4.0 * p * r
+        if disc >= 0.0 {
+            roots[0] = (-q + disc.sqrt()) / (2.0 * p)
+            roots[1] = (-q - disc.sqrt()) / (2.0 * p)
+        }
+    }
+    for t in roots {
+        if t > 0.0 && t < 1.0 {
+            let s = 1.0 - t
+            let v = s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+            lo = fmin(lo, v)
+            hi = fmax(hi, v)
+        }
+    }
+    (lo, hi)
+}
+
+/// The box around an element inside an svg, in the space of the svg box, or None when it draws nothing.
+fn svg_bounds(t: Tree, e: Env, b: u32, node: u32) -> Option<Rect> {
+    let r: Option<Rect> = .None
+    for s in t.svg_shapes(e, b) {
+        let of = if s.user != 0 && e.doc.contains(node, s.user) { true } else { s.user == 0 && e.doc.contains(node, s.node) }
+        if !of { continue }
+        if path_box(s.path) is .Some(q) {
+            let z = map_rect(s.mat, q)
+            r = .Some(if r is .Some(o) { o.union(z) } else { z })
+        }
+    }
+    r
+}
+
+/// The svg box an element is drawn in; 0 when it is not inside one.
+pub fn Tree.svg_box(t: Tree, e: Env, node: u32) -> u32 {
+    if e.doc.nodes[node].ns != dom.Ns.Svg { return 0 }
+    let c = e.doc.nodes[node].parent
+    let r: u32 = 0
+    while c != 0 && e.doc.nodes[c].ns == dom.Ns.Svg {
+        r = t.box_of(c)
+        c = e.doc.nodes[c].parent
+    }
+    if r != 0 && t.b[r].kind == .Replaced { r } else { 0 }
+}
+
+/// The shape element of svg box `b` under a point of its border box, 0 for none.
+fn svg_hit(t: Tree, e: Env, b: u32, x: f32, y: f32) -> u32 {
+    let l = t.svg_shapes(e, b)
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        let q = if l[i].user != 0 { l[i].user } else { l[i].node }
+        if !e.styles.has(q) || e.styles.get(q).inh.pointer_events_none || e.styles.get(q).inh.visibility != css.Visibility.Visible { continue }
+        let s = e.styles.get(if e.styles.has(l[i].node) { l[i].node } else { q })
+        let pts = flatten(l[i].path, l[i].mat)
+        if (s.inh.fill is .Some(_) || l[i].text) && inside(pts, x, y, s.inh.fill_evenodd) { return q }
+        if s.inh.stroke is .Some(_) && near(pts, x, y, s.inh.stroke_width * l[i].mat.size() / 2.0) { return q }
+    }
+    0
+}
+
+priv fn inside(p: Vec<(f32, f32)>, x: f32, y: f32, evenodd: bool) -> bool {
+    let wind: i32 = 0
+    let first: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        if nan(p[i].0) {
+            first = i + 1
+            i += 1
+            continue
+        }
+        let j = if i + 1 < p.len() && !nan(p[i + 1].0) { i + 1 } else { first }
+        let (ax, ay) = p[i]
+        let (bx, by) = p[j]
+        if (ay <= y) != (by <= y) {
+            let at = ax + (y - ay) / (by - ay) * (bx - ax)
+            if at > x { wind += if by > ay { 1 } else { -1 } }
+        }
+        i += 1
+    }
+    if evenodd { wind % 2 != 0 } else { wind != 0 }
+}
+
+priv fn near(p: Vec<(f32, f32)>, x: f32, y: f32, d: f32) -> bool {
+    let i: u64 = 0
+    while i + 1 < p.len() {
+        if !nan(p[i].0) && !nan(p[i + 1].0) {
+            let (ax, ay) = p[i]
+            let (bx, by) = p[i + 1]
+            let (ux, uy) = (bx - ax, by - ay)
+            let l = ux * ux + uy * uy
+            let k = if l > 0.0 { fmax(fmin(((x - ax) * ux + (y - ay) * uy) / l, 1.0), 0.0) } else { 0.0 }
+            let (qx, qy) = (ax + ux * k - x, ay + uy * k - y)
+            if qx * qx + qy * qy <= d * d { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Shapes the text inside an svg and reports elements that this file can't show.
+fn read_svg<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, root: u32) {
+    let n = doc.next_in(root, root)
+    while n != 0 {
+        if doc.is_element(n) && doc.nodes[n].ns == dom.Ns.Svg {
+            match doc.nodes[n].name {
+                dom.names.TEXT | dom.names.TSPAN => {
+                    if s.has(n) {
+                        let raw = ""
+                        let c = doc.nodes[n].first
+                        while c != 0 {
+                            if doc.kind(c) == dom.Kind.Text { raw.push(doc.data(c)) }
+                            c = doc.nodes[c].next
+                        }
+                        let q = SvgText { text: squeeze(raw), fm: font_line(mut t, mut f, s.get(n).inh, s.pool) }
+                        q.w = f.shape(t.fonts[q.fm].font, q.text, mut q.glyphs)
+                        t.svg_texts.insert(n, move q)
+                    }
+                }
+                dom.names.FOREIGNOBJECT => t.report("svg foreignObject")
+                dom.names.TEXTPATH => t.report("svg textPath")
+                dom.names.IMAGE => t.report("svg image")
+                _ => {}
+            }
+        }
+        n = doc.next_in(n, root)
+    }
+}

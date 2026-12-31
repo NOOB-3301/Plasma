@@ -82,7 +82,7 @@ pub fn Page.fill(mut p: Page, parent: u32, html: str) {
         while k < j && html.byte(k) != ' ' && html.byte(k) != '/' { k += 1 }
         let tag = html[i + 1..k]
         let name = p.doc.atoms.intern(tag)
-        let n = p.doc.new_element(name, if tag == "svg" { .Svg } else { .Html })
+        let n = p.doc.new_element(name, if tag == "svg" || p.doc.nodes[stack[stack.len() - 1]].ns == .Svg { .Svg } else { .Html })
         let css_text = ""
         while k < j {
             while k < j && (html.byte(k) == ' ' || html.byte(k) == '/') { k += 1 }
