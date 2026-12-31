@@ -1,0 +1,23 @@
+namespace net
+
+test "dns: reads A and AAAA answers through name compression" {
+    let q = dns_question(7, "a.bc", 1)
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_bytes(b"\x00\x07\x81\x80\x00\x01\x00\x03\x00\x00\x00\x00")
+    p.push_bytes(q.view_of()[12..])
+    p.push_bytes(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x10\x00\x04\x01x\xc0\x0c")
+    p.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x00\x00\x04\x0a\x01\x02\x03")
+    p.push_bytes(b"\xc0\x0c\x00\x1c\x00\x01\x00\x00\x01\x00\x00\x10\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05")
+    let .Some(a) = dns_parse(p) else { assert false; return }
+    assert a.id == 7 && a.kind == 1 && a.code == 0 && a.ttl == 16 && a.ips == ["10.1.2.3", "2001:db8::5"]
+    assert dns_parse(p.view_of()[0..p.len() - 3]) is .Some(_) && dns_parse(q) is .None
+}
+
+test "dns: names that need no server" {
+    provide { std.sys.Host } {
+        let r = Resolver.new(1)
+        assert r.resolve("app.localhost", 0) == .Ips(["127.0.0.1", "::1"])
+        assert r.resolve("[::1]", 0) == .Ips(["::1"]) && r.resolve("10.0.0.1", 0) == .Ips(["10.0.0.1"])
+        assert r.resolve("bad..name", 0) is .Failed(_)
+    }
+}

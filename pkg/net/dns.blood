@@ -1,0 +1,222 @@
+/// Host names to addresses without stopping the loop: the hosts file, then our own UDP queries to
+/// the system's name servers. When those fail, `getaddrinfo` has the last word (it knows search
+/// domains, mDNS and VPN rules); that call blocks, so it is the exception.
+namespace net
+
+priv struct Query { host: str, id4: u16, id6: u16, got4: bool, got6: bool, found: Vec<str>, ttl: u64, tries: u64, resend_at: u64, give_up6_at: u64 }
+
+priv struct Known { ips: Vec<str>, until: u64 }
+
+pub struct Resolver {
+    priv loaded: bool
+    priv servers: Vec<std.sys.SocketAddr>
+    priv hosts: Map<str, Vec<str>>
+    priv known: Map<str, Known>
+    priv queries: Vec<Query>
+    /// Non-blocking UDP socket, `-1` until the first query.
+    priv sock: i32
+    priv next_id: u16
+}
+
+@derive(Eq, Show)
+pub enum Resolved { Wait, Ips { list: Vec<str> }, Failed { why: str } }
+
+pub fn Resolver.new(seed: u16) -> Resolver {
+    Resolver { loaded: false, servers: [], hosts: Map.new(), known: Map.new(), queries: [], sock: -1, next_id: seed }
+}
+
+priv const DNS_RESEND_MS: u64 = 1500
+
+priv fn load_config(mut r: Resolver) needs { std.sys.Fs } {
+    r.loaded = true
+    let hosts = std.sys.Fs.read_text("/etc/hosts") ?? ""
+    for line in hosts.lines() {
+        let cut: u64 = line.find("#") ?? line.len()
+        let words: Vec<str> = []
+        let head: str = line[0..cut].clone()
+        for w in head.replace("\t", " ").split(" ") { if !w.trim().is_empty() { words.push(w.trim()) } }
+        if words.len() < 2 || (try std.sys.IpAddr.parse(words[0])).is_err() { continue }
+        for i in 1..words.len() {
+            let name = std.text.ascii_lower_str(words[i])
+            let list = r.hosts.lookup(name) ?? []
+            list.push(words[0].clone())
+            r.hosts.insert(name, list)
+        }
+    }
+    let conf = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+    for line in conf.lines() {
+        let t: str = line.trim()
+        if !t.starts_with("nameserver") || t.len() < 11 { continue }
+        let ip: str = t[10..].trim()
+        if (try std.sys.SocketAddr.parse_ip(ip, 53)).ok() is .Some(a) { r.servers.push(a) }
+    }
+}
+
+/// One A (1) or AAAA (28) question.
+priv fn dns_question(id: u16, host: str, kind: u16) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.with_capacity(host.len() + 18)
+    q.push_u16_be(id)
+    q.push_u16_be(0x0100)
+    q.push_u16_be(1)
+    q.push_u16_be(0)
+    q.push_u16_be(0)
+    q.push_u16_be(0)
+    for label in host.split(".") {
+        if label.is_empty() { continue }
+        q.push_byte(label.len().to_u8())
+        q.push_str(label)
+    }
+    q.push_byte(0)
+    q.push_u16_be(kind)
+    q.push_u16_be(1)
+    q
+}
+
+pub struct DnsAnswer { id: u16, kind: u16, code: u8, cut: bool, ips: Vec<str>, ttl: u64 }
+
+priv fn be16_at(p: [u8], at: u64) -> u16 { p[at].to_u16() * 256 + p[at + 1].to_u16() }
+
+priv fn skip_name(p: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < p.len() {
+        let n = p[at]
+        if n == 0 { return .Some(at + 1) }
+        if n >= 0xc0 { return .Some(at + 2) }
+        at += n.to_u64() + 1
+    }
+    .None
+}
+
+/// Reads the addresses out of a reply. `.None` when it is not one.
+pub fn dns_parse(p: [u8]) -> Option<DnsAnswer> {
+    if p.len() < 17 || p[2] & 0x80 == 0 || be16_at(p, 4) != 1 { return .None }
+    let .Some(q) = skip_name(p, 12) else { return .None }
+    if q + 4 > p.len() { return .None }
+    let out = DnsAnswer { id: be16_at(p, 0), kind: be16_at(p, q), code: p[3] & 15, cut: p[2] & 2 != 0, ips: [], ttl: 3600 }
+    let at = q + 4
+    for _ in 0..be16_at(p, 6) {
+        let .Some(n) = skip_name(p, at) else { break }
+        if n + 10 > p.len() { break }
+        let kind = be16_at(p, n)
+        let ttl = be16_at(p, n + 4).to_u64() * 65536 + be16_at(p, n + 6).to_u64()
+        let len = be16_at(p, n + 8).to_u64()
+        let d = n + 10
+        if d + len > p.len() { break }
+        out.ttl = std.num.min(out.ttl, ttl)
+        if kind == 1 && len == 4 { out.ips.push("${p[d]}.${p[d + 1]}.${p[d + 2]}.${p[d + 3]}") }
+        if kind == 28 && len == 16 {
+            let b: [u8; 16] = [0; 16]
+            for i in 0u64..16 { b[i] = p[d + i] }
+            out.ips.push(std.sys.format_ipv6(b))
+        }
+        at = d + len
+    }
+    .Some(out)
+}
+
+priv fn Resolver.ask(mut r: Resolver, i: u64, now: u64) needs { std.sys.Net } {
+    let q = r.queries[i].tries
+    r.queries[i].tries += 1
+    r.queries[i].resend_at = now + DNS_RESEND_MS
+    let server = r.servers[q % r.servers.len()]
+    if r.sock < 0 {
+        let fam: std.sys.IpFamily = r.servers[0].family()
+        let .Some(fd) = (try std.sys.Net.socket(fam, .Datagram)).ok() else { return }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        r.sock = std.os.into_raw(move fd)
+    }
+    let fd = std.os.from_raw(r.sock)
+    let host = r.queries[i].host.clone()
+    if !r.queries[i].got4 { let _ = try std.sys.Net.send_to(fd, server, dns_question(r.queries[i].id4, host, 1)) }
+    if !r.queries[i].got6 { let _ = try std.sys.Net.send_to(fd, server, dns_question(r.queries[i].id6, host, 28)) }
+    r.sock = std.os.into_raw(move fd)
+}
+
+/// The addresses of `host`, or `Wait` while a query is out. Call again after [[Resolver.readable]]
+/// or when [[Resolver.next_deadline]] has passed.
+pub fn Resolver.resolve(mut r: Resolver, name: str, now: u64) -> Resolved needs { std.sys.Net, std.sys.Fs, std.sys.Dns } {
+    if name == "localhost" || name.ends_with(".localhost") { return .Ips(["127.0.0.1", "::1"]) }
+    let bare: str = if name.starts_with("[") && name.ends_with("]") { name[1..name.len() - 1].clone() } else { name.clone() }
+    if (try std.sys.IpAddr.parse(bare)).is_ok() { return .Ips([bare]) }
+    let host: str = if bare.ends_with(".") { bare[0..bare.len() - 1].clone() } else { bare }
+    if !r.loaded { load_config(mut r) }
+    if r.hosts.get_view(host) is .Some(l) { return .Ips(l.to_owned()) }
+    if r.known.get_view(host) is .Some(k) { if k.until > now { return .Ips(k.ips.clone()) } }
+    let at: Option<u64> = r.queries.find_index { q => q.host == host }
+    if at is .None {
+        let fits = host.len() < 250
+        for l in host.split(".") { if l.is_empty() || l.len() > 63 { fits = false } }
+        if !fits { return .Failed("the host name is not valid") }
+        if r.servers.is_empty() || host.ends_with(".local") { return r.ask_system(host, now) }
+        r.next_id = r.next_id.wrapping_mul(25173).wrapping_add(13849)
+        let id4 = r.next_id
+        r.queries.push(Query { host, id4, id6: id4 ^ 0x5a5a, got4: false, got6: false, found: [], ttl: 3600, tries: 0, resend_at: 0, give_up6_at: std.u64.MAX })
+        r.ask(r.queries.len() - 1, now)
+        return .Wait
+    }
+    let i = at ?? 0
+    if r.queries[i].got4 && (r.queries[i].got6 || now >= r.queries[i].give_up6_at) {
+        let .Some(q) = r.queries.try_remove(i) else { return .Wait }
+        if q.found.is_empty() { return r.ask_system(host, now) }
+        r.known.insert(host, Known { ips: q.found.clone(), until: now + std.num.clamp(q.ttl, 5, 300) * 1000 })
+        return .Ips(q.found)
+    }
+    if now >= r.queries[i].resend_at {
+        if r.queries[i].tries >= 2 {
+            let _ = r.queries.try_remove(i)
+            return r.ask_system(host, now)
+        }
+        r.ask(i, now)
+    }
+    .Wait
+}
+
+priv fn Resolver.ask_system(mut r: Resolver, host: str, now: u64) -> Resolved needs { std.sys.Dns } {
+    match try std.sys.Dns.resolve(host) {
+        .Ok(ips) => {
+            r.known.insert(host.clone(), Known { ips: ips.clone(), until: now + 30_000 })
+            .Ips(ips)
+        }
+        .Err(_) => .Failed("no address found for $host")
+    }
+}
+
+/// Takes in every reply that has arrived.
+pub fn Resolver.readable(mut r: Resolver, now: u64) needs { std.sys.Net } {
+    if r.sock < 0 { return }
+    let fd = std.os.from_raw(r.sock)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let .Some(info) = (try std.sys.Net.recv_from(fd, mut buf, 4096)).ok() else { break }
+        if !r.servers.contains(info.addr) { continue }
+        let .Some(a) = dns_parse(buf) else { continue }
+        for q in mut r.queries {
+            let four = a.kind == 1 && a.id == q.id4
+            let six = a.kind == 28 && a.id == q.id6
+            if !(four && !q.got4) && !(six && !q.got6) { continue }
+            // Server trouble and cut replies: the resend asks the next server.
+            if a.code == 2 || a.code == 5 || a.cut { q.resend_at = now; continue }
+            if four { q.got4 = true; q.give_up6_at = now + 100 } else { q.got6 = true }
+            q.ttl = std.num.min(q.ttl, a.ttl)
+            // IPv4 first: a broken IPv6 route is the more common trouble.
+            if four { let all = a.ips.clone(); all.append_cloned(q.found); q.found = all } else { q.found.append_cloned(a.ips) }
+        }
+    }
+    r.sock = std.os.into_raw(move fd)
+}
+
+pub fn Resolver.next_deadline(r: Resolver) -> u64 {
+    let out = std.u64.MAX
+    for q in r.queries { out = std.num.min(out, std.num.min(q.resend_at, q.give_up6_at)) }
+    out
+}
+
+/// The descriptor to watch for reading, `-1` when nothing was ever asked.
+pub fn Resolver.fd(r: Resolver) -> i32 { r.sock }
+
+pub fn Resolver.close(mut r: Resolver) needs { std.sys.Net } {
+    if r.sock < 0 { return }
+    std.sys.Net.close_quiet(std.os.from_raw(r.sock))
+    r.sock = -1
+}

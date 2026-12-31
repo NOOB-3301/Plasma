@@ -1,0 +1,275 @@
+/// HTTP/1.1 on the wire, without sockets: response heads, body framing and content decoding.
+namespace net
+
+/// The peer sent bytes that are not what they claim to be.
+@derive(Eq, Show)
+pub struct Broken { why: str }
+
+pub struct WireHead { status: u16, status_text: str, http10: bool, headers: Headers, used: u64 }
+
+pub enum HeadParse { NeedMore, Got { head: WireHead }, Bad { text: str } }
+
+priv const MAX_HEAD: u64 = 262_144
+
+/// Bytes as text: UTF-8 when it is, else each byte as its Latin-1 character.
+priv fn header_text(b: [u8]) -> str {
+    if std.bytes.is_valid_utf8(b) { return std.bytes.to_str(b) ?? "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() { push_scalar(mut out, b[i].to_u32()) }
+    out.to_str() ?? ""
+}
+
+priv fn trim_ows(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let z = to
+    while a < z && (b[a] == ' ' || b[a] == '\t') { a += 1 }
+    while z > a && (b[z - 1] == ' ' || b[z - 1] == '\t') { z -= 1 }
+    (a, z)
+}
+
+/// Parses a response head at the start of `rx`. Bare LF line ends are accepted, as browsers do.
+pub fn parse_head(rx: [u8]) -> HeadParse {
+    // Find the empty line first: a head usually arrives whole.
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < rx.len() {
+        if rx[i] == '\n' {
+            if i + 1 < rx.len() && rx[i + 1] == '\n' { end = i + 2; break }
+            if i + 2 < rx.len() && rx[i + 1] == '\r' && rx[i + 2] == '\n' { end = i + 3; break }
+        }
+        i += 1
+    }
+    if end == 0 {
+        if rx.len() > MAX_HEAD { return .Bad("the response header is too large") }
+        if rx.len() >= 5 && !(rx[0] == 'H' && rx[1] == 'T' && rx[2] == 'T' && rx[3] == 'P' && rx[4] == '/') { return .Bad("the reply is not HTTP") }
+        return .NeedMore
+    }
+    let line: u64 = 0
+    while rx[line] != '\n' { line += 1 }
+    let stop = if line > 0 && rx[line - 1] == '\r' { line - 1 } else { line }
+    if stop < 12 || !(rx[0] == 'H' && rx[1] == 'T' && rx[2] == 'T' && rx[3] == 'P' && rx[4] == '/') { return .Bad("the reply is not HTTP") }
+    let at: u64 = 5
+    while at < stop && rx[at] != ' ' { at += 1 }
+    let http10 = at == 8 && rx[5] == '1' && rx[7] == '0'
+    while at < stop && rx[at] == ' ' { at += 1 }
+    let status: u16 = 0
+    let n: u64 = 0
+    while at < stop && n < 3 && rx[at] >= '0' && rx[at] <= '9' { status = status * 10 + (rx[at] - '0').to_u16(); at += 1; n += 1 }
+    if n != 3 || status < 100 { return .Bad("the reply has no status code") }
+    let (ta, tz) = trim_ows(rx, at, stop)
+    let status_text = header_text(rx[ta..tz])
+    let headers = Headers.new()
+    let p = line + 1
+    while p < end {
+        let e = p
+        while rx[e] != '\n' { e += 1 }
+        let z = if e > p && rx[e - 1] == '\r' { e - 1 } else { e }
+        if z > p {
+            if rx[p] == ' ' || rx[p] == '\t' {
+                // An obsolete folded line continues the value before it.
+                let (a, b) = trim_ows(rx, p, z)
+                if !headers.list.is_empty() { let last = headers.list.len() - 1; headers.list[last].1.push(" ${header_text(rx[a..b])}") }
+            } else {
+                let c = p
+                while c < z && rx[c] != ':' { c += 1 }
+                if c < z && c > p {
+                    let (a, b) = trim_ows(rx, c + 1, z)
+                    let (ka, kb) = trim_ows(rx, p, c)
+                    headers.list.push((header_text(rx[ka..kb]), header_text(rx[a..b])))
+                }
+            }
+        }
+        p = e + 1
+    }
+    .Got { head: WireHead { status, status_text, http10, headers, used: end } }
+}
+
+/// How the end of a body is known, and how much is left.
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    /// No body, or all of it read.
+    Done
+    Length { left: u64 }
+    /// Until the peer closes.
+    Close
+    /// Reading a chunk's size line.
+    ChunkSize
+    ChunkData { left: u64 }
+    /// The line end after a chunk's data.
+    ChunkEnd
+    Trailer
+}
+
+/// RFC 9112 §6.3. `.None` for lengths that contradict each other.
+pub fn framing_of(method: str, h: WireHead) -> Option<Framing> {
+    if method == "HEAD" || h.status == 204 || h.status == 304 || h.status < 200 { return .Some(.Done) }
+    if h.headers.get("transfer-encoding") is .Some(te) {
+        let low = std.text.ascii_lower_str(te)
+        if low.trim().ends_with("chunked") { return .Some(.ChunkSize) }
+        if low.trim() != "identity" { return .Some(.Close) }
+    }
+    let all = h.headers.all("content-length")
+    if all.is_empty() { return .Some(.Close) }
+    let n: Option<u64> = .None
+    for v in all { for p in v.split(",") {
+        let .Some(x) = (try std.num.parse_u64(p.trim())).ok() else { return .None }
+        if n is .Some(old) { if old != x { return .None } }
+        n = .Some(x)
+    } }
+    match n { .Some(0) => .Some(.Done), .Some(left) => .Some(.Length { left }), .None => .None }
+}
+
+/// Moves body bytes from the front of `rx` to `out` and returns how many bytes of `rx` are spent.
+/// Call again when more arrives, until `f` is `Done`. Fails with what is wrong.
+pub fn read_body(mut f: Framing, rx: [u8], mut out: Vec<u8>) -> u64 fails { Broken } {
+    let at: u64 = 0
+    loop {
+        match f {
+            .Done => return at
+            .Close => { out.push_bytes(rx[at..]); return rx.len() }
+            .Length { left } => {
+                let n = std.num.min(left, rx.len() - at)
+                out.push_bytes(rx[at..at + n])
+                f = if left == n { .Done } else { .Length { left: left - n } }
+                return at + n
+            }
+            .ChunkData { left } => {
+                let n = std.num.min(left, rx.len() - at)
+                out.push_bytes(rx[at..at + n])
+                at += n
+                if left != n { f = .ChunkData { left: left - n }; return at }
+                f = .ChunkEnd
+            }
+            .ChunkEnd => {
+                if at >= rx.len() { return at }
+                if rx[at] == '\n' { at += 1 }
+                else if rx[at] == '\r' {
+                    if at + 1 >= rx.len() { return at }
+                    if rx[at + 1] != '\n' { fail Broken { why: "a chunk is longer than it said" } }
+                    at += 2
+                } else { fail Broken { why: "a chunk is longer than it said" } }
+                f = .ChunkSize
+            }
+            .ChunkSize => {
+                let e = at
+                while e < rx.len() && rx[e] != '\n' { e += 1 }
+                if e >= rx.len() {
+                    if e - at > 16384 { fail Broken { why: "a chunk size line is too long" } }
+                    return at
+                }
+                let size: u64 = 0
+                let digits: u64 = 0
+                let i = at
+                while i < e {
+                    let .Some(d) = hex_val(rx[i]) else { break }
+                    if digits >= 15 { fail Broken { why: "a chunk size is too large" } }
+                    size = size * 16 + d.to_u64()
+                    digits += 1
+                    i += 1
+                }
+                if digits == 0 { fail Broken { why: "a chunk size is not a number" } }
+                at = e + 1
+                f = if size == 0 { .Trailer } else { .ChunkData { left: size } }
+            }
+            .Trailer => {
+                let e = at
+                while e < rx.len() && rx[e] != '\n' { e += 1 }
+                if e >= rx.len() { return at }
+                let empty = e == at || (e == at + 1 && rx[at] == '\r')
+                at = e + 1
+                if empty { f = .Done; return at }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Coding { Gzip, Zstd, Deflate, Brotli }
+
+/// One `Content-Encoding` being undone piece by piece. Deflate and Brotli only decode whole, so
+/// they collect in `held` and their output comes at the end.
+pub struct Codec {
+    kind: Coding
+    /// One decoder when `kind` is Gzip.
+    gzip: Vec<std.compress.gzip.Decoder> = []
+    /// One decoder when `kind` is Zstd.
+    zstd: Vec<std.compress.zstd.Decoder> = []
+    held: Vec<u8> = []
+}
+
+priv const MAX_DECODED: u64 = 1_073_741_824
+
+/// The decoders for a `Content-Encoding` header, outermost first. Unknown codings are ignored, as
+/// browsers do; the body then arrives as it was sent.
+pub fn codecs_for(h: Headers) -> Vec<Codec> {
+    let out: Vec<Codec> = []
+    let names = std.text.ascii_lower_str(h.get_or("content-encoding", "")).split(",")
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        match names[i].trim() {
+            "gzip" | "x-gzip" => out.push(Codec { kind: .Gzip, gzip: [std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_DECODED })] })
+            "zstd" => out.push(Codec { kind: .Zstd, zstd: [std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: MAX_DECODED })] })
+            "deflate" => out.push(Codec { kind: .Deflate })
+            "br" => out.push(Codec { kind: .Brotli })
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn codec_push(mut c: Codec, bytes: [u8], mut out: Vec<u8>) fails { Broken } {
+    match c.kind {
+        .Gzip => {
+            if c.gzip[0].is_finished() { return }
+            let from: u64 = 0
+            loop {
+                let got = try c.gzip[0].push_bounded(bytes[from..], 1_048_576, mut out)
+                let .Ok(r) = got else { fail Broken { why: "the gzip body is damaged" } }
+                if r.1 == 0 { break }
+                from = bytes.len()
+            }
+        }
+        .Zstd => if (try c.zstd[0].push(bytes, mut out)).is_err() { fail Broken { why: "the zstd body is damaged" } }
+        .Deflate | .Brotli => c.held.push_bytes(bytes)
+    }
+}
+
+priv fn codec_finish(mut c: Codec, mut out: Vec<u8>) fails { Broken } {
+    match c.kind {
+        .Gzip => {
+            // An empty body with a gzip label is common on errors and redirects.
+            if c.gzip[0].members() == 0 && c.gzip[0].staged_input() == 0 && c.gzip[0].bytes_out() == 0 { return }
+            if (try c.gzip[0].finish(mut out)).is_err() { fail Broken { why: "the gzip body ends early" } }
+        }
+        .Zstd => {
+            if c.zstd[0].frames() == 0 && c.zstd[0].bytes_out() == 0 && c.held.is_empty() { return }
+            if (try c.zstd[0].finish_reuse(mut out)).is_err() { fail Broken { why: "the zstd body ends early" } }
+        }
+        .Deflate => {
+            if c.held.is_empty() { return }
+            let start = out.len()
+            let opts = std.compress.deflate.Options { max_out: MAX_DECODED, ..std.compress.deflate.Options.default() }
+            if (try std.compress.deflate.inflate_zlib_into(c.held, opts, mut out)).is_ok() { return }
+            // Some servers send raw deflate under this name.
+            out.truncate(start)
+            if (try std.compress.deflate.inflate_into(c.held, opts, mut out)).is_err() { fail Broken { why: "the deflate body is damaged" } }
+        }
+        .Brotli => {
+            if c.held.is_empty() { return }
+            if (try brotli.decompress_into(c.held, MAX_DECODED, mut out)).is_err() { fail Broken { why: "the brotli body is damaged" } }
+        }
+    }
+}
+
+/// Feeds body bytes through every codec. With `last` it also flushes what whole-body codecs hold.
+pub fn decode_body(mut codecs: Vec<Codec>, move bytes: Vec<u8>, last: bool) -> Vec<u8> fails { Broken } {
+    let data = move bytes
+    for i in 0..codecs.len() {
+        let next: Vec<u8> = []
+        codec_push(mut codecs[i], data, mut next)?
+        if last { codec_finish(mut codecs[i], mut next)? }
+        data = next
+    }
+    data
+}

@@ -1,0 +1,99 @@
+/// WebSocket framing (RFC 6455), client side, without sockets.
+namespace net
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The `Sec-WebSocket-Accept` that answers `key`.
+pub fn ws_accept(key: str) -> str { std.enc.base64_str(std.crypto.sha1("$key$WS_GUID"), .Standard) }
+
+/// Appends one frame. A client must mask, a server must not.
+pub fn ws_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8], mask: Option<[u8; 4]>, fin: bool) {
+    let n = payload.len()
+    out.reserve(n + 14)
+    out.push_byte(if fin { 0x80 | opcode } else { opcode })
+    let bit: u8 = if mask is .Some(_) { 0x80 } else { 0 }
+    if n < 126 { out.push_byte(bit | n.to_u8()) }
+    else if n < 65536 { out.push_byte(bit | 126); out.push_u16_be(n.to_u16()) }
+    else { out.push_byte(bit | 127); out.push_u64_be(n) }
+    match mask {
+        .None => out.push_bytes(payload)
+        .Some(k) => {
+            out.push_bytes(k)
+            for i in 0..n { out.push_byte(payload[i] ^ k[i & 3]) }
+        }
+    }
+}
+
+pub enum WsStep {
+    NeedMore
+    /// Bytes used, nothing to report.
+    Skip { used: u64 }
+    Message { used: u64, text: bool, bytes: Vec<u8> }
+    Ping { used: u64, bytes: Vec<u8> }
+    Close { used: u64, code: u16, reason: str }
+    /// The peer broke the protocol: close with `code`.
+    Bad { code: u16, why: str }
+}
+
+/// Joins fragments into messages.
+pub struct WsReader { held: Vec<u8>, opcode: u8 }
+pub fn WsReader.new() -> WsReader { WsReader { held: [], opcode: 0 } }
+
+priv const WS_MAX: u64 = 536_870_912
+
+/// Reads one frame from the front of `rx`. `from_client` says which side sends: clients mask.
+pub fn WsReader.next(mut r: WsReader, rx: [u8], from_client: bool) -> WsStep {
+    if rx.len() < 2 { return .NeedMore }
+    let b0 = rx[0]
+    let b1 = rx[1]
+    let fin = b0 & 0x80 != 0
+    let op = b0 & 15
+    if b0 & 0x70 != 0 { return .Bad { code: 1002, why: "reserved bits are set" } }
+    if (b1 & 0x80 != 0) != from_client { return .Bad { code: 1002, why: "the frame's mask is wrong" } }
+    let len = (b1 & 127).to_u64()
+    let at: u64 = 2
+    if len == 126 {
+        if rx.len() < 4 { return .NeedMore }
+        len = rx[2].to_u64() * 256 + rx[3].to_u64()
+        at = 4
+    } else if len == 127 {
+        if rx.len() < 10 { return .NeedMore }
+        if rx[2] >= 0x80 { return .Bad { code: 1002, why: "the frame length is not valid" } }
+        len = 0
+        for i in 2u64..10 { len = len * 256 + rx[i].to_u64() }
+        at = 10
+    }
+    if op >= 8 && (len > 125 || !fin) { return .Bad { code: 1002, why: "a control frame is too long or split" } }
+    if len > WS_MAX || r.held.len() + len > WS_MAX { return .Bad { code: 1009, why: "the message is too big" } }
+    let key = at
+    if from_client { at += 4 }
+    if rx.len() < at + len { return .NeedMore }
+    let used = at + len
+    let body: Vec<u8> = rx[at..used].to_vec()
+    if from_client { for i in 0..len { body[i] = body[i] ^ rx[key + (i & 3)] } }
+    match op {
+        0 | 1 | 2 => {
+            if (op == 0) != (r.opcode != 0) { return .Bad { code: 1002, why: "fragments are out of order" } }
+            if op != 0 { r.opcode = op }
+            if r.held.is_empty() { r.held = body } else { r.held.push_bytes(body) }
+            if !fin { return .Skip { used } }
+            let bytes = std.mem.take(mut r.held)
+            let text = r.opcode == 1
+            r.opcode = 0
+            if text && !std.bytes.is_valid_utf8(bytes) { return .Bad { code: 1007, why: "a text message is not UTF-8" } }
+            .Message { used, text, bytes }
+        }
+        8 => {
+            if len == 0 { return .Close { used, code: 1005, reason: "" } }
+            if len == 1 { return .Bad { code: 1002, why: "the close frame is cut short" } }
+            let code = body[0].to_u16() * 256 + body[1].to_u16()
+            let known: bool = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999)
+            if !known { return .Bad { code: 1002, why: "the close code is not valid" } }
+            if !std.bytes.is_valid_utf8(body.view_of()[2..]) { return .Bad { code: 1007, why: "the close reason is not UTF-8" } }
+            .Close { used, code, reason: std.text.from_utf8_lossy(body.view_of()[2..]) }
+        }
+        9 => .Ping { used, bytes: body }
+        10 => .Skip { used }
+        _ => .Bad { code: 1002, why: "the frame type is unknown" }
+    }
+}
