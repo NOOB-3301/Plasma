@@ -1,0 +1,647 @@
+/// The network loop: every socket of the browser, driven by one poll in one thread.
+///
+/// `submit` only queues; all work and every event happens inside [[Loop.poll]]. Requests queue per
+/// host (six connections, as in browsers) and connections are kept and reused.
+namespace net
+
+/// Everything that belongs to one browser context.
+pub struct Context {
+    jar: CookieJar
+    /// Goes up with every cookie change, so a mirror kept for `document.cookie` knows when to refresh.
+    jar_version: u64 = 0
+    cache: Cache
+    preflights: Preflights
+    rules: Rules
+    extra_headers: Headers
+    user_agent: str
+    language: str = "en-US,en;q=0.9"
+    /// Every request fails, as with the cable out.
+    offline: bool = false
+    /// Answers a `401` with `Basic`, once per request.
+    login: Option<(str, str)> = .None
+}
+
+pub fn Context.new() -> Context {
+    Context {
+        jar: CookieJar.new(), cache: Cache.new(33_554_432), preflights: Preflights.new(), rules: Rules.new(),
+        extra_headers: Headers.new(), user_agent: user_agent(),
+    }
+}
+
+pub struct Options {
+    ignore_tls_errors: bool = false
+    /// PEM certificates to trust besides the system's.
+    extra_ca_pem: str = ""
+    /// Read the proxy variables and `SSL_CERT_FILE` from the environment.
+    use_env: bool = true
+    log_entries: u64 = 2000
+    log_body: u64 = 262_144
+    per_host: u64 = 6
+}
+
+@derive(Copy, Eq, Show)
+enum ConnState { Free, Resolving, Connecting, Tunnel, Shaking, Active, Idle, Socket }
+
+@derive(Copy, Eq, Show)
+enum Via { Direct, HttpProxy, Tunnel }
+
+/// The half of a connection that must be closed by hand.
+struct Sock { fd: Option<std.os.Fd>, sec: Sec }
+
+/// The rest of it. A slot is reused after `Free`; `gen` tells its lives apart.
+struct Conn {
+    state: ConnState = .Free
+    gen: u64 = 0
+    /// Scheme, host, port and route: what makes two connections interchangeable.
+    key: str = ""
+    host: str = ""
+    port: u16 = 0
+    dial_host: str = ""
+    dial_port: u16 = 0
+    secure: bool = false
+    via: Via = .Direct
+    /// The request on it; `0` when none.
+    tx: u64 = 0
+    /// Ciphertext that has arrived.
+    raw: std.bytes.Bytes
+    /// Plain bytes that have arrived.
+    rx: std.bytes.Bytes
+    out: std.bytes.Bytes
+    out_at: u64 = 0
+    addrs: Vec<std.sys.SocketAddr> = []
+    addr_at: u64 = 0
+    /// When to give up on the current address.
+    connect_by: u64 = 0
+    idle_until: u64 = 0
+    uses: u64 = 0
+    framing: Framing = .Done
+    keep: bool = false
+    /// The answer is no longer wanted; read it only to reuse the connection.
+    discard: bool = false
+    watching_write: bool = false
+    /// A TLS 1.3 handshake failed on it because the server is older.
+    last_error: str = ""
+    ws: WsReader
+}
+
+fn Conn.new() -> Conn {
+    Conn { raw: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), ws: WsReader.new() }
+}
+
+pub struct Loop {
+    /// Browser contexts by number; `Request.context` picks one. Add with [[Loop.add_context]].
+    contexts: Vec<Context>
+    log: Log
+    options: Options
+    priv poller: std.sys.Poller
+    priv socks: Vec<Sock>
+    priv conns: Vec<Conn>
+    priv txs: Vec<Tx>
+    priv events: Vec<Event>
+    priv ready: Vec<std.sys.PollEvent>
+    priv dns: Resolver
+    priv dns_watched: bool
+    priv next_id: u64
+    /// Loaded at the first `https` connection.
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>
+    priv proxy: Proxy
+    /// Reused for decoded bodies.
+    priv body_buf: Vec<u8>
+}
+
+priv const DNS_TOKEN: u64 = 0xffff_0000_0000_0000
+priv const WATCH_BASE: u64 = 0xfffe_0000_0000_0000
+priv const NO_CONN: u64 = 0xffff_ffff
+
+pub fn Loop.open(move options: Options) -> Loop needs { Io } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let seed = std.sys.Random.bytes(2) ?? [1, 2]
+    let proxy = if options.use_env { proxy_from_env() } else { Proxy.none() }
+    let log = Log.new(options.log_entries, options.log_body)
+    Loop {
+        contexts: [Context.new()], log, options, poller, socks: [], conns: [], txs: [], events: [], ready: [],
+        dns: Resolver.new(seed[0].to_u16() * 256 + seed[1].to_u16()), dns_watched: false, next_id: 1, roots: .None, proxy, body_buf: [],
+    }
+}
+
+/// Closes every socket. Requests in flight end without events.
+pub fn Loop.close(move l: Loop) needs { Io } {
+    let i: u64 = 0
+    while i < l.conns.len() { l.drop_conn(i); i += 1 }
+    l.dns.close()
+    let _ = try std.sys.Poll.close(mut l.poller)
+    let Loop { socks, roots, .. } = move l
+    std.Vec.drain_with(move socks) { move s =>
+        let Sock { fd, sec } = move s
+        sec_drop(move sec)
+        match move fd { .Some(f) => { let _ = std.os.into_raw(move f) }, .None => {} }
+    }
+    match move roots { .Some(r) => std.sync.Shared.release(move r), .None => {} }
+}
+
+pub fn Loop.add_context(mut l: Loop) -> u32 { l.contexts.push(Context.new()); (l.contexts.len() - 1).to_u32() }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Queues a request. Its events come out of the next polls under the returned id.
+pub fn Loop.submit(mut l: Loop, move r: Request) -> u64 needs { Io } {
+    let id = l.next_id
+    l.next_id += 1
+    l.txs.push(Tx.new(id, move r, now_ms()))
+    id
+}
+
+/// Queues a WebSocket. `r.url` is `ws:` or `wss:`; `protocols` may be empty.
+pub fn Loop.ws_open(mut l: Loop, move r: Request, move protocols: Vec<str>) -> u64 needs { Io } {
+    r.dest = .WebSocket
+    r.mode = .Cors
+    r.credentials = .Include
+    r.cache = .NoStore
+    let id = l.submit(move r)
+    let at = l.txs.len() - 1
+    l.txs[at].ws = true
+    l.txs[at].protocols = protocols
+    id
+}
+
+fn Loop.tx_at(l: Loop, id: u64) -> Option<u64> { l.txs.find_index { t => t.id == id } }
+
+/// Sends one message. `false` when the socket is not open.
+pub fn Loop.ws_send(mut l: Loop, id: u64, text: bool, bytes: [u8]) -> bool needs { Io } {
+    l.ws_put(id, if text { 1 } else { 2 }, bytes)
+}
+
+fn Loop.ws_put(mut l: Loop, id: u64, opcode: u8, bytes: [u8]) -> bool needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return false }
+    let c = l.txs[t].conn
+    if c == NO_CONN || !(l.conns[c].state is .Socket) || l.txs[t].ws_closing { return false }
+    let frame = std.bytes.Bytes.new()
+    ws_frame(mut frame, opcode, bytes, .Some(random_mask()), true)
+    sec_write(mut l.socks[c].sec, frame, mut l.conns[c].out)
+    l.flush(c)
+    true
+}
+
+fn random_mask() -> [u8; 4] needs { std.sys.Random } {
+    let r = std.sys.Random.bytes(4) ?? [0x5a, 0x13, 0xc4, 0x77]
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// Starts the closing handshake; `WsClose` follows when the peer answers (or after 3 s).
+/// A `code` of 0 sends none.
+pub fn Loop.ws_close(mut l: Loop, id: u64, code: u16, reason: str) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    if l.txs[t].ws_closing { return }
+    let c = l.txs[t].conn
+    if c == NO_CONN || !(l.conns[c].state is .Socket) {
+        l.ws_end(id, 1006, "", false)
+        return
+    }
+    let body: Vec<u8> = []
+    if code != 0 { body.push((code >> 8).to_u8()); body.push((code & 255).to_u8()); body.push_bytes(reason) }
+    let _ = l.ws_put(id, 8, body)
+    if l.tx_at(id) is .Some(k) {
+        l.txs[k].ws_closing = true
+        l.txs[k].deadline = now_ms() + 3000
+    }
+}
+
+/// Bytes accepted by [[Loop.ws_send]] that have not left yet: `WebSocket.bufferedAmount`.
+pub fn Loop.ws_buffered(l: Loop, id: u64) -> u64 {
+    let .Some(t) = l.tx_at(id) else { return 0 }
+    let c = l.txs[t].conn
+    if c == NO_CONN { 0 } else { l.conns[c].out.len() - l.conns[c].out_at }
+}
+
+/// Drops a request without events. Unknown ids are fine.
+pub fn Loop.cancel(mut l: Loop, id: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    l.log_end(t, .Aborted, "net::ERR_ABORTED")
+    let c = l.txs[t].conn
+    if c != NO_CONN { l.drop_conn(c) }
+    let _ = l.txs.try_remove(t)
+    l.events.retain { e => event_id(e) != id }
+}
+
+fn event_id(e: Event) -> u64 {
+    match e {
+        .Head { head } => head.id
+        .Data { id, .. } | .Done { id } | .Failed { id, .. } | .Asked { id, .. } | .WsOpen { id, .. } | .WsMessage { id, .. } | .WsClose { id, .. } => id
+        .Watched { .. } => 0
+    }
+}
+
+/// How many requests are unfinished, WebSockets and background ones not counted.
+pub fn Loop.busy(l: Loop) -> u64 {
+    let n: u64 = 0
+    for t in l.txs { if !t.ws && !t.req.background { n += 1 } }
+    n
+}
+
+/// Also reports `Event.Watched` when `fd` becomes readable, so one poll serves the caller's own
+/// sockets. `tag` must be below 2^40.
+pub fn Loop.watch(mut l: Loop, fd: std.os.BorrowedFd, tag: u64) needs { Io } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut l.poller, fd, std.sys.Token { raw: WATCH_BASE + tag }, std.sys.Interest.of(.Readable))?
+}
+
+pub fn Loop.unwatch(mut l: Loop, fd: std.os.BorrowedFd) needs { Io } {
+    let _ = try std.sys.Poll.deregister_fd(mut l.poller, fd)
+}
+
+/// Works for up to `timeout_ms`, and returns as soon as there is something to report. `0` never waits.
+pub fn Loop.poll(mut l: Loop, timeout_ms: u64) -> Vec<Event> needs { Io } {
+    let until = now_ms().saturating_add(timeout_ms)
+    loop {
+        l.pump()
+        let now = now_ms()
+        let wait: u64 = if !l.events.is_empty() || now >= until { 0 } else { std.num.min(until, l.next_deadline()).saturating_sub(now) }
+        l.wait(wait)
+        if !l.events.is_empty() {
+            l.pump()
+            return std.mem.take(mut l.events)
+        }
+        if now_ms() >= until { return [] }
+    }
+}
+
+/// When the loop next has something to do by itself, in [[Loop.now]] milliseconds.
+pub fn Loop.next_deadline(l: Loop) -> u64 {
+    let out = l.dns.next_deadline()
+    for t in l.txs {
+        if t.deadline != 0 { out = std.num.min(out, t.deadline) }
+        match t.stage { .Ready => out = 0, .Sleeping => out = std.num.min(out, t.wake_at), _ => {} }
+    }
+    for c in l.conns {
+        match c.state { .Connecting | .Tunnel | .Shaking => out = std.num.min(out, c.connect_by), .Idle => out = std.num.min(out, c.idle_until), _ => {} }
+    }
+    out
+}
+
+fn Loop.wait(mut l: Loop, ms: u64) needs { Io } {
+    let ready = std.mem.take(mut l.ready)
+    let _ = try std.sys.Poll.wait(mut l.poller, mut ready, .Some(ms * 1_000_000))
+    for e in ready {
+        let raw = e.token.raw
+        if raw == DNS_TOKEN { l.dns.readable(now_ms()); continue }
+        if raw >= WATCH_BASE { l.events.push(.Watched { tag: raw - WATCH_BASE }); continue }
+        let c = raw & 0xffff_ffff
+        if c >= l.conns.len() || l.conns[c].gen != raw >> 32 { continue }
+        l.on_ready(c, e.readable || e.hangup || e.error, e.writable || e.error)
+    }
+    l.ready = ready
+}
+
+/// Starts what can start and ends what ran out of time, until nothing changes.
+fn Loop.pump(mut l: Loop) needs { Io } {
+    let now = now_ms()
+    for i in 0..l.conns.len() {
+        let s = l.conns[i].state
+        if s is .Idle && now >= l.conns[i].idle_until { l.drop_conn(i) }
+        else if s is .Resolving { l.try_resolve(i) }
+        else if (s is .Connecting | .Tunnel | .Shaking) && now >= l.conns[i].connect_by { l.next_address(i, "net::ERR_CONNECTION_TIMED_OUT: ${l.conns[i].dial_host}:${l.conns[i].dial_port} did not answer") }
+    }
+    let i: u64 = 0
+    while i < l.txs.len() {
+        let id = l.txs[i].id
+        if l.txs[i].deadline != 0 && now >= l.txs[i].deadline {
+            if l.txs[i].ws_closing { l.ws_end(id, 1006, "", false) }
+            else { l.fail_tx(id, .Timeout, "net::ERR_TIMED_OUT: no complete answer within ${l.txs[i].req.timeout_ms} ms") }
+        } else {
+            match l.txs[i].stage {
+                .Ready => l.start_hop(id)
+                .Waiting => l.attach(id)
+                .Sleeping => if now >= l.txs[i].wake_at { l.wake(id) }
+                _ => {}
+            }
+        }
+        // The entry may be gone; only move on when it is still here.
+        if i < l.txs.len() && l.txs[i].id == id { i += 1 }
+    }
+    if !l.dns_watched && l.dns.fd() >= 0 {
+        l.dns_watched = true
+        let _ = try std.sys.Poll.register(mut l.poller, l.dns.fd(), std.sys.Token { raw: DNS_TOKEN }, std.sys.Interest.of(.Readable))
+    }
+}
+
+/// Finds or opens a connection for a waiting request; leaves it waiting when its host is full.
+fn Loop.attach(mut l: Loop, id: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    let u = l.txs[t].url.clone()
+    let secure = u.scheme == "https" || u.scheme == "wss"
+    let host: str = if u.host.ends_with(".") { u.host[0..u.host.len() - 1].clone() } else { u.host.clone() }
+    let port = port_of(u)
+    let route = l.proxy.for_host(host, port, secure)
+    let via: Via = if route is .None { .Direct } else if secure || l.txs[t].ws { .Tunnel } else { .HttpProxy }
+    let key = if via is .HttpProxy { "proxy" } else { "${if secure { "s" } else { "p" }} $host:$port" }
+    let same: u64 = 0
+    let free: Option<u64> = .None
+    let idle: Option<u64> = .None
+    for i in 0..l.conns.len() {
+        match l.conns[i].state {
+            .Free => free = .Some(i)
+            .Socket => {}
+            s => {
+                if l.conns[i].key != key { continue }
+                same += 1
+                if s is .Idle { if idle is .Some(b) { if l.conns[i].idle_until > l.conns[b].idle_until { idle = .Some(i) } } else { idle = .Some(i) } }
+            }
+        }
+    }
+    if !l.txs[t].ws {
+        if idle is .Some(c) {
+            if !l.txs[t].fresh_conn {
+                l.txs[t].conn = c
+                l.txs[t].stage = .OnConn
+                l.conns[c].tx = id
+                l.send_request(c)
+                return
+            }
+            l.drop_conn(c)
+            free = idle
+            same -= 1
+        }
+        if same >= l.options.per_host { l.txs[t].stage = .Waiting; return }
+    }
+    let c: u64 = match free {
+        .Some(i) => i
+        .None => {
+            l.conns.push(Conn.new())
+            l.socks.push(Sock { fd: .None, sec: .Plain })
+            l.conns.len() - 1
+        }
+    }
+    let (dial_host, dial_port) = match route { .Some(p) => (p.host.clone(), p.port), .None => (host.clone(), port) }
+    let gen = l.conns[c].gen + 1
+    l.conns[c] = Conn { state: .Resolving, gen: gen & 0xffff, key, host, port, dial_host, dial_port, secure, via, tx: id, ..Conn.new() }
+    l.txs[t].conn = c
+    l.txs[t].stage = .OnConn
+    l.try_resolve(c)
+}
+
+fn Loop.try_resolve(mut l: Loop, c: u64) needs { Io } {
+    match l.dns.resolve(l.conns[c].dial_host, now_ms()) {
+        .Wait => {}
+        .Failed { why } => l.conn_failed(c, .Dns, "net::ERR_NAME_NOT_RESOLVED: $why")
+        .Ips { list } => {
+            let addrs: Vec<std.sys.SocketAddr> = []
+            for ip in list { if (try std.sys.SocketAddr.parse_ip(ip, l.conns[c].dial_port)).ok() is .Some(a) { addrs.push(a) } }
+            l.conns[c].addrs = addrs
+            l.conns[c].addr_at = 0
+            l.dial(c)
+        }
+    }
+}
+
+fn io_error_name(k: std.sys.IoKind) -> str {
+    match k {
+        .TimedOut => "net::ERR_CONNECTION_TIMED_OUT"
+        .Other { code } => if code == std.os.ECONNREFUSED { "net::ERR_CONNECTION_REFUSED" }
+            else if code == std.os.ECONNRESET { "net::ERR_CONNECTION_RESET" }
+            else if code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH { "net::ERR_ADDRESS_UNREACHABLE" }
+            else { "net::ERR_CONNECTION_FAILED" }
+        _ => "net::ERR_CONNECTION_FAILED"
+    }
+}
+
+fn Loop.dial(mut l: Loop, c: u64) needs { Io } {
+    let at = l.conns[c].addr_at
+    if at >= l.conns[c].addrs.len() {
+        let why = if l.conns[c].last_error.is_empty() { "net::ERR_ADDRESS_UNREACHABLE: ${l.conns[c].dial_host} has no usable address" } else { l.conns[c].last_error.clone() }
+        l.conn_failed(c, .Connect, why)
+        return
+    }
+    let addr = l.conns[c].addrs[at]
+    // With another address to try, a silent one gets little time.
+    l.conns[c].connect_by = now_ms() + (if at + 1 < l.conns[c].addrs.len() { 1500 } else { 30_000 })
+    match move (try std.sys.Net.connect_start(addr)) {
+        .Err(e) => l.next_address(c, "${io_error_name(e.kind)}: ${l.conns[c].dial_host}:${l.conns[c].dial_port}")
+        .Ok(.Connected { fd }) => { l.hold(c, move fd); l.connected(c) }
+        .Ok(.InProgress { fd }) => { l.conns[c].state = .Connecting; l.hold(c, move fd) }
+    }
+}
+
+/// Takes the socket in and watches it: for writing too while it connects.
+fn Loop.hold(mut l: Loop, c: u64, move fd: std.os.Fd) needs { Io } {
+    let raw = fd.borrow().raw_fd()
+    let connecting = l.conns[c].state is .Connecting
+    let want = if connecting { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    l.conns[c].watching_write = connecting
+    let _ = try std.sys.Poll.register(mut l.poller, raw, std.sys.Token { raw: l.conns[c].gen << 32 | c }, want)
+    l.drop_sock(c)
+    match move std.mem.replace(mut l.socks[c].fd, .Some(fd)) { .Some(old) => std.sys.Net.close_quiet(move old), .None => {} }
+}
+
+fn Loop.drop_sock(mut l: Loop, c: u64) needs { Io } {
+    match move std.mem.replace(mut l.socks[c].fd, .None) {
+        .Some(old) => {
+            let _ = try std.sys.Poll.deregister(mut l.poller, old.borrow().raw_fd())
+            std.sys.Net.close_quiet(move old)
+        }
+        .None => {}
+    }
+    sec_put(mut l.socks[c].sec, .Plain)
+}
+
+fn Loop.next_address(mut l: Loop, c: u64, why: str) needs { Io } {
+    l.drop_sock(c)
+    l.conns[c].raw.clear()
+    l.conns[c].rx.clear()
+    l.conns[c].out.clear()
+    l.conns[c].out_at = 0
+    // The first refusal is the telling one: later addresses often just have no route.
+    if l.conns[c].last_error.is_empty() { l.conns[c].last_error = why.clone() }
+    l.conns[c].addr_at += 1
+    l.dial(c)
+}
+
+/// Closes and frees a slot. The request on it, if any, is the caller's business.
+fn Loop.drop_conn(mut l: Loop, c: u64) needs { Io } {
+    l.drop_sock(c)
+    l.conns[c] = Conn { gen: (l.conns[c].gen + 1) & 0xffff, ..Conn.new() }
+}
+
+fn Loop.conn_failed(mut l: Loop, c: u64, kind: FailKind, why: str) needs { Io } {
+    let id = l.conns[c].tx
+    l.drop_conn(c)
+    if id != 0 { l.fail_tx(id, kind, why) }
+}
+
+/// TCP is up: go through the proxy, start TLS, or send.
+fn Loop.connected(mut l: Loop, c: u64) needs { Io } {
+    if l.conns[c].via is .Tunnel {
+        let host = l.conns[c].host.clone()
+        let port = l.conns[c].port
+        let auth = l.proxy.auth_line(l.conns[c].secure)
+        l.conns[c].out.push_str("CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\nProxy-Connection: keep-alive\r\n$auth\r\n")
+        l.conns[c].state = .Tunnel
+        l.flush(c)
+        return
+    }
+    l.secured(c)
+}
+
+fn Loop.secured(mut l: Loop, c: u64) needs { Io } {
+    if !l.conns[c].secure { l.conns[c].state = .Active; l.send_request(c); return }
+    if l.roots is .None {
+        match move l.load_roots() { .Ok(r) => { let old = std.mem.replace(mut l.roots, .Some(r)); match move old { .Some(x) => std.sync.Shared.release(move x), .None => {} } }, .Err(why) => { l.conn_failed(c, .Tls, why); return } }
+    }
+    let host = l.conns[c].host.clone()
+    let .Some(name) = (try tls.ServerName.parse(if host.starts_with("[") { host[1..host.len() - 1].clone() } else { host.clone() })).ok() else {
+        l.conn_failed(c, .Tls, "net::ERR_SSL_PROTOCOL_ERROR: '$host' cannot be a TLS server name")
+        return
+    }
+    let seed: [u8; 32] = [0; 32]
+    let .Some(random) = (try std.sys.Random.bytes(32)).ok() else { l.conn_failed(c, .Tls, "no random numbers"); return }
+    for i in 0u64..32 { seed[i] = random[i] }
+    let .Some(roots) = l.share_roots() else { return }
+    let client = tls.Client.from_shared(name, move roots, ["http/1.1"], [])
+    sec_put(mut l.socks[c].sec, .Shaking { hs: client.handshake(seed, std.sys.Clock.wall()) })
+    client.close()
+    l.conns[c].state = .Shaking
+    l.on_tls(c)
+}
+
+fn Loop.share_roots(l: Loop) -> Option<std.sync.Shared<tls.TrustStore>> {
+    match l.roots { .Some(r) => .Some(r.share()), .None => .None }
+}
+
+fn Loop.load_roots(l: Loop) -> Result<std.sync.Shared<tls.TrustStore>, str> needs { Io } {
+    let store = match try tls.TrustStore.system() { .Ok(s) => s, .Err(_) => tls.TrustStore.new() }
+    let pem = l.options.extra_ca_pem.clone()
+    if l.options.use_env {
+        for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+            if std.sys.Env.var(name) is .Some(path) { pem.push("\n"); pem.push(std.sys.Fs.read_text(path) ?? "") }
+        }
+    }
+    if !pem.trim().is_empty() {
+        if (try tls.TrustStore.from_pem(pem)).ok() is .Some(more) { for a in more.anchors() { let _ = try store.insert_der(a.der) } }
+    }
+    if store.len() == 0 { return .Err("net::ERR_CERT_AUTHORITY_INVALID: this machine has no list of trusted certificates") }
+    .Ok(std.sync.Shared.new(store))
+}
+
+fn Loop.on_ready(mut l: Loop, c: u64, readable: bool, writable: bool) needs { Io } {
+    let gen = l.conns[c].gen
+    if l.conns[c].state is .Connecting {
+        if !writable { return }
+        let done = match l.socks[c].fd { .Some(f) => try std.sys.Net.connect_finish(f), .None => return }
+        match done {
+            .Err(e) => l.next_address(c, "${io_error_name(e.kind)}: ${l.conns[c].dial_host}:${l.conns[c].dial_port}")
+            .Ok(_) => { l.connected(c); if l.conns[c].gen == gen { l.set_interest(c) } }
+        }
+        return
+    }
+    if writable { l.flush(c) }
+    if readable && l.conns[c].gen == gen { l.on_readable(c) }
+}
+
+/// Watches for writability only while something waits to go out.
+fn Loop.set_interest(mut l: Loop, c: u64) needs { Io } {
+    let want = l.conns[c].out_at < l.conns[c].out.len()
+    if want == l.conns[c].watching_write { return }
+    let raw = match l.socks[c].fd { .Some(f) => f.borrow().raw_fd(), .None => return }
+    l.conns[c].watching_write = want
+    let i = if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let _ = try std.sys.Poll.modify(mut l.poller, raw, std.sys.Token { raw: l.conns[c].gen << 32 | c }, i)
+}
+
+/// Sends as much as the socket takes. A broken pipe is left for the read side to report, because
+/// the server may have answered before it hung up.
+fn Loop.flush(mut l: Loop, c: u64) needs { Io } {
+    if l.conns[c].state is .Connecting | .Resolving | .Free { return }
+    while l.conns[c].out_at < l.conns[c].out.len() {
+        let r = match l.socks[c].fd { .Some(f) => try std.sys.Net.send_from(f, l.conns[c].out, l.conns[c].out_at), .None => return }
+        match r {
+            .Ok(n) => l.conns[c].out_at += n
+            .Err(e) => { if !(e.kind is .WouldBlock) { l.conns[c].out_at = l.conns[c].out.len() }; break }
+        }
+    }
+    if l.conns[c].out_at >= l.conns[c].out.len() {
+        l.conns[c].out_at = 0
+        if l.conns[c].out.len() > 65536 { l.conns[c].out = std.bytes.Bytes.new() } else { l.conns[c].out.clear() }
+    }
+    l.set_interest(c)
+}
+
+priv const READ_STEP: u64 = 65536
+priv const READ_TURN: u64 = 1_048_576
+
+fn Loop.on_readable(mut l: Loop, c: u64) needs { Io } {
+    let gen = l.conns[c].gen
+    let secure = l.conns[c].secure && !(l.conns[c].state is .Tunnel)
+    let total: u64 = 0
+    let eof = false
+    let error = ""
+    while total < READ_TURN {
+        let r = match l.socks[c].fd {
+            .Some(f) => if secure { try std.sys.Net.recv_upto(f, mut l.conns[c].raw, READ_STEP) } else { try std.sys.Net.recv_upto(f, mut l.conns[c].rx, READ_STEP) }
+            .None => return
+        }
+        match r {
+            .Ok(n) => {
+                if n == 0 { eof = true; break }
+                total += n
+                if n < READ_STEP { break }
+            }
+            .Err(e) => { if !(e.kind is .WouldBlock) { eof = true; error = io_error_name(e.kind) }; break }
+        }
+    }
+    if secure { l.on_tls(c) } else { l.on_plain(c) }
+    if eof && l.conns[c].gen == gen { l.on_eof(c, error) }
+}
+
+/// Runs the TLS machine over what has arrived.
+fn Loop.on_tls(mut l: Loop, c: u64) needs { Io } {
+    let gen = l.conns[c].gen
+    loop {
+        match try sec_step(mut l.socks[c].sec, mut l.conns[c].raw, mut l.conns[c].rx, mut l.conns[c].out) {
+            .Err(e) => {
+                l.flush(c)
+                if l.conns[c].gen == gen { l.conn_failed(c, .Tls, e.text) }
+                return
+            }
+            .Ok(.NeedMore) => break
+            .Ok(.Data) => {}
+            .Ok(.Ready) => { l.conns[c].state = .Active; l.send_request(c); if l.conns[c].gen != gen { return } }
+            .Ok(.Closed) => { l.on_plain(c); if l.conns[c].gen == gen { l.on_eof(c, "") }; return }
+        }
+    }
+    l.flush(c)
+    if l.conns[c].gen == gen && !l.conns[c].rx.is_empty() { l.on_plain(c) }
+}
+
+/// Plain bytes are waiting in `rx`.
+fn Loop.on_plain(mut l: Loop, c: u64) needs { Io } {
+    match l.conns[c].state {
+        .Tunnel => {
+            match parse_head(l.conns[c].rx) {
+                .NeedMore => {}
+                .Bad { text } => l.conn_failed(c, .Connect, "net::ERR_TUNNEL_CONNECTION_FAILED: $text")
+                .Got { head } => {
+                    if head.status != 200 {
+                        l.conn_failed(c, .Connect, "net::ERR_TUNNEL_CONNECTION_FAILED: the proxy answered ${head.status} ${head.status_text}")
+                        return
+                    }
+                    l.conns[c].rx.consume(head.used)
+                    l.secured(c)
+                }
+            }
+        }
+        .Active => l.on_response_bytes(c)
+        .Socket => l.on_ws_bytes(c)
+        // Nobody asked: the server says goodbye or is confused.
+        .Idle => if !l.conns[c].rx.is_empty() { l.drop_conn(c) }
+        _ => {}
+    }
+}
+
+fn Loop.on_eof(mut l: Loop, c: u64, error: str) needs { Io } {
+    match l.conns[c].state {
+        .Active => l.on_response_eof(c, error)
+        .Socket => { let id = l.conns[c].tx; l.ws_end(id, 1006, "", false) }
+        .Shaking => l.next_address(c, "${if error.is_empty() { "net::ERR_CONNECTION_CLOSED" } else { error }}: the server hung up during the TLS handshake")
+        .Tunnel => l.conn_failed(c, .Connect, "net::ERR_TUNNEL_CONNECTION_FAILED: the proxy hung up")
+        _ => l.drop_conn(c)
+    }
+}

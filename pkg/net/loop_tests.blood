@@ -1,0 +1,388 @@
+namespace net
+
+/// Everything one request came to.
+struct Got { head: Option<Head>, text: str, pieces: u64, fail: Option<FailKind>, why: str }
+
+fn Got.status(g: Got) -> u16 { match g.head { .Some(h) => h.status, .None => 0 } }
+fn Got.header(g: Got, n: str) -> str { match g.head { .Some(h) => h.headers.get_or(n, ""), .None => "" } }
+
+/// Polls both sides until `id` ends or two seconds pass.
+fn drive(mut l: Loop, mut s: TestServer, id: u64) -> Got needs { Io } {
+    let g = Got { head: .None, text: "", pieces: 0, fail: .None, why: "" }
+    let bytes: Vec<u8> = []
+    let end = now_ms() + 2000
+    while now_ms() < end {
+        s.step()
+        for e in l.poll(1) {
+            match e {
+                .Head { head } => if head.id == id { g.head = .Some(head.clone()) }
+                .Data { id: i, bytes: b } => if i == id { bytes.push_bytes(b); g.pieces += 1 }
+                .Done { id: i } => if i == id { g.text = std.text.from_utf8_lossy(bytes); return g }
+                .Failed { id: i, kind, text } => if i == id { g.fail = .Some(kind); g.why = text.clone(); return g }
+                _ => {}
+            }
+        }
+    }
+    g.why = "the test gave up"
+    g
+}
+
+fn get(mut l: Loop, mut s: TestServer, path: str) -> Got needs { Io } {
+    let id = l.submit(Request.new(s.url(path)))
+    drive(mut l, mut s, id)
+}
+
+fn quiet() -> Options { Options { use_env: false } }
+
+fn fetch(url: str, page: str) -> Request {
+    Request { dest: .Fetch, mode: .Cors, credentials: .SameOrigin, page: page.clone(), ..Request.new(url.clone()) }
+}
+
+test "loop: lengths, chunks, close and keep-alive" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/len", Reply.text("text/plain", "hello"))
+        s.route("/chunk", Reply { shape: .Chunked, ..Reply.text("text/plain", "chunky") })
+        s.route("/close", Reply { shape: .UntilClose, ..Reply.text("text/plain", "till the end") })
+        s.route("/empty", Reply { status: 204 })
+        let a = get(mut l, mut s, "/len")
+        assert a.status() == 200 && a.text == "hello" && a.header("content-type") == "text/plain"
+        assert get(mut l, mut s, "/chunk").text == "chunky"
+        assert get(mut l, mut s, "/empty").status() == 204
+        let h = Request { method: "HEAD", ..Request.new(s.url("/len")) }
+        let id = l.submit(h)
+        let hg = drive(mut l, mut s, id)
+        assert hg.status() == 200 && hg.text == "" && hg.header("content-length") == "5"
+        assert get(mut l, mut s, "/close").text == "till the end"
+        assert get(mut l, mut s, "/nothing").status() == 404
+        // All but the last shared one connection; the closed one needed a second.
+        assert s.seen[0].conn == s.seen[4].conn && s.seen[5].conn != s.seen[4].conn
+        assert s.seen[0].headers.get_or("user-agent", "").contains("Plasma/0.1 Chrome/141") && s.seen[0].headers.get_or("sec-fetch-dest", "") == "document"
+        assert l.busy() == 0 && l.log.entries.len() == 6 && l.log.entries[0].response_body == std.bytes.of_str("hello")
+        s.stop()
+    }
+}
+
+test "loop: a reused connection that died is replaced, a fresh one is not retried" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/a", Reply { close_after: true, ..Reply.text("text/plain", "a") })
+        s.route("/dead", Reply { hangup: true })
+        assert get(mut l, mut s, "/a").text == "a"
+        // Not polled in between, so the loop still believes the connection is alive.
+        for _ in 0u64..3 { s.step() }
+        assert get(mut l, mut s, "/a").text == "a" && s.seen.len() == 2
+        let d = get(mut l, mut s, "/dead")
+        assert d.fail == .Some(.Closed) && d.why.contains("ERR_EMPTY_RESPONSE")
+        let port = s.port
+        s.stop()
+        let id = l.submit(Request.new("http://localhost:$port/"))
+        let other = TestServer.start()?
+        let r = drive(mut l, mut other, id)
+        assert r.fail == .Some(.Connect) && r.why == "net::ERR_CONNECTION_REFUSED: localhost:$port"
+        other.stop()
+    }
+}
+
+test "loop: localhost reaches a server that only listens on ::1" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        // Some containers have no IPv6 at all; the next test walks addresses without it.
+        let .Some(s) = (try TestServer.start(true)).ok() else { return }
+        s.route("/", Reply.text("text/html", "six"))
+        assert get(mut l, mut s, "/").text == "six"
+        s.stop()
+    }
+}
+
+test "loop: a refused address leads to the next one" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/", Reply.text("text/html", "second"))
+        l.dns.hosts.insert("two.test", ["127.0.0.3", "127.0.0.1"])
+        let id = l.submit(Request.new("http://two.test:${s.port}/"))
+        assert drive(mut l, mut s, id).text == "second"
+        s.stop()
+    }
+}
+
+test "loop: event streams arrive piece by piece, and time out" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/sse", Reply.events([(0, "data: 1\n\n"), (30, "data: 2\n\n"), (30, "data: 3\n\n")]))
+        s.route("/slow", Reply.events([(5000, "late")]))
+        let g = get(mut l, mut s, "/sse")
+        assert g.pieces == 3 && g.text == "data: 1\n\ndata: 2\n\ndata: 3\n\n"
+        let id = l.submit(Request { timeout_ms: 40, ..Request.new(s.url("/slow")) })
+        let t = drive(mut l, mut s, id)
+        assert t.fail == .Some(.Timeout) && t.status() == 200
+        let gone = l.submit(Request.new(s.url("/slow")))
+        let _ = l.poll(1)
+        l.cancel(gone)
+        assert l.busy() == 0 && l.poll(1).is_empty()
+        s.stop()
+    }
+}
+
+test "loop: redirects rewrite the method and keep the fragment" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/302", Reply.redirect(302, "/echo"))
+        s.route("/307", Reply.redirect(307, "echo?x=1#own"))
+        s.route("/loop", Reply.redirect(301, "/loop"))
+        s.route("/away", Reply.redirect(302, "ftp://x/"))
+        s.route("/echo", Reply { echo: true })
+        let post = Request { method: "POST", body: .Some(std.bytes.of_str("k=v")), ..Request.new("${s.url("/302")}#top") }
+        post.headers.append("Content-Type", "text/plain")
+        let id = l.submit(post.clone())
+        let g = drive(mut l, mut s, id)
+        assert g.text.starts_with("GET /echo\n") && !g.text.contains("content-type") && !g.text.contains("k=v")
+        let .Some(h) = g.head else { assert false; return }
+        assert h.redirected && h.url.ends_with("/echo#top")
+        post.url = s.url("/307")
+        let id2 = l.submit(post)
+        let g2 = drive(mut l, mut s, id2)
+        assert g2.text.starts_with("POST /echo?x=1\n") && g2.text.ends_with("\n\nk=v") && g2.text.contains("origin") == false
+        let .Some(h2) = g2.head else { assert false; return }
+        assert h2.url.ends_with("/echo?x=1#own")
+        assert get(mut l, mut s, "/loop").fail == .Some(.TooManyRedirects) && get(mut l, mut s, "/away").fail == .Some(.RedirectBlocked)
+        let id3 = l.submit(Request { redirect: .Manual, ..Request.new(s.url("/302")) })
+        let g3 = drive(mut l, mut s, id3)
+        let .Some(h3) = g3.head else { assert false; return }
+        assert h3.status == 302 && h3.kind is .OpaqueRedirect
+        assert l.log.entries[0].state is .Redirected && l.log.entries[1].id == l.log.entries[0].id
+        s.stop()
+    }
+}
+
+test "loop: cookies are kept, sent and hidden from scripts" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/set", Reply { headers: [("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "h=2; HttpOnly; Path=/")], ..Reply {} })
+        s.route("/echo", Reply { echo: true })
+        let id = l.submit(fetch(s.url("/set"), s.url("/page")))
+        let g = drive(mut l, mut s, id)
+        assert g.header("set-cookie") == "" && l.contexts[0].jar_version == 2
+        assert get(mut l, mut s, "/echo").text.contains("\ncookie: a=1; h=2\n")
+        // Another port is another origin but the same site; `same-origin` credentials stay home.
+        let id2 = l.submit(Request { mode: .NoCors, dest: .Image, ..fetch(s.url("/echo"), "http://localhost:1/") })
+        assert !drive(mut l, mut s, id2).text.contains("cookie")
+        let other = l.add_context()
+        let id3 = l.submit(Request { context: other, ..Request.new(s.url("/echo")) })
+        assert !drive(mut l, mut s, id3).text.contains("cookie")
+        s.stop()
+    }
+}
+
+test "loop: cross-origin fetches ask first and are blocked without permission" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/open", Reply { headers: [("Access-Control-Allow-Origin", "http://app.test"), ("Access-Control-Allow-Methods", "PUT"), ("Access-Control-Allow-Headers", "x-a"), ("X-Hidden", "1"), ("Access-Control-Max-Age", "60")], echo: true })
+        s.route("/shut", Reply { echo: true })
+        let page = "http://app.test/index.html"
+        let r = Request { method: "PUT", ..fetch(s.url("/open"), page) }
+        r.headers.append("X-A", "1")
+        for round in 0u64..2 {
+            let id = l.submit(r.clone())
+            let g = drive(mut l, mut s, id)
+            let .Some(h) = g.head else { assert false; return }
+            assert h.kind is .Cors && h.status == 200 && !h.headers.has("x-hidden") && g.text.contains("\norigin: http://app.test\n") && g.text.contains("\nreferer: http://app.test/\n")
+            assert g.text.contains("sec-fetch-site: cross-site\n") && round < 2
+        }
+        // One OPTIONS serves both.
+        assert s.seen.len() == 3 && s.seen[0].method == "OPTIONS" && s.seen[0].headers.get_or("access-control-request-headers", "") == "x-a"
+        let id = l.submit(fetch(s.url("/shut"), page))
+        let g = drive(mut l, mut s, id)
+        assert g.fail == .Some(.Cors) && g.head is .None && g.why.contains("No 'Access-Control-Allow-Origin' header is present")
+        let id2 = l.submit(Request { mode: .NoCors, ..fetch(s.url("/shut"), page) })
+        let .Some(h2) = drive(mut l, mut s, id2).head else { assert false; return }
+        assert h2.kind is .Opaque
+        r.headers.append("X-B", "1")
+        let id3 = l.submit(r)
+        assert drive(mut l, mut s, id3).why.contains("Request header field x-b is not allowed")
+        s.stop()
+    }
+}
+
+test "loop: the cache serves, revalidates and is left alone on demand" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/fresh", Reply { headers: [("Cache-Control", "max-age=60")], ..Reply.text("text/css", "body{}") })
+        let first = get(mut l, mut s, "/fresh")
+        let again = get(mut l, mut s, "/fresh")
+        let .Some(h) = again.head else { assert false; return }
+        assert first.text == again.text && h.from_cache && s.seen.len() == 1 && l.log.entries[1].source is .Cache
+        let id = l.submit(Request { cache: .Reload, ..Request.new(s.url("/fresh")) })
+        assert drive(mut l, mut s, id).text == "body{}" && s.seen.len() == 2
+        s.route("/tag", Reply { headers: [("ETag", "\"1\"")], pieces: [(0, b"tagged")] })
+        assert get(mut l, mut s, "/tag").text == "tagged"
+        s.route("/tag", Reply { status: 304 })
+        let r = get(mut l, mut s, "/tag")
+        assert r.text == "tagged" && r.status() == 200 && s.seen[3].headers.get_or("if-none-match", "") == "\"1\""
+        s.stop()
+    }
+}
+
+test "loop: compressed bodies and big uploads" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        let big = ""
+        for i in 0..40000 { big.push("row $i;") }
+        let zip = std.compress.gzip.compress(big)
+        s.route("/gz", Reply { headers: [("Content-Encoding", "gzip")], pieces: [(0, zip.view_of()[0..1000].to_vec()), (1, zip.view_of()[1000..].to_vec())], shape: .Chunked })
+        s.route("/bad", Reply { headers: [("Content-Encoding", "gzip")], pieces: [(0, b"this is not gzip data at all")] })
+        s.route("/up", Reply { echo: true })
+        assert get(mut l, mut s, "/gz").text == big
+        assert get(mut l, mut s, "/bad").fail == .Some(.Decode)
+        let id = l.submit(Request { method: "POST", body: .Some(std.bytes.of_str(big)), ..Request.new(s.url("/up")) })
+        let g = drive(mut l, mut s, id)
+        assert g.text.contains("content-length: ${big.len()}\n") && g.text.ends_with(big)
+        s.stop()
+    }
+}
+
+test "loop: rules answer, abort, change and ask" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/echo", Reply { echo: true })
+        let h = Headers.new()
+        h.append("Content-Type", "application/json")
+        let _ = l.contexts[0].rules.add("**/api/*", "", 0, .Fulfill { status: 201, headers: h, body: b"{}", delay_ms: 5 })
+        let _ = l.contexts[0].rules.add("**/ads/**", "", 0, .Abort { kind: .Aborted })
+        let _ = l.contexts[0].rules.add("**/moved", "", 0, .Continue { url: .Some(s.url("/echo")), method: .Some("POST"), headers: .None, body: .Some(b"new") })
+        let _ = l.contexts[0].rules.add("**/ask", "", 0, .Ask)
+        let id = l.submit(fetch("https://api.example.com/api/users", "http://app.test/"))
+        let g = drive(mut l, mut s, id)
+        assert g.status() == 201 && g.text == "{}" && g.header("content-type") == "application/json" && l.log.entries[0].source is .Rule
+        assert get(mut l, mut s, "/ads/x/y").fail == .Some(.Aborted)
+        assert get(mut l, mut s, "/moved").text.starts_with("POST /echo\n")
+        let ask = l.submit(Request.new(s.url("/ask")))
+        let seen = false
+        for e in l.poll(10) { if e is .Asked { url, .. } { seen = url.ends_with("/ask") } }
+        assert seen
+        l.fulfill(ask, 200, Headers.new(), b"answered")
+        assert drive(mut l, mut s, ask).text == "answered"
+        l.contexts[0].offline = true
+        assert get(mut l, mut s, "/echo").why.contains("ERR_INTERNET_DISCONNECTED")
+        s.stop()
+    }
+}
+
+test "loop: six connections per host, the rest wait their turn" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("*", Reply { pieces: [(10, b"x")] })
+        let ids: Vec<u64> = []
+        for i in 0u64..20 { ids.push(l.submit(Request.new(s.url("/$i")))) }
+        let done: u64 = 0
+        let end = now_ms() + 3000
+        let most: u64 = 0
+        while done < 20 && now_ms() < end {
+            s.step()
+            most = std.num.max(most, s.open_conns())
+            for e in l.poll(1) { if e is .Done { .. } { done += 1 } }
+        }
+        assert done == 20 && most == 6
+        s.stop()
+    }
+}
+
+test "loop: data and file urls" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        let id = l.submit(Request.new("data:text/html,<p>hi"))
+        assert drive(mut l, mut s, id).text == "<p>hi"
+        let id2 = l.submit(Request.new("file:///etc/hosts"))
+        assert drive(mut l, mut s, id2).text.contains("localhost")
+        let id3 = l.submit(Request { mode: .NoCors, page: s.url("/"), ..Request.new("file:///etc/hosts") })
+        assert drive(mut l, mut s, id3).fail == .Some(.Unsupported)
+        let id4 = l.submit(Request.new("gopher://x/"))
+        assert drive(mut l, mut s, id4).why.contains("unsupported: gopher")
+        let id5 = l.submit(Request.new("http://exa mple/"))
+        assert drive(mut l, mut s, id5).fail == .Some(.BadUrl)
+        s.stop()
+    }
+}
+
+test "loop: basic login" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/x", Reply { status: 401, headers: [("WWW-Authenticate", "Basic realm=\"r\"")] })
+        l.contexts[0].login = .Some(("me", "p:w"))
+        assert get(mut l, mut s, "/x").status() == 401
+        assert s.seen.len() == 2 && s.seen[1].headers.get_or("authorization", "") == "Basic bWU6cDp3"
+        s.stop()
+    }
+}
+
+test "loop: web sockets" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/ws", Reply { socket: true })
+        let url = "ws://localhost:${s.port}/ws"
+        let id = l.ws_open(Request { page: s.url("/"), ..Request.new(url) }, ["chat", "other"])
+        let big: Vec<u8> = Vec.filled(300_000, 9)
+        let log: Vec<str> = []
+        let end = now_ms() + 3000
+        while now_ms() < end && (log.is_empty() || !log[log.len() - 1].starts_with("close")) {
+            s.step()
+            for e in l.poll(1) {
+                match e {
+                    .WsOpen { protocol, .. } => {
+                        log.push("open $protocol")
+                        assert l.ws_send(id, true, "héllo") && l.ws_send(id, false, big) && l.ws_send(id, true, "split") && l.ws_send(id, true, "close")
+                    }
+                    .WsMessage { text, bytes, .. } => log.push(if text { std.text.from_utf8_lossy(bytes) } else { "${bytes.len()} bytes ${bytes == big}" })
+                    .WsClose { code, reason, clean, .. } => log.push("close $code $reason $clean")
+                    _ => {}
+                }
+            }
+        }
+        assert log == ["open chat", "héllo", "300000 bytes true", "one", "close 4001 bye true"]
+        assert s.seen[0].headers.get_or("origin", "") == "http://localhost:${s.port}"
+        let id2 = l.ws_open(Request.new("ws://localhost:${s.port}/no"), [])
+        let why = ""
+        while now_ms() < end && why.is_empty() { s.step(); for e in l.poll(1) { if e is .WsClose { id: i, code, reason, .. } { if i == id2 && code == 1006 { why = reason.clone() } } } }
+        assert why == "Error during WebSocket handshake: Unexpected response code: 404"
+        s.stop()
+    }
+}
+
+test "proxy: who goes around it" {
+    let p = Proxy { http: proxy_parse("http://u:p%40@px:8080"), https: proxy_parse("px2:1"), bypass: ["example.com", ".corp", "10.0.0.0/8", "*.svc", "host:81"] }
+    assert p.for_host("localhost", 80, false) is .None && p.for_host("127.0.0.9", 80, true) is .None && p.for_host("a.example.com", 1, false) is .None
+    assert p.for_host("x.corp", 80, false) is .None && p.for_host("10.9.8.7", 80, false) is .None && p.for_host("a.svc", 80, false) is .None && p.for_host("host", 81, false) is .None
+    let .Some(s) = p.for_host("host", 82, false) else { assert false; return }
+    assert s.host == "px" && s.port == 8080 && s.auth == "Basic dTpwQA=="
+    let .Some(t) = p.for_host("notexample.com", 443, true) else { assert false; return }
+    assert t.host == "px2" && t.port == 1
+}

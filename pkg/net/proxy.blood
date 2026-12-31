@@ -1,0 +1,86 @@
+/// Which proxy a host goes through, from the usual environment variables.
+namespace net
+
+pub struct ProxyServer { host: str, port: u16, auth: str }
+
+pub struct Proxy { http: Option<ProxyServer>, https: Option<ProxyServer>, bypass: Vec<str> }
+
+pub fn Proxy.none() -> Proxy { Proxy { http: .None, https: .None, bypass: [] } }
+
+/// Reads `http://user:pass@host:port`. Proxies that want TLS or SOCKS themselves are not supported.
+pub fn proxy_parse(s: str) -> Option<ProxyServer> {
+    if s.trim().is_empty() { return .None }
+    let .Some(u) = url_parse(if s.contains("://") { s.trim() } else { "http://${s.trim()}" }) else { return .None }
+    if u.scheme != "http" { return .None }
+    let auth: str = if u.userinfo.is_empty() { "" } else { basic_auth(u.username(), u.password()) }
+    .Some(ProxyServer { host: u.host.clone(), port: port_of(u), auth })
+}
+
+/// `Basic ...` from percent-encoded URL parts.
+fn basic_auth(user: str, pass: str) -> str {
+    let raw = percent_decode(user)
+    raw.push(':')
+    raw.push_bytes(percent_decode(pass))
+    "Basic ${std.enc.base64_str(raw, .Standard)}"
+}
+
+fn env_any(a: str, b: str) -> str needs { std.sys.Env } {
+    let x = std.sys.Env.var(a) ?? ""
+    if x.is_empty() { std.sys.Env.var(b) ?? "" } else { x }
+}
+
+fn proxy_from_env() -> Proxy needs { std.sys.Env } {
+    let all = env_any("ALL_PROXY", "all_proxy")
+    let http = env_any("http_proxy", "HTTP_PROXY")
+    let https = env_any("https_proxy", "HTTPS_PROXY")
+    let bypass: Vec<str> = []
+    for p in env_any("no_proxy", "NO_PROXY").split(",") { if !p.trim().is_empty() { bypass.push(std.text.ascii_lower_str(p.trim())) } }
+    Proxy { http: proxy_parse(if http.is_empty() { all.clone() } else { http }), https: proxy_parse(if https.is_empty() { all } else { https }), bypass }
+}
+
+fn ip4(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let n: u32 = 0
+    for p in parts {
+        let .Some(b) = (try std.num.parse_u64(p)).ok() else { return .None }
+        if b > 255 { return .None }
+        n = n * 256 + b.to_u32()
+    }
+    .Some(n)
+}
+
+fn bypasses(rule: str, host: str, port: u16) -> bool {
+    if rule == "*" { return true }
+    let r = rule.clone()
+    if (try r.find("/")).ok() is .Some(slash) {
+        let .Some(net) = ip4(r[0..slash].clone()) else { return false }
+        let .Some(bits) = (try std.num.parse_u64(r[slash + 1..].clone())).ok() else { return false }
+        let .Some(ip) = ip4(host) else { return false }
+        if bits == 0 { return true }
+        if bits > 32 { return false }
+        return (net ^ ip) >> (32 - bits).to_u32() == 0
+    }
+    let bare = host.replace("[", "").replace("]", "")
+    if r == bare { return true }
+    if (try r.find(":")).ok() is .Some(colon) {
+        if r[colon + 1..] == "$port" { r = r[0..colon].clone() }
+    }
+    if r.starts_with("*") { r = r[1..].clone() }
+    if r == bare { return true }
+    if r.starts_with(".") { bare.ends_with(r) || bare == r[1..] } else { bare.ends_with(".$r") }
+}
+
+/// The proxy for a host, `.None` to dial it directly. Loopback always goes direct.
+pub fn Proxy.for_host(p: Proxy, host: str, port: u16, secure: bool) -> Option<ProxyServer> {
+    if is_local_host(host) { return .None }
+    let server = if secure { p.https.clone() } else { p.http.clone() }
+    if server is .None { return .None }
+    for r in p.bypass { if bypasses(r, host, port) { return .None } }
+    server
+}
+
+fn Proxy.auth_line(p: Proxy, secure: bool) -> str {
+    let s = if secure { p.https.clone() } else { p.http.clone() }
+    match s { .Some(x) => if x.auth.is_empty() { "" } else { "Proxy-Authorization: ${x.auth}\r\n" }, .None => "" }
+}

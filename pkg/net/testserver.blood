@@ -1,0 +1,228 @@
+/// A small HTTP server for tests, without threads: call [[TestServer.step]] between polls of the
+/// loop under test. Nothing in the browser uses it, so it costs the program nothing.
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum ReplyShape { Length, Chunked, UntilClose }
+
+/// What a path answers.
+pub struct Reply {
+    status: u16 = 200
+    headers: Vec<(str, str)> = []
+    /// Pieces and how long to wait before each, in ms.
+    pieces: Vec<(u64, Vec<u8>)> = []
+    shape: ReplyShape = .Length
+    /// Answers with the request itself: method, target, headers and body as text.
+    echo: bool = false
+    /// Hangs up instead of answering.
+    hangup: bool = false
+    /// Says keep-alive and closes right after, so the next request meets a dead connection.
+    close_after: bool = false
+    /// Upgrades to a WebSocket that echoes. Text `close` makes the server close with 4001 "bye";
+    /// text `split` sends one message in three frames with a ping between them.
+    socket: bool = false
+}
+
+pub fn Reply.text(mime: str, body: str) -> Reply {
+    Reply { headers: [("Content-Type", mime.clone())], pieces: [(0, std.bytes.of_str(body))] }
+}
+
+/// A `text/event-stream` answer that sends each piece after its delay.
+pub fn Reply.events(pieces: [(u64, str)]) -> Reply {
+    let r = Reply { headers: [("Content-Type", "text/event-stream")], shape: .Chunked }
+    for p in pieces { r.pieces.push((p.0, std.bytes.of_str(p.1))) }
+    r
+}
+
+pub fn Reply.redirect(status: u16, to: str) -> Reply { Reply { status, headers: [("Location", to.clone())] } }
+
+pub struct Seen { method: str, target: str, headers: Headers, body: Vec<u8>, conn: u64 }
+
+struct ServerConn {
+    fd: i32
+    id: u64
+    rx: std.bytes.Bytes
+    out: std.bytes.Bytes
+    out_at: u64 = 0
+    /// Pieces still to send: when, and what.
+    later: Vec<(u64, Vec<u8>)> = []
+    close_when_done: bool = false
+    ws: bool = false
+    reader: WsReader
+}
+
+pub struct TestServer {
+    port: u16
+    /// Requests seen, oldest first.
+    seen: Vec<Seen>
+    priv listener: i32
+    priv conns: Vec<ServerConn>
+    priv routes: Vec<(str, Reply)>
+    priv host: str
+    priv next: u64
+}
+
+/// Listens on a free port of 127.0.0.1, or of ::1 with `v6`.
+pub fn TestServer.start(v6: bool = false) -> TestServer needs { Io } fails { std.sys.IoError } {
+    let addr = if v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let port = (try std.sys.Net.local_port(fd)).ok() ?? 0
+    TestServer { port, seen: [], listener: std.os.into_raw(move fd), conns: [], routes: [], host: "localhost", next: 1 }
+}
+
+/// Answers `path` (query not counted) with `r`. Later routes win; `*` catches the rest.
+pub fn TestServer.route(mut s: TestServer, path: str, move r: Reply) { s.routes.push((path.clone(), r)) }
+
+pub fn TestServer.url(s: TestServer, path: str) -> str { "http://${s.host}:${s.port}$path" }
+
+pub fn TestServer.stop(move s: TestServer) needs { Io } {
+    std.sys.Net.close_quiet(std.os.from_raw(s.listener))
+    for c in s.conns { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+}
+
+/// Hangs up on every open connection.
+pub fn TestServer.drop_all(mut s: TestServer) needs { Io } {
+    for c in s.conns { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+    s.conns.clear()
+}
+
+pub fn TestServer.open_conns(s: TestServer) -> u64 { s.conns.len() }
+
+/// Accepts, reads, answers and sends whatever is possible without waiting.
+pub fn TestServer.step(mut s: TestServer) needs { Io } {
+    let l = std.os.from_raw(s.listener)
+    while (try std.sys.Net.accept_nonblocking(l)).ok() is .Some(fd) {
+        s.conns.push(ServerConn { fd: std.os.into_raw(move fd), id: s.next, rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), reader: WsReader.new() })
+        s.next += 1
+    }
+    s.listener = std.os.into_raw(move l)
+    let now = now_ms()
+    let i: u64 = 0
+    while i < s.conns.len() { if s.step_conn(i, now) { i += 1 } else { let _ = s.conns.try_remove(i) } }
+}
+
+/// `false` when the connection is over and closed.
+fn TestServer.step_conn(mut s: TestServer, i: u64, now: u64) -> bool needs { Io } {
+    let fd = std.os.from_raw(s.conns[i].fd)
+    let open = true
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut s.conns[i].rx, 65536) {
+            .Ok(n) => if n == 0 { open = false; break }
+            .Err(e) => { if !(e.kind is .WouldBlock) { open = false }; break }
+        }
+    }
+    if open && s.conns[i].ws { s.step_ws(i) }
+    if open && !s.conns[i].ws && s.conns[i].later.is_empty() && !s.conns[i].close_when_done { open = s.take_request(i, now) }
+    while !s.conns[i].later.is_empty() && s.conns[i].later[0].0 <= now {
+        let .Some((_, b)) = s.conns[i].later.try_remove(0) else { break }
+        s.conns[i].out.push_bytes(b)
+    }
+    while open && s.conns[i].out_at < s.conns[i].out.len() {
+        match try std.sys.Net.send_from(fd, s.conns[i].out, s.conns[i].out_at) {
+            .Ok(n) => s.conns[i].out_at += n
+            .Err(e) => { if !(e.kind is .WouldBlock) { open = false }; break }
+        }
+    }
+    let sent = s.conns[i].out_at >= s.conns[i].out.len()
+    if sent { s.conns[i].out.clear(); s.conns[i].out_at = 0 }
+    if sent && s.conns[i].later.is_empty() && s.conns[i].close_when_done { open = false }
+    if open { s.conns[i].fd = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
+    open
+}
+
+/// Parses one request if a whole one is there, and queues its answer.
+fn TestServer.take_request(mut s: TestServer, i: u64, now: u64) -> bool {
+    let text = std.text.from_utf8_lossy(s.conns[i].rx)
+    let .Some(end) = (try text.find("\r\n\r\n")).ok() else { return true }
+    let lines = text[0..end].clone().split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return false }
+    let headers = Headers.new()
+    for k in 1..lines.len() {
+        let colon: u64 = lines[k].find(":") ?? 0
+        if colon > 0 { headers.append(lines[k][0..colon].clone(), lines[k][colon + 1..].clone().trim()) }
+    }
+    let size = (try std.num.parse_u64(headers.get_or("content-length", "0"))).ok() ?? 0
+    if s.conns[i].rx.len() < end + 4 + size { return true }
+    let body: Vec<u8> = s.conns[i].rx.view_of()[end + 4..end + 4 + size].to_vec()
+    s.conns[i].rx.consume(end + 4 + size)
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let path: str = target[0..target.find("?") ?? target.len()].clone()
+    let r = Reply { status: 404, pieces: [(0, std.bytes.of_str("nothing at $path"))] }
+    let found = false
+    let k = s.routes.len()
+    while k > 0 && !found { k -= 1; if s.routes[k].0 == path { r = s.routes[k].1.clone(); found = true } }
+    k = s.routes.len()
+    while k > 0 && !found { k -= 1; if s.routes[k].0 == "*" { r = s.routes[k].1.clone(); found = true } }
+    s.seen.push(Seen { method: method.clone(), target: target.clone(), headers: headers.clone(), body: body.clone(), conn: s.conns[i].id })
+    if r.hangup { return false }
+    if r.socket && headers.has("sec-websocket-key") {
+        let protos = headers.get_or("sec-websocket-protocol", "").split(",")
+        let line: str = if protos[0].trim().is_empty() { "" } else { "Sec-WebSocket-Protocol: ${protos[0].trim()}\r\n" }
+        s.conns[i].out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_accept(headers.get_or("sec-websocket-key", ""))}\r\n$line\r\n")
+        s.conns[i].ws = true
+        return true
+    }
+    if r.echo {
+        let t = "$method $target\n"
+        for (a, b) in headers.list { t.push("${std.text.ascii_lower_str(a)}: $b\n") }
+        t.push("\n")
+        t.push(std.text.from_utf8_lossy(body))
+        r.pieces = [(0, std.bytes.of_str(t))]
+    }
+    let head = "HTTP/1.1 ${r.status} ${status_text_of(r.status)}\r\n"
+    for (a, b) in r.headers { head.push("$a: $b\r\n") }
+    let bare = r.status == 204 || r.status == 304
+    match r.shape {
+        .Length => { let n: u64 = 0; for p in r.pieces { n += p.1.len() }; if !bare { head.push("Content-Length: $n\r\n") } }
+        .Chunked => head.push("Transfer-Encoding: chunked\r\n")
+        .UntilClose => { head.push("Connection: close\r\n"); s.conns[i].close_when_done = true }
+    }
+    head.push("\r\n")
+    s.conns[i].out.push_str(head)
+    if r.close_after { s.conns[i].close_when_done = true }
+    if method == "HEAD" || bare { return true }
+    let at = now
+    for (wait, b) in r.pieces {
+        at += wait
+        let piece = std.bytes.Bytes.new()
+        if r.shape is .Chunked { piece.push_str("${std.enc.hex_str([(b.len() >> 24).to_u8(), (b.len() >> 16).to_u8(), (b.len() >> 8).to_u8(), b.len().to_u8()])}\r\n") }
+        piece.push_bytes(b)
+        if r.shape is .Chunked { piece.push_str("\r\n") }
+        s.conns[i].later.push((at, std.bytes.Bytes.into_vec(move piece)))
+    }
+    if r.shape is .Chunked { s.conns[i].later.push((at, std.bytes.of_str("0\r\n\r\n"))) }
+    true
+}
+
+fn TestServer.step_ws(mut s: TestServer, i: u64) {
+    loop {
+        match s.conns[i].reader.next(s.conns[i].rx, true) {
+            .NeedMore => return
+            .Skip { used } => s.conns[i].rx.consume(used)
+            .Ping { used, bytes } => { s.conns[i].rx.consume(used); ws_frame(mut s.conns[i].out, 10, bytes, .None, true) }
+            .Message { used, text, bytes } => {
+                s.conns[i].rx.consume(used)
+                let word = if text { std.text.from_utf8_lossy(bytes) } else { "" }
+                if word == "close" {
+                    ws_frame(mut s.conns[i].out, 8, b"\x0f\xa1bye", .None, true)
+                } else if word == "split" {
+                    ws_frame(mut s.conns[i].out, 1, "on", .None, false)
+                    ws_frame(mut s.conns[i].out, 9, "p", .None, true)
+                    ws_frame(mut s.conns[i].out, 0, "e", .None, false)
+                    ws_frame(mut s.conns[i].out, 0, "", .None, true)
+                } else { ws_frame(mut s.conns[i].out, if text { 1 } else { 2 }, bytes, .None, true) }
+            }
+            .Close { used, code, .. } => {
+                s.conns[i].rx.consume(used)
+                let echo: Vec<u8> = if code == 1005 { [] } else { [(code >> 8).to_u8(), (code & 255).to_u8()] }
+                ws_frame(mut s.conns[i].out, 8, echo, .None, true)
+                s.conns[i].close_when_done = true
+                return
+            }
+            .Bad { .. } => { s.conns[i].close_when_done = true; return }
+        }
+    }
+}

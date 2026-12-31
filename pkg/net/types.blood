@@ -96,6 +96,8 @@ pub enum Event {
     WsMessage { id: u64, text: bool, bytes: Vec<u8> }
     /// `code` 1006 and `clean == false` when the connection just ended.
     WsClose { id: u64, code: u16, reason: str, clean: bool }
+    /// A descriptor given to `Loop.watch` can be read.
+    Watched { tag: u64 }
 }
 
 pub const MAX_REDIRECTS: u64 = 20

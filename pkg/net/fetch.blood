@@ -1,0 +1,794 @@
+/// One request from `submit` to `Done`: mock rules, cache, cookies, origin checks, redirects.
+namespace net
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    /// The next hop can start.
+    Ready
+    /// For a free connection to its host.
+    Waiting
+    OnConn
+    /// Until `wake_at`, then the mocked answer goes out.
+    Sleeping
+    /// Until the caller answers an `Asked` event.
+    Asked
+}
+
+struct Tx {
+    id: u64
+    req: Request
+    url: std.url.Url
+    /// The method, headers and body of the current hop; redirects change them.
+    method: str
+    headers: Headers
+    body: Option<Vec<u8>>
+    stage: Stage = .Ready
+    conn: u64 = 0xffff_ffff
+    redirects: u64 = 0
+    /// Origin of the asking page; `"null"` after a cross-origin redirect of a cross-origin request.
+    origin: str
+    /// The response is only readable if CORS allows it.
+    tainted: bool = false
+    /// The worst `Sec-Fetch-Site` of any hop so far.
+    site: str = ""
+    preflight: bool = false
+    preflight_ok: bool = false
+    /// Rules were consulted for this hop.
+    ruled: bool = false
+    mocked: bool = false
+    mock: Option<Mock> = .None
+    seq: u64 = 0
+    wake_at: u64 = 0
+    deadline: u64 = 0
+    /// A reused connection died under it once; the next try takes a new one.
+    fresh_conn: bool = false
+    login_tried: bool = false
+    /// The request headers as sent, for the cache.
+    sent_headers: Headers
+    codecs: Vec<Codec> = []
+    got_head: bool = false
+    /// Decoded body kept for the cache.
+    keep: Option<Vec<u8>> = .None
+    keep_head: Option<WireHead> = .None
+    revalidating: bool = false
+    ws: bool = false
+    ws_key: str = ""
+    ws_closing: bool = false
+    protocols: Vec<str> = []
+}
+
+struct Mock { status: u16, headers: Headers, body: Vec<u8> }
+
+fn Tx.new(id: u64, move r: Request, now: u64) -> Tx {
+    let url = url_parse(r.url) ?? std.url.Url { text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None }
+    let origin = match url_parse(r.page) { .Some(p) => p.origin(), .None => "" }
+    let body: Option<Vec<u8>> = std.mem.replace(mut r.body, .None)
+    let method = normalize_method(r.method)
+    let headers = r.headers.clone()
+    let deadline = if r.timeout_ms == 0 { 0 } else { now + r.timeout_ms }
+    Tx { id, url, method, headers, body, origin, sent_headers: Headers.new(), deadline, req: r }
+}
+
+fn Tx.with_credentials(t: Tx) -> bool { t.req.credentials is .Include }
+
+/// Whether cookies and stored logins go along, and `Set-Cookie` counts.
+fn Tx.sends_cookies(t: Tx) -> bool {
+    if t.preflight { return false }
+    match t.req.credentials {
+        .Omit => false
+        .Include => true
+        .SameOrigin => t.origin.is_empty() || t.url.origin() == t.origin
+    }
+}
+
+/// `none`, `same-origin`, `same-site` or `cross-site` for this hop alone.
+fn Tx.hop_site(t: Tx) -> str {
+    let .Some(page) = url_parse(t.req.page) else { return "none" }
+    if same_origin(page, t.url) { "same-origin" } else if same_site(page, t.url) { "same-site" } else { "cross-site" }
+}
+
+fn worse_site(a: str, b: str) -> str {
+    if a == "cross-site" || b == "cross-site" { return "cross-site" }
+    if a == "same-site" || b == "same-site" { return "same-site" }
+    if a.is_empty() { b.clone() } else { a.clone() }
+}
+
+fn Tx.cookie_use(t: Tx) -> CookieUse {
+    if t.site != "cross-site" { return .SameSite }
+    if t.req.dest is .Document { return if t.method == "GET" || t.method == "HEAD" { .CrossSiteNavigation } else { .CrossSitePost } }
+    .CrossSite
+}
+
+fn blocked_by_cors(t: Tx, why: str) -> str {
+    let what = match t.req.dest { .Xhr => "XMLHttpRequest", .Fetch => "fetch", .Script => "script", .Font => "font", .Image => "image", .Style => "CSS stylesheet", _ => "resource" }
+    "Access to $what at '${t.url.text}' from origin '${t.origin}' has been blocked by CORS policy: $why"
+}
+
+/// Opens the log entry of this hop.
+fn Loop.log_start(mut l: Loop, t: u64) needs { Io } {
+    let body: Vec<u8> = []
+    if !l.txs[t].preflight { if l.txs[t].body is .Some(b) { body.push_bytes(b.view_of()[0..std.num.min(b.len(), l.log.max_body)]) } }
+    let e = LogEntry {
+        seq: 0, id: l.txs[t].id, method: if l.txs[t].preflight { "OPTIONS" } else { l.txs[t].method.clone() }, url: l.txs[t].url.text.clone(),
+        dest: l.txs[t].req.dest, initiator: l.txs[t].req.initiator.clone(), preflight: l.txs[t].preflight, start_ms: now_ms(),
+        request_headers: l.txs[t].headers.clone(), response_headers: Headers.new(), request_body: body,
+    }
+    l.txs[t].seq = log_open(mut l.log, move e)
+}
+
+fn Loop.log_end(mut l: Loop, t: u64, state: LogState, error: str) needs { Io } {
+    let seq = l.txs[t].seq
+    if seq < l.log.first || seq - l.log.first >= l.log.entries.len() { return }
+    let i = seq - l.log.first
+    if l.log.entries[i].id != l.txs[t].id { return }
+    l.log.entries[i].state = state
+    l.log.entries[i].error = error.clone()
+    l.log.entries[i].end_ms = now_ms().saturating_sub(l.log.entries[i].start_ms)
+}
+
+/// Ends a request with an error. Its connection goes with it.
+fn Loop.fail_tx(mut l: Loop, id: u64, kind: FailKind, text: str) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    if l.txs[t].seq == 0 && l.txs[t].stage is .Ready && !l.txs[t].ruled { l.log_start(t) }
+    l.log_end(t, .Failed, text)
+    let c = l.txs[t].conn
+    if c != NO_CONN { if l.conns[c].tx == id { l.drop_conn(c) } }
+    let ws = l.txs[t].ws
+    let _ = l.txs.try_remove(t)
+    l.events.push(if ws { .WsClose { id, code: 1006, reason: text.clone(), clean: false } } else { .Failed { id, kind, text: text.clone() } })
+}
+
+/// Starts (or restarts) the request at its current URL.
+fn Loop.start_hop(mut l: Loop, id: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    let ctx = l.txs[t].req.context.to_u64()
+    if l.txs[t].url.text.is_empty() { l.fail_tx(id, .BadUrl, "net::ERR_INVALID_URL: '${l.txs[t].req.url}' is not a valid URL"); return }
+    let u = l.txs[t].url.clone()
+    l.txs[t].got_head = false
+    l.txs[t].codecs = []
+    l.txs[t].keep = .None
+    l.txs[t].keep_head = .None
+    l.txs[t].revalidating = false
+    l.txs[t].conn = NO_CONN
+
+    if !l.txs[t].preflight && !l.txs[t].ruled {
+        l.log_start(t)
+        l.txs[t].ruled = true
+        if l.contexts[ctx].rules.take(l.txs[t].method, u.text) is .Some(a) {
+            if l.txs[t].ws && a is .Fulfill { .. } | .Ask { l.fail_tx(id, .Unsupported, "unsupported: mocking a WebSocket"); return }
+            match a {
+                .Fulfill { status, headers, body, delay_ms } => {
+                    l.txs[t].mock = .Some(Mock { status, headers: headers.clone(), body: body.clone() })
+                    l.txs[t].stage = .Sleeping
+                    l.txs[t].wake_at = now_ms() + delay_ms
+                    if delay_ms == 0 { l.wake(id) }
+                    return
+                }
+                .Abort { kind } => { l.fail_tx(id, kind, "net::ERR_FAILED: a mock rule aborted it"); return }
+                .Continue { url, method, headers, body } => {
+                    l.change(t, url.clone(), method.clone(), headers.clone(), body.clone())
+                    l.start_hop(id)
+                    return
+                }
+                .Ask => {
+                    l.txs[t].stage = .Asked
+                    let sent: Vec<u8> = match l.txs[t].body { .Some(b) => b.clone(), .None => [] }
+                    l.events.push(.Asked { id, url: u.text.clone(), method: l.txs[t].method.clone(), headers: l.txs[t].headers.clone(), body: sent })
+                    return
+                }
+            }
+        }
+    }
+
+    match u.scheme {
+        "http" | "https" | "ws" | "wss" => {}
+        "data" => {
+            let .Some(d) = data_url(u.text) else { l.fail_tx(id, .BadUrl, "net::ERR_INVALID_URL: the data: URL is damaged"); return }
+            let h = Headers.new()
+            h.append("Content-Type", d.mime)
+            l.log_source(t, .Data)
+            l.serve(id, Mock { status: 200, headers: h, body: d.bytes })
+            return
+        }
+        "file" => {
+            // Pages from the web may not read the disk.
+            if !l.txs[t].req.page.is_empty() && !l.txs[t].req.page.starts_with("file:") {
+                l.fail_tx(id, .Unsupported, "net::ERR_ACCESS_DENIED: Not allowed to load local resource: ${u.text}")
+                return
+            }
+            let path = std.text.from_utf8_lossy(percent_decode(u.path))
+            match try std.sys.Fs.read(path) {
+                .Ok(bytes) => {
+                    let h = Headers.new()
+                    if std.mime.from_path(path) is .Some(m) { h.append("Content-Type", m) }
+                    l.log_source(t, .Data)
+                    l.serve(id, Mock { status: 200, headers: h, body: bytes })
+                }
+                .Err(_) => l.fail_tx(id, .BadUrl, "net::ERR_FILE_NOT_FOUND: $path")
+            }
+            return
+        }
+        other => { l.fail_tx(id, .Unsupported, "net::ERR_UNKNOWN_URL_SCHEME: unsupported: $other: URLs"); return }
+    }
+    if l.contexts[ctx].offline { l.fail_tx(id, .Connect, "net::ERR_INTERNET_DISCONNECTED: the context is offline"); return }
+
+    let page_known = !l.txs[t].origin.is_empty()
+    let cross = page_known && l.txs[t].origin != u.origin()
+    let mode = l.txs[t].req.mode
+    if cross && mode is .SameOrigin { l.fail_tx(id, .Cors, blocked_by_cors(l.txs[t], "the request's mode is 'same-origin'.")); return }
+    if cross && mode is .Cors && !l.txs[t].ws { l.txs[t].tainted = true }
+    l.txs[t].site = worse_site(l.txs[t].site, l.txs[t].hop_site())
+    let tainted = l.txs[t].tainted
+    let wall = wall_ms()
+
+    if tainted && !l.txs[t].preflight && !l.txs[t].preflight_ok && needs_preflight(l.txs[t].method, l.txs[t].headers, l.txs[t].req.force_preflight) {
+        let names = cors_unsafe_headers(l.txs[t].headers)
+        if !l.contexts[ctx].preflights.covers(l.txs[t].origin, u.text, l.txs[t].method, names, l.txs[t].with_credentials(), wall) { l.txs[t].preflight = true; l.log_start(t) }
+    }
+
+    let h = Headers.new()
+    if l.txs[t].preflight {
+        h.append("Accept", "*/*")
+        h.append("Access-Control-Request-Method", l.txs[t].method)
+        let names = std.text.join(cors_unsafe_headers(l.txs[t].headers), ",")
+        if !names.is_empty() { h.append("Access-Control-Request-Headers", names) }
+        h.append("Origin", l.txs[t].origin)
+        h.append("User-Agent", l.contexts[ctx].user_agent)
+        h.append("Sec-Fetch-Mode", "cors")
+        h.append("Sec-Fetch-Site", l.txs[t].site)
+        h.append("Sec-Fetch-Dest", "empty")
+    } else {
+        for (k, v) in l.txs[t].headers.list { h.append(k, v) }
+        for (k, v) in l.contexts[ctx].extra_headers.list { h.set(k, v) }
+        if l.txs[t].ws {
+            let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? Vec.filled<u8>(16, 7), .Standard)
+            h.append("Pragma", "no-cache")
+            h.append("Cache-Control", "no-cache")
+            h.append("User-Agent", l.contexts[ctx].user_agent)
+            h.append("Upgrade", "websocket")
+            h.append("Origin", if page_known { l.txs[t].origin.clone() } else { "${if u.scheme == "wss" { "https" } else { "http" }}://${url_get(u, .Host)}" })
+            h.append("Sec-WebSocket-Version", "13")
+            h.append("Accept-Language", l.contexts[ctx].language)
+            h.append("Sec-WebSocket-Key", key)
+            if !l.txs[t].protocols.is_empty() { h.append("Sec-WebSocket-Protocol", std.text.join(l.txs[t].protocols, ", ")) }
+            l.txs[t].ws_key = key
+        } else {
+            add_browser_headers(mut h, l.txs[t].req, u, l.txs[t].site, l.contexts[ctx].user_agent, l.contexts[ctx].language)
+            let plain = l.txs[t].method == "GET" || l.txs[t].method == "HEAD"
+            if page_known && (tainted || !plain) { h.set("Origin", l.txs[t].origin) }
+            let from = referrer_for(l.txs[t].req.referrer_policy, l.txs[t].req.page, u)
+            if !from.is_empty() { h.set("Referer", from) }
+        }
+        if l.txs[t].sends_cookies() {
+            let cookies = l.contexts[ctx].jar.header_for(u, l.txs[t].cookie_use(), wall)
+            if !cookies.is_empty() { h.set("Cookie", cookies) }
+        }
+        if !u.userinfo.is_empty() { h.set_default("Authorization", basic_auth(u.username(), u.password())) }
+    }
+
+    // The cache.
+    let mode_c = l.txs[t].req.cache
+    let conditional = h.has("if-none-match") || h.has("if-modified-since") || h.has("range") || h.has("if-match") || h.has("if-range")
+    if !l.txs[t].preflight && !l.txs[t].ws && l.txs[t].method == "GET" && !conditional && !(mode_c is .NoStore | .Reload) {
+        let key = without_fragment(u)
+        match l.contexts[ctx].cache.lookup(key, h, wall) {
+            .Miss => if mode_c is .OnlyIfCached { l.fail_tx(id, .CacheMiss, "net::ERR_CACHE_MISS"); return }
+            .Fresh { at } => {
+                if !(mode_c is .NoCache) { l.log_source(t, .Cache); l.log_request(t, h); l.serve_cached(id, at); return }
+                l.contexts[ctx].cache.add_validators(at, mut h)
+                l.txs[t].revalidating = h.has("if-none-match") || h.has("if-modified-since")
+            }
+            .Stale { at } => {
+                if mode_c is .ForceCache | .OnlyIfCached { l.log_source(t, .Cache); l.log_request(t, h); l.serve_cached(id, at); return }
+                l.contexts[ctx].cache.add_validators(at, mut h)
+                l.txs[t].revalidating = h.has("if-none-match") || h.has("if-modified-since")
+            }
+        }
+    }
+    if mode_c is .Reload | .NoStore { h.set_default("Cache-Control", "no-cache"); h.set_default("Pragma", "no-cache") }
+    if mode_c is .NoCache { h.set_default("Cache-Control", "max-age=0") }
+    l.log_request(t, h)
+    l.txs[t].sent_headers = h
+    l.txs[t].stage = .Waiting
+    l.attach(id)
+}
+
+fn Loop.log_request(mut l: Loop, t: u64, h: Headers) {
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() { l.log.entries[seq - l.log.first].request_headers = h.clone() }
+}
+
+fn Loop.log_source(mut l: Loop, t: u64, s: LogSource) {
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() { l.log.entries[seq - l.log.first].source = s }
+}
+
+/// The connection is up and ours: write the request.
+fn Loop.send_request(mut l: Loop, c: u64) needs { Io } {
+    let .Some(t) = l.tx_at(l.conns[c].tx) else { l.drop_conn(c); return }
+    let u = l.txs[t].url.clone()
+    let pre = l.txs[t].preflight
+    let method = if pre { "OPTIONS" } else { l.txs[t].method.clone() }
+    let head = std.bytes.Bytes.with_capacity(1024)
+    head.push_str(method)
+    head.push_byte(' ')
+    if l.conns[c].via is .HttpProxy { head.push_str("http://${url_get(u, .Host)}") }
+    head.push_str(request_target(u))
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_str(url_get(u, .Host))
+    head.push_str(if l.txs[t].ws { "\r\nConnection: Upgrade\r\n" } else { "\r\nConnection: keep-alive\r\n" })
+    if l.conns[c].via is .HttpProxy { head.push_str(l.proxy.auth_line(false)) }
+    let size: u64 = if pre { 0 } else { match l.txs[t].body { .Some(b) => b.len(), .None => 0 } }
+    let has_body = !pre && l.txs[t].body is .Some(_)
+    if has_body || (!pre && (method == "POST" || method == "PUT" || method == "PATCH")) { head.push_str("Content-Length: $size\r\n") }
+    for (k, v) in l.txs[t].sent_headers.list {
+        // A page cannot break out of its header line.
+        if !is_token(k) || !is_header_value(v) { continue }
+        head.push_str(k)
+        head.push_str(": ")
+        head.push_str(v)
+        head.push_str("\r\n")
+    }
+    head.push_str("\r\n")
+    l.conns[c].uses += 1
+    l.conns[c].framing = .Done
+    l.conns[c].discard = false
+    l.conns[c].state = .Active
+    l.txs[t].got_head = false
+    if has_body { if l.txs[t].body is .Some(b) { if size < 16384 { head.push_bytes(b) } } }
+    sec_write(mut l.socks[c].sec, head, mut l.conns[c].out)
+    if size >= 16384 { if l.txs[t].body is .Some(b) { sec_write(mut l.socks[c].sec, b, mut l.conns[c].out) } }
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() { l.log.entries[seq - l.log.first].sent = head.len() + (if size >= 16384 { size } else { 0 }) }
+    l.flush(c)
+}
+
+fn Loop.on_response_bytes(mut l: Loop, c: u64) needs { Io } {
+    let gen = l.conns[c].gen
+    let id = l.conns[c].tx
+    loop {
+        if l.conns[c].rx.is_empty() { return }
+        if l.conns[c].discard { l.read_discarded(c); return }
+        let .Some(t) = l.tx_at(id) else { l.drop_conn(c); return }
+        if !l.txs[t].got_head {
+            match parse_head(l.conns[c].rx) {
+                .NeedMore => return
+                .Bad { text } => { l.fail_tx(id, .Protocol, "net::ERR_INVALID_HTTP_RESPONSE: $text"); return }
+                .Got { head } => {
+                    l.conns[c].rx.consume(head.used)
+                    // Early hints and "continue" come before the real answer.
+                    if head.status < 200 && head.status != 101 { continue }
+                    l.txs[t].got_head = true
+                    if head.status == 101 { l.on_upgrade(c, head); return }
+                    if l.txs[t].ws { l.fail_tx(id, .Protocol, "Error during WebSocket handshake: Unexpected response code: ${head.status}"); return }
+                    let method = if l.txs[t].preflight { "OPTIONS" } else { l.txs[t].method.clone() }
+                    let .Some(f) = framing_of(method, head) else {
+                        l.fail_tx(id, .Protocol, "net::ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH: the Content-Length headers disagree")
+                        return
+                    }
+                    l.conns[c].framing = f
+                    let conn = std.text.ascii_lower_str(head.headers.get_or("connection", ""))
+                    l.conns[c].keep = !(f is .Close) && !conn.contains("close") && (!head.http10 || conn.contains("keep-alive"))
+                    l.conns[c].idle_until = keep_alive_ms(head.headers)
+                    l.note_received(t, head.used)
+                    l.on_head(id, move head, false)
+                    // The request may have moved on: a redirect, a refusal, or an error.
+                    if l.conns[c].gen != gen { return }
+                    if l.conns[c].discard { if l.conns[c].framing is .Done { l.release(c); return }; continue }
+                }
+            }
+            if l.conns[c].framing is .Done { l.finish_network(c, id); return }
+            if l.conns[c].rx.is_empty() { return }
+        }
+        let .Some(t2) = l.tx_at(id) else { return }
+        let bytes: Vec<u8> = []
+        let r = try read_body(mut l.conns[c].framing, l.conns[c].rx, mut bytes)
+        match r {
+            .Err(e) => { l.fail_tx(id, .Protocol, "net::ERR_INVALID_CHUNKED_ENCODING: ${e.why}"); return }
+            .Ok(n) => { l.conns[c].rx.consume(n); l.note_received(t2, n) }
+        }
+        let done = l.conns[c].framing is .Done
+        if !l.push_body(id, move bytes, done) { return }
+        if done { l.finish_network(c, id) }
+        return
+    }
+}
+
+/// How long the server keeps an idle connection, with a second to spare. 60 s when it doesn't say.
+fn keep_alive_ms(h: Headers) -> u64 {
+    let ka = std.text.ascii_lower_str(h.get_or("keep-alive", ""))
+    for p in ka.split(",") {
+        let q: str = p.trim()
+        if q.starts_with("timeout=") {
+            if (try std.num.parse_u64(q[8..].clone())).ok() is .Some(n) { return if n > 1 { (std.num.min(n, 300) - 1) * 1000 } else { 0 } }
+        }
+    }
+    60_000
+}
+
+fn Loop.note_received(mut l: Loop, t: u64, n: u64) {
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() { l.log.entries[seq - l.log.first].received += n }
+}
+
+/// Decodes and hands out body bytes. `false` when that ended the request.
+fn Loop.push_body(mut l: Loop, id: u64, move bytes: Vec<u8>, last: bool) -> bool needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return false }
+    let data: Vec<u8> = if l.txs[t].codecs.is_empty() { bytes } else {
+        match try decode_body(mut l.txs[t].codecs, move bytes, last) {
+            .Ok(d) => d
+            .Err(e) => { l.fail_tx(id, .Decode, "net::ERR_CONTENT_DECODING_FAILED: ${e.why}"); return false }
+        }
+    }
+    if data.is_empty() { return true }
+    log_body(mut l.log, l.txs[t].seq, data)
+    if l.txs[t].keep is .Some(k) {
+        // Large bodies are not worth a copy.
+        if k.len() + data.len() > 4_194_304 { l.txs[t].keep = .None } else {
+            let whole = std.mem.replace(mut l.txs[t].keep, .None) ?? []
+            whole.push_bytes(data)
+            l.txs[t].keep = .Some(whole)
+        }
+    }
+    l.events.push(.Data { id, bytes: data })
+    true
+}
+
+/// The whole answer has arrived over `c`.
+fn Loop.finish_network(mut l: Loop, c: u64, id: u64) needs { Io } {
+    // A body-less answer has not been through the codecs.
+    l.release(c)
+    if l.tx_at(id) is .Some(t) { l.txs[t].conn = NO_CONN }
+    l.finish(id)
+}
+
+fn Loop.finish(mut l: Loop, id: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    let ctx = l.txs[t].req.context.to_u64()
+    if l.txs[t].keep is .Some(_) {
+        if l.txs[t].keep_head is .Some(h) {
+            let body = std.mem.replace(mut l.txs[t].keep, .None) ?? []
+            l.contexts[ctx].cache.store(without_fragment(l.txs[t].url), l.txs[t].sent_headers, h.status, h.status_text, h.headers, move body, wall_ms())
+        }
+    }
+    l.log_end(t, .Done, "")
+    let _ = l.txs.try_remove(t)
+    l.events.push(.Done { id })
+}
+
+/// Gives a connection back to the pool, or closes it when it cannot be reused.
+fn Loop.release(mut l: Loop, c: u64) needs { Io } {
+    if !l.conns[c].keep || !l.conns[c].rx.is_empty() || l.conns[c].out_at < l.conns[c].out.len() || l.conns[c].idle_until == 0 { l.drop_conn(c); return }
+    l.conns[c].state = .Idle
+    l.conns[c].tx = 0
+    l.conns[c].discard = false
+    l.conns[c].idle_until += now_ms()
+}
+
+fn Loop.read_discarded(mut l: Loop, c: u64) needs { Io } {
+    let sink: Vec<u8> = []
+    match try read_body(mut l.conns[c].framing, l.conns[c].rx, mut sink) {
+        .Err(_) => l.drop_conn(c)
+        .Ok(n) => { l.conns[c].rx.consume(n); if l.conns[c].framing is .Done { l.release(c) } }
+    }
+}
+
+fn Loop.on_response_eof(mut l: Loop, c: u64, error: str) needs { Io } {
+    let id = l.conns[c].tx
+    let .Some(t) = l.tx_at(id) else { l.drop_conn(c); return }
+    if l.conns[c].discard { l.drop_conn(c); return }
+    if l.txs[t].got_head && l.conns[c].framing is .Close && error.is_empty() {
+        l.conns[c].keep = false
+        if l.push_body(id, [], true) { l.finish_network(c, id) }
+        return
+    }
+    // An idle connection the server was just closing: nothing reached it, so send again.
+    if !l.txs[t].got_head && l.conns[c].uses > 1 && l.conns[c].rx.is_empty() && !l.txs[t].fresh_conn {
+        l.drop_conn(c)
+        l.txs[t].conn = NO_CONN
+        l.txs[t].fresh_conn = true
+        l.txs[t].stage = .Waiting
+        l.attach(id)
+        return
+    }
+    let why = if !error.is_empty() { "$error: the server broke the connection" }
+        else if l.txs[t].got_head { "net::ERR_INCOMPLETE_CHUNKED_ENCODING: the server hung up in the middle of the answer" }
+        else { "net::ERR_EMPTY_RESPONSE: the server hung up without answering" }
+    l.fail_tx(id, .Closed, why)
+}
+
+/// Leaves the connection to read off the rest of an answer nobody wants.
+fn Loop.detach(mut l: Loop, t: u64) needs { Io } {
+    let c = l.txs[t].conn
+    l.txs[t].conn = NO_CONN
+    if c == NO_CONN { return }
+    // Long bodies cost more than a new connection.
+    let short: bool = match l.conns[c].framing { .Done | .ChunkSize => true, .Length { left } => left < 65536, _ => false }
+    if short && l.conns[c].keep { l.conns[c].discard = true } else { l.drop_conn(c) }
+}
+
+/// A complete response head, from the network, the cache or a rule.
+fn Loop.on_head(mut l: Loop, id: u64, move head: WireHead, from_cache: bool) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    let ctx = l.txs[t].req.context.to_u64()
+    let wall = wall_ms()
+    let mocked = l.txs[t].mocked
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() {
+        let i = seq - l.log.first
+        l.log.entries[i].status = head.status
+        l.log.entries[i].state = .Streaming
+        l.log.entries[i].head_ms = now_ms().saturating_sub(l.log.entries[i].start_ms)
+        l.log.entries[i].response_headers = head.headers.clone()
+        if head.headers.get("content-type") is .Some(ct) { if mime_parse(ct) is .Some(m) { l.log.entries[i].mime = m.essence } }
+    }
+
+    if l.txs[t].preflight {
+        let names = cors_unsafe_headers(l.txs[t].headers)
+        let verdict = preflight_check(head.status, head.headers, l.txs[t].origin, l.txs[t].method, names, l.txs[t].with_credentials())
+        if verdict is .Err(why) { l.detach(t); l.fail_tx(id, .Cors, blocked_by_cors(l.txs[t], why)); return }
+        l.contexts[ctx].preflights.add(l.txs[t].origin, l.txs[t].url.text, l.txs[t].method, names, l.txs[t].with_credentials(), head.headers, wall)
+        l.log_end(t, .Done, "")
+        l.detach(t)
+        l.txs[t].preflight = false
+        l.txs[t].preflight_ok = true
+        l.txs[t].stage = .Ready
+        l.log_start(t)
+        return
+    }
+
+    if !from_cache && l.txs[t].sends_cookies() {
+        let cross = l.txs[t].site == "cross-site" && !(l.txs[t].req.dest is .Document)
+        for v in head.headers.all("set-cookie") {
+            if l.contexts[ctx].jar.set_from_header(l.txs[t].url, v, wall, cross).is_ok() { l.contexts[ctx].jar_version += 1 }
+        }
+    }
+
+    if l.txs[t].revalidating && head.status == 304 {
+        let key = without_fragment(l.txs[t].url)
+        let at: Option<u64> = match l.contexts[ctx].cache.lookup(key, l.txs[t].sent_headers, wall) { .Fresh { at } | .Stale { at } => .Some(at), .Miss => .None }
+        l.detach(t)
+        l.txs[t].revalidating = false
+        match at {
+            .Some(i) => { l.contexts[ctx].cache.refresh(i, head.headers, wall); l.log_source(t, .Revalidated); l.serve_cached(id, i) }
+            .None => { l.txs[t].req.cache = .Reload; l.txs[t].stage = .Ready }
+        }
+        return
+    }
+
+    if head.status == 401 && !l.txs[t].login_tried && l.txs[t].sends_cookies() {
+        if l.contexts[ctx].login is .Some((user, pass)) {
+            if std.text.ascii_lower_str(head.headers.get_or("www-authenticate", "")).contains("basic") {
+                let auth = basic_auth(percent_encode(user, .Component), percent_encode(pass, .Component))
+                l.log_end(t, .Done, "")
+                l.detach(t)
+                l.txs[t].login_tried = true
+                l.txs[t].headers.set("Authorization", auth)
+                l.txs[t].stage = .Ready
+                l.log_start(t)
+                return
+            }
+        }
+    }
+
+    let creds = l.txs[t].with_credentials()
+    if l.txs[t].tainted && !mocked {
+        if cors_check(head.headers, l.txs[t].origin, creds) is .Err(why) { l.detach(t); l.fail_tx(id, .Cors, blocked_by_cors(l.txs[t], why)); return }
+    }
+
+    let redirect: bool = match head.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
+    let location = head.headers.get("location")
+    let kind: ResponseType = .Basic
+    if redirect && location is .Some(_) {
+        match l.txs[t].req.redirect {
+            .Follow => { l.redirect(id, head, location ?? ""); return }
+            .Error => { l.detach(t); l.fail_tx(id, .RedirectBlocked, "net::ERR_FAILED: it redirects to '${location ?? ""}' and the request's redirect mode is 'error'"); return }
+            .Manual => kind = .OpaqueRedirect
+        }
+    }
+
+    if !from_cache {
+        if !(l.txs[t].method == "GET" || l.txs[t].method == "HEAD" || l.txs[t].method == "OPTIONS") && head.status < 400 { l.contexts[ctx].cache.drop_url(without_fragment(l.txs[t].url)) }
+        if !mocked && !(l.txs[t].req.cache is .NoStore) && !l.txs[t].sent_headers.has("range") && is_cacheable(l.txs[t].method, head.status, head.headers) {
+            l.txs[t].keep = .Some([])
+            l.txs[t].keep_head = .Some(head.clone())
+        }
+        l.txs[t].codecs = codecs_for(head.headers)
+    }
+
+    let cross = !l.txs[t].origin.is_empty() && l.txs[t].origin != l.txs[t].url.origin()
+    if !(kind is .OpaqueRedirect) {
+        if l.txs[t].tainted { kind = .Cors } else if cross && l.txs[t].req.mode is .NoCors { kind = .Opaque }
+    }
+    let shown = if kind is .Cors && !mocked { cors_filter(head.headers, creds) } else {
+        let h = head.headers.clone()
+        // Cookies are the jar's business; a document load may still want to log them.
+        if !(l.txs[t].req.dest is .Document) { h.remove("set-cookie") }
+        h
+    }
+    l.events.push(.Head { head: Head {
+        id, status: head.status, status_text: head.status_text, headers: shown, url: l.txs[t].url.text.clone(),
+        redirected: l.txs[t].redirects > 0, kind, from_cache,
+    } })
+}
+
+fn Loop.redirect(mut l: Loop, id: u64, head: WireHead, location: str) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    l.log_end(t, .Redirected, "")
+    l.detach(t)
+    let old = l.txs[t].url.clone()
+    let .Some(next) = url_resolve(old, location) else { l.fail_tx(id, .BadUrl, "net::ERR_INVALID_REDIRECT: '$location' is not a valid URL"); return }
+    if next.fragment is .None { if old.fragment is .Some(f) { let _ = url_set(mut next, .Hash, f) } }
+    if next.scheme != "http" && next.scheme != "https" { l.fail_tx(id, .RedirectBlocked, "net::ERR_UNSAFE_REDIRECT: it redirects to '${next.text}'"); return }
+    if l.txs[t].redirects >= MAX_REDIRECTS { l.fail_tx(id, .TooManyRedirects, "net::ERR_TOO_MANY_REDIRECTS: more than $MAX_REDIRECTS, last to '${next.text}'"); return }
+    let crossing = next.origin() != old.origin()
+    if l.txs[t].tainted {
+        if !next.userinfo.is_empty() { l.fail_tx(id, .Cors, blocked_by_cors(l.txs[t], "Redirect location '${next.text}' contains a username and password, which is disallowed for cross-origin requests.")); return }
+        // Two servers in a row had a say in where this goes, so neither page nor server owns it.
+        if crossing { l.txs[t].origin = "null" }
+    }
+    if crossing { l.txs[t].headers.remove("authorization") }
+    let method = l.txs[t].method.clone()
+    let to_get = (head.status == 303 && method != "GET" && method != "HEAD") || ((head.status == 301 || head.status == 302) && method == "POST")
+    if to_get {
+        l.txs[t].method = "GET"
+        l.txs[t].body = .None
+        for n in ["content-type", "content-encoding", "content-language", "content-location"] { l.txs[t].headers.remove(n) }
+    }
+    if head.headers.get("referrer-policy") is .Some(p) { if referrer_policy_parse(p) is .Some(v) { l.txs[t].req.referrer_policy = v } }
+    l.txs[t].redirects += 1
+    l.txs[t].url = next
+    l.txs[t].preflight_ok = false
+    l.txs[t].ruled = false
+    l.txs[t].mocked = false
+    l.txs[t].fresh_conn = false
+    l.txs[t].stage = .Ready
+}
+
+/// Answers from bytes in hand, through the same checks as a network answer.
+fn Loop.serve(mut l: Loop, id: u64, move m: Mock) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    l.txs[t].mocked = true
+    l.txs[t].stage = .OnConn
+    let head = WireHead { status: m.status, status_text: status_text_of(m.status), http10: false, headers: m.headers, used: 0 }
+    // What a rule gives is the final text, whatever headers it copied from a real answer.
+    head.headers.remove("content-encoding")
+    l.on_head(id, move head, false)
+    l.serve_body(id, move m.body)
+}
+
+fn Loop.serve_body(mut l: Loop, id: u64, move body: Vec<u8>) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    if !(l.txs[t].stage is .OnConn) { return }
+    if l.txs[t].method == "HEAD" { l.finish(id); return }
+    if l.push_body(id, move body, true) { l.finish(id) }
+}
+
+fn Loop.serve_cached(mut l: Loop, id: u64, at: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    let ctx = l.txs[t].req.context.to_u64()
+    let e = WireHead {
+        status: l.contexts[ctx].cache.entries[at].status, status_text: l.contexts[ctx].cache.entries[at].status_text.clone(), http10: false,
+        headers: l.contexts[ctx].cache.entries[at].headers.clone(), used: 0,
+    }
+    let body = l.contexts[ctx].cache.entries[at].body.clone()
+    l.txs[t].stage = .OnConn
+    l.txs[t].codecs = []
+    l.on_head(id, move e, true)
+    l.serve_body(id, move body)
+}
+
+fn Loop.wake(mut l: Loop, id: u64) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    match std.mem.replace(mut l.txs[t].mock, .None) {
+        .Some(m) => { l.log_source(t, .Rule); l.serve(id, m) }
+        .None => l.txs[t].stage = .Ready
+    }
+}
+
+/// Answers a request that an `Ask` rule reported.
+pub fn Loop.fulfill(mut l: Loop, id: u64, status: u16, headers: Headers, move body: Vec<u8>) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    if !(l.txs[t].stage is .Asked) { return }
+    l.log_source(t, .Rule)
+    l.serve(id, Mock { status, headers: headers.clone(), body })
+}
+
+/// Lets an asked request go on, with changes; `.None` leaves a part as it is.
+pub fn Loop.resume(mut l: Loop, id: u64, move url: Option<str>, move method: Option<str>, move headers: Option<Headers>, move body: Option<Vec<u8>>) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    if !(l.txs[t].stage is .Asked) { return }
+    l.change(t, move url, move method, move headers, move body)
+}
+
+/// Fails an asked request (any request, in fact) with an event.
+pub fn Loop.abort(mut l: Loop, id: u64, kind: FailKind) needs { Io } { l.fail_tx(id, kind, "net::ERR_FAILED: aborted by the test") }
+
+fn Loop.change(mut l: Loop, t: u64, move url: Option<str>, move method: Option<str>, move headers: Option<Headers>, move body: Option<Vec<u8>>) {
+    if url is .Some(s) { l.txs[t].url = url_parse(s) ?? l.txs[t].url.clone() }
+    if method is .Some(m) { l.txs[t].method = normalize_method(m) }
+    if headers is .Some(h) { l.txs[t].headers = h.clone() }
+    if body is .Some(_) { l.txs[t].body = body }
+    l.txs[t].stage = .Ready
+}
+
+/// The standard reason phrase.
+pub fn status_text_of(status: u16) -> str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 301 => "Moved Permanently"
+        302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect"
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict"
+        410 => "Gone", 413 => "Payload Too Large", 415 => "Unsupported Media Type", 422 => "Unprocessable Entity", 429 => "Too Many Requests"
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout"
+        _ => ""
+    }
+}
+
+fn Loop.on_upgrade(mut l: Loop, c: u64, head: WireHead) needs { Io } {
+    let id = l.conns[c].tx
+    let .Some(t) = l.tx_at(id) else { return }
+    if !l.txs[t].ws { l.fail_tx(id, .Protocol, "net::ERR_INVALID_HTTP_RESPONSE: 101 without a request to upgrade"); return }
+    let ctx = l.txs[t].req.context.to_u64()
+    let proto = head.headers.get_or("sec-websocket-protocol", "")
+    let why = if std.text.ascii_lower_str(head.headers.get_or("upgrade", "")) != "websocket" { "'Upgrade' header is missing" }
+        else if !std.text.ascii_lower_str(head.headers.get_or("connection", "")).contains("upgrade") { "'Connection' header must contain 'Upgrade'" }
+        else if head.headers.get_or("sec-websocket-accept", "") != ws_accept(l.txs[t].ws_key) { "Incorrect 'Sec-WebSocket-Accept' header value" }
+        else if head.headers.has("sec-websocket-extensions") { "Response must not include 'Sec-WebSocket-Extensions' header" }
+        else if !proto.is_empty() && !l.txs[t].protocols.contains(proto) { "Response must not include 'Sec-WebSocket-Protocol' header if not present in request: $proto" }
+        else { "" }
+    for v in head.headers.all("set-cookie") {
+        if l.contexts[ctx].jar.set_from_header(l.txs[t].url, v, wall_ms(), l.txs[t].site == "cross-site").is_ok() { l.contexts[ctx].jar_version += 1 }
+    }
+    if !why.is_empty() { l.fail_tx(id, .Protocol, "Error during WebSocket handshake: $why"); return }
+    let seq = l.txs[t].seq
+    if seq >= l.log.first && seq - l.log.first < l.log.entries.len() {
+        let i = seq - l.log.first
+        l.log.entries[i].status = 101
+        l.log.entries[i].state = .Streaming
+        l.log.entries[i].head_ms = now_ms().saturating_sub(l.log.entries[i].start_ms)
+        l.log.entries[i].response_headers = head.headers.clone()
+    }
+    l.conns[c].state = .Socket
+    l.txs[t].deadline = 0
+    l.events.push(.WsOpen { id, protocol: proto })
+    if !l.conns[c].rx.is_empty() { l.on_ws_bytes(c) }
+}
+
+fn Loop.on_ws_bytes(mut l: Loop, c: u64) needs { Io } {
+    let gen = l.conns[c].gen
+    let id = l.conns[c].tx
+    while l.conns[c].gen == gen {
+        let .Some(t) = l.tx_at(id) else { l.drop_conn(c); return }
+        match l.conns[c].ws.next(l.conns[c].rx, false) {
+            .NeedMore => return
+            .Skip { used } => l.conns[c].rx.consume(used)
+            .Message { used, text, bytes } => {
+                l.conns[c].rx.consume(used)
+                l.note_received(t, used)
+                if !l.txs[t].ws_closing { l.events.push(.WsMessage { id, text, bytes }) }
+            }
+            .Ping { used, bytes } => { l.conns[c].rx.consume(used); let _ = l.ws_put(id, 10, bytes) }
+            .Close { used, code, reason } => {
+                l.conns[c].rx.consume(used)
+                if !l.txs[t].ws_closing {
+                    let echo: Vec<u8> = if code == 1005 { [] } else { [(code >> 8).to_u8(), (code & 255).to_u8()] }
+                    let _ = l.ws_put(id, 8, echo)
+                }
+                l.ws_end(id, code, reason, true)
+            }
+            .Bad { code, why } => {
+                let _ = l.ws_put(id, 8, [(code >> 8).to_u8(), (code & 255).to_u8()])
+                l.ws_end(id, 1006, why, false)
+            }
+        }
+    }
+}
+
+fn Loop.ws_end(mut l: Loop, id: u64, code: u16, reason: str, clean: bool) needs { Io } {
+    let .Some(t) = l.tx_at(id) else { return }
+    l.log_end(t, if clean { .Done } else { .Failed }, reason)
+    let c = l.txs[t].conn
+    if c != NO_CONN { l.drop_conn(c) }
+    let _ = l.txs.try_remove(t)
+    l.events.push(.WsClose { id, code, reason: reason.clone(), clean })
+}

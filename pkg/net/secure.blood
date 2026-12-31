@@ -1,0 +1,87 @@
+/// The TLS state of one connection, over the official `tls` package.
+namespace net
+
+/// Linear, because it holds keys that must be wiped: end it with [[sec_drop]].
+pub enum Sec {
+    Plain
+    Shaking { hs: tls.TlsHandshake }
+    Up { session: tls.Session }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SecNews { NeedMore, Ready, Data, Closed }
+
+/// Why TLS stopped, in Chrome's words. `too_old` says the server speaks no TLS 1.3.
+pub struct SecFail { text: str, too_old: bool = false }
+
+priv fn sec_fail(e: tls.Error) -> SecFail {
+    match e {
+        .Cert { fault, .. } => {
+            let name = match fault {
+                .NameMismatch => "net::ERR_CERT_COMMON_NAME_INVALID"
+                .Expired | .NotYetValid => "net::ERR_CERT_DATE_INVALID"
+                .UnknownIssuer => "net::ERR_CERT_AUTHORITY_INVALID"
+                _ => "net::ERR_CERT_INVALID"
+            }
+            SecFail { text: "$name: the certificate was refused ($fault)" }
+        }
+        .Alert { code, .. } => SecFail { text: "net::ERR_SSL_PROTOCOL_ERROR: the server refused the TLS handshake (alert $code)", too_old: code == 70 || code == 40 }
+        .Protocol { rule, .. } => SecFail { text: "net::ERR_SSL_PROTOCOL_ERROR: $rule", too_old: rule is .MissingExtension | .VersionDowngrade | .NoCommonSuite | .IllegalParameter }
+        _ => SecFail { text: "net::ERR_SSL_PROTOCOL_ERROR: $e" }
+    }
+}
+
+/// Puts `next` in place and ends what was there.
+priv fn sec_put(mut sec: Sec, move next: Sec) { sec_drop(std.mem.replace(mut sec, move next)) }
+
+pub fn sec_drop(move sec: Sec) {
+    match move sec {
+        .Plain => {}
+        .Shaking { hs } => { let _ = hs.abort() }
+        .Up { session } => session.abort()
+    }
+}
+
+/// Works on what arrived in `raw`: appends plaintext to `plain` and records to send to `tx`.
+/// Call until it answers `NeedMore` or `Closed`. On failure `tx` holds the alert to send.
+priv fn sec_step(mut sec: Sec, mut raw: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> SecNews fails { SecFail } {
+    let cur = std.mem.replace(mut sec, .Plain)
+    match move cur {
+        .Plain => .NeedMore
+        .Shaking { hs } => {
+            match move (try hs.step(mut raw, mut tx)) {
+                .Ok(p) => match move p {
+                    .NeedMore { hs: waiting } => { sec_put(mut sec, .Shaking { hs: waiting }); .NeedMore }
+                    .Established { session, .. } => { sec_put(mut sec, .Up { session }); .Ready }
+                }
+                .Err(e) => fail sec_fail(e)
+            }
+        }
+        .Up { session } => {
+            let s = move session
+            let got = try s.open(mut raw, mut plain, mut tx)
+            sec_put(mut sec, .Up { session: s })
+            match got {
+                .Ok(.NeedMore) => .NeedMore
+                .Ok(.PeerClosed) => .Closed
+                .Ok(_) => .Data
+                .Err(e) => fail sec_fail(e)
+            }
+        }
+    }
+}
+
+/// Encrypts `text` onto `tx` (or copies it when there is no TLS).
+priv fn sec_write(mut sec: Sec, text: [u8], mut tx: std.bytes.Bytes) {
+    let cur = std.mem.replace(mut sec, .Plain)
+    match move cur {
+        .Plain => tx.push_bytes(text)
+        .Shaking { hs } => sec_put(mut sec, .Shaking { hs })
+        .Up { session } => {
+            let s = move session
+            tx.reserve(tls.sealed_len(text.len()))
+            let _ = s.seal(text, mut tx)
+            sec_put(mut sec, .Up { session: s })
+        }
+    }
+}
