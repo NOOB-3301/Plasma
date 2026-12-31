@@ -10,17 +10,17 @@ impl Shaper for Ahem {
         f.sizes.push((inh.font_size, inh.letter_spacing))
         (f.sizes.len() - 1).to_u32()
     }
-    fn metrics(mut f: Self, font: u32) -> Metrics {
+    fn metrics(mut f: Self, font: u32) -> raster.Metrics {
         let s = f.sizes[font].0
-        Metrics { ascent: s * 0.8, descent: s * 0.2, line: s, x_height: s * 0.5, zero: s, space: s, avg_char: s, max_char: s }
+        raster.Metrics { ascent: s * 0.8, descent: s * 0.2, line_gap: 0.0, height: s, cap_height: s * 0.7, x_height: s * 0.5, zero: s, space: s, avg_char: s, max_char: s }
     }
-    fn shape(mut f: Self, font: u32, text: [u8], mut out: Vec<Glyph>) -> f32 {
+    fn shape(mut f: Self, font: u32, text: [u8], mut out: Vec<raster.Glyph>) -> f32 {
         f.shaped += 1
         let (s, ls) = f.sizes[font]
         let n: f32 = 0.0
         for i in 0..text.len() {
             if text[i] >= 128 && text[i] < 192 { continue }
-            out.push(Glyph { at: i.to_u32(), adv: s + ls, gid: text[i].to_u32() })
+            out.push(raster.Glyph { at: i.to_u32(), adv: s + ls, id: text[i].to_u32(), face: 0, x: n, y: 0.0 })
             n += s + ls
         }
         n

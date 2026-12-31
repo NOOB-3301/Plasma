@@ -133,7 +133,7 @@ priv fn text_item<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F,
                 let n = i.items.len().to_u32()
                 let g = i.glyphs.len().to_u32()
                 i.items.push(Item { start: p.to_u32(), end: (p + 1).to_u32(), ..it })
-                i.glyphs.push(Glyph { at: p.to_u32(), adv: 0.0, gid: NO_GLYPH })
+                i.glyphs.push(raster.Glyph { at: p.to_u32(), adv: 0.0, id: NO_GLYPH, face: 0, x: 0.0, y: 0.0 })
                 if ch == '\n' {
                     i.ops.push(Op { kind: .Break, item: n, b: c, g0: g, g1: g + 1 })
                     st = Before { solid: true }
@@ -174,9 +174,11 @@ priv fn shape_item<F: Shaper>(mut t: Tree, mut f: F, mut i: Ifc, mut st: Before,
     let cur: u64 = std.u64.MAX       // the op being filled
     let in_space = false
     let last_at = std.u32.MAX
+    let gone: f32 = 0.0              // width taken back from characters that show nothing
     while g < end {
         let at = i.glyphs[g].at + it.start
         i.glyphs[g].at = at
+        i.glyphs[g].x -= gone
         if at == last_at && cur != std.u64.MAX {
             i.ops[cur].g1 += 1
             i.ops[cur].w += i.glyphs[g].adv
@@ -189,8 +191,9 @@ priv fn shape_item<F: Shaper>(mut t: Tree, mut f: F, mut i: Ifc, mut st: Before,
             c = decode_at(i.text.view_of(), at.to_u64())
             if c >= 0x590 && rtl_char(c) { i.bidi = true }
             if hidden_char(c) {
+                gone += i.glyphs[g].adv
                 i.glyphs[g].adv = 0.0
-                i.glyphs[g].gid = NO_GLYPH
+                i.glyphs[g].id = NO_GLYPH
             }
         }
         let adv = i.glyphs[g].adv

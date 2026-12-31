@@ -241,7 +241,7 @@ pub struct Line {
 pub struct Ifc {
     pub text: Vec<u8> = []
     pub items: Vec<Item> = []
-    pub glyphs: Vec<Glyph> = []   // `at` counts in `text`
+    pub glyphs: Vec<raster.Glyph> = [] // `at` counts in `text`, `x` in the item
     pub ops: Vec<Op> = []
     pub lines: Vec<Line> = []
     pub frags: Vec<Frag> = []
