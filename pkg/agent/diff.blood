@@ -53,7 +53,10 @@ fn label(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
 fn change_line(mut refs: Refs, a: agent.ax.Tree, i: u32, b: agent.ax.Tree, d: dom.Doc, j: u32) -> str {
     let x = a.n[i]
     let y = b.n[j]
-    if y.role == agent.role.TEXT || y.role == agent.role.HEADING { return "~ ${if y.role == agent.role.HEADING { "h${y.level} " } else { "" }}${quoted(cut(x.name, 80).0)} -> ${quoted(cut(y.name, 160).0)}" }
+    if y.role == agent.role.TEXT || y.role == agent.role.HEADING {
+        let up = b.n[y.parent].role
+        return "~ ${if y.role == agent.role.HEADING { "h${y.level} " } else if up is agent.role.STATUS | agent.role.ALERT { "${agent.role.name(up)} " } else { "" }}${quoted(cut(x.name, 80).0)} -> ${quoted(cut(y.name, 160).0)}"
+    }
     let out = "~ ${label(mut refs, b, d, j)}"
     if x.name != y.name { out = "~ ${head_word(y.role)} ${quoted(cut(x.name, 60).0)} -> ${quoted(cut(y.name, 80).0)}" }
     if x.value != y.value {

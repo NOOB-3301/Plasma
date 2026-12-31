@@ -13,7 +13,7 @@ fn say(mut b: Browser, i: u64, n: u32) -> str {
     let k = e
     while k != 0 && !(t.n[k].role is agent.role.DIALOG | agent.role.ALERTDIALOG | agent.role.MENU) { k = t.n[k].parent }
     if k != 0 { return "${agent.role.name(t.n[k].role)} \"${t.n[k].name}\"" }
-    if e != 0 && t.n[e].name.len() > 0 { return agent.describe(mut b.tabs[i].refs, t, b.tabs[i].rt.page.doc, e) }
+    if e != 0 && t.n[e].name.len() > 0 { return b.tabs[i].describe(t, e) }
     let d: view dom.Doc = b.tabs[i].rt.page.doc
     let out = "<${d.tag(n)}"
     if d.attr(n, dom.names.ID) is .Some(v) { out.push(" id=\"$v\"") }
@@ -84,7 +84,8 @@ fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, 
     let x = (x0 + layout.fmin(q.x + q.w, w)) / 2.0
     let y = (y0 + layout.fmin(q.y + q.h, h)) / 2.0
     if x < 0.0 || y < 0.0 || x >= w || y >= h || q.x >= w || q.y >= h || q.x + q.w <= 0.0 || q.y + q.h <= 0.0 { return .Err("it can't be scrolled into view") }
-    let hit = element_of(b.tabs[i].rt.page.doc, b.tabs[i].rt.page.hit(x, y))
+    let raw = b.tabs[i].rt.page.hit(x, y)
+    let hit = element_of(b.tabs[i].rt.page.doc, raw)
     if hit == 0 { return .Err("nothing can be clicked there (pointer-events: none?)") }
     let d: view dom.Doc = b.tabs[i].rt.page.doc
     let ok = false
@@ -174,8 +175,12 @@ pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), st
 
 /// Types key by key into the focused element.
 pub fn Browser.type_keys(mut b: Browser, i: u64, text: str) needs { Io } {
-    for c in text.chars() {
-        let s = std.text.from_char(c)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        let s = text[at..end].clone()
+        at = end
         let name = if s == "\n" { "Enter" } else if s == "\t" { "Tab" } else { s }
         if key_of(name) is .Some(k) { press(mut b.tabs[i].rt, k, if name.len() == 1 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { SHIFT } else { 0 }) }
         b.after_script(i)
