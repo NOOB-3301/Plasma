@@ -1,0 +1,135 @@
+/// Where text may break: the line-breaking classes of UAX #14 that web pages meet, without dictionaries.
+namespace layout
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Lb {
+    None         // start of text
+    Space
+    Zw           // zero width space, <wbr>
+    Glue         // no-break space, word joiner
+    Al           // letters, digits' default company
+    Nu
+    Hy           // hyphen-minus: a break may follow, but not between a minus and a number
+    Ba           // break after: en dash, soft hyphen, thin spaces
+    B2           // em dash: break before and after
+    Op
+    Cl           // closing punctuation, ! ? , . : ; and small kana: never first on a line
+    Qu
+    Id           // ideographs, kana, emoji
+    Cm           // combining marks, joiners: stay with what they follow
+    Obj          // inline box or image
+    Shy
+}
+
+pub fn lb_of(c: u32) -> Lb {
+    if c < 128 {
+        if c == 32 || c == 9 || c == 10 { return .Space }
+        if c >= 48 && c <= 57 { return .Nu }
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { return .Al }
+        return match c {
+            0x2D => .Hy
+            0x28 | 0x5B | 0x7B => .Op
+            0x29 | 0x5D | 0x7D | 0x21 | 0x3F | 0x2C | 0x2E | 0x3A | 0x3B => .Cl
+            0x22 | 0x27 => .Qu
+            0x7C => .Ba
+            _ => .Al
+        }
+    }
+    if c < 0x300 {
+        return match c {
+            0xA0 => .Glue
+            0xAD => .Shy
+            0xAB | 0xBB => .Qu
+            0xA1 | 0xBF => .Op
+            0xB4 => .Al
+            _ => .Al
+        }
+    }
+    if c < 0x370 { return .Cm }
+    if c < 0x1100 {
+        if (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5BD) || (c >= 0x64B && c <= 0x65F) || (c >= 0x610 && c <= 0x61A) { return .Cm }
+        if c == 0x5BE { return .Ba }
+        if c >= 0x900 && std.text.Char.check(c) is .Some(k) && std.text.mark_kind(k) is .Some(_) { return .Cm }
+        return .Al
+    }
+    if c < 0x1160 { return .Id }
+    if c >= 0x2000 && c < 0x2070 {
+        return match c {
+            0x2007 | 0x202F | 0x2060 | 0x2011 => .Glue
+            0x200B => .Zw
+            0x200C | 0x200D | 0x200E | 0x200F => .Cm
+            0x2010 | 0x2012 | 0x2013 | 0x2027 => .Ba
+            0x2014 => .B2
+            0x2018 | 0x201C | 0x2019 | 0x201D | 0x201B | 0x201F | 0x2039 | 0x203A => .Qu
+            0x201A | 0x201E | 0x2045 => .Op
+            0x2046 | 0x203C | 0x203D | 0x2024 | 0x2025 | 0x2026 | 0x2047 | 0x2048 | 0x2049 | 0x2044 => .Cl
+            0x2015 | 0x2016 | 0x2017 | 0x2020 | 0x2021 | 0x2022 | 0x2030 | 0x203B => .Al
+            _ => if c < 0x200B { .Ba } else { .Al }
+        }
+    }
+    if c < 0x2E80 {
+        if c >= 0x20D0 && c < 0x2100 { return .Cm }
+        if c >= 0x231A && c <= 0x231B || c >= 0x23F0 && c <= 0x23F3 || c >= 0x2600 && c <= 0x2604 || c >= 0x261D && c <= 0x261D || c == 0x2614 || c == 0x2615 || c == 0x2668 || c == 0x267F || c >= 0x26BD && c <= 0x26C8 || c >= 0x2705 && c <= 0x2705 || c >= 0x270A && c <= 0x270D || c == 0x2728 || c == 0x274C || c == 0x2764 || c == 0x2B50 || c == 0x2B55 { return .Id }
+        return .Al
+    }
+    if c < 0xA4D0 {
+        if c >= 0x3001 && c <= 0x3002 { return .Cl }
+        if c >= 0x3008 && c <= 0x301B {
+            if c == 0x3012 || c == 0x3013 { return .Id }
+            return if c % 2 == 0 && c < 0x3012 || c >= 0x3014 && c % 2 == 0 { .Op } else { .Cl }
+        }
+        if c == 0x3000 { return .Ba }
+        // Small kana and iteration marks don't start a line.
+        if c == 0x3005 || c == 0x303B || c == 0x30FB || c == 0x30FC || c == 0x309D || c == 0x309E || c == 0x30FD || c == 0x30FE { return .Cl }
+        if small_kana(c) { return .Cl }
+        return .Id
+    }
+    if c >= 0xAC00 && c <= 0xD7A3 { return .Id }
+    if c >= 0xF900 && c <= 0xFAFF { return .Id }
+    if c >= 0xFE00 && c <= 0xFE0F || c >= 0xFE20 && c <= 0xFE2F { return .Cm }
+    if c == 0xFEFF { return .Glue }
+    if c >= 0xFF00 && c <= 0xFF60 {
+        return match c {
+            0xFF08 | 0xFF3B | 0xFF5B | 0xFF5F => .Op
+            0xFF01 | 0xFF09 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF1F | 0xFF3D | 0xFF5D | 0xFF60 => .Cl
+            _ => .Id
+        }
+    }
+    if c >= 0x1F3FB && c <= 0x1F3FF { return .Cm }
+    if c >= 0x1F000 && c <= 0x1FAFF { return .Id }
+    if c >= 0x20000 && c <= 0x3FFFF { return .Id }
+    if c >= 0xE0000 && c <= 0xE0FFF { return .Cm }
+    .Al
+}
+
+priv fn small_kana(c: u32) -> bool {
+    let k = if c >= 0x30A0 && c < 0x3100 { c - 0x60 } else { c }
+    k is 0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E | 0x3095 | 0x3096
+}
+
+/// May a line break between two neighbours? `a` is what stands before (combining marks skipped),
+/// `spaces` whether there was white space between them.
+pub fn may_break(a: Lb, b: Lb, spaces: bool, keep_all: bool) -> bool {
+    if a == .None || b is .Space { return false }
+    if a == .Zw { return true }
+    if b is .Zw | .Cm { return false }
+    if spaces { return b != .Glue || true }
+    if a == .Shy { return b != .Cl && b != .Glue }
+    if a == .Glue || b == .Glue { return false }
+    if a == .Obj || b == .Obj { return true }
+    match b {
+        .Cl | .Ba | .Hy | .Shy | .Qu => { return false }
+        _ => {}
+    }
+    match a {
+        .Op | .Qu => false
+        .Hy => b != .Nu
+        .Ba => true
+        .B2 => b != .B2
+        .Id => !keep_all && b != .Op || b == .B2 || (!keep_all && b == .Op)
+        .Cl => b is .Id && !keep_all || b == .B2
+        .Al | .Nu => b == .B2 || (b == .Id && !keep_all)
+        _ => false
+    }
+}

@@ -1,0 +1,571 @@
+/// Grid layout (CSS Grid sections 10 to 12): track sizes, then items in their areas.
+namespace layout
+
+@derive(Copy)
+pub struct TrackSize {
+    pub min: css.Len
+    pub max: css.Len
+    pub base: f32 = 0.0
+    pub limit: f32 = 0.0
+    pub flex: f32 = 0.0
+    pub clamp: f32 = std.f32.INFINITY // fit-content(..)
+    pub at: f32 = 0.0                // start position, once sized
+    pub gone: bool = false           // collapsed by auto-fit
+    pub plus: f32 = 0.0              // scratch: growth planned for this step
+}
+
+/// Track sizes a subgrid takes over from its parent.
+pub struct SubTracks { pub cols: Vec<f32> = [], pub rows: Vec<f32> = [], pub gap_c: f32 = 0.0, pub gap_r: f32 = 0.0 }
+
+/// What one item asks of the tracks it covers.
+@derive(Copy)
+priv struct Ask { pub a: u32, pub z: u32, pub least: f32, pub lo: f32, pub hi: f32 }
+
+const AUTO_LEN: css.Len = css.Len { kind: .Auto }
+
+priv fn make_tracks(e: Env, p: TrackPlan, autos: Vec<css.Track>, before: i32, n: i32, room: f32, items: Vec<GridItem>, cols: bool) -> Vec<TrackSize> {
+    let out: Vec<TrackSize> = []
+    let count = p.tracks.len().to_i32()
+    let na = autos.len().to_i32()
+    for i in 0..n {
+        let k = i - before
+        let lo = AUTO_LEN
+        let hi = AUTO_LEN
+        if k >= 0 && k < count {
+            lo = p.tracks[k.to_u64()].min
+            hi = p.tracks[k.to_u64()].max
+        } else if na > 0 {
+            // Implicit tracks repeat the auto list outwards from the explicit grid.
+            let m = if k < 0 { (k % na + na) % na } else { (k - count) % na }
+            lo = autos[m.to_u64()].min
+            hi = autos[m.to_u64()].max
+        }
+        let s = TrackSize { min: lo, max: hi }
+        if s.max.kind == .Fr { s.flex = s.max.px }
+        if s.min.kind == .Fr { s.min = AUTO_LEN }
+        if s.max.kind == .FitContent {
+            let c = css.Len { kind: .Calc, px: s.max.px, pct: s.max.pct }
+            let v = px(e, c, room)
+            if !nan(v) && (s.max.px != 0.0 || s.max.pct != 0.0) { s.clamp = v }
+            s.max = css.Len { kind: .MaxContent }
+            if s.min.kind == .FitContent { s.min = AUTO_LEN }
+        }
+        // Percentages of an unknown size behave as auto.
+        if nan(room) && e.styles.pool.has_pct(s.min) { s.min = AUTO_LEN }
+        if nan(room) && e.styles.pool.has_pct(s.max) { s.max = AUTO_LEN }
+        if k >= p.fit_from.to_i32() && k < p.fit_to.to_i32() {
+            let used = false
+            for it in items { if (if cols { it.c0 <= i && it.c1 > i } else { it.r0 <= i && it.r1 > i }) { used = true } }
+            if !used { s = TrackSize { min: css.Len {}, max: css.Len {}, gone: true } }
+        }
+        out.push(s)
+    }
+    out
+}
+
+@inline priv fn is_px(l: css.Len) -> bool { l.kind is .Px | .Pct | .Calc | .Math }
+
+/// Sizes tracks (12.3 to 12.8). `room` is the inner size or NaN; `goal` says what an unknown size stands
+/// for: -1 min-content, 1 max-content. `floor`: the least the tracks should add up to.
+priv fn size_tracks(e: Env, mut k: Vec<TrackSize>, asks: Vec<Ask>, room: f32, goal: i32, gap: f32, stretch: bool, floor: f32) {
+    let n = k.len()
+    let any_flex = false
+    for i in 0..n {
+        if k[i].gone { continue }
+        k[i].base = if is_px(k[i].min) { fmax(px(e, k[i].min, room), 0.0) } else { 0.0 }
+        k[i].limit = if is_px(k[i].max) { fmax(px(e, k[i].max, room), k[i].base) } else { std.f32.INFINITY }
+        if k[i].flex > 0.0 { any_flex = true }
+    }
+    // Items in one track first, then wider spans; items over flexible tracks last.
+    let widest: u32 = 1
+    for a in asks { widest = std.num.max(widest, a.z - a.a) }
+    for a in asks {
+        if a.z != a.a + 1 { continue }
+        let s = k[a.a]
+        if !is_px(s.min) {
+            let v = match s.min.kind { .MinContent => a.lo, .MaxContent => a.hi, _ => if goal > 0 && nan(room) && s.flex == 0.0 { fmax(a.least, fmin(a.hi, s.clamp)) } else { a.least } }
+            if v > s.base { k[a.a].base = v }
+        }
+        if !is_px(s.max) && s.flex == 0.0 {
+            let v = if s.max.kind == .MinContent { a.lo } else { fmin(a.hi, fmax(s.clamp, k[a.a].base)) }
+            if k[a.a].limit == std.f32.INFINITY { k[a.a].limit = -1.0 }
+            if v > k[a.a].limit { k[a.a].limit = v }
+        }
+    }
+    for i in 0..n {
+        if k[i].limit < 0.0 || k[i].limit < k[i].base { k[i].limit = k[i].base }
+    }
+    for w in 2..=widest {
+        for step in 0u32..5 { spread(mut k, asks, w, false, step, gap, goal, room) }
+    }
+    if any_flex { for step in 0u32..3 { spread(mut k, asks, 0, true, step, gap, goal, room) } }
+    for i in 0..n { if k[i].limit == std.f32.INFINITY && k[i].flex == 0.0 { k[i].limit = k[i].base } }
+    let gaps = gap_sum(k, 0, n, gap)
+    // 12.6 maximize.
+    if nan(room) && goal > 0 {
+        for i in 0..n { if k[i].flex == 0.0 { k[i].base = fmax(k[i].base, fmin(k[i].limit, fmax(k[i].clamp, k[i].base))) } }
+    } else if !nan(room) {
+        let free = room - gaps
+        for s in k { free -= s.base }
+        grow_even(mut k, 0, n, free)
+    }
+    // 12.7 flexible tracks.
+    if any_flex {
+        let fr: f32 = 0.0
+        if !nan(room) { fr = find_fr(k, 0, n, room - gaps) } else if goal > 0 {
+            for s in k { if s.flex > 0.0 { fr = fmax(fr, if s.flex > 1.0 { s.base / s.flex } else { s.base }) } }
+            for a in asks {
+                let crosses = false
+                for i in a.a..a.z { if k[i].flex > 0.0 { crosses = true } }
+                if crosses { fr = fmax(fr, find_fr(k, a.a.to_u64(), a.z.to_u64(), a.hi - gap_sum(k, a.a.to_u64(), a.z.to_u64(), gap))) }
+            }
+            if floor > 0.0 {
+                let sum = gaps
+                for s in k { sum += if s.flex > 0.0 { fmax(s.base, fr * s.flex) } else { s.base } }
+                if sum < floor { fr = find_fr(k, 0, n, floor - gaps) }
+            }
+        }
+        for i in 0..n { if k[i].flex > 0.0 { k[i].base = fmax(k[i].base, fr * k[i].flex) } }
+    }
+    // 12.8 stretch auto tracks.
+    let whole = if nan(room) { floor } else { room }
+    if stretch && whole > 0.0 {
+        let free = whole - gaps
+        let autos: f32 = 0.0
+        for s in k {
+            free -= s.base
+            if s.max.kind == .Auto && !s.gone { autos += 1.0 }
+        }
+        if autos > 0.0 && free > 0.0 {
+            for i in 0..n { if k[i].max.kind == .Auto && !k[i].gone { k[i].base += free / autos } }
+        }
+    }
+}
+
+/// Gutters between tracks [a, z); a collapsed track takes its gutter along.
+priv fn gap_sum(k: Vec<TrackSize>, a: u64, z: u64, gap: f32) -> f32 {
+    let live: f32 = 0.0
+    for i in a..z { if !k[i].gone { live += 1.0 } }
+    if live > 1.0 { gap * (live - 1.0) } else { 0.0 }
+}
+
+/// 12.7.1: the size of one fr.
+priv fn find_fr(k: Vec<TrackSize>, a: u64, z: u64, room: f32) -> f32 {
+    let rigid: Vec<bool> = Vec.filled(k.len(), false)
+    while true {
+        let left = room
+        let sum: f32 = 0.0
+        for i in a..z {
+            if k[i].flex > 0.0 && !rigid[i] { sum += k[i].flex } else { left -= k[i].base }
+        }
+        if sum == 0.0 { return 0.0 }
+        let fr = fmax(left, 0.0) / fmax(sum, 1.0)
+        let again = false
+        for i in a..z {
+            if k[i].flex > 0.0 && !rigid[i] && fr * k[i].flex < k[i].base - 0.001 {
+                rigid[i] = true
+                again = true
+            }
+        }
+        if !again { return fr }
+    }
+    0.0
+}
+
+/// Shares `free` equally among tracks up to their limits.
+priv fn grow_even(mut k: Vec<TrackSize>, a: u64, z: u64, free: f32) {
+    let left = free
+    while left > 0.001 {
+        let open: f32 = 0.0
+        for i in a..z { if k[i].flex == 0.0 && k[i].base < fmin(k[i].limit, fmax(k[i].clamp, k[i].base)) { open += 1.0 } }
+        if open == 0.0 { return }
+        let share = left / open
+        for i in a..z {
+            let cap = fmin(k[i].limit, fmax(k[i].clamp, k[i].base))
+            if k[i].flex == 0.0 && k[i].base < cap {
+                let d = fmin(share, cap - k[i].base)
+                k[i].base += d
+                left -= d
+            }
+        }
+    }
+}
+
+/// 12.5.1: makes room for items over several tracks. Steps 0 to 2 raise bases (for minimum, min-content and
+/// max-content contributions), 3 and 4 raise limits.
+priv fn spread(mut k: Vec<TrackSize>, asks: Vec<Ask>, w: u32, flex: bool, step: u32, gap: f32, goal: i32, room: f32) {
+    for i in 0..k.len() { k[i].plus = 0.0 }
+    let any = false
+    for a in asks {
+        let span = a.z - a.a
+        if span < 2 && !flex { continue }
+        let crosses = false
+        for i in a.a..a.z { if k[i].flex > 0.0 { crosses = true } }
+        if crosses != flex || (!flex && span != w) || (flex && span < 2) { continue }
+        let want = match step { 0 => a.least, 1 => a.lo, 2 => a.hi, 3 => a.lo, _ => a.hi }
+        let have = gap_sum(k, a.a.to_u64(), a.z.to_u64(), gap)
+        for i in a.a..a.z { have += if step >= 3 && k[i].limit != std.f32.INFINITY { k[i].limit } else { k[i].base } }
+        let free = want - have
+        if free <= 0.0 { continue }
+        any = true
+        // Tracks this step may grow.
+        let open: Vec<u32> = []
+        let weight: f32 = 0.0
+        for i in a.a..a.z {
+            let s = k[i]
+            if s.gone || (flex && s.flex == 0.0) { continue }
+            let ok = match step {
+                0 => !is_px(s.min)
+                1 => s.min.kind is .MinContent | .MaxContent
+                2 => s.min.kind == .MaxContent || (goal > 0 && nan(room) && s.min.kind == .Auto && s.flex == 0.0)
+                3 => !is_px(s.max)
+                _ => s.max.kind is .Auto | .MaxContent
+            }
+            if ok {
+                open.push(i)
+                weight += s.flex
+            }
+        }
+        if open.is_empty() { continue }
+        if flex {
+            for i in open {
+                let d = if weight > 0.0 { free * k[i].flex / weight } else { free / open.len().to_f32() }
+                k[i].plus = fmax(k[i].plus, d)
+            }
+            continue
+        }
+        // Up to the limits first, evenly beyond them.
+        let add: Vec<f32> = Vec.filled(open.len(), 0.0)
+        let left = free
+        if step < 3 {
+            while left > 0.001 {
+                let live: f32 = 0.0
+                for q in 0..open.len() { if k[open[q]].base + add[q] < k[open[q]].limit { live += 1.0 } }
+                if live == 0.0 { break }
+                let share = left / live
+                for q in 0..open.len() {
+                    let room_left = k[open[q]].limit - k[open[q]].base - add[q]
+                    if room_left > 0.0 {
+                        let d = fmin(share, room_left)
+                        add[q] += d
+                        left -= d
+                    }
+                }
+            }
+        }
+        if left > 0.001 {
+            let grow: Vec<u64> = []
+            for q in 0..open.len() { if step >= 3 || !is_px(k[open[q]].max) { grow.push(q) } }
+            if grow.is_empty() { for q in 0..open.len() { grow.push(q) } }
+            for q in grow { add[q] += left / grow.len().to_f32() }
+        }
+        for q in 0..open.len() { k[open[q]].plus = fmax(k[open[q]].plus, add[q]) }
+    }
+    if !any { return }
+    for i in 0..k.len() {
+        let d = k[i].plus
+        if d == 0.0 { continue }
+        if step < 3 {
+            k[i].base += d
+            if k[i].limit < k[i].base { k[i].limit = k[i].base }
+        } else {
+            if k[i].limit == std.f32.INFINITY { k[i].limit = k[i].base }
+            k[i].limit += d
+        }
+    }
+}
+
+/// Column contributions of every item.
+priv fn column_asks(mut t: Tree, e: Env, p: GridPlan, k: Vec<TrackSize>) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for it in p.items {
+        if it.c1 <= it.c0 { continue }
+        if it.sub && e.styles.pool.grid(sty(e, t.b[it.b]).grid).columns.subgrid {
+            let q = plan_grid(t, e, it.b, std.f32.NAN, std.f32.NAN, 0.0, 0.0, 0.0, (it.c1 - it.c0).to_u32(), (it.r1 - it.r0).to_u32())
+            for a in column_asks(mut t, e, q, []) { out.push(Ask { a: a.a + it.c0.to_u32(), z: std.num.min(a.z + it.c0.to_u32(), it.c1.to_u32()), ..a }) }
+            continue
+        }
+        let (lo, hi) = contribution(mut t, e, it.b)
+        let s = sty(e, t.b[it.b])
+        let least = lo
+        if s.width.kind is .Auto | .Pct && s.min_width.kind == .Auto {
+            if !(s.overflow_x is .Visible | .Clip) { least = t.b[it.b].bph() + t.b[it.b].mh() } else if k.len() > 0 {
+                // The automatic minimum: none across flexible tracks, and never past fixed limits.
+                let auto_track = false
+                let flex = false
+                let cap: f32 = 0.0
+                for i in it.c0..it.c1 {
+                    let q = k[i.to_u64()]
+                    if q.min.kind == .Auto { auto_track = true }
+                    if q.flex > 0.0 { flex = true }
+                    cap += q.limit
+                }
+                if !auto_track || (flex && it.c1 - it.c0 > 1) { least = t.b[it.b].bph() + t.b[it.b].mh() }
+            }
+        }
+        out.push(Ask { a: it.c0.to_u32(), z: it.c1.to_u32(), least, lo, hi })
+    }
+    out
+}
+
+fn grid_intrinsic(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let g = e.styles.pool.grid(sty(e, t.b[b]).grid)
+    let gap = column_gap(e, t.b[b], 0.0)
+    let p = plan_grid(t, e, b, std.f32.NAN, std.f32.NAN, 0.0, gap, 0.0, 0, 0)
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for goal in 0..2 {
+        let k = make_tracks(e, p.cols, g.auto_columns, p.before_c, p.n_cols, std.f32.NAN, p.items, true)
+        let asks = column_asks(mut t, e, p, k)
+        size_tracks(e, mut k, asks, std.f32.NAN, if goal == 0 { -1 } else { 1 }, gap, false, 0.0)
+        let sum = gap_sum(k, 0, k.len(), gap)
+        for s in k { sum += s.base }
+        if goal == 0 { lo = sum } else { hi = sum }
+    }
+    (lo, hi)
+}
+
+/// Positions of tracks for `justify-content` or `align-content`.
+priv fn place_tracks(mut k: Vec<TrackSize>, room: f32, gap: f32, a: css.Align, flip: bool) {
+    let live: u64 = 0
+    let sum = gap_sum(k, 0, k.len(), gap)
+    for s in k {
+        sum += s.base
+        if !s.gone { live += 1 }
+    }
+    let free = if nan(room) { 0.0 } else { room - sum }
+    let (lead, more) = distribute(a, free, live, flip, false)
+    let at = lead
+    let seen = false
+    for i in 0..k.len() {
+        if k[i].gone {
+            k[i].at = at
+            k[i].base = 0.0
+            continue
+        }
+        if seen { at += gap + more }
+        seen = true
+        k[i].at = at
+        at += k[i].base
+    }
+}
+
+priv fn area(k: Vec<TrackSize>, a: i32, z: i32) -> (f32, f32) {
+    if k.is_empty() || a >= k.len().to_i32() || z < 1 { return (0.0, 0.0) }
+    let s = k[a.to_u64()].at
+    let l = k[(z - 1).to_u64()]
+    (s, l.at + l.base - s)
+}
+
+fn lay_grid(mut t: Tree, e: Env, b: u32, c: Cons) {
+    let x = t.b[b]
+    let s = sty(e, x)
+    let g = e.styles.pool.grid(s.grid)
+    let none = std.f32.NAN
+    let inner_w = fmax(c.w - x.bph(), 0.0)
+    let inner_h = if nan(c.h) { none } else { fmax(c.h - x.bpv(), 0.0) }
+    let min_h = fmax(c.min_h - x.bpv(), 0.0)
+    let gap_c = column_gap(e, x, inner_w)
+    let gap_r = row_gap(e, x, inner_h)
+    let sub_c: Vec<f32> = []
+    let sub_r: Vec<f32> = []
+    if (g.columns.subgrid || g.rows.subgrid) && t.subs.get_view(b) is .Some(q) {
+        if g.columns.subgrid {
+            sub_c = q.cols.clone()
+            if s.column_gap.kind == .Normal { gap_c = q.gap_c }
+        }
+        if g.rows.subgrid {
+            sub_r = q.rows.clone()
+            if s.row_gap.kind == .Normal { gap_r = q.gap_r }
+        }
+    }
+    let p = plan_grid(t, e, b, inner_w, inner_h, min_h, gap_c, gap_r, sub_c.len().to_u32(), sub_r.len().to_u32())
+    // Columns.
+    let cols = make_tracks(e, p.cols, g.auto_columns, p.before_c, p.n_cols, inner_w, p.items, true)
+    if sub_c.len() > 0 { fix_sizes(mut cols, sub_c, x.b.l + x.p.l, x.b.r + x.p.r) } else {
+        let asks = column_asks(mut t, e, p, cols)
+        size_tracks(e, mut cols, asks, inner_w, 0, gap_c, s.justify_content is .Normal | .Stretch, 0.0)
+    }
+    place_tracks(mut cols, inner_w, gap_c, s.justify_content, false)
+    // Rows: every item is laid out at its column width to learn its height.
+    let rows = make_tracks(e, p.rows, g.auto_rows, p.before_r, p.n_rows, inner_h, p.items, false)
+    let items: Vec<GridItem> = p.items.clone()
+    if sub_r.len() > 0 { fix_sizes(mut rows, sub_r, x.b.t + x.p.t, x.b.b + x.p.b) } else {
+        let asks: Vec<Ask> = []
+        let ups: Vec<f32> = Vec.filled(rows.len(), 0.0)
+        let tall: Vec<f32> = Vec.filled(items.len(), 0.0)
+        for i in 0..items.len() {
+            let it = items[i]
+            let (_, w) = area(cols, it.c0, it.c1)
+            let fixed: f32 = 0.0
+            for r in it.r0..it.r1 { fixed += if is_px(rows[r.to_u64()].max) { px(e, rows[r.to_u64()].max, inner_h) } else { none } }
+            if it.sub {
+                give_sub(mut t, e, it, cols, [], gap_c, gap_r)
+                if e.styles.pool.grid(sty(e, t.b[it.b]).grid).rows.subgrid {
+                    row_asks_of_sub(mut t, e, it, w, gap_c, gap_r, mut asks)
+                    continue
+                }
+            }
+            set_edges(mut t, e, it.b, w)
+            let iw = item_width(mut t, e, it.b, w, fixed, s.justify_items)
+            let cons = height_cons(mut t, e, it.b, iw, fixed)
+            if t.b[it.b].kind == .Replaced { cons.h = replaced_size(mut t, e, it.b, w, fixed, w).1 }
+            cons.measure = true
+            lay_root(mut t, e, it.b, cons)
+            let z = t.b[it.b]
+            tall[i] = z.h + z.mv()
+            if self_align(sty(e, z).align_self, s.align_items) == .Baseline && !nan(z.base) {
+                items[i].up = z.m.t + z.base
+                ups[it.r0.to_u64()] = fmax(ups[it.r0.to_u64()], items[i].up)
+            }
+        }
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.sub && e.styles.pool.grid(sty(e, t.b[it.b]).grid).rows.subgrid || it.r1 <= it.r0 { continue }
+            if !nan(it.up) { items[i].shim = ups[it.r0.to_u64()] - it.up }
+            let h = tall[i] + items[i].shim
+            let q = sty(e, t.b[it.b])
+            let least = if q.height.kind is .Auto | .Pct && q.min_height.kind == .Auto && !(q.overflow_y is .Visible | .Clip) { t.b[it.b].bpv() + t.b[it.b].mv() } else { h }
+            asks.push(Ask { a: it.r0.to_u32(), z: it.r1.to_u32(), least, lo: h, hi: h })
+        }
+        size_tracks(e, mut rows, asks, inner_h, 1, gap_r, s.align_content is .Normal | .Stretch, min_h)
+    }
+    let total = gap_sum(rows, 0, rows.len(), gap_r)
+    for r in rows { total += r.base }
+    let room_h = if nan(inner_h) { fmax(total, min_h) } else { inner_h }
+    place_tracks(mut rows, room_h, gap_r, s.align_content, false)
+    let rtl = has(x.flags, RTL)
+    let x0 = x.b.l + x.p.l
+    let y0 = x.b.t + x.p.t
+    for it in items {
+        let (ax, aw) = area(cols, it.c0, it.c1)
+        let (ay, ah) = area(rows, it.r0, it.r1)
+        if it.sub { give_sub(mut t, e, it, cols, rows, gap_c, gap_r) }
+        set_edges(mut t, e, it.b, aw)
+        let q = sty(e, t.b[it.b])
+        let z = t.b[it.b]
+        let w = item_width(mut t, e, it.b, aw, ah, s.justify_items)
+        let cons = height_cons(mut t, e, it.b, w, ah)
+        let al = self_align(q.align_self, s.align_items)
+        let autos = cross_auto(z, true)
+        if z.kind == .Replaced {
+            let picture = !is_control(e, z)
+            if !(al == .Stretch && q.height.kind == .Auto && !autos && !(picture && q.align_self is .Auto | .Normal && s.align_items == .Normal)) || picture {
+                cons.h = replaced_size(mut t, e, it.b, aw, ah, aw).1
+            }
+        }
+        if nan(cons.h) && al == .Stretch && !autos && q.height.kind == .Auto {
+            cons.h = fmax(fmax(fmin(ah - z.mv(), cons.max_h), cons.min_h), z.bpv())
+        }
+        cons.measure = c.measure
+        lay_root(mut t, e, it.b, cons)
+        z = t.b[it.b]
+        let free_w = aw - z.w - z.mh()
+        let free_h = ah - z.h - z.mv()
+        let ix = in_area(self_align(q.justify_self, s.justify_items), free_w, has(z.flags, AUTO_L), has(z.flags, AUTO_R), rtl)
+        let iy = if !nan(it.up) { it.shim } else { in_area(al, free_h, has(z.flags, AUTO_T), has(z.flags, AUTO_B), false) }
+        let px_x = ax + ix + z.m.l
+        if rtl { px_x = inner_w - ax - aw + ix + z.m.l }
+        put(mut t, e, it.b, x0 + px_x, y0 + ay + iy + z.m.t, aw, ah)
+    }
+    if items.len() > 0 {
+        // First baseline: of the first row's baseline items, else its first item.
+        let pick: u64 = 0
+        for i in 0..items.len() {
+            let (a, q) = (items[i], items[pick])
+            if a.r0 < q.r0 || (a.r0 == q.r0 && (!nan(a.up) && nan(q.up) || (nan(a.up) == nan(q.up) && a.c0 < q.c0))) { pick = i }
+        }
+        let z = t.b[items[pick].b]
+        t.b[b].base = z.y + (if nan(z.base) { z.h } else { z.base })
+        t.b[b].last_base = t.b[b].base
+    }
+    t.b[b].auto_h = total + x.bpv()
+    let k = x.first
+    while k != 0 {
+        if has(t.b[k].flags, OOF) {
+            t.b[k].sx = if rtl { x0 + inner_w } else { x0 }
+            t.b[k].sy = y0
+            t.b[k].static_x = if rtl { 2 } else { 0 }
+            t.b[k].static_y = 0
+            let q = sty(e, t.b[k])
+            if self_align(q.justify_self, s.justify_items) == .Center {
+                t.b[k].sx = x0 + inner_w / 2.0
+                t.b[k].static_x = 1
+            }
+            if self_align(q.align_self, s.align_items) == .Center {
+                t.b[k].sy = y0 + room_h / 2.0
+                t.b[k].static_y = 1
+            }
+        }
+        k = t.b[k].next
+    }
+}
+
+/// Offset inside the area on one axis.
+priv fn in_area(a: css.Align, free: f32, auto0: bool, auto1: bool, rtl: bool) -> f32 {
+    if auto0 || auto1 {
+        let f = fmax(free, 0.0)
+        return if auto0 && auto1 { f / 2.0 } else if auto0 { f } else { 0.0 }
+    }
+    match a {
+        .Center => free / 2.0
+        .End | .FlexEnd => if rtl { 0.0 } else { free }
+        .Right => free
+        .Left => 0.0
+        _ => if rtl { free } else { 0.0 }
+    }
+}
+
+/// Border-box width of an item in an area `w` wide and `h` high.
+priv fn item_width(mut t: Tree, e: Env, k: u32, w: f32, h: f32, items: css.Align) -> f32 {
+    let z = t.b[k]
+    let s = sty(e, z)
+    let al = self_align(s.justify_self, items)
+    if z.kind == .Replaced {
+        let picture = !is_control(e, z)
+        if al == .Stretch && !picture && s.width.kind == .Auto && !cross_auto(z, false) { return clamp_w(mut t, e, k, w - z.mh(), w, w) }
+        if al == .Stretch && picture && s.width.kind == .Auto && s.height.kind == .Auto && s.justify_self == .Stretch { return clamp_w(mut t, e, k, w - z.mh(), w, w) }
+        return replaced_size(mut t, e, k, w, h, w).0
+    }
+    let shrink = al != .Stretch || cross_auto(z, false)
+    if s.aspect_ratio is .Some(_) && s.width.kind == .Auto && s.height.kind != .Auto { shrink = true }
+    let r = used_width(mut t, e, k, w, w, shrink, h)
+    if !shrink && z.kind == .Table && s.width.kind == .Auto { r = fmax(r, w - z.mh()) }
+    r
+}
+
+priv fn fix_sizes(mut k: Vec<TrackSize>, sizes: Vec<f32>, lead: f32, trail: f32) {
+    for i in 0..k.len() {
+        if i < sizes.len() {
+            k[i].base = sizes[i]
+            // The subgrid's own edge comes out of the first and last track.
+            if i == 0 { k[i].base = fmax(k[i].base - lead, 0.0) }
+            if i + 1 == sizes.len() { k[i].base = fmax(k[i].base - trail, 0.0) }
+        }
+    }
+}
+
+/// Hands the sizes of the tracks an item covers to that item, which is a subgrid.
+priv fn give_sub(mut t: Tree, e: Env, it: GridItem, cols: Vec<TrackSize>, rows: Vec<TrackSize>, gap_c: f32, gap_r: f32) {
+    let q = SubTracks { gap_c, gap_r }
+    for i in it.c0..it.c1 { q.cols.push(cols[i.to_u64()].base) }
+    if rows.len() > 0 { for i in it.r0..it.r1 { q.rows.push(rows[i.to_u64()].base) } }
+    t.subs.insert(it.b, move q)
+    t.b[it.b].flags = t.b[it.b].flags & ~(FINAL | MEASURED)
+}
+
+/// Row contributions of the items inside a subgrid, which take the subgrid's place.
+priv fn row_asks_of_sub(mut t: Tree, e: Env, it: GridItem, w: f32, gap_c: f32, gap_r: f32, mut asks: Vec<Ask>) {
+    set_edges(mut t, e, it.b, w)
+    let x = t.b[it.b]
+    lay_grid(mut t, e, it.b, Cons { w: w - x.mh(), measure: true })
+    let p = plan_grid(t, e, it.b, w - x.mh() - x.bph(), std.f32.NAN, 0.0, gap_c, gap_r, (it.c1 - it.c0).to_u32(), (it.r1 - it.r0).to_u32())
+    for q in p.items {
+        let z = t.b[q.b]
+        let h = z.auto_h + z.mv()
+        if q.r0 == 0 { h += x.b.t + x.p.t }
+        if q.r1 == it.r1 - it.r0 { h += x.b.b + x.p.b }
+        let a = (it.r0 + q.r0).to_u32()
+        asks.push(Ask { a, z: std.num.min((it.r0 + q.r1).to_u32(), it.r1.to_u32()), least: h, lo: h, hi: h })
+    }
+}

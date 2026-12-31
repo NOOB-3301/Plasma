@@ -1,0 +1,86 @@
+/// Grid: placement and track sizing.
+namespace layout
+
+test "fr tracks, gaps and implicit rows" {
+    let p = page_at("<div id=g style=\"display:grid;w:320;columns-tpl:100px 1fr 1fr;gap:10\"><div id=a style=\"h:20\"></div><div id=b></div><div id=c>x</div><div id=d>y</div></div>", 400.0, 300.0)
+    assert p.all("g a b c d") == "0 0 320 40, 0 0 100 20, 110 0 100 20, 220 0 100 20, 0 30 100 10"
+}
+
+test "auto tracks stretch, start-aligned ones hug their content" {
+    let p = page_at("<div style=\"display:grid;w:200;columns-tpl:auto auto\"><div id=a>aa</div><div id=b>bbbb</div></div><div style=\"display:grid;w:200;columns-tpl:auto auto;justify-content:start\"><div id=c>aa</div><div id=d>bbbb</div></div>", 400.0, 300.0)
+    // 60px of content, 140px shared equally.
+    assert p.all("a b") == "0 0 90 10, 90 0 110 10"
+    assert p.all("c d") == "0 10 20 10, 20 10 40 10"
+}
+
+test "minmax, fit-content, min-content and max-content" {
+    let p = page_at("<div style=\"display:grid;w:300;justify-content:start;columns-tpl:minmax(50px,100px) fit-content(40px) min-content max-content\"><div id=a></div><div id=b>aa bb cc</div><div id=c>aaa bb</div><div id=d>aa b</div></div>", 400.0, 300.0)
+    assert p.all("a b c d") == "0 0 100 30, 100 0 40 30, 140 0 30 30, 170 0 40 30"
+}
+
+test "minmax(0, 1fr) ignores content, 1fr does not" {
+    let p = page_at("<div style=\"display:grid;w:100;columns-tpl:minmax(0,1fr) minmax(0,1fr)\"><div id=a>aaaaaaaa</div><div id=b></div></div><div style=\"display:grid;w:100;columns-tpl:1fr 1fr\"><div id=c>aaaaaaaa</div><div id=d></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 50 10, 50 0 50 10"
+    assert p.all("c d") == "0 10 80 10, 80 10 20 10"
+}
+
+test "auto-fill leaves empty tracks, auto-fit collapses them" {
+    let p = page_at("<div style=\"display:grid;w:320;gap:10;columns-tpl:repeat(auto-fill,minmax(100px,1fr))\"><div id=a></div><div id=b></div></div><div style=\"display:grid;w:320;gap:10;columns-tpl:repeat(auto-fit,minmax(100px,1fr))\"><div id=c>x</div><div id=d></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 100 0, 110 0 100 0"
+    assert p.all("c d") == "0 0 155 10, 165 0 155 10"
+}
+
+test "line numbers, spans and negative lines" {
+    let p = page_at("<div style=\"display:grid;w:300;columns-tpl:repeat(3,1fr);auto-rows:10px\"><div id=a style=\"col:2 / span 2\"></div><div id=b style=\"col:1 / -1\"></div><div id=c style=\"row:1;col:1\"></div><div id=d style=\"col:span 2\"></div></div>", 400.0, 300.0)
+    assert p.all("a b c d") == "100 0 200 10, 0 10 300 10, 0 0 100 10, 0 20 200 10"
+}
+
+test "named lines and areas" {
+    let p = page_at("<div style=\"display:grid;w:300;h:60;columns-tpl:100px 1fr;rows-tpl:20px 1fr;areas:head head|side main\"><div id=a style=\"area:main\"></div><div id=b style=\"area:head\"></div><div id=c style=\"area:side\"></div></div><div style=\"display:grid;w:300;columns-tpl:[full] 50px [mid] 1fr [end]\"><div id=d style=\"col:mid / end;h:5\"></div></div>", 400.0, 300.0)
+    assert p.all("a b c") == "100 20 200 40, 0 0 300 20, 0 20 100 40"
+    assert p.at("d") == "50 60 250 5"
+}
+
+test "sparse and dense packing" {
+    let k = "<div id=a style=\"col:span 2;h:10\"></div><div id=b style=\"col:span 2;h:10\"></div><div id=c style=\"h:10\"></div>"
+    let p = page_at("<div style=\"display:grid;w:300;columns-tpl:repeat(3,1fr)\">$k</div>", 400.0, 300.0)
+    assert p.at("c") == "200 10 100 10"
+    let q = page_at("<div style=\"display:grid;w:300;columns-tpl:repeat(3,1fr);auto-flow:dense\">$k</div>", 400.0, 300.0)
+    assert q.at("c") == "200 0 100 10"
+}
+
+test "column flow makes columns" {
+    let p = page_at("<div style=\"display:grid;w:300;rows-tpl:10px 10px;auto-flow:column;auto-columns:40px\"><div id=a></div><div id=b></div><div id=c></div></div>", 400.0, 300.0)
+    assert p.all("a b c") == "0 0 40 10, 0 10 40 10, 40 0 40 10"
+}
+
+test "a spanning item widens intrinsic tracks evenly" {
+    let p = page_at("<div style=\"display:grid;w:300;justify-content:start;columns-tpl:auto auto\"><div id=a>a</div><div id=b>bb</div><div id=c style=\"col:span 2\">cccccccc</div></div>", 400.0, 300.0)
+    // Tracks of 10 and 20 have 50 more to find: 25 each.
+    assert p.all("a b c") == "0 0 35 10, 35 0 45 10, 0 10 80 10"
+}
+
+test "alignment inside areas and of the tracks" {
+    let p = page_at("<div style=\"display:grid;w:200;h:100;columns-tpl:100px;rows-tpl:40px;justify-items:center;align-items:end;justify-content:center;align-content:center\"><div id=a style=\"w:20;h:10\"></div></div><div style=\"display:grid;w:100;h:50\"><div id=b style=\"margin:auto;w:20;h:10\"></div></div><div style=\"display:grid;w:100;h:50\"><div id=c style=\"justify-self:end;align-self:center\">xx</div></div>", 400.0, 300.0)
+    assert p.at("a") == "90 60 20 10"
+    assert p.at("b") == "40 120 20 10"
+    assert p.at("c") == "80 170 20 10"
+}
+
+test "rows: fr with a height, min-height, percent items" {
+    let p = page_at("<div style=\"display:grid;w:100;h:100;rows-tpl:auto 1fr\"><div id=a>x</div><div id=b><div id=i style=\"height:50%\"></div></div></div><div id=g style=\"display:grid;w:100;min-height:60;rows-tpl:auto 1fr auto\"><div id=c>x</div><div id=d></div><div id=e>y</div></div>", 400.0, 300.0)
+    assert p.all("a b i") == "0 0 100 10, 0 10 100 90, 0 10 100 45"
+    assert p.all("g c d e") == "0 100 100 60, 0 100 100 10, 0 110 100 40, 0 150 100 10"
+}
+
+test "a grid's own width" {
+    let p = page_at("<div id=g style=\"display:inline-grid;columns-tpl:repeat(2,1fr);gap:4\"><div id=a>aaa</div><div>b</div></div>", 400.0, 300.0)
+    assert p.at("g") == "0 0 64 10"
+}
+
+priv fn card(a: str, x: str, y: str) -> str { "<div style=\"display:grid;rows-tpl:subgrid;row:span 2\"><div id=${a}1>$x</div><div id=${a}2>$y</div></div>" }
+
+test "subgrid rows line up across cards" {
+    let p = page_at("<div style=\"display:grid;w:100;columns-tpl:50px 50px\">${card("a", "x", "y")}${card("b", "xxx xxx xx", "y")}</div>", 400.0, 300.0)
+    assert p.all("a1 a2 b1 b2") == "0 0 50 30, 0 30 50 10, 50 0 50 30, 50 30 50 10"
+}

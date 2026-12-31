@@ -1,0 +1,885 @@
+/// Breaking inline content into lines and placing it on them.
+namespace layout
+
+/// Rounding room when content is laid out at exactly its own width.
+pub const EPS: f32 = 0.02
+
+/// An inline box that is open while a line is built.
+@derive(Copy)
+priv struct OpenBox {
+    pub b: u32
+    pub frag: u32
+    pub shift: f32                   // its baseline below that of its group
+    pub group: u32
+    pub fm: u32
+}
+
+/// Content aligned together: group 0 is the line itself, others hang from the line's top or bottom.
+@derive(Copy)
+priv struct Group { pub up: f32 = 0.0, pub down: f32 = 0.0, pub top: bool = true }
+
+/// Lays out the lines of `b`; returns the height of its content.
+fn lay_lines(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32, top: f32, mut bf: Bfc, ox: f32, oy: f32) -> f32 {
+    let k = t.b[b].ifc
+    // The tree's copy is out while boxes and lines are changed together.
+    let i = std.mem.replace(mut t.ifcs[k], Ifc {})
+    let h = break_lines(mut t, e, b, c, cw, top, mut i, mut bf, ox, oy)
+    let _ = std.mem.replace(mut t.ifcs[k], move i)
+    h
+}
+
+/// Sizes everything on the lines that isn't text.
+priv fn prepare(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32, ch: f32, mut i: Ifc) {
+    for k in 0..i.ops.len() {
+        let o = i.ops[k]
+        match o.kind {
+            .Open => {
+                set_edges(mut t, e, o.b, cw)
+                let x = t.b[o.b]
+                i.ops[k].w = x.m.l + x.b.l + x.p.l
+                // Vertical position is set again for each layout.
+                t.b[o.b].w = 0.0
+            }
+            .Close => {
+                let x = t.b[o.b]
+                i.ops[k].w = x.m.r + x.b.r + x.p.r
+            }
+            .Atomic => {
+                set_edges(mut t, e, o.b, cw)
+                let cons = Cons { w: 0.0 }
+                if t.b[o.b].kind == .Replaced {
+                    let (w, h) = replaced_size(mut t, e, o.b, cw, ch, cw)
+                    cons.w = w
+                    cons.h = h
+                } else {
+                    let w = used_width(mut t, e, o.b, cw, cw, true, ch)
+                    cons = height_cons(mut t, e, o.b, w, ch)
+                }
+                if height_pct(e, t.b[o.b]) { t.b[b].flags = t.b[b].flags | PCT_H }
+                cons.measure = c.measure
+                lay_root(mut t, e, o.b, cons)
+                i.ops[k].w = t.b[o.b].w + t.b[o.b].mh()
+            }
+            _ => {}
+        }
+    }
+}
+
+priv struct Cursor {
+    pub op: u64 = 0
+    pub g: u32 = 0                   // glyphs of that op already used
+}
+
+priv fn break_lines(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32, top: f32, mut i: Ifc, mut bf: Bfc, ox: f32, oy: f32) -> f32 {
+    let x = t.b[b]
+    let ch = if has(x.flags, ANON) && !has(x.flags, BLOCKIFIED) && x.kind == .Block { x.pct_h } else if nan(c.h) || c.soft { std.f32.NAN } else { c.h - x.bpv() }
+    i.lines.clear()
+    i.frags.clear()
+    prepare(mut t, e, b, c, cw, ch, mut i)
+    let inh = elem_style(e, x).inh
+    let cx = x.b.l + x.p.l
+    let root = t.fonts[x.fm]
+    let indent = or0(px(e, inh.text_indent, cw))
+    let n = i.ops.len()
+    let y: f32 = 0.0
+    let at = Cursor {}
+    let open: Vec<OpenBox> = []
+    let st = Strut {}                // margins below a block among the lines
+    let first = true
+    while at.op < n {
+        // What limits this line.
+        let l: f32 = 0.0
+        let r = cw
+        if bf.low > oy + top + y {
+            let (a, z) = bf.room(oy + top + y, oy + top + y + root.line, ox + cx, ox + cx + cw)
+            l = a - ox - cx
+            r = z - ox - cx
+        }
+        let ind = if first { indent } else { 0.0 }
+        let from = at
+        let op0 = i.ops[at.op]
+        if op0.kind == .Block {
+            // A block inside an inline box has the full width and a line of its own.
+            let k = op0.b
+            let m = top_of(mut t, e, k, cw)
+            let at_y = y + st.with(m.top).sum()
+            let w = used_width(mut t, e, k, cw, cw, false, ch)
+            let cons = height_cons(mut t, e, k, w, ch)
+            cons.measure = c.measure
+            let z = t.b[k]
+            let kx = cx + z.m.l
+            if has(z.flags, AUTO_L) { kx += fmax(cw - w - z.mh(), 0.0) * (if has(z.flags, AUTO_R) { 0.5 } else { 1.0 }) }
+            lay(mut t, e, k, cons, mut bf, ox + kx, oy + top + at_y)
+            put(mut t, e, k, kx, top + at_y, cw, ch)
+            if has(t.b[k].flags, FLOATS_OUT) && !has(z.flags, BFC) { t.b[b].flags = t.b[b].flags | FLOATS_OUT }
+            let h = t.b[k].h
+            let f0 = i.frags.len().to_u32()
+            for q in 0..open.len() {
+                open[q].frag = i.frags.len().to_u32()
+                i.frags.push(Frag { kind: .Box, b: open[q].b, line: i.lines.len().to_u32(), x: cx, y: top + at_y, w: cw, h, start: false, end: false })
+            }
+            i.frags.push(Frag { kind: .Atomic, b: k, line: i.lines.len().to_u32(), x: kx, y: top + at_y, w, h, baseline: top + at_y + h })
+            i.lines.push(Line { y: top + at_y, h, x: cx, w: cw, baseline: top + at_y + h, f0, f1: i.frags.len().to_u32() })
+            if m.through { st = st.with(m.all) } else {
+                y = at_y + h
+                st = if has(z.flags, BFC) { Strut.of(z.m.b) } else { Strut { pos: t.b[k].mb_pos, neg: t.b[k].mb_neg } }
+                if !nan(t.b[k].base) {
+                    if nan(t.b[b].base) { t.b[b].base = top + at_y + t.b[k].base }
+                    t.b[b].last_base = top + at_y + t.b[k].last_base
+                }
+            }
+            at.op += 1
+            first = false
+            continue
+        }
+        y += st.sum()
+        st = Strut {}
+        // Find the end of the line.
+        let pos: f32 = 0.0           // width so far
+        let solid: f32 = 0.0         // up to the last thing that isn't a hanging space
+        let content = false          // is anything on it that takes room?
+        let cut: Option<Cursor> = .None
+        let cut_hy = false
+        let over = false
+        let forced = false
+        let hyphen = false
+        let late: Vec<u32> = []      // floats that wait for the next line
+        let j = at.op
+        let end = Cursor { op: n }
+        while j < n {
+            let o = i.ops[j]
+            let g = if j == from.op { from.g } else { 0 }
+            if o.brk && g == 0 && (j > from.op) {
+                let hy = if o.shy { t.fonts[i.items[prev_item(i, j)].fm].hyphen } else { 0.0 }
+                if over {
+                    end = Cursor { op: j }
+                    hyphen = o.shy
+                    break
+                }
+                if ind + solid + hy <= r - l + EPS || cut is .None {
+                    cut = .Some(Cursor { op: j })
+                    cut_hy = o.shy
+                }
+            }
+            let w = o.w
+            if g > 0 { w = glyph_sum(i, o.g0 + g, o.g1) }
+            match o.kind {
+                .Word | .Atomic => {
+                    if ind + pos + w > r - l + EPS && !over {
+                        // Beside a float a line with nothing on it moves down instead of overflowing.
+                        if !content && (l > 0.0 || r < cw) && cut is .None {
+                            let nx = bf.next_edge(oy + top + y)
+                            if nx < std.f32.INFINITY {
+                                y = nx - oy - top
+                                let (a, z) = bf.room(nx, nx + root.line, ox + cx, ox + cx + cw)
+                                l = a - ox - cx
+                                r = z - ox - cx
+                                continue
+                            }
+                        }
+                        let it = if o.kind == .Word { i.items[o.item] } else { Item { b: 0, fm: 0, start: 0, end: 0 } }
+                        if o.kind == .Word && it.wrap && (it.break_all || (it.anywhere && cut is .None)) {
+                            let (g2, any) = split_word(i, o, g, r - l - ind - pos, !content)
+                            if any {
+                                content = true
+                                end = Cursor { op: j, g: g2 }
+                                break
+                            }
+                        }
+                        if cut is .Some(q) {
+                            end = q
+                            hyphen = cut_hy
+                            break
+                        }
+                        over = true
+                    }
+                    pos += w
+                    solid = pos
+                    content = true
+                }
+                .Space => {
+                    if !o.hang {
+                        if ind + pos + w > r - l + EPS && !over && i.items[o.item].wrap {
+                            if cut is .Some(q) {
+                                end = q
+                                break
+                            }
+                            over = true
+                        }
+                        pos += w
+                        solid = pos
+                    } else {
+                        pos += w
+                    }
+                    if i.items[o.item].keep { content = true }
+                }
+                .Tab => {
+                    let it = i.items[o.item]
+                    let step = fmax(inh.tab_size * t.fonts[it.fm].space, 1.0)
+                    w = ((pos / step + 0.0001).floor() + 1.0) * step - pos
+                    i.ops[j].w = w
+                    i.glyphs[o.g0].adv = w
+                    pos += w
+                    solid = pos
+                    content = true
+                }
+                .Open | .Close => {
+                    if w != 0.0 {
+                        if o.kind == .Close && ind + pos + w > r - l + EPS && !over && cut is .Some(q) {
+                            end = q
+                            hyphen = cut_hy
+                            break
+                        }
+                        pos += w
+                        solid = pos
+                        content = true
+                    }
+                }
+                .Break => {
+                    content = true
+                    forced = true
+                    j += 1
+                    while j < n && i.ops[j].kind == .Close { j += 1 }
+                    end = Cursor { op: j }
+                    break
+                }
+                .Float => {
+                    if !content {
+                        place_float(mut t, e, b, o.b, cw, ch, mut bf, ox, oy, cx, top + y, c.measure)
+                        let (a, z) = bf.room(oy + top + y, oy + top + y + root.line, ox + cx, ox + cx + cw)
+                        l = a - ox - cx
+                        r = z - ox - cx
+                    } else {
+                        set_edges(mut t, e, o.b, cw)
+                        let fw = used_width(mut t, e, o.b, cw, cw, true, ch) + t.b[o.b].mh()
+                        if ind + pos + fw <= r - l + EPS && late.is_empty() {
+                            place_float(mut t, e, b, o.b, cw, ch, mut bf, ox, oy, cx, top + y, c.measure)
+                            let (a, z) = bf.room(oy + top + y, oy + top + y + root.line, ox + cx, ox + cx + cw)
+                            l = a - ox - cx
+                            r = z - ox - cx
+                        } else {
+                            late.push(o.b)
+                        }
+                    }
+                }
+                .Oof => {}
+                .Block => {
+                    end = Cursor { op: j }
+                    break
+                }
+            }
+            j += 1
+        }
+        at = end
+        let last = at.op >= n || forced || i.ops[at.op].kind == .Block
+        y = set_line(mut t, e, b, mut i, mut open, from, end, cx + l, r - l, ind, top + y, cw, ch, last, content, hyphen, root) - top
+        for q in late { place_float(mut t, e, b, q, cw, ch, mut bf, ox, oy, cx, top + y, c.measure) }
+        if content { first = false }
+    }
+    y += st.sum()
+    for o in 0..i.ops.len() {
+        if i.ops[o].kind != .Open || !has(t.b[i.ops[o].b].flags, CB) { continue }
+        let (dx, dy) = relative_offset(e, t.b[i.ops[o].b], cw, ch)
+        if dx != 0.0 || dy != 0.0 { move_inline(mut t, mut i, i.ops[o].b, dx, dy) }
+    }
+    union_boxes(mut t, e, i, b, cw, ch)
+    if t.b[b].kind == .Block || t.b[b].kind == .Cell {
+        let s = sty(e, x)
+        let clamp = s.line_clamp
+        if clamp > 0 && i.lines.len() > clamp.to_u64() {
+            let q = clamp.to_u64() - 1
+            ellipsize(t, mut i, q, cx, cw, true)
+            return i.lines[q].y + i.lines[q].h - top
+        }
+        let owner = if has(x.flags, ANON) { e.init } else { s }
+        if owner.text_overflow == css.TextOverflow.Ellipsis && has(x.flags, SCROLLS) {
+            for q in 0..i.lines.len() { ellipsize(t, mut i, q, cx, cw, false) }
+        }
+    }
+    y
+}
+
+
+priv fn prev_item(i: Ifc, j: u64) -> u32 {
+    let k = j
+    while k > 0 {
+        k -= 1
+        if i.ops[k].kind is .Word | .Space { return i.ops[k].item }
+    }
+    0
+}
+
+pub fn glyph_sum(i: Ifc, a: u32, z: u32) -> f32 {
+    let w: f32 = 0.0
+    for g in a..z { w += i.glyphs[g].adv }
+    w
+}
+
+/// How many glyphs of a word fit in `room`, at least one cluster when `must`. The count is from the op's
+/// first glyph; false when none fit.
+priv fn split_word(i: Ifc, o: Op, from: u32, room: f32, must: bool) -> (u32, bool) {
+    let w: f32 = 0.0
+    let g = o.g0 + from
+    let good = g
+    while g < o.g1 {
+        let z = g + 1
+        while z < o.g1 && i.glyphs[z].at == i.glyphs[g].at { z += 1 }
+        let cw = glyph_sum(i, g, z)
+        if w + cw > room + EPS && !(must && good == o.g0 + from) { break }
+        w += cw
+        good = z
+        g = z
+    }
+    if good == o.g1 || good == o.g0 + from { return (0, false) }
+    (good - o.g0, true)
+}
+
+/// Where a box with these extents goes relative to its parent's baseline.
+priv fn align(mut groups: Vec<Group>, t: Tree, e: Env, x: Bx, p: OpenBox, up: f32, down: f32) -> (u32, f32) {
+    let s = sty(e, x)
+    let pf = t.fonts[p.fm]
+    let shift = match s.vertical_align {
+        .Baseline => 0.0
+        .Sub => pf.size / 5.0 + 1.0
+        .Super => -(pf.size / 3.0 + 1.0)
+        .Middle => (up - down - pf.x_height) / 2.0
+        .TextTop => up - pf.ascent
+        .TextBottom => pf.descent - down
+        .Length => -or0(px(e, s.vertical_align_len, line_of(t, e, x)))
+        .Top | .Bottom => {
+            let g = groups.len().to_u32()
+            groups.push(Group { up, down, top: s.vertical_align == .Top })
+            return (g, 0.0)
+        }
+    }
+    let at = p.shift + shift
+    groups[p.group].up = fmax(groups[p.group].up, up - at)
+    groups[p.group].down = fmax(groups[p.group].down, down + at)
+    (p.group, at)
+}
+
+/// The line height percentages of `vertical-align` refer to.
+priv fn line_of(t: Tree, e: Env, x: Bx) -> f32 {
+    if x.kind == .Inline { t.fonts[x.fm].line } else { line_px(elem_style(e, x).inh, elem_style(e, x).inh.font_size * 1.2) }
+}
+
+/// Puts ops [from, end) on a line whose top is `y` (border-box space); returns the line's bottom.
+priv fn set_line(mut t: Tree, e: Env, b: u32, mut i: Ifc, mut open: Vec<OpenBox>, from: Cursor, end: Cursor, left: f32, room: f32,
+    indent: f32, y: f32, cw: f32, ch: f32, last: bool, content: bool, hyphen: bool, root: FontLine) -> f32 {
+    let line = i.lines.len().to_u32()
+    let f0 = i.frags.len()
+    let base = OpenBox { b, frag: 0, shift: 0.0, group: 0, fm: t.b[b].fm }
+    let groups: Vec<Group> = [Group { up: root.up, down: root.down }]
+    // Boxes still open from the line before go on here.
+    for q in 0..open.len() {
+        let p = if q == 0 { base } else { open[q - 1] }
+        let z = t.b[open[q].b]
+        let fl = t.fonts[z.fm]
+        let (g, s) = align(mut groups, t, e, z, p, fl.up, fl.down)
+        open[q].group = g
+        open[q].shift = s
+        open[q].frag = i.frags.len().to_u32()
+        i.frags.push(Frag { kind: .Box, b: z_id(open[q]), line, x: 0.0, y: s, h: fl.ascent + fl.descent, sub: g, start: false, end: false })
+    }
+    // Spaces that hang at the end take no room.
+    let stop = if end.g > 0 { end.op + 1 } else { end.op }
+    let tail = stop
+    while tail > from.op {
+        let o = i.ops[tail - 1]
+        if o.kind == .Space && o.hang || o.kind is .Oof | .Float || o.kind is .Open | .Close && o.w == 0.0 || o.kind == .Break { tail -= 1 } else { break }
+    }
+    let x: f32 = 0.0
+    let solid: f32 = 0.0
+    let spaces: u64 = 0              // justifiable, before the tail
+    for j in from.op..stop {
+        let o = i.ops[j]
+        let p = if open.len() == 0 { base } else { open[open.len() - 1] }
+        match o.kind {
+            .Word | .Space | .Tab | .Break => {
+                if o.kind == .Break && o.g1 == o.g0 {
+                    // <br>: its box has the line's text height and no width.
+                    let fl = t.fonts[p.fm]
+                    i.frags.push(Frag { kind: .Text, b: o.b, line, x, y: p.shift, h: fl.ascent + fl.descent, baseline: fl.ascent, sub: p.group })
+                    continue
+                }
+                let it = i.items[o.item]
+                if o.kind == .Space && j >= tail && !it.keep { continue }
+                let g0 = if j == from.op { o.g0 + from.g } else { o.g0 }
+                let g1 = if end.g > 0 && j == end.op { o.g0 + end.g } else { o.g1 }
+                let w = if g0 == o.g0 && g1 == o.g1 { o.w } else { glyph_sum(i, g0, g1) }
+                let nf = i.frags.len()
+                if nf > f0 && i.frags[nf - 1].kind == .Text && i.frags[nf - 1].item == o.item && i.frags[nf - 1].g1 == g0 && i.frags[nf - 1].b == o.b {
+                    i.frags[nf - 1].g1 = g1
+                    i.frags[nf - 1].w += w
+                } else {
+                    let fl = t.fonts[it.fm]
+                    i.frags.push(Frag { kind: .Text, b: o.b, line, item: o.item, g0, g1, x, y: p.shift, w, h: fl.ascent + fl.descent, baseline: fl.ascent, sub: p.group })
+                }
+                x += w
+                if j < tail {
+                    solid = x
+                    if o.kind == .Space { spaces += (g1 - g0).to_u64() }
+                }
+            }
+            .Open => {
+                let z = t.b[o.b]
+                let fl = t.fonts[z.fm]
+                let (g, s) = align(mut groups, t, e, z, p, fl.up, fl.down)
+                let id = i.frags.len().to_u32()
+                i.frags.push(Frag { kind: .Box, b: o.b, line, x: x + z.m.l, y: s, h: fl.ascent + fl.descent, sub: g, end: false })
+                open.push(OpenBox { b: o.b, frag: id, shift: s, group: g, fm: z.fm })
+                x += o.w
+                if j < tail { solid = x }
+            }
+            .Close => {
+                x += o.w
+                if j < tail { solid = x }
+                if open.try_pop() is .Some(z) {
+                    let f = i.frags[z.frag]
+                    // Hung spaces inside the box don't widen it.
+                    i.frags[z.frag].w = (if j >= tail && o.w == 0.0 { solid } else { x }) - t.b[z.b].m.r - f.x
+                    i.frags[z.frag].end = true
+                }
+            }
+            .Atomic => {
+                let z = t.b[o.b]
+                let up = z.m.t + atomic_base(t, e, z)
+                let down = z.h + z.mv() - up
+                let (g, s) = align(mut groups, t, e, z, p, up, down)
+                i.frags.push(Frag { kind: .Atomic, b: o.b, line, x: x + z.m.l, y: s - up + z.m.t, w: z.w, h: z.h, baseline: s, sub: g })
+                x += o.w
+                solid = x
+            }
+            .Oof => {
+                if has(t.b[o.b].flags, STATIC_INLINE) {
+                    t.b[o.b].sx = x
+                    t.b[o.b].sy = std.f32.NAN     // the line's top, filled in below
+                } else {
+                    t.b[o.b].sx = std.f32.NAN
+                    t.b[o.b].sy = if x > 0.0 { 1.0 } else { 0.0 }
+                }
+            }
+            _ => {}
+        }
+    }
+    for z in open {
+        let w = solid - i.frags[z.frag].x
+        i.frags[z.frag].w = fmax(w, 0.0)
+    }
+    if hyphen {
+        let q = i.frags.len()
+        while q > f0 {
+            q -= 1
+            if i.frags[q].kind == .Text {
+                let hw = t.fonts[i.items[i.frags[q].item].fm].hyphen
+                i.frags[q].hyphen = true
+                i.frags[q].w += hw
+                solid += hw
+                for z in open { i.frags[z.frag].w += hw }
+                break
+            }
+        }
+    }
+    if i.bidi || has(t.b[b].flags, RTL) { reorder(mut i, f0, solid) }
+    // Line height.
+    let up = groups[0].up
+    let down = groups[0].down
+    if e.doc.quirks && !has_text(i, f0) {
+        up = 0.0
+        down = 0.0
+        for f in f0..i.frags.len() {
+            if i.frags[f].kind == .Atomic && i.frags[f].sub == 0 {
+                let z = t.b[i.frags[f].b]
+                up = fmax(up, z.m.t - i.frags[f].y)
+                down = fmax(down, i.frags[f].y + z.h + z.m.b)
+            }
+        }
+    }
+    for g in 1..groups.len() {
+        let h = groups[g].up + groups[g].down
+        if h > up + down { if groups[g].top { down = h - up } else { up = h - down } }
+    }
+    let h = if content { up + down } else { 0.0 }
+    let baseline = y + (if content { up } else { 0.0 })
+    // Horizontal alignment.
+    let inh = elem_style(e, t.b[b]).inh
+    let rtl = has(t.b[b].flags, RTL)
+    let free = room - indent - solid
+    let dx: f32 = indent
+    let just: f32 = 0.0
+    if rtl { dx = 0.0 }
+    match inh.text_align {
+        .Left => {}
+        .Start => { if rtl { dx = free } }
+        .End => { if rtl { dx = 0.0 } else { dx = indent + fmax(free, 0.0) } }
+        .Right => { dx = if rtl { free } else { indent + fmax(free, 0.0) } }
+        .Center => { dx = dx + fmax(free, 0.0) / 2.0 }
+        .Justify => {
+            if !last && spaces > 0 && free > 0.0 { just = free / spaces.to_f32() }
+            if rtl { dx = if just > 0.0 { 0.0 } else { free } }
+        }
+    }
+    dx += left
+    if just > 0.0 { justify(mut i, f0, just) }
+    for f in f0..i.frags.len() {
+        let q = i.frags[f]
+        q.x += dx
+        let g = groups[q.sub]
+        let gb = if q.sub == 0 { baseline } else if g.top { baseline - up + g.up } else { baseline + down - g.down }
+        match q.kind {
+            .Text => {
+                q.y = gb + q.y - q.baseline
+                q.baseline = q.y + q.baseline
+            }
+            .Box => {
+                let z = t.b[q.b]
+                let fl = t.fonts[z.fm]
+                q.baseline = gb + q.y
+                q.y = q.baseline - fl.ascent - z.p.t - z.b.t
+                q.h += z.bpv()
+            }
+            .Atomic => {
+                q.y += gb
+                q.baseline += gb
+                put(mut t, e, q.b, q.x, q.y, cw, ch)
+            }
+        }
+        i.frags[f] = q
+    }
+    for j in from.op..stop {
+        let o = i.ops[j]
+        if o.kind == .Oof {
+            if nan(t.b[o.b].sy) {
+                t.b[o.b].sx += dx
+                t.b[o.b].sy = y
+                t.b[o.b].static_x = 0
+            } else {
+                t.b[o.b].sy = if t.b[o.b].sy > 0.0 { y + h } else { y }
+                t.b[o.b].sx = if rtl { left + room } else { left }
+                t.b[o.b].static_x = if rtl { 2 } else { 0 }
+            }
+        }
+    }
+    i.lines.push(Line { y, h, x: dx, w: solid + (if just > 0.0 { free } else { 0.0 }), baseline, f0: f0.to_u32(), f1: i.frags.len().to_u32(), blank: !content })
+    if content {
+        if nan(t.b[b].base) { t.b[b].base = baseline }
+        t.b[b].last_base = baseline
+    }
+    y + h
+}
+
+@inline priv fn z_id(o: OpenBox) -> u32 { o.b }
+
+priv fn has_text(i: Ifc, f0: u64) -> bool {
+    for f in f0..i.frags.len() { if i.frags[f].kind == .Text { return true } }
+    false
+}
+
+priv fn type_is(e: Env, z: Bx, v: str) -> bool { e.doc.attr_is(z.node, dom.names.TYPE, v) }
+
+/// The baseline of an inline-level box, from its border top.
+priv fn atomic_base(t: Tree, e: Env, z: Bx) -> f32 {
+    let bottom = z.h + z.m.b
+    if z.kind == .Replaced {
+        // Text fields and drop-downs line their text up with the line; the rest stand on it.
+        let name = e.doc.nodes[z.node].name
+        if e.doc.nodes[z.node].ns != dom.Ns.Html { return bottom }
+        if name == dom.names.INPUT {
+            let fl = t.fonts[z.fm]
+            if type_is(e, z, "checkbox") || type_is(e, z, "radio") { return z.h }
+            if type_is(e, z, "image") || type_is(e, z, "range") || type_is(e, z, "color") { return bottom }
+            return z.b.t + z.p.t + (z.h - z.bpv() - (fl.ascent + fl.descent)) / 2.0 + fl.ascent
+        }
+        if name == dom.names.SELECT && !e.doc.has_attr(z.node, dom.names.MULTIPLE) {
+            let fl = t.fonts[z.fm]
+            return z.b.t + z.p.t + (z.h - z.bpv() - (fl.ascent + fl.descent)) / 2.0 + fl.ascent
+        }
+        return bottom
+    }
+    if z.kind is .Flex | .Grid | .Table { return if nan(z.base) { bottom } else { z.base } }
+    if has(z.flags, SCROLLS) && !has(z.flags, BUTTON) { return bottom }
+    if nan(z.last_base) { bottom } else { z.last_base }
+}
+
+/// Spreads `just` more pixels over every space of the line's text.
+priv fn justify(mut i: Ifc, f0: u64, just: f32) {
+    let add: f32 = 0.0
+    let starts: Vec<f32> = []
+    for f in f0..i.frags.len() {
+        let q = i.frags[f]
+        starts.push(add)
+        i.frags[f].x += add
+        if q.kind == .Text {
+            let k: u32 = 0
+            for g in q.g0..q.g1 { if i.text[i.glyphs[g].at] == ' ' { k += 1 } }
+            // Hung spaces are no part of the fragment, so every space here counts.
+            i.frags[f].just = just
+            i.frags[f].w += just * k.to_f32()
+            add += just * k.to_f32()
+        }
+    }
+    // Inline boxes grow by what was added inside them.
+    for f in f0..i.frags.len() {
+        if i.frags[f].kind != .Box { continue }
+        let q = i.frags[f]
+        let right = q.x + q.w - starts[f - f0]
+        let grown: f32 = 0.0
+        for g in f + 1..i.frags.len() {
+            let z = i.frags[g]
+            if z.kind == .Text && z.x - starts[g - f0] < right - 0.001 { grown += z.just * spaces_in(i, z) }
+        }
+        i.frags[f].w += grown
+    }
+}
+
+priv fn spaces_in(i: Ifc, q: Frag) -> f32 {
+    let k: u32 = 0
+    for g in q.g0..q.g1 { if i.text[i.glyphs[g].at] == ' ' { k += 1 } }
+    k.to_f32()
+}
+
+/// Puts fragments in visual order for right-to-left text (UAX #9, rule L2, on whole fragments).
+priv fn reorder(mut i: Ifc, f0: u64, width: f32) {
+    let ids: Vec<u64> = []
+    let top: u8 = 0
+    let low: u8 = 255
+    for f in f0..i.frags.len() {
+        if i.frags[f].kind == .Box { continue }
+        ids.push(f)
+        let l = level_of(i, f)
+        if l > top { top = l }
+        if l < low { low = l }
+    }
+    if ids.is_empty() || top == 0 { return }
+    let cut = if low % 2 == 1 { low } else { low + 1 }
+    let l = top
+    while l >= cut {
+        let a: u64 = 0
+        while a < ids.len() {
+            if level_of(i, ids[a]) < l {
+                a += 1
+                continue
+            }
+            let z = a
+            while z < ids.len() && level_of(i, ids[z]) >= l { z += 1 }
+            let p = a
+            let q = z - 1
+            while p < q {
+                ids.swap(p, q)
+                p += 1
+                q -= 1
+            }
+            a = z
+        }
+        l -= 1
+    }
+    let x: f32 = 0.0
+    for f in ids {
+        i.frags[f].x = x
+        x += i.frags[f].w
+    }
+    let _ = width
+    // Boxes cover what is inside them.
+    for f in f0..i.frags.len() {
+        if i.frags[f].kind != .Box { continue }
+        let w = i.frags[f].w
+        let old = i.frags[f].x
+        let lo = std.f32.INFINITY
+        let sum: f32 = 0.0
+        for g in f + 1..i.frags.len() {
+            if i.frags[g].kind != .Box && sum + i.frags[g].w <= w + 0.01 {
+                sum += i.frags[g].w
+                lo = fmin(lo, i.frags[g].x)
+            } else if i.frags[g].kind != .Box { break }
+        }
+        i.frags[f].x = if lo == std.f32.INFINITY { old } else { lo }
+    }
+}
+
+priv fn level_of(i: Ifc, f: u64) -> u8 {
+    let q = i.frags[f]
+    if q.kind == .Text && q.g1 > q.g0 { return i.items[q.item].level }
+    // Images and line breaks go with the paragraph; the first item says which way it runs.
+    if i.items.len() > 0 && i.items[0].level > 0 { 1 } else { 0 }
+}
+
+/// Moves an inline box and what is in it, for `position: relative`.
+priv fn move_inline(mut t: Tree, mut i: Ifc, b: u32, dx: f32, dy: f32) {
+    for f in 0..i.frags.len() {
+        let c = i.frags[f].b
+        let own = t.b[c].rel
+        while c != b && c != 0 && c != own { c = t.b[c].parent }
+        if c != b { continue }
+        i.frags[f].x += dx
+        i.frags[f].y += dy
+        i.frags[f].baseline += dy
+        if i.frags[f].kind == .Atomic {
+            t.b[i.frags[f].b].x += dx
+            t.b[i.frags[f].b].y += dy
+        }
+    }
+}
+
+/// Gives text and inline boxes the union of their fragments as geometry.
+priv fn union_boxes(mut t: Tree, e: Env, i: Ifc, b: u32, cw: f32, ch: f32) {
+    for it in i.items {
+        t.b[it.b].x = 0.0
+        t.b[it.b].y = 0.0
+        t.b[it.b].w = 0.0
+        t.b[it.b].h = -1.0
+    }
+    for o in i.ops { if o.kind == .Open { t.b[o.b].h = -1.0 } }
+    for f in i.frags {
+        if f.kind == .Atomic { continue }
+        let z = t.b[f.b]
+        if z.h < 0.0 || z.kind == .Br {
+            t.b[f.b].x = f.x
+            t.b[f.b].y = f.y
+            t.b[f.b].w = f.w
+            t.b[f.b].h = f.h
+        } else {
+            let x0 = fmin(z.x, f.x)
+            let y0 = fmin(z.y, f.y)
+            t.b[f.b].w = fmax(z.x + z.w, f.x + f.w) - x0
+            t.b[f.b].h = fmax(z.y + z.h, f.y + f.h) - y0
+            t.b[f.b].x = x0
+            t.b[f.b].y = y0
+        }
+    }
+    for it in i.items { if t.b[it.b].h < 0.0 { t.b[it.b].h = 0.0 } }
+    for o in i.ops {
+        if o.kind == .Open {
+            if t.b[o.b].h < 0.0 { t.b[o.b].h = 0.0 }
+            if t.b[o.b].oof_first != 0 { place_oofs(mut t, e, o.b) }
+        }
+    }
+    let _ = b
+    let _ = cw
+    let _ = ch
+}
+
+/// Marks where an overflowing line is cut by "…".
+priv fn ellipsize(t: Tree, mut i: Ifc, q: u64, cx: f32, cw: f32, always: bool) {
+    let l = i.lines[q]
+    let last: u64 = 0
+    let dots: f32 = 0.0
+    for f in l.f0..l.f1 {
+        if i.frags[f].kind == .Text && i.frags[f].g1 > i.frags[f].g0 {
+            last = f.to_u64()
+            dots = t.fonts[i.items[i.frags[last].item].fm].size
+        }
+    }
+    if dots == 0.0 { return }
+    if !always && l.x + l.w <= cx + cw + 1.0 { return }
+    let room = cx + cw - dots * 0.8
+    let x = l.x
+    for f in l.f0..l.f1 {
+        let r = i.frags[f]
+        if r.kind != .Text { continue }
+        let p = r.x
+        for g in r.g0..r.g1 {
+            let a = i.glyphs[g].adv
+            if p + a > room { break }
+            p += a
+            x = p
+        }
+    }
+    i.lines[q].ellipsis = x
+}
+
+/// Min-content and max-content width of inline content.
+fn inline_intrinsic(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let k = t.b[b].ifc
+    let i = std.mem.replace(mut t.ifcs[k], Ifc {})
+    let inh = elem_style(e, t.b[b]).inh
+    let indent = if inh.text_indent.kind == .Px { inh.text_indent.px } else { 0.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let run = indent                 // since the last break opportunity
+    let hang: f32 = 0.0
+    let line = indent                // since the last forced break
+    let line_hang: f32 = 0.0
+    let floats: f32 = 0.0
+    for o in i.ops {
+        if o.brk {
+            lo = fmax(lo, run)
+            run = 0.0
+            hang = 0.0
+        }
+        let w = o.w
+        let min_w = w
+        let glue = true
+        match o.kind {
+            .Open => {
+                set_edges(mut t, e, o.b, std.f32.NAN)
+                w = t.b[o.b].m.l + t.b[o.b].b.l + t.b[o.b].p.l
+                min_w = w
+            }
+            .Close => {
+                w = t.b[o.b].m.r + t.b[o.b].b.r + t.b[o.b].p.r
+                min_w = w
+            }
+            .Atomic => {
+                let (a, z) = contribution(mut t, e, o.b)
+                w = z
+                min_w = a
+            }
+            .Word => {
+                if i.items[o.item].min_anywhere && i.items[o.item].wrap {
+                    for g in o.g0..o.g1 { lo = fmax(lo, i.glyphs[g].adv) }
+                    line += line_hang + w
+                    line_hang = 0.0
+                    run = 0.0
+                    continue
+                }
+            }
+            .Space => {
+                if o.hang {
+                    hang += w
+                    line_hang += w
+                    continue
+                }
+            }
+            .Tab => {
+                let step = fmax(inh.tab_size * t.fonts[i.items[o.item].fm].space, 1.0)
+                w = (((line + line_hang) / step + 0.0001).floor() + 1.0) * step - (line + line_hang)
+                min_w = w
+            }
+            .Break => {
+                hi = fmax(hi, line)
+                lo = fmax(lo, run)
+                line = 0.0
+                line_hang = 0.0
+                run = 0.0
+                hang = 0.0
+                continue
+            }
+            .Float => {
+                let (a, z) = contribution(mut t, e, o.b)
+                lo = fmax(lo, a)
+                floats += z
+                glue = false
+            }
+            .Block => {
+                let (a, z) = contribution(mut t, e, o.b)
+                hi = fmax(fmax(hi, line), z)
+                lo = fmax(fmax(lo, run), a)
+                line = 0.0
+                line_hang = 0.0
+                run = 0.0
+                hang = 0.0
+                continue
+            }
+            .Oof => { glue = false }
+        }
+        if !glue || (w == 0.0 && min_w == 0.0) { continue }
+        run += hang + min_w
+        hang = 0.0
+        line += line_hang + w
+        line_hang = 0.0
+    }
+    hi = fmax(hi, line) + floats
+    lo = fmax(lo, run)
+    let _ = std.mem.replace(mut t.ifcs[k], move i)
+    (lo, fmax(hi, lo))
+}

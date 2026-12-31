@@ -1,0 +1,765 @@
+/// Box generation: which boxes the document needs, and keeping them in step with it.
+///
+/// `sync` walks the dirty parts of the document only. A container whose children changed gets its child
+/// list built again, and children that are clean keep their boxes with everything already computed.
+namespace layout
+
+const DIRTY: u32 = dom.DIRTY_LAYOUT
+const DIRTY_BELOW: u32 = dom.DIRTY_LAYOUT_BELOW
+
+/// Flags that say where a box goes; a change of any of them concerns the parent.
+const PLACE: u32 = INLINE | OOF | FLOAT | BLOCKIFIED
+
+/// Brings the boxes below `node` up to date. True when the parent has to build its child list again.
+pub fn sync<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node: u32) -> bool {
+    let nf = doc.nodes[node].flags
+    if nf & (DIRTY | DIRTY_BELOW) == 0 { return false }
+    if doc.nodes[node].kind != dom.Kind.Element { return nf & DIRTY != 0 }
+    let b = t.box_of(node)
+    let dirty = nf & DIRTY != 0
+    if b == 0 {
+        if dirty { return true }
+        if !s.has(node) || s.get(node).display != css.Display.Contents { return false }
+        return sync_children(mut t, doc, s, mut f, node)
+    }
+    if t.b[b].stamp == t.epoch { return false }
+    if t.b[b].kind == .Inline {
+        return dirty || light_dirty(doc, node) || sync_children(mut t, doc, s, mut f, node)
+    }
+    if !s.has(node) || s.get(node).display == css.Display.None { return true }
+    let old = t.b[b]
+    let light = light_dirty(doc, node)
+    if dirty || light || old.kind == .Replaced {
+        let new = principal(doc, s, node, has(old.flags, BLOCKIFIED))
+        let same_kind = new.kind == old.kind || (plain(new.kind) && plain(old.kind))
+        if !same_kind || (new.flags & PLACE) != (old.flags & PLACE) { return true }
+        let keep = t.force
+        if light { t.force = true }
+        rebuild(mut t, doc, s, mut f, b, new)
+        t.force = keep
+        return false
+    }
+    t.b[b].stamp = t.epoch
+    if sync_children(mut t, doc, s, mut f, node) { rebuild(mut t, doc, s, mut f, b, old) }
+    false
+}
+
+priv fn plain(k: Kind) -> bool { k == .Block || k == .Flex || k == .Grid }
+
+priv fn sync_children<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node: u32) -> bool {
+    let again = false
+    let c = doc.flat_first(node)
+    while c != 0 {
+        if sync(mut t, doc, s, mut f, c) { again = true }
+        c = doc.flat_next(c)
+    }
+    again
+}
+
+/// A shadow host whose own children changed: they show up somewhere inside the shadow tree.
+priv fn light_dirty(doc: dom.Doc, node: u32) -> bool {
+    if doc.shadow_of(node) == 0 { return false }
+    let c = doc.nodes[node].first
+    while c != 0 {
+        if doc.nodes[c].flags & (DIRTY | DIRTY_BELOW) != 0 { return true }
+        c = doc.nodes[c].next
+    }
+    false
+}
+
+/// Gives an existing box new properties and a new child list.
+priv fn rebuild<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32, like: Bx) {
+    let x = t.b[b]
+    t.changed.push(Changed { b, old: x })
+    drop_children(mut t, b)
+    x = t.b[b]
+    x.kind = like.kind
+    x.flags = like.flags & ~(FOUND | INLINES)
+    x.stamp = t.epoch
+    t.b[b] = x
+    if has(x.flags, CB | CB_FIXED | OOF) || has(like.flags, CB | CB_FIXED | OOF) { t.relink = true }
+    if x.kind is .Table | .RowGroup | .Row | .Cell | .Column {
+        let p = b
+        while p != 0 && t.b[p].kind != .Table { p = t.b[p].parent }
+        if p != 0 { t.tables[t.b[p].extra].built = false }
+    }
+    fill(mut t, doc, s, mut f, b)
+}
+
+/// Moves a box's children out, to be claimed by a rebuild or freed at the end of the update.
+priv fn drop_children(mut t: Tree, b: u32) {
+    let c = t.b[b].first
+    while c != 0 {
+        let n = t.b[c].next
+        t.b[c].parent = 0
+        t.b[c].prev = 0
+        t.b[c].next = 0
+        t.dead.push(c)
+        c = n
+    }
+    t.b[b].first = 0
+    t.b[b].last = 0
+    let k = t.b[b].ifc
+    if k != 0 {
+        clear_ifc(mut t.ifcs[k])
+        t.free_ifcs.push(k)
+        t.b[b].ifc = 0
+    }
+    t.b[b].flags = t.b[b].flags & ~INLINES
+}
+
+priv fn clear_ifc(mut i: Ifc) {
+    i.text.clear()
+    i.items.clear()
+    i.glyphs.clear()
+    i.ops.clear()
+    i.lines.clear()
+    i.frags.clear()
+    i.blank = true
+    i.has_floats = false
+    i.bidi = false
+}
+
+/// Frees what no rebuild claimed.
+pub fn Tree.sweep(mut t: Tree) {
+    let i: u64 = 0
+    while i < t.dead.len() {
+        let b = t.dead[i]
+        i += 1
+        if t.b[b].parent != 0 || t.b[b].kind == .Free || t.b[b].stamp == std.u32.MAX { continue }
+        t.b[b].stamp = std.u32.MAX
+        drop_children(mut t, b)
+        let x = t.b[b]
+        if x.node != 0 && !has(x.flags, ANON) && x.pseudo == .None && t.box_of(x.node) == b { t.of[x.node] = 0 }
+        if x.kind == .Table { t.tables[x.extra] = Table {} }
+        if x.kind == .Text && x.extra != 0 { t.gen[x.extra] = "" }
+        if t.controls.contains(b) { let _ = t.controls.remove(b) }
+        t.b[b] = Bx {}
+        t.free.push(b)
+    }
+    t.dead.clear()
+}
+
+fn new_box(mut t: Tree, x: Bx) -> u32 {
+    t.boxes_built += 1
+    let b: u32 = 0
+    if t.free.try_pop() is .Some(i) {
+        t.b[i] = x
+        b = i
+    } else {
+        b = t.b.len().to_u32()
+        t.b.push(x)
+    }
+    t.b[b].stamp = t.epoch
+    if has(x.flags, OOF) {
+        t.oofs.push(b)
+        t.relink = true
+    }
+    if x.kind == .Table {
+        t.b[b].extra = t.tables.len().to_u32()
+        t.tables.push(Table {})
+    }
+    b
+}
+
+/// Takes `c` out of its parent's child list.
+fn unlink(mut t: Tree, c: u32) {
+    let x = t.b[c]
+    if x.parent == 0 { return }
+    if x.prev != 0 { t.b[x.prev].next = x.next } else { t.b[x.parent].first = x.next }
+    if x.next != 0 { t.b[x.next].prev = x.prev } else { t.b[x.parent].last = x.prev }
+    t.b[c].parent = 0
+    t.b[c].prev = 0
+    t.b[c].next = 0
+}
+
+fn attach(mut t: Tree, p: u32, c: u32) {
+    unlink(mut t, c)
+    let last = t.b[p].last
+    t.b[c].parent = p
+    t.b[c].prev = last
+    t.b[c].rel = if t.b[p].kind == .Inline { t.b[p].rel } else { p }
+    if last != 0 { t.b[last].next = c } else { t.b[p].first = c }
+    t.b[p].last = c
+}
+
+priv fn attach_before(mut t: Tree, p: u32, c: u32, at: u32) {
+    unlink(mut t, c)
+    let prev = t.b[at].prev
+    t.b[c].parent = p
+    t.b[c].rel = p
+    t.b[c].prev = prev
+    t.b[c].next = at
+    t.b[at].prev = c
+    if prev != 0 { t.b[prev].next = c } else { t.b[p].first = c }
+}
+
+/// Elements that size themselves and hold no boxes.
+pub fn is_replaced(doc: dom.Doc, node: u32) -> bool {
+    if doc.nodes[node].ns == dom.Ns.Svg { return doc.nodes[node].name == dom.names.SVG }
+    if doc.nodes[node].ns != dom.Ns.Html { return false }
+    match doc.nodes[node].name {
+        dom.names.IMG | dom.names.INPUT | dom.names.TEXTAREA | dom.names.SELECT | dom.names.CANVAS | dom.names.VIDEO
+        | dom.names.IFRAME | dom.names.EMBED | dom.names.PROGRESS | dom.names.METER | dom.names.AUDIO => true
+        dom.names.OBJECT => false
+        _ => false
+    }
+}
+
+/// Kind and flags of the box an element makes. `item`: its parent is a flex or grid container.
+fn principal(doc: dom.Doc, s: css.Styles, node: u32, item: bool) -> Bx {
+    let c = s.get(node)
+    let name = doc.nodes[node].name
+    let html = doc.nodes[node].ns == dom.Ns.Html
+    let x = styled(c, item, html && name == dom.names.HTML)
+    x.node = node
+    x.own = node
+    if html && name == dom.names.BR { return Bx { kind: .Br, flags: INLINE, node, own: node } }
+    if is_replaced(doc, node) {
+        if x.kind == .Inline || has(x.flags, INLINE) { x.flags = x.flags | INLINE }
+        x.kind = .Replaced
+        x.flags = (x.flags | BFC | SHRINK) & ~(RTL | INLINES)
+        return x
+    }
+    if html {
+        match name {
+            dom.names.BUTTON => {
+                x.flags = x.flags | BFC | SHRINK
+                if x.kind == .Inline { x.kind = .Block }
+                if x.kind == .Block { x.flags = x.flags | BUTTON }
+            }
+            dom.names.FIELDSET => { if x.kind == .Block { x.flags = x.flags | BFC } }
+            dom.names.LEGEND => {
+                if x.kind == .Block && doc.is_html(doc.nodes[node].parent, dom.names.FIELDSET) { x.flags = x.flags | BFC | SHRINK }
+            }
+            dom.names.BODY => {
+                // Overflow set on body belongs to the viewport unless html has its own.
+                let top = doc.nodes[node].parent
+                if s.has(top) && s.get(top).overflow_x == css.Overflow.Visible && x.kind == .Block && !has(x.flags, OOF | FLOAT) {
+                    x.flags = x.flags & ~SCROLLS
+                    if c.display == css.Display.Block { x.flags = x.flags & ~BFC }
+                }
+            }
+            _ => {}
+        }
+    }
+    x
+}
+
+/// Kind and flags that follow from a style alone.
+fn styled(c: css.Computed, item: bool, root: bool) -> Bx {
+    let fl: u32 = 0
+    let kind: Kind = .Block
+    let oof = c.position is .Absolute | .Fixed
+    let float = c.float != css.Float.None && !oof && !item
+    match c.display {
+        .Inline => { kind = .Inline; fl = INLINE }
+        .InlineBlock => { fl = INLINE | BFC }
+        .FlowRoot => { fl = BFC }
+        .Flex => { kind = .Flex }
+        .InlineFlex => { kind = .Flex; fl = INLINE }
+        .Grid => { kind = .Grid }
+        .InlineGrid => { kind = .Grid; fl = INLINE }
+        .Table => { kind = .Table }
+        .InlineTable => { kind = .Table; fl = INLINE }
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => { kind = .RowGroup }
+        .TableRow => { kind = .Row }
+        .TableCell => { kind = .Cell }
+        .TableCaption => { kind = .Caption }
+        .TableColumn | .TableColumnGroup => { kind = .Column }
+        _ => {}
+    }
+    if (oof || float || item || root) && (has(fl, INLINE) || kind is .Inline | .RowGroup | .Row | .Cell | .Caption | .Column) {
+        if oof && has(fl, INLINE) { fl = fl | STATIC_INLINE }
+        fl = fl & ~INLINE
+        if !(kind is .Flex | .Grid | .Table) { kind = .Block }
+    }
+    if oof { fl = fl | OOF }
+    if c.position == css.Position.Fixed { fl = fl | FIXED }
+    if float { fl = fl | FLOAT }
+    if item { fl = fl | BLOCKIFIED }
+    if kind == .Table { fl = fl | SHRINK }
+    if oof || float || item || root || kind is .Flex | .Grid | .Table | .Cell | .Caption { fl = fl | BFC }
+    if kind != .Inline && !root {
+        if scrolls(c.overflow_x) || scrolls(c.overflow_y) { fl = fl | SCROLLS | BFC }
+        if c.column_count > 0 || c.column_width.kind == .Px || c.contain_size || c.container != css.ContainerType.Normal { fl = fl | BFC }
+    }
+    if c.position != css.Position.Static { fl = fl | CB }
+    if (c.transform != 0 || c.contains_fixed) && kind != .Inline { fl = fl | CB | CB_FIXED }
+    if c.inh.direction == css.Direction.Rtl { fl = fl | RTL }
+    Bx { kind, flags: fl }
+}
+
+@inline pub fn scrolls(o: css.Overflow) -> bool { o is .Hidden | .Scroll | .Auto }
+
+/// Builds the children of `b` from its element and wraps them as the box needs.
+fn fill<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let x = t.b[b]
+    let inh = elem_inh(s, x)
+    if x.kind == .Replaced {
+        measure_control(mut t, doc, s, mut f, b)
+        return
+    }
+    if x.kind is .Br | .Inline | .Block | .Cell | .Caption { t.b[b].fm = font_line(mut t, mut f, inh, s.pool) }
+    if x.kind == .Br { return }
+    if x.pseudo != .None {
+        generated(mut t, doc, s, mut f, b)
+    } else {
+        children(mut t, doc, s, mut f, b, x.node)
+    }
+    finish(mut t, doc, s, mut f, b)
+}
+
+fn elem_inh(s: css.Styles, x: Bx) -> view css.Inherited {
+    match x.pseudo {
+        .None => s.get(x.own).inh
+        .Before => s.get_before(x.own).inh
+        .After => s.get_after(x.own).inh
+    }
+}
+
+/// Appends the boxes of the flat-tree children of `node` to `p`, with `::before` and `::after`.
+priv fn children<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, p: u32, node: u32) {
+    let html = doc.nodes[node].ns == dom.Ns.Html
+    let name = doc.nodes[node].name
+    if s.has(node) {
+        let c = s.get(node)
+        if c.display == css.Display.ListItem && c.inh.list_inside && c.inh.list_style != css.ListStyle.None {
+            let m = marker_text(doc, s, node)
+            m.push(" ")
+            gen_text(mut t, mut f, s, p, node, .None, move m)
+        }
+        if s.has_before(node) { pseudo(mut t, doc, s, mut f, p, node, .Before) }
+    }
+    let closed = html && name == dom.names.DETAILS && !doc.has_attr(node, dom.names.OPEN)
+    let c = doc.flat_first(node)
+    while c != 0 {
+        if closed {
+            if doc.is_html(c, dom.names.SUMMARY) {
+                child(mut t, doc, s, mut f, p, node, c)
+                break
+            }
+        } else {
+            child(mut t, doc, s, mut f, p, node, c)
+        }
+        c = doc.flat_next(c)
+    }
+    if s.has(node) && s.has_after(node) { pseudo(mut t, doc, s, mut f, p, node, .After) }
+}
+
+/// Appends the box (or boxes) of one document node to `p`.
+priv fn child<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, p: u32, parent: u32, node: u32) {
+    let kind = doc.nodes[node].kind
+    let old = t.box_of(node)
+    if kind == dom.Kind.Text {
+        if doc.data(node).len() == 0 { return }
+        if old != 0 && !t.force && doc.nodes[node].flags & DIRTY == 0 && t.b[old].own == parent {
+            t.b[old].fm = if s.has(parent) { font_line(mut t, mut f, s.get(parent).inh, s.pool) } else { 0 }
+            attach(mut t, p, old)
+            return
+        }
+        if old != 0 { bury(mut t, old) }
+        let b = new_box(mut t, Bx { kind: .Text, flags: INLINE, node, own: parent })
+        t.b[b].fm = if s.has(parent) { font_line(mut t, mut f, s.get(parent).inh, s.pool) } else { 0 }
+        set_of(mut t, node, b)
+        attach(mut t, p, b)
+        return
+    }
+    if kind != dom.Kind.Element || !s.has(node) { return }
+    match s.get(node).display {
+        .None => {
+            if old != 0 { bury(mut t, old) }
+            return
+        }
+        .Contents => {
+            if old != 0 { bury(mut t, old) }
+            if is_replaced(doc, node) { return }
+            children(mut t, doc, s, mut f, p, node)
+            return
+        }
+        _ => {}
+    }
+    let item = t.b[p].kind is .Flex | .Grid
+    if old != 0 && !t.force && has(t.b[old].flags, BLOCKIFIED) == item {
+        let nf = doc.nodes[node].flags
+        if nf & (DIRTY | DIRTY_BELOW) == 0 || t.b[old].stamp == t.epoch
+            || (nf & DIRTY == 0 && t.b[old].kind != .Inline && !sync(mut t, doc, s, mut f, node)) {
+            attach(mut t, p, old)
+            return
+        }
+    }
+    if old != 0 { bury(mut t, old) }
+    if doc.is_html(node, dom.names.WBR) {
+        gen_text(mut t, mut f, s, p, node, .None, "\u{200b}")
+        return
+    }
+    if doc.is_html(node, dom.names.INPUT) && doc.attr_is(node, dom.names.TYPE, "hidden") { return }
+    let b = new_box(mut t, principal(doc, s, node, item))
+    set_of(mut t, node, b)
+    attach(mut t, p, b)
+    fill(mut t, doc, s, mut f, b)
+}
+
+priv fn set_of(mut t: Tree, node: u32, b: u32) {
+    while t.of.len() <= node { t.of.push(0) }
+    t.of[node] = b
+}
+
+/// Lets go of a box whose node gets a new one.
+priv fn bury(mut t: Tree, b: u32) {
+    unlink(mut t, b)
+    let n = t.b[b].node
+    if t.box_of(n) == b { t.of[n] = 0 }
+    t.dead.push(b)
+}
+
+priv fn pseudo<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, p: u32, node: u32, which: Pseudo) {
+    let c = if which == .Before { s.get_before(node) } else { s.get_after(node) }
+    if c.display == css.Display.None { return }
+    let x = styled(c, t.b[p].kind is .Flex | .Grid, false)
+    x.node = node
+    x.own = node
+    x.pseudo = which
+    let b = new_box(mut t, x)
+    if which == .Before { t.before.insert(node, b) } else { t.after.insert(node, b) }
+    attach(mut t, p, b)
+    fill(mut t, doc, s, mut f, b)
+}
+
+/// The text of `::before` or `::after`.
+priv fn generated<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let x = t.b[b]
+    let c = if x.pseudo == .Before { s.get_before(x.own) } else { s.get_after(x.own) }
+    let out = ""
+    for it in s.pool.content(c.content) {
+        match it {
+            .Text(v) => out.push(v)
+            .Attr(name) => { if doc.attr_named(x.own, name) is .Some(v) { out.push(v) } }
+            .Counter(name, style) => {
+                if name == "list-item" { out.push(ordinal_text(ordinal(doc, s, x.own), style)) } else { t.report("CSS counters") }
+            }
+            .OpenQuote => out.push("\u{201c}")
+            .CloseQuote => out.push("\u{201d}")
+            .Image(_) => t.report("content: url()")
+        }
+    }
+    if out.len() > 0 { gen_text(mut t, mut f, s, b, x.own, x.pseudo, move out) }
+}
+
+priv fn gen_text<F: Shaper>(mut t: Tree, mut f: F, s: css.Styles, p: u32, own: u32, ps: Pseudo, move text: str) {
+    let g = t.gen.len().to_u32()
+    t.gen.push(move text)
+    let b = new_box(mut t, Bx { kind: .Text, flags: INLINE | ANON, node: own, own, pseudo: ps, extra: g })
+    t.b[b].fm = font_line(mut t, mut f, elem_inh(s, t.b[b]), s.pool)
+    attach(mut t, p, b)
+}
+
+/// The characters a Text box shows, before white space is collapsed.
+pub fn Tree.raw_text(t: Tree, doc: dom.Doc, b: u32) -> view str {
+    if t.b[b].extra != 0 { t.gen[t.b[b].extra] } else { doc.data(t.b[b].node) }
+}
+
+// --- wrapping -------------------------------------------------------------------------------------
+
+priv fn anon<F: Shaper>(mut t: Tree, s: css.Styles, mut f: F, p: u32, kind: Kind, flags: u32) -> u32 {
+    let x = t.b[p]
+    let b = new_box(mut t, Bx { kind, flags: flags | ANON | (x.flags & RTL), node: x.node, own: x.own, pseudo: x.pseudo })
+    t.b[b].fm = font_line(mut t, mut f, elem_inh(s, x), s.pool)
+    b
+}
+
+/// Is this text box white space that a block or flex container ignores?
+priv fn ignorable(t: Tree, doc: dom.Doc, s: css.Styles, c: u32) -> bool {
+    let x = t.b[c]
+    if x.kind != .Text || x.extra != 0 { return false }
+    if s.has(x.own) && s.get(x.own).inh.white_space is .Pre | .PreWrap | .BreakSpaces | .PreLine {
+        if s.get(x.own).inh.white_space != css.WhiteSpace.PreLine { return false }
+        for ch in std.bytes.of_str(doc.data(x.node)) { if ch == '\n' { return false } }
+    }
+    all_space(doc.data(x.node))
+}
+
+pub fn all_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != 12 { return false }
+    }
+    true
+}
+
+/// Wraps children as the box's kind requires, then prepares its lines if it has any.
+priv fn finish<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    match t.b[b].kind {
+        .Inline => {}
+        .Flex | .Grid => finish_items(mut t, doc, s, mut f, b)
+        .Table | .RowGroup => finish_rows(mut t, doc, s, mut f, b)
+        .Row => finish_cells(mut t, doc, s, mut f, b)
+        .Column => {}
+        _ => finish_block(mut t, doc, s, mut f, b)
+    }
+}
+
+/// Moves children from `from` up to (not including) `to` into `into`.
+priv fn take_run(mut t: Tree, into: u32, from: u32, to: u32) {
+    let c = from
+    while c != to {
+        let n = t.b[c].next
+        attach(mut t, into, c)
+        c = n
+    }
+}
+
+/// Drops white-space text in [from, to). True when something else than out-of-flow boxes is left.
+priv fn prune(mut t: Tree, doc: dom.Doc, s: css.Styles, from: u32, to: u32) -> bool {
+    let c = from
+    while c != to {
+        if t.b[c].kind == .Inline || t.b[c].flags & INLINE != 0 && !ignorable(t, doc, s, c) { return true }
+        c = t.b[c].next
+    }
+    c = from
+    while c != to {
+        let n = t.b[c].next
+        if t.b[c].kind == .Text { bury(mut t, c) }
+        c = n
+    }
+    false
+}
+
+priv fn finish_block<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let any_inline = false
+    let any_block = false
+    let any_table = false
+    let c = t.b[b].first
+    while c != 0 {
+        let x = t.b[c]
+        if has(x.flags, INLINE) {
+            any_inline = true
+        } else if !has(x.flags, OOF | FLOAT) {
+            any_block = true
+            if x.kind is .Row | .RowGroup | .Cell | .Caption | .Column { any_table = true }
+        }
+        c = x.next
+    }
+    if any_table { wrap_orphans(mut t, doc, s, mut f, b) }
+    if !any_inline { return }
+    if !any_block {
+        t.b[b].flags = t.b[b].flags | INLINES
+        make_ifc(mut t, doc, s, b, mut f)
+        return
+    }
+    // Both kinds: runs of inline content, with the floats and out-of-flow boxes among them, get a block.
+    c = t.b[b].first
+    while c != 0 {
+        if !has(t.b[c].flags, INLINE) {
+            c = t.b[c].next
+            continue
+        }
+        let end = c
+        while end != 0 && has(t.b[end].flags, INLINE | OOF | FLOAT) { end = t.b[end].next }
+        let before = t.b[c].prev
+        if prune(mut t, doc, s, c, end) {
+            let w = anon(mut t, s, mut f, b, .Block, INLINES)
+            attach_before(mut t, b, w, c)
+            take_run(mut t, w, t.b[w].next, end)
+            make_ifc(mut t, doc, s, w, mut f)
+        }
+        c = end
+        let _ = before
+    }
+}
+
+/// Table parts without a table around them.
+priv fn wrap_orphans<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let c = t.b[b].first
+    while c != 0 {
+        if !(t.b[c].kind is .Row | .RowGroup | .Cell | .Caption | .Column) {
+            c = t.b[c].next
+            continue
+        }
+        let end = c
+        while end != 0 && (t.b[end].kind is .Row | .RowGroup | .Cell | .Caption | .Column || ignorable(t, doc, s, end)) { end = t.b[end].next }
+        let w = anon(mut t, s, mut f, b, .Table, BFC | SHRINK)
+        attach_before(mut t, b, w, c)
+        take_run(mut t, w, t.b[w].next, end)
+        finish_rows(mut t, doc, s, mut f, w)
+        c = end
+    }
+}
+
+priv fn finish_items<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let c = t.b[b].first
+    while c != 0 {
+        if !has(t.b[c].flags, INLINE) {
+            c = t.b[c].next
+            continue
+        }
+        let end = c
+        while end != 0 && has(t.b[end].flags, INLINE) { end = t.b[end].next }
+        if prune(mut t, doc, s, c, end) {
+            let w = anon(mut t, s, mut f, b, .Block, INLINES | BFC | BLOCKIFIED)
+            attach_before(mut t, b, w, c)
+            take_run(mut t, w, t.b[w].next, end)
+            make_ifc(mut t, doc, s, w, mut f)
+        }
+        c = end
+    }
+}
+
+/// Children of a table or row group: anything that is no table part goes into an anonymous row.
+priv fn finish_rows<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let table = t.b[b].kind == .Table
+    let c = t.b[b].first
+    while c != 0 {
+        let k = t.b[c].kind
+        if k == .Row || has(t.b[c].flags, OOF) || (table && k is .RowGroup | .Caption | .Column) {
+            c = t.b[c].next
+            continue
+        }
+        let end = c
+        let real = false
+        while end != 0 {
+            let x = t.b[end]
+            if x.kind == .Row || (table && x.kind is .RowGroup | .Caption | .Column) { break }
+            if !ignorable(t, doc, s, end) { real = true }
+            end = x.next
+        }
+        if real {
+            let w = anon(mut t, s, mut f, b, .Row, 0)
+            attach_before(mut t, b, w, c)
+            take_run(mut t, w, t.b[w].next, end)
+            finish_cells(mut t, doc, s, mut f, w)
+        } else {
+            let _ = prune(mut t, doc, s, c, end)
+        }
+        c = end
+    }
+}
+
+priv fn finish_cells<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let c = t.b[b].first
+    while c != 0 {
+        if t.b[c].kind == .Cell || has(t.b[c].flags, OOF) {
+            c = t.b[c].next
+            continue
+        }
+        let end = c
+        let real = false
+        while end != 0 && t.b[end].kind != .Cell {
+            if !ignorable(t, doc, s, end) { real = true }
+            end = t.b[end].next
+        }
+        if real {
+            let w = anon(mut t, s, mut f, b, .Cell, BFC)
+            attach_before(mut t, b, w, c)
+            take_run(mut t, w, t.b[w].next, end)
+            finish_block(mut t, doc, s, mut f, w)
+        } else {
+            let _ = prune(mut t, doc, s, c, end)
+        }
+        c = end
+    }
+}
+
+// --- list markers -----------------------------------------------------------------------------------
+
+/// The number of a list item.
+pub fn ordinal(doc: dom.Doc, s: css.Styles, node: u32) -> i64 {
+    let list = doc.nodes[node].parent
+    let reversed = list != 0 && doc.is_html(list, dom.names.OL) && doc.has_attr(list, dom.names.REVERSED)
+    let step: i64 = if reversed { -1 } else { 1 }
+    let n: i64 = 0
+    let c = node
+    while c != 0 {
+        if doc.is_element(c) && s.has(c) && s.get(c).display == css.Display.ListItem {
+            if doc.attr(c, dom.names.VALUE) is .Some(v) && int_of(v) is .Some(k) { return k + n * step }
+            n += 1
+        }
+        c = doc.nodes[c].prev
+    }
+    if list != 0 && doc.is_html(list, dom.names.OL) && doc.attr(list, dom.names.START) is .Some(v) && int_of(v) is .Some(k) {
+        return k + (n - 1) * step
+    }
+    if reversed {
+        let total: i64 = 0
+        let k = doc.nodes[list].first
+        while k != 0 {
+            if doc.is_element(k) && s.has(k) && s.get(k).display == css.Display.ListItem { total += 1 }
+            k = doc.nodes[k].next
+        }
+        return total - n + 1
+    }
+    n
+}
+
+/// The leading integer of an attribute, as HTML parses it.
+pub fn int_of(s: str) -> Option<i64> {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\t') { i += 1 }
+    let neg = i < s.len() && s.byte(i) == '-'
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let n: i64 = 0
+    let any = false
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && n < 100_000_000 {
+        n = n * 10 + (s.byte(i) - '0').to_i64()
+        any = true
+        i += 1
+    }
+    if !any { return .None }
+    .Some(if neg { -n } else { n })
+}
+
+/// What a list item's marker says: a bullet, or a number with its dot. Empty for `list-style: none`.
+pub fn marker_text(doc: dom.Doc, s: css.Styles, node: u32) -> str {
+    let st = s.get(node).inh.list_style
+    match st {
+        .None => ""
+        .Disc => "\u{2022}"
+        .Circle => "\u{25e6}"
+        .Square => "\u{25aa}"
+        .DisclosureOpen => "\u{25be}"
+        .DisclosureClosed => "\u{25b8}"
+        _ => {
+            let r = ordinal_text(ordinal(doc, s, node), st)
+            r.push(".")
+            r
+        }
+    }
+}
+
+fn ordinal_text(n: i64, st: css.ListStyle) -> str {
+    match st {
+        .DecimalLeadingZero => if n >= 0 && n < 10 { "0$n" } else { "$n" }
+        .LowerAlpha => alpha(n, 97)
+        .UpperAlpha => alpha(n, 65)
+        .LowerRoman => roman(n, true)
+        .UpperRoman => roman(n, false)
+        _ => "$n"
+    }
+}
+
+priv fn alpha(n: i64, base: u32) -> str {
+    if n <= 0 { return "$n" }
+    let r = ""
+    let k = n
+    while k > 0 {
+        k -= 1
+        r = "${std.text.from_scalar(base + (k % 26).to_u32())}$r"
+        k = k / 26
+    }
+    r
+}
+
+priv fn roman(n: i64, lower: bool) -> str {
+    if n <= 0 || n >= 4000 { return "$n" }
+    let vals: [i64; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let names: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let r = ""
+    let k = n
+    for i in 0u64..13 {
+        while k >= vals[i] {
+            r.push(names[i])
+            k -= vals[i]
+        }
+    }
+    if lower { std.text.ascii_lower_str(r) } else { r }
+}

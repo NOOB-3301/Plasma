@@ -1,0 +1,143 @@
+/// Block formatting: widths, collapsing margins, floats, positioned boxes, columns.
+namespace layout
+
+test "blocks stack and fill the width" {
+    let p = page("<div id=a style=\"h:50;margin:10\"><div id=b style=\"width:50%;padding:5;border:1;height:20\"></div></div><div id=c style=\"width:100;margin:0 auto;h:7\"></div>")
+    assert p.at("a") == "10 10 780 50"
+    assert p.at("b") == "10 10 402 32"
+    assert p.at("c") == "350 70 100 7"
+}
+
+test "box-sizing, min and max widths" {
+    let p = page("<div id=a style=\"box-sizing:border-box;w:100;padding:10;border:5;h:60\"></div><div id=b style=\"max-width:200;h:1\"></div><div id=c style=\"w:10;min-width:30;h:1\"></div><div id=d style=\"w:300;max-width:200;min-width:250;h:1\"></div><div id=e style=\"box-sizing:border-box;w:10;padding:20;h:0\"></div>")
+    assert p.at("a") == "0 0 100 60"
+    assert p.at("b") == "0 60 200 1"
+    assert p.at("c") == "0 61 30 1"
+    assert p.at("d") == "0 62 250 1"
+    assert p.at("e") == "0 63 40 40"
+}
+
+test "margins between siblings collapse to the larger, negative ones add" {
+    let p = page("<div id=a style=\"h:10;margin:0 0 20 0\"></div><div id=b style=\"h:10;margin:30 0 10 0\"></div><div id=c style=\"h:10;margin:-4 0 0 0\"></div>")
+    assert p.at("b") == "0 40 800 10"
+    assert p.at("c") == "0 56 800 10"
+}
+
+test "a first child's margin moves its parent, and a last child's goes below" {
+    let p = page("<div id=x style=\"h:5\"></div><div id=a style=\"margin:10 0\"><div id=b style=\"margin:25 0 15 0;h:10\"></div></div><div id=c style=\"h:5\"></div>")
+    assert p.at("a") == "0 30 800 10"
+    assert p.at("b") == "0 30 800 10"
+    assert p.at("c") == "0 55 800 5"
+}
+
+test "padding, border and a formatting context keep margins in" {
+    let p = page("<div id=a style=\"padding:1 0\"><div id=b style=\"margin:10 0;h:10\"></div></div><div id=c style=\"overflow:hidden\"><div style=\"margin:10 0;h:10\"></div></div><div id=d style=\"border:1\"><div style=\"margin:10 0;h:10\"></div></div>")
+    assert p.at("a") == "0 0 800 32"
+    assert p.at("b") == "0 11 800 10"
+    assert p.at("c") == "0 32 800 30"
+    assert p.at("d") == "0 62 800 32"
+}
+
+test "margins pass through an empty block" {
+    let p = page("<div style=\"h:10;margin:0 0 5 0\"></div><div id=e style=\"margin:20 0 30 0\"></div><div id=b style=\"margin:10 0;h:10\"></div>")
+    assert p.at("e") == "0 30 800 0"
+    assert p.at("b") == "0 40 800 10"
+}
+
+test "a fixed height stops the bottom margin but not the top one" {
+    let p = page("<div id=a style=\"h:50\"><div id=b style=\"margin:10 0 100 0;h:10\"></div></div><div id=c style=\"h:1\"></div>")
+    assert p.at("a") == "0 10 800 50"
+    assert p.at("c") == "0 60 800 1"
+}
+
+test "percentage heights need a definite parent" {
+    let p = page("<div style=\"h:200\"><div id=a style=\"height:50%\"></div></div><div><div id=b style=\"height:50%\"><div style=\"h:9\"></div></div></div>")
+    assert p.at("a") == "0 0 800 100"
+    assert p.at("b") == "0 200 800 9"
+}
+
+test "aspect-ratio gives a height, taller content wins" {
+    let p = page("<div id=a style=\"w:200;aspect-ratio:2\"></div><div id=b style=\"w:100;aspect-ratio:2\"><div style=\"h:80\"></div></div><div id=c style=\"display:inline-block;h:50;aspect-ratio:2\"></div>")
+    assert p.at("a") == "0 0 200 100"
+    assert p.at("b") == "0 100 100 80"
+    assert p.at("c") == "0 180 100 50"
+}
+
+test "relative offsets move a box without moving others" {
+    let p = page("<div id=a style=\"position:relative;left:10;top:5;h:10\"><div id=b style=\"h:5\"></div></div><div id=c style=\"position:relative;bottom:3;right:4;h:10\"></div>")
+    assert p.all("a b c") == "10 5 800 10, 10 5 800 5, -4 7 800 10"
+}
+
+test "floats sit side by side and wrap below" {
+    let p = page_at("<div style=\"w:100\"><div id=a style=\"float:left;w:40;h:20\"></div><div id=b style=\"float:right;w:40;h:10\"></div><div id=c style=\"float:left;w:30;h:10\"></div><div id=d style=\"h:5\"></div></div>", 400.0, 300.0)
+    assert p.at("a") == "0 0 40 20"
+    assert p.at("b") == "60 0 40 10"
+    assert p.at("c") == "40 10 30 10"
+    assert p.at("d") == "0 0 100 5"
+}
+
+test "clear, and a formatting context that holds its floats" {
+    let p = page("<div id=w><div style=\"float:left;w:40;h:20\"></div></div><div id=c style=\"clear:both;h:5\"></div><div id=f style=\"display:flow-root\"><div style=\"float:left;w:1;h:30\"></div></div>")
+    assert p.at("w") == "0 0 800 0"
+    assert p.at("c") == "0 20 800 5"
+    assert p.at("f") == "0 25 800 30"
+}
+
+test "text flows around a float, a formatting context sits beside it" {
+    let p = page_at("<div style=\"w:100\"><div style=\"float:left;w:40;h:15\"></div><span id=t>aaaaa bbbbb cc</span></div>", 400.0, 300.0)
+    // "aaaaa" fits beside the float on lines 1 and 2, the third line is below it.
+    let e = env(p.doc, p.styles, p.init)
+    let r = p.t.client_rects(e, p.id("t"))
+    assert r.len() == 3
+    assert show_rect(r[0]) == "40 0 50 10" && show_rect(r[1]) == "40 10 50 10" && show_rect(r[2]) == "0 20 20 10"
+    let q = page_at("<div style=\"w:100\"><div style=\"float:left;w:40;h:15\"></div><div id=o style=\"overflow:hidden;h:10\"></div><div id=n style=\"overflow:hidden;w:80;h:10\"></div></div>", 400.0, 300.0)
+    assert q.at("o") == "40 0 60 10"
+    assert q.at("n") == "0 15 80 10"
+}
+
+test "absolute boxes: insets, stretch, centering, shrink to fit, static position" {
+    let p = page("<div id=cb style=\"position:relative;w:200;h:100;margin:10;border:5;padding:10\"><div id=a style=\"position:absolute;right:0;bottom:0;w:20;h:10\"></div><div id=b style=\"position:absolute;inset:0\"></div><div id=c style=\"position:absolute;inset:0;margin:auto;w:50;h:20\"></div><div id=d style=\"position:absolute;left:10\">abc</div><div id=s style=\"position:absolute;w:5;h:5\"></div></div>")
+    assert p.at("cb") == "10 10 230 130"
+    assert p.at("a") == "215 125 20 10"
+    assert p.at("b") == "15 15 220 120"
+    assert p.at("c") == "100 65 50 20"
+    assert p.at("d") == "25 25 30 10"
+    assert p.at("s") == "25 25 5 5"
+}
+
+test "absolute boxes skip ancestors that are not positioned; fixed ones use the viewport" {
+    let p = page("<div style=\"position:relative;w:100;h:100\"><div style=\"padding:10\"><div id=a style=\"position:absolute;top:1;left:2;right:3;h:1\"></div><div id=f style=\"position:fixed;right:0;top:0;w:10;h:10\"></div></div></div><div id=i style=\"position:absolute;bottom:0;w:50%;h:1\"></div>")
+    assert p.at("a") == "2 1 95 1"
+    assert p.at("f") == "790 0 10 10"
+    assert p.at("i") == "0 599 400 1"
+}
+
+test "a transformed ancestor contains fixed boxes and transforms move rectangles" {
+    let p = page("<div id=t style=\"translate:10px 50%;w:100;h:40\"><div id=f style=\"position:fixed;inset:0\"></div></div><div id=s style=\"scale:2;w:10;h:10\"></div><div id=r style=\"rotate:90;w:20;h:10\"></div>")
+    assert p.at("t") == "10 20 100 40"
+    assert p.at("f") == "10 20 100 40"
+    assert p.at("s") == "-5 35 20 20"
+    assert p.at("r") == "5 45 10 20"
+}
+
+test "columns share whole children" {
+    let p = page("<div style=\"columns:2;gap:20;w:220\"><div id=a style=\"h:30\"></div><div id=b style=\"h:30\"></div><div id=c style=\"h:30\"></div></div><div id=n style=\"h:1\"></div>")
+    assert p.at("a") == "0 0 100 30"
+    assert p.at("b") == "0 30 100 30"
+    assert p.at("c") == "120 0 100 30"
+    assert p.at("n") == "0 60 800 1"
+}
+
+test "display contents and none" {
+    let p = page("<div style=\"display:contents\"><div id=a style=\"h:10\"></div></div><div id=n style=\"display:none\"><div id=m style=\"h:3\"></div></div><div id=b style=\"h:10\"></div>")
+    assert p.at("a") == "0 0 800 10"
+    assert p.at("b") == "0 10 800 10"
+    assert p.t.box_of(p.id("n")) == 0 && p.t.box_of(p.id("m")) == 0
+}
+
+test "fieldset legend sits on the border" {
+    let p = page("<fieldset id=f style=\"border:2;padding:4\"><legend id=l style=\"padding:0 3\">abc</legend><div id=d style=\"h:10\"></div></fieldset>")
+    assert p.at("l") == "6 0 36 10"
+    assert p.at("d") == "6 14 788 10"
+    assert p.at("f") == "0 0 800 30"
+}

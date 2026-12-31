@@ -1,0 +1,159 @@
+/// Lines: white space, breaking, alignment, inline boxes. Every character is 10px wide and lines are 10px high.
+namespace layout
+
+priv fn rects(mut p: Page, id: str) -> str {
+    let n = p.id(id)
+    let e = env(p.doc, p.styles, p.init)
+    let out = ""
+    for r in p.t.client_rects(e, n) {
+        if out.len() > 0 { out.push(", ") }
+        out.push(show_rect(r))
+    }
+    out
+}
+
+test "white space collapses across elements and at the edges" {
+    let p = page("<div id=d>  a  <span id=s> b </span> <b id=c>c</b>  </div>")
+    assert p.at("s") == "20 0 20 10"
+    assert p.at("c") == "40 0 10 10"
+    assert p.at("d") == "0 0 800 10"
+}
+
+test "lines break at spaces and hang them" {
+    let p = page_at("<div id=d style=\"w:50\"><span id=s>aaa bb cc dddddd e</span></div>", 400.0, 300.0)
+    assert rects(mut p, "s") == "0 0 30 10, 0 10 50 10, 0 20 60 10, 0 30 10 10"
+    assert p.at("d") == "0 0 50 40"
+}
+
+test "an inline box wraps with its padding and border" {
+    let p = page_at("<div style=\"w:60\">a <span id=s style=\"padding:2 5;border:1;margin:0 3\">bb cc</span></div>", 400.0, 300.0)
+    // Line 1: "a " then 9px of edges and "bb"; line 2 "cc" and the closing edges.
+    assert rects(mut p, "s") == "23 -3 26 16, 0 7 26 16"
+}
+
+test "nowrap, pre, pre-wrap and pre-line" {
+    let p = page_at("<div id=a style=\"w:30;white-space:nowrap\"><span id=as>aa bb</span></div><div id=b style=\"w:30;white-space:pre\"><span id=bs>a  b\nc</span></div><div id=c style=\"w:30;white-space:pre-wrap\"><span id=cs>a  bb\n\nc</span></div><div id=d style=\"w:90;white-space:pre-line\"><span id=ds>a   b  \n  c</span></div>", 400.0, 300.0)
+    assert rects(mut p, "as") == "0 0 50 10"
+    assert p.at("b") == "0 10 30 20" && p.at("bs") == "0 10 40 20"
+    assert p.at("c") == "0 30 30 40"
+    assert p.at("ds") == "0 70 30 20"
+}
+
+test "br makes lines, also empty ones, and a trailing one adds none" {
+    let p = page("<div id=a>x<br>y</div><div id=b>x<br><br>y<br></div>")
+    assert p.at("a") == "0 0 800 20"
+    assert p.at("b") == "0 20 800 30"
+}
+
+test "long words: overflow, break-word, break-all" {
+    let p = page_at("<div id=a style=\"w:35\">aaaaaa b</div><div id=b style=\"w:35;overflow-wrap:break-word\">bb aaaaaaa</div><div id=c style=\"w:35;word-break:break-all\">bb aaaaaaa</div>", 400.0, 300.0)
+    assert p.at("a") == "0 0 35 20"
+
+    assert p.at("b") == "0 20 35 40"
+    // "bb " leaves no room for a letter, then three a line.
+    assert p.at("c") == "0 60 35 40"
+}
+
+test "breaks after hyphens, at soft hyphens and wbr, never at a no-break space" {
+    let p = page_at("<div style=\"w:50\"><span id=a>aa-bbb</span></div><div style=\"w:50\"><span id=b>aaa&shy;bbb</span></div><div style=\"w:50\"><span id=c>aaaa<wbr>bbbb</span></div><div style=\"w:50\"><span id=d>aaa&nbsp;bbb</span></div><div style=\"w:50\"><span id=e>5-1234</span></div>", 400.0, 300.0)
+    assert rects(mut p, "a") == "0 0 30 10, 0 10 30 10"
+    // The hyphen shows: 30 + 10.
+    assert rects(mut p, "b") == "0 20 40 10, 0 30 30 10"
+    assert rects(mut p, "c") == "0 40 40 10, 0 50 40 10"
+    assert rects(mut p, "d") == "0 60 70 10"
+    assert rects(mut p, "e") == "0 70 60 10"
+}
+
+test "ideographs break anywhere but not before closing punctuation" {
+    let p = page_at("<div style=\"w:30\"><span id=a>\u{4e00}\u{4e8c}\u{4e09}\u{3002}\u{56db}</span></div>", 400.0, 300.0)
+    assert rects(mut p, "a") == "0 0 20 10, 0 10 30 10"
+}
+
+test "text-align, indent and justify" {
+    let p = page_at("<div style=\"w:100;text-align:center\"><span id=a>aa</span></div><div style=\"w:100;text-align:right\"><span id=b>aa</span></div><div style=\"w:100;text-indent:20\"><span id=c>aa</span></div><div style=\"w:100;text-align:justify\"><span id=d>aa b cc ddd</span></div>", 400.0, 300.0)
+    assert p.at("a") == "40 0 20 10"
+    assert p.at("b") == "80 10 20 10"
+    assert p.at("c") == "20 20 20 10"
+    // 70px of letters and two spaces fit; the rest is spread over the spaces.
+    assert rects(mut p, "d") == "0 30 100 10, 0 40 30 10"
+}
+
+test "line-height splits its leading" {
+    let p = page("<div id=d style=\"line-height:30px\"><span id=s>a</span></div><div id=e style=\"line-height:2\">a<span id=t style=\"font-size:20\">b</span></div>")
+    assert p.at("d") == "0 0 800 30"
+    assert p.at("s") == "0 10 10 10"
+    // 20px line of the parent and 40px line of the span share a baseline.
+    assert p.at("e") == "0 30 800 40"
+    assert p.at("t") == "10 40 20 20"
+}
+
+test "vertical-align" {
+    let p = page("<div id=l>x<span id=a style=\"display:inline-block;w:10;h:30\"></span><span id=m style=\"display:inline-block;w:10;h:10;vertical-align:middle\"></span><span id=t style=\"display:inline-block;w:10;h:10;vertical-align:top\"></span><span id=b style=\"display:inline-block;w:10;h:10;vertical-align:bottom\"></span></div>")
+    // The 30px box stands on the baseline (y 30); the middle-aligned one reaches 2.5px below it.
+    assert p.at("l") == "0 0 800 32.5"
+    assert p.at("a") == "10 0 10 30"
+    // Its middle is half an x-height (2.5) above the baseline.
+    assert p.at("m") == "20 22.5 10 10"
+    assert p.at("t") == "30 0 10 10"
+    assert p.at("b") == "40 22.5 10 10"
+}
+
+test "inline-block: baseline is its last line, or its bottom when it clips" {
+    let p = page("<div id=l>x<span id=a style=\"display:inline-block\">a<br>b</span></div><div id=k>x<span id=c style=\"display:inline-block;overflow:hidden\">a</span></div>")
+    assert p.at("l") == "0 0 800 20" && p.at("a") == "10 0 10 20"
+    assert p.at("k") == "0 20 800 12" && p.at("c") == "10 20 10 10"
+}
+
+test "inline-block shrinks to fit and wraps inside the room it has" {
+    let p = page_at("<div style=\"w:60\"><span id=a style=\"display:inline-block;padding:0 5\">aa bb cc</span></div>", 400.0, 300.0)
+    assert p.at("a") == "0 0 60 20"
+}
+
+test "a block inside an inline box splits the line and widens the box" {
+    let p = page("<a id=a>xx<div id=d style=\"h:20\"></div>y</a>")
+    assert p.at("d") == "0 10 800 20"
+    assert p.at("a") == "0 0 800 40"
+}
+
+test "text ranges: per character, across lines, in collapsed white space" {
+    let p = page_at("<div id=d style=\"w:50\">  aaa   bbbb</div>", 400.0, 300.0)
+    let e = env(p.doc, p.styles, p.init)
+    let n = p.doc.nodes[p.id("d")].first
+    let r = p.t.text_rects(e, n, 3, 5)
+    assert r.len() == 1 && show_rect(r[0]) == "10 0 20 10"
+    let q = p.t.text_rects(e, n, 4, 9)
+    assert q.len() == 2 && show_rect(q[0]) == "20 0 10 10" && show_rect(q[1]) == "0 10 10 10"
+    let c = p.t.text_rects(e, n, 9, 9)
+    assert c.len() == 1 && show_rect(c[0]) == "10 10 0 10"
+}
+
+test "ellipsis and line-clamp" {
+    let p = page_at("<div id=a style=\"w:50;overflow:hidden;white-space:nowrap;text-overflow:ellipsis\">aaaaaaaa</div><div id=b style=\"w:50;overflow:hidden;line-clamp:2\">aaa bbb ccc ddd</div>", 400.0, 300.0)
+    let k = p.t.b[p.t.box_of(p.id("a"))].ifc
+    assert p.t.ifcs[k].lines[0].ellipsis == 40.0
+    assert p.at("b") == "0 10 50 20"
+}
+
+test "relative inline boxes move with their text" {
+    let p = page("<div>a<sup id=s style=\"position:relative;top:-4\">b</sup><span id=c>c</span></div>")
+    assert p.at("s") == "10 -4 10 10"
+    assert p.at("c") == "20 0 10 10"
+}
+
+test "absolute child of a relative span, and static position inside a line" {
+    let p = page("<div>aa<span id=s style=\"position:relative\">bbb<i id=a style=\"position:absolute;right:0;top:0;w:5;h:5\"></i></span></div><div>aa<i id=t style=\"position:absolute;w:5;h:5\"></i></div>")
+    assert p.at("a") == "45 0 5 5"
+    assert p.at("t") == "20 10 5 5"
+}
+
+test "text-transform and letter-spacing" {
+    let p = page("<div><span id=a style=\"letter-spacing:2\">abc</span></div>")
+    assert p.at("a") == "0 0 36 10"
+    assert transform("hello wor-ld it's", .Capitalize) == "Hello Wor-Ld It's"
+}
+
+test "right-to-left lines start at the right" {
+    let p = page_at("<div style=\"w:100;direction:rtl\"><span id=a>\u{5d0}\u{5d1}</span> <span id=b>ab</span></div>", 400.0, 300.0)
+    assert p.at("a") == "80 0 20 10"
+    assert p.at("b") == "50 0 20 10"
+}

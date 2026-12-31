@@ -1,0 +1,576 @@
+/// Questions about positions: element and text rectangles, scrolling, `offsetParent`, visibility.
+///
+/// Nodes without a box answer with nothing. Rectangles are relative to the viewport, with scrolling,
+/// sticky positioning and transforms applied, unless a name says otherwise.
+namespace layout
+
+/// A 2D affine map: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy, Eq, Show)
+pub struct Matrix { pub a: f32 = 1.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 1.0, pub e: f32 = 0.0, pub f: f32 = 0.0 }
+
+/// `m` applied after `n`.
+pub fn Matrix.times(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+
+pub fn Matrix.at(m: Matrix, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+/// The point `m` maps to (x, y); None when `m` flattens everything.
+pub fn Matrix.back(m: Matrix, x: f32, y: f32) -> Option<(f32, f32)> {
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 || nan(det) { return .None }
+    let p = x - m.e
+    let q = y - m.f
+    .Some(((m.d * p - m.c * q) / det, (m.a * q - m.b * p) / det))
+}
+
+/// The rectangle around `r` mapped by `m`.
+pub fn Matrix.bounds(m: Matrix, r: Rect) -> Rect {
+    let (x0, y0) = m.at(r.x, r.y)
+    let (x1, y1) = m.at(r.x + r.w, r.y)
+    let (x2, y2) = m.at(r.x, r.y + r.h)
+    let (x3, y3) = m.at(r.x + r.w, r.y + r.h)
+    let l = fmin(fmin(x0, x1), fmin(x2, x3))
+    let u = fmin(fmin(y0, y1), fmin(y2, y3))
+    Rect { x: l, y: u, w: fmax(fmax(x0, x1), fmax(x2, x3)) - l, h: fmax(fmax(y0, y1), fmax(y2, y3)) - u }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let x = fmin(a.x, b.x)
+    let y = fmin(a.y, b.y)
+    Rect { x, y, w: fmax(a.x + a.w, b.x + b.w) - x, h: fmax(a.y + a.h, b.y + b.h) - y }
+}
+
+/// What queries need beside the tree.
+pub fn env(doc: view dom.Doc, styles: view css.Styles, init: view css.Computed) -> Env from { doc, styles, init } { Env { doc, styles, init } }
+
+/// The box's `transform`, about its origin, in its own border-box space.
+pub fn matrix_of(e: Env, x: Bx) -> Matrix {
+    let s = sty(e, x)
+    let ox = or0(px(e, s.transform_x, x.w))
+    let oy = or0(px(e, s.transform_y, x.h))
+    let m = Matrix { e: ox, f: oy }
+    for op in e.styles.pool.transform(s.transform) {
+        let n = match op {
+            .Translate(a, b) => Matrix { e: or0(px(e, a, x.w)), f: or0(px(e, b, x.h)) }
+            .Scale(a, b) => Matrix { a, d: b }
+            .Rotate(deg) => {
+                let r = deg.to_f64() * std.f64.PI / 180.0
+                let c = std.f64.cos(r).to_f32()
+                let q = std.f64.sin(r).to_f32()
+                Matrix { a: c, b: q, c: -q, d: c }
+            }
+            .Skew(a, b) => Matrix { c: std.f64.tan(a.to_f64() * std.f64.PI / 180.0).to_f32(), b: std.f64.tan(b.to_f64() * std.f64.PI / 180.0).to_f32() }
+            .Matrix(a, b, c, d, p, q) => Matrix { a, b, c, d, e: p, f: q }
+        }
+        m = m.times(n)
+    }
+    m.times(Matrix { e: -ox, f: -oy })
+}
+
+@inline fn transformed(e: Env, x: Bx) -> bool { has(x.flags, CB_FIXED) && x.kind != .Viewport && sty(e, x).transform != 0 }
+
+/// The element whose scroll offset belongs to box `b`: the document element for the viewport.
+fn scroller(t: Tree, e: Env, b: u32) -> u32 {
+    if b == 1 { return e.doc.html() }
+    let x = t.b[b]
+    if has(x.flags, SCROLLS) && !has(x.flags, ANON) && x.pseudo == .None { x.node } else { 0 }
+}
+
+/// How far the content of box `b` is scrolled, held to what can be scrolled.
+pub fn Tree.scroll_of(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let n = scroller(t, e, b)
+    if n == 0 { return (0.0, 0.0) }
+    let q = e.doc.elem(n)
+    let x = q.scroll_x
+    let y = q.scroll_y
+    if x == 0.0 && y == 0.0 { return (0.0, 0.0) }
+    let (mx, my) = max_scroll_box(mut t, e, b)
+    let x2 = if x < 0.0 { fmax(x, fmin(mx, 0.0)) } else { fmin(x, fmax(mx, 0.0)) }
+    (x2, fmax(fmin(y, my), 0.0))
+}
+
+/// Shift of a sticky box from its place in the flow, for the current scroll offset.
+fn sticky_shift(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let x = t.b[b]
+    let s = sty(e, x)
+    // The scroll container it sticks to, and its position inside that container's content.
+    let px_x = x.x
+    let px_y = x.y
+    let c = x.rel
+    while c != 1 && c != 0 && !has(t.b[c].flags, SCROLLS) {
+        px_x += t.b[c].x
+        px_y += t.b[c].y
+        c = t.b[c].rel
+    }
+    let port = t.b[c]
+    let vw = port.w - port.b.l - port.b.r
+    let vh = port.h - port.b.t - port.b.b
+    let (sx, sy) = t.scroll_of(e, c)
+    let l = px(e, s.inset.left, vw)
+    let r = px(e, s.inset.right, vw)
+    let u = px(e, s.inset.top, vh)
+    let d = px(e, s.inset.bottom, vh)
+    // Room to move: the content box of its container.
+    let p = t.b[x.rel]
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    let view_x = px_x - port.b.l - sx
+    let view_y = px_y - port.b.t - sy
+    if !nan(d) {
+        let over = view_y + x.h - (vh - d - port.p.b * 0.0)
+        if over > 0.0 { dy = -fmin(over, fmax(x.y - (p.b.t + p.p.t) - x.m.t, 0.0)) }
+    }
+    if !nan(u) {
+        let under = u - (view_y + dy)
+        if under > 0.0 {
+            let room = p.h - p.b.b - p.p.b - x.m.b - (x.y + x.h)
+            dy += fmin(under, fmax(room - dy, 0.0))
+        }
+    }
+    if !nan(r) {
+        let over = view_x + x.w - (vw - r)
+        if over > 0.0 { dx = -fmin(over, fmax(x.x - (p.b.l + p.p.l) - x.m.l, 0.0)) }
+    }
+    if !nan(l) {
+        let under = l - (view_x + dx)
+        if under > 0.0 {
+            let room = p.w - p.b.r - p.p.r - x.m.r - (x.x + x.w)
+            dx += fmin(under, fmax(room - dx, 0.0))
+        }
+    }
+    (dx, dy)
+}
+
+/// The map from the content space of box `b` (where its children's positions count from) to the viewport.
+pub fn Tree.content_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
+    let m = Matrix {}
+    let c = b
+    let from_child = true
+    while true {
+        if from_child {
+            let (sx, sy) = t.scroll_of(e, c)
+            m.e -= sx
+            m.f -= sy
+        }
+        if c == 1 || c == 0 { return m }
+        if transformed(e, t.b[c]) { m = matrix_of(e, t.b[c]).times(m) }
+        m.e += t.b[c].x
+        m.f += t.b[c].y
+        if has(t.b[c].flags, CB) && sty(e, t.b[c]).position == css.Position.Sticky {
+            let (dx, dy) = sticky_shift(mut t, e, c)
+            m.e += dx
+            m.f += dy
+        }
+        let up = t.b[c].rel
+        // Fixed boxes stay put when the document scrolls.
+        from_child = !(has(t.b[c].flags, FIXED) && up == 1)
+        // An inline containing block has its geometry in its line container's space.
+        c = up
+        if c != 0 && t.b[c].kind == .Inline {
+            m.e += t.b[c].x
+            m.f += t.b[c].y
+            c = t.b[c].rel
+        }
+    }
+    m
+}
+
+/// The map from the border-box space of `b` to the viewport.
+pub fn Tree.box_matrix(mut t: Tree, e: Env, b: u32) -> Matrix {
+    let m = t.content_matrix(e, b)
+    let (sx, sy) = t.scroll_of(e, b)
+    // The box itself doesn't move with its content.
+    m.times(Matrix { e: sx, f: sy })
+}
+
+/// `getClientRects()`: one rectangle per line for inline elements, one otherwise.
+pub fn Tree.client_rects(mut t: Tree, e: Env, node: u32) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let b = t.box_of(node)
+    if b == 0 { return out }
+    if t.b[b].kind is .Inline | .Text | .Br {
+        let c = t.space(t.b[b].rel)
+        let m = t.content_matrix(e, c)
+        let k = t.b[c].ifc
+        for f in t.ifcs[k].frags { if f.b == b { out.push(m.bounds(Rect { x: f.x, y: f.y, w: f.w, h: f.h })) } }
+        return out
+    }
+    let m = t.box_matrix(e, b)
+    out.push(m.bounds(Rect { w: t.b[b].w, h: t.b[b].h }))
+    out
+}
+
+/// `getBoundingClientRect()`. An element without boxes gives an empty rectangle at 0,0; `box_of` or
+/// `client_rects` tell that apart.
+pub fn Tree.bounding_rect(mut t: Tree, e: Env, node: u32) -> Rect {
+    let l = t.client_rects(e, node)
+    if l.is_empty() { return Rect {} }
+    let r = l[0]
+    for q in l { if q.w > 0.0 || q.h > 0.0 {
+        r = if r.w == 0.0 && r.h == 0.0 { q } else { r.union(q) }
+    } }
+    r
+}
+
+/// Position of a box in the document, ignoring transforms and scrolling.
+priv fn doc_pos(t: Tree, b: u32) -> (f32, f32) { t.offset_from(b, 1) }
+
+/// `offsetParent`, 0 for none.
+pub fn Tree.offset_parent(t: Tree, e: Env, node: u32) -> u32 {
+    let b = t.box_of(node)
+    if b == 0 || has(t.b[b].flags, FIXED) && t.b[b].rel == 1 || e.doc.is_html(node, dom.names.BODY) || e.doc.is_html(node, dom.names.HTML) { return 0 }
+    let plain = !has(t.b[b].flags, CB)
+    let p = t.b[b].parent
+    while p != 0 && p != 1 {
+        let x = t.b[p]
+        if !has(x.flags, ANON) && x.pseudo == .None {
+            if has(x.flags, CB) || e.doc.is_html(x.node, dom.names.BODY) { return x.node }
+            if plain && (e.doc.is_html(x.node, dom.names.TD) || e.doc.is_html(x.node, dom.names.TH) || e.doc.is_html(x.node, dom.names.TABLE)) { return x.node }
+        }
+        p = x.parent
+    }
+    0
+}
+
+/// `offsetLeft`, `offsetTop`, `offsetWidth`, `offsetHeight`, before rounding.
+pub fn Tree.offset_rect(t: Tree, e: Env, node: u32) -> Rect {
+    let b = t.box_of(node)
+    if b == 0 { return Rect {} }
+    let x = t.b[b]
+    let r = Rect { w: x.w, h: x.h }
+    let (px_x, px_y) = doc_pos(t, b)
+    if x.kind == .Inline {
+        // An inline box counts from its first fragment.
+        for f in t.ifcs[t.b[x.rel].ifc].frags {
+            if f.b == b {
+                px_x += f.x - x.x
+                px_y += f.y - x.y
+                break
+            }
+        }
+    }
+    let p = t.offset_parent(e, node)
+    if p != 0 && !(e.doc.is_html(p, dom.names.BODY) && !has(t.b[t.box_of(p)].flags, CB)) {
+        let q = t.box_of(p)
+        let (qx, qy) = doc_pos(t, q)
+        px_x -= qx + t.b[q].b.l
+        px_y -= qy + t.b[q].b.t
+    }
+    r.x = px_x
+    r.y = px_y
+    r
+}
+
+/// `clientLeft`, `clientTop`, `clientWidth`, `clientHeight`, before rounding. The document element answers
+/// for the viewport.
+pub fn Tree.client_rect(t: Tree, e: Env, node: u32) -> Rect {
+    let b = t.box_of(node)
+    if b == 0 || t.b[b].kind == .Inline { return Rect {} }
+    let x = t.b[b]
+    if node == e.doc.html() { return Rect { w: t.vw, h: t.vh } }
+    Rect { x: x.b.l, y: x.b.t, w: fmax(x.w - x.b.l - x.b.r, 0.0), h: fmax(x.h - x.b.t - x.b.b, 0.0) }
+}
+
+// --- scrolling ---------------------------------------------------------------------------------------
+
+/// What box `b` shows outside itself or scrolls over, in its border-box space; at least its padding box.
+fn overflow_of(mut t: Tree, e: Env, b: u32) -> Rect {
+    while t.ov.len() < t.b.len() { t.ov.push(Over {}) }
+    if t.ov[b].epoch == t.epoch { return t.ov[b].r }
+    let x = t.b[b]
+    let r = Rect { x: x.b.l, y: x.b.t, w: x.w - x.b.l - x.b.r, h: x.h - x.b.t - x.b.b }
+    let in_r: f32 = 0.0              // far edges of in-flow content, which bring the padding along
+    let in_b: f32 = 0.0
+    if has(x.flags, INLINES) {
+        let k = x.ifc
+        for i in 0..t.ifcs[k].lines.len() {
+            let l = t.ifcs[k].lines[i]
+            in_r = fmax(in_r, l.x + l.w)
+            in_b = fmax(in_b, l.y + l.h)
+            r = r.union(Rect { x: l.x, y: l.y, w: l.w, h: l.h })
+        }
+        for i in 0..t.ifcs[k].ops.len() {
+            let o = t.ifcs[k].ops[i]
+            if o.kind is .Atomic | .Float | .Block { r = r.union(child_overflow(mut t, e, o.b)) }
+            if o.kind == .Open && t.b[o.b].oof_first != 0 {
+                let q = t.b[o.b].oof_first
+                while q != 0 {
+                    let z = child_overflow(mut t, e, q)
+                    r = r.union(Rect { x: z.x + t.b[o.b].x, y: z.y + t.b[o.b].y, ..z })
+                    q = t.b[q].oof_next
+                }
+            }
+        }
+    } else {
+        let c = x.first
+        while c != 0 {
+            if !has(t.b[c].flags, OOF) && t.b[c].kind != .Column {
+                let z = child_overflow(mut t, e, c)
+                r = r.union(z)
+                if !has(t.b[c].flags, FLOAT) {
+                    let q = t.b[c]
+                    in_r = fmax(in_r, q.x + q.w + q.m.r)
+                    in_b = fmax(in_b, q.y + q.h + q.m.b)
+                }
+            }
+            c = t.b[c].next
+        }
+    }
+    if has(x.flags, SCROLLS) {
+        r = r.union(Rect { x: x.b.l, y: x.b.t, w: fmax(in_r + x.p.r - x.b.l, 0.0), h: fmax(in_b + x.p.b - x.b.t, 0.0) })
+    }
+    let q = x.oof_first
+    while q != 0 {
+        if !(b == 1 && has(t.b[q].flags, FIXED)) { r = r.union(child_overflow(mut t, e, q)) }
+        q = t.b[q].oof_next
+    }
+    t.ov[b] = Over { epoch: t.epoch, r }
+    r
+}
+
+/// The overflow a child adds to its container, in the container's space.
+priv fn child_overflow(mut t: Tree, e: Env, c: u32) -> Rect {
+    let x = t.b[c]
+    let r = Rect { w: x.w, h: x.h }
+    let s = sty(e, x)
+    let cut = has(x.flags, SCROLLS) || (s.overflow_x == .Clip && s.overflow_y == .Clip)
+    if !cut {
+        r = r.union(overflow_of(mut t, e, c))
+        if s.overflow_x == .Clip { r = Rect { x: 0.0, w: x.w, ..r } }
+        if s.overflow_y == .Clip { r = Rect { y: 0.0, h: x.h, ..r } }
+    }
+    if transformed(e, x) { r = matrix_of(e, x).bounds(r) }
+    Rect { x: r.x + x.x, y: r.y + x.y, ..r }
+}
+
+/// `scrollWidth` and `scrollHeight`, before rounding. The document element answers for the whole page.
+pub fn Tree.scroll_size(mut t: Tree, e: Env, node: u32) -> (f32, f32) {
+    let b = t.box_of(node)
+    if b == 0 { return (0.0, 0.0) }
+    if node == e.doc.html() { return scroll_size_box(mut t, e, 1) }
+    if t.b[b].kind == .Inline { return (0.0, 0.0) }
+    scroll_size_box(mut t, e, b)
+}
+
+priv fn scroll_size_box(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let x = t.b[b]
+    let r = overflow_of(mut t, e, b)
+    let cw = x.w - x.b.l - x.b.r
+    let ch = x.h - x.b.t - x.b.b
+    if b == 1 { return (fmax(r.x + r.w, t.vw), fmax(r.y + r.h, t.vh)) }
+    let w = if has(x.flags, RTL) { x.w - x.b.r - r.x } else { r.x + r.w - x.b.l }
+    (fmax(w, cw), fmax(r.y + r.h - x.b.t, ch))
+}
+
+fn max_scroll_box(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let x = t.b[b]
+    let (w, h) = scroll_size_box(mut t, e, b)
+    let cw = if b == 1 { t.vw } else { x.w - x.b.l - x.b.r }
+    let ch = if b == 1 { t.vh } else { x.h - x.b.t - x.b.b }
+    let mx = fmax(w - cw, 0.0)
+    (if has(x.flags, RTL) { -mx } else { mx }, fmax(h - ch, 0.0))
+}
+
+/// The furthest an element can be scrolled (for the document element: the page). Zero when it is no
+/// scroll container. The first number is negative in right-to-left containers.
+pub fn Tree.max_scroll(mut t: Tree, e: Env, node: u32) -> (f32, f32) {
+    if node == e.doc.html() { return max_scroll_box(mut t, e, 1) }
+    let b = t.box_of(node)
+    if b == 0 || !has(t.b[b].flags, SCROLLS) { return (0.0, 0.0) }
+    max_scroll_box(mut t, e, b)
+}
+
+/// The nearest element above `node` that scrolls its content, else the document element.
+pub fn Tree.scroll_parent(t: Tree, e: Env, node: u32) -> u32 {
+    let b = t.box_of(node)
+    if b == 0 { return 0 }
+    if has(t.b[b].flags, FIXED) && t.b[b].rel == 1 { return 0 }
+    let c = t.b[b].rel
+    while c > 1 {
+        if has(t.b[c].flags, SCROLLS) && !has(t.b[c].flags, ANON) { return t.b[c].node }
+        if has(t.b[c].flags, FIXED) && t.b[c].rel == 1 { return 0 }
+        c = t.b[c].rel
+    }
+    e.doc.html()
+}
+
+// --- text --------------------------------------------------------------------------------------------
+
+/// Where each byte of `raw` went in the collapsed text; a dropped byte points at what follows it.
+fn collapse_map(raw: str, ws: css.WhiteSpace, space: bool) -> Vec<u32> {
+    let map: Vec<u32> = []
+    let out: u32 = 0
+    let sp = space
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let white = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+        map.push(out)
+        if ws is .Pre | .PreWrap | .BreakSpaces {
+            if c != '\r' { out += 1 }
+        } else if white {
+            if ws == .PreLine && c == '\n' {
+                if sp && out > 0 { map[i] = out }
+                out += 1
+                sp = true
+            } else if !sp {
+                out += 1
+                sp = true
+            }
+        } else {
+            out += 1
+            sp = false
+        }
+    }
+    map.push(out)
+    map
+}
+
+/// Rectangles of the characters [from, to) of a text node, one per line piece. Offsets are bytes of its
+/// data. An empty range gives a rectangle without width where a caret would stand.
+pub fn Tree.text_rects(mut t: Tree, e: Env, node: u32, from: u64, to: u64) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let b = t.box_of(node)
+    if b == 0 || t.b[b].kind != .Text { return out }
+    let c = t.b[b].rel
+    let m = t.content_matrix(e, c)
+    let k = t.b[c].ifc
+    let start = std.u32.MAX
+    for it in t.ifcs[k].items { if it.b == b { start = std.num.min(start, it.start) } }
+    if start == std.u32.MAX { return out }
+    let raw = e.doc.data(node)
+    let ws = elem_style(e, t.b[b]).inh.white_space
+    // White space at the start was dropped if what is left doesn't start with any.
+    let dropped = raw.len() > 0 && raw.byte(0) <= 32 && !(ws is .Pre | .PreWrap | .BreakSpaces) && t.ifcs[k].text[start] > 32
+    let map = collapse_map(raw.to_owned(), ws, dropped)
+    let a = start + map[std.num.min(from, raw.len())]
+    let z = start + map[std.num.min(to, raw.len())]
+    for f in t.ifcs[k].frags {
+        if f.b != b || f.g1 == f.g0 { continue }
+        let rtl = t.ifcs[k].items[f.item].level % 2 == 1
+        let x = if rtl { f.x + f.w } else { f.x }
+        let x0 = std.f32.NAN
+        let x1 = x
+        let first = t.ifcs[k].glyphs[f.g0].at
+        for g in f.g0..f.g1 {
+            let q = t.ifcs[k].glyphs[g]
+            let w = q.adv
+            if f.just > 0.0 && t.ifcs[k].text[q.at] == ' ' { w += f.just }
+            if rtl { w = -w }
+            // A ligature is shared evenly by its characters.
+            let next = after_glyph(t.ifcs[k], f, g)
+            let span = next - q.at
+            if span > 1 && next <= t.ifcs[k].items[f.item].end && t.ifcs[k].text[q.at] < 128 {
+                for i in 0..span {
+                    let p = q.at + i
+                    let part = w / span.to_f32()
+                    if p >= a && p < z {
+                        if nan(x0) { x0 = x + part * i.to_f32() }
+                        x1 = x + part * (i + 1).to_f32()
+                    }
+                }
+            } else if q.at >= a && q.at < z {
+                if nan(x0) { x0 = x }
+                x1 = x + w
+            }
+            if a == z && q.at == a && nan(x0) {
+                x0 = x
+                x1 = x
+            }
+            x += w
+        }
+        if nan(x0) && a == z && a > first && a <= first_after(t.ifcs[k], f) {
+            x0 = x
+            x1 = x
+        }
+        if nan(x0) { continue }
+        out.push(m.bounds(Rect { x: fmin(x0, x1), y: f.y, w: (x1 - x0).abs(), h: f.h }))
+        if a == z { break }
+    }
+    out
+}
+
+/// Where the characters of glyph `g` end.
+priv fn after_glyph(i: Ifc, f: Frag, g: u32) -> u32 {
+    let end = i.items[f.item].end
+    if g + 1 < i.glyphs.len() && i.glyphs[g + 1].at > i.glyphs[g].at && i.glyphs[g + 1].at < end { i.glyphs[g + 1].at } else { end }
+}
+
+priv fn first_after(i: Ifc, f: Frag) -> u32 { if f.g1 > f.g0 { after_glyph(i, f, f.g1 - 1) } else { i.items[f.item].end } }
+
+/// The byte offset in a text node nearest to a viewport point, and the node; for carets and selections.
+pub fn Tree.caret_at(mut t: Tree, e: Env, x: f32, y: f32) -> Option<(u32, u64)> {
+    let h = hit_item(mut t, e, x, y, true)
+    let .Some(q) = h else { return .None }
+    if q.b == 0 { return .None }
+    let c = t.space(q.b)
+    let k = t.b[c].ifc
+    if k == 0 { return .None }
+    let .Some((lx, ly)) = t.content_matrix(e, c).back(x, y) else { return .None }
+    let best = std.f32.INFINITY
+    let r: Option<(u32, u64)> = .None
+    for f in t.ifcs[k].frags {
+        if f.kind != .Text || f.g1 == f.g0 || t.b[f.b].extra != 0 || t.b[f.b].kind != .Text { continue }
+        let dy = if ly < f.y { f.y - ly } else if ly > f.y + f.h { ly - f.y - f.h } else { 0.0 }
+        let p = f.x
+        for g in f.g0..=f.g1 {
+            let d = (p - lx).abs() + dy * 1000.0
+            if d < best {
+                best = d
+                let at = if g < f.g1 { t.ifcs[k].glyphs[g].at } else { first_after(t.ifcs[k], f) }
+                r = .Some((f.b, at.to_u64()))
+            }
+            if g < f.g1 { p += t.ifcs[k].glyphs[g].adv + (if t.ifcs[k].text[t.ifcs[k].glyphs[g].at] == ' ' { f.just } else { 0.0 }) }
+        }
+    }
+    let .Some((b, at)) = r else { return .None }
+    let start = std.u32.MAX
+    for it in t.ifcs[k].items { if it.b == b { start = std.num.min(start, it.start) } }
+    let raw = e.doc.data(t.b[b].node)
+    let ws = elem_style(e, t.b[b]).inh.white_space
+    let dropped = raw.len() > 0 && raw.byte(0) <= 32 && !(ws is .Pre | .PreWrap | .BreakSpaces) && t.ifcs[k].text[start] > 32
+    let map = collapse_map(raw.to_owned(), ws, dropped)
+    let want = (at - start.to_u64()).to_u32()
+    for i in 0..map.len() { if map[i] >= want { return .Some((t.b[b].node, i)) } }
+    .Some((t.b[b].node, raw.len()))
+}
+
+// --- visibility --------------------------------------------------------------------------------------
+
+/// Has the element a box with some size that `visibility` doesn't hide? An element with
+/// `display: contents` counts when something in it does. Being covered, clipped or transparent is not asked.
+pub fn Tree.is_visible(mut t: Tree, e: Env, node: u32) -> bool {
+    if !e.doc.is_element(node) || !e.styles.has(node) { return false }
+    let b = t.box_of(node)
+    if b == 0 {
+        if e.styles.get(node).display != css.Display.Contents { return false }
+        let c = e.doc.flat_first(node)
+        while c != 0 {
+            if e.doc.is_element(c) && t.is_visible(e, c) { return true }
+            if t.box_of(c) != 0 && t.b[t.box_of(c)].w > 0.0 { return true }
+            c = e.doc.flat_next(c)
+        }
+        return false
+    }
+    if e.styles.get(node).inh.visibility != css.Visibility.Visible { return false }
+    t.b[b].w > 0.0 && t.b[b].h > 0.0
+}
+
+/// A list item's marker outside the text: what it says and its baseline point, relative to the item's border
+/// box. `x` is where the marker ends (starts, in right-to-left text).
+pub struct Marker { pub text: str, pub x: f32, pub y: f32 }
+
+pub fn Tree.marker(t: Tree, e: Env, node: u32) -> Option<Marker> {
+    let b = t.box_of(node)
+    if b == 0 || !e.styles.has(node) { return .None }
+    let s = e.styles.get(node)
+    if s.display != css.Display.ListItem || s.inh.list_inside || s.inh.list_style == css.ListStyle.None { return .None }
+    let x = t.b[b]
+    let fl = t.fonts[x.fm]
+    let base = if nan(x.base) { x.b.t + x.p.t + fl.up } else { x.base }
+    let gap = if s.inh.list_style is .Disc | .Circle | .Square { fl.size * 0.5 } else { fl.space }
+    .Some(Marker { text: marker_text(e.doc, e.styles, node), x: if has(x.flags, RTL) { x.w + gap } else { -gap }, y: base })
+}

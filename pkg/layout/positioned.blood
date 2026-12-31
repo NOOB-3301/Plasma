@@ -1,0 +1,125 @@
+/// Absolute and fixed boxes, laid out once their containing block has its size.
+namespace layout
+
+/// Rebuilds the list of out-of-flow boxes each containing block has.
+pub fn link_oofs(mut t: Tree) {
+    let live: Vec<u32> = []
+    t.oofs.sort_unstable()
+    let last: u32 = 0
+    for o in t.oofs {
+        if o != last && t.b[o].kind != .Free && has(t.b[o].flags, OOF) && t.b[o].parent != 0 { live.push(o) }
+        last = o
+    }
+    for i in 1..t.b.len() { t.b[i].oof_first = 0 }
+    for i in 0..live.len() {
+        let o = live[live.len() - 1 - i]
+        let want = if has(t.b[o].flags, FIXED) { CB_FIXED } else { CB }
+        let p = t.b[o].parent
+        while p != 1 && p != 0 && !has(t.b[p].flags, want) { p = t.b[p].parent }
+        if p == 0 { continue }
+        t.b[o].rel = p
+        t.b[o].oof_next = t.b[p].oof_first
+        t.b[p].oof_first = o
+    }
+    t.oofs = move live
+    t.relink = false
+}
+
+/// The offset of box `b`'s border box from that of its ancestor `up`.
+pub fn Tree.offset_from(t: Tree, b: u32, up: u32) -> (f32, f32) {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let c = b
+    while c != up && c != 0 {
+        x += t.b[c].x
+        y += t.b[c].y
+        c = t.b[c].rel
+    }
+    (x, y)
+}
+
+/// Lays out and places every absolute and fixed box that `cb` contains.
+pub fn place_oofs(mut t: Tree, e: Env, cb: u32) {
+    let o = t.b[cb].oof_first
+    while o != 0 {
+        place_oof(mut t, e, cb, o)
+        o = t.b[o].oof_next
+    }
+}
+
+priv fn place_oof(mut t: Tree, e: Env, cb: u32, o: u32) {
+    let k = t.b[cb]
+    let cw = k.w - k.b.l - k.b.r
+    let ch = k.h - k.b.t - k.b.b
+    if cb == 1 {
+        cw = t.vw
+        ch = t.vh
+    }
+    set_edges(mut t, e, o, cw)
+    let s = sty(e, t.b[o])
+    // The static position, in the padding box of the containing block.
+    let from = t.space(t.b[o].parent)
+    let target = if k.kind == .Inline { k.rel } else { cb }
+    let (dx, dy) = t.offset_from(from, target)
+    let sx = t.b[o].sx + dx - k.b.l
+    let sy = t.b[o].sy + dy - k.b.t
+    if k.kind == .Inline {
+        sx -= k.x
+        sy -= k.y
+    }
+    let l = px(e, s.inset.left, cw)
+    let r = px(e, s.inset.right, cw)
+    let u = px(e, s.inset.top, ch)
+    let d = px(e, s.inset.bottom, ch)
+    let x = t.b[o]
+    let room = cw - or0(l) - or0(r)
+    if nan(l) && nan(r) {
+        room = match x.static_x { 0 => cw - sx, 2 => sx, _ => cw }
+        if room < 0.0 { room = 0.0 }
+    }
+    let w: f32 = 0.0
+    let h_cons = Cons { w }
+    if x.kind == .Replaced {
+        let (rw, rh) = replaced_size(mut t, e, o, cw, ch, room)
+        w = rw
+        h_cons.h = rh
+    } else {
+        let both = !nan(l) && !nan(r) && !has(x.flags, SHRINK)
+        w = used_width(mut t, e, o, cw, room, !both, ch)
+        h_cons = height_cons(mut t, e, o, w, ch)
+        if nan(h_cons.h) && !nan(u) && !nan(d) && !(x.kind == .Table) && !has(x.flags, BUTTON) && s.height.kind == .Auto {
+            h_cons.h = fmax(fmax(fmin(ch - u - d - x.mv(), h_cons.max_h), h_cons.min_h), x.bpv())
+        }
+    }
+    h_cons.w = w
+    h_cons.measure = false
+    lay_root(mut t, e, o, h_cons)
+    let h = t.b[o].h
+    let rtl = has(t.b[t.b[o].parent].flags, RTL)
+    let px_x = axis_pos(l, r, cw, w, x.m.l, x.m.r, has(x.flags, AUTO_L), has(x.flags, AUTO_R), sx, x.static_x, rtl)
+    let px_y = axis_pos(u, d, ch, h, x.m.t, x.m.b, has(x.flags, AUTO_T), has(x.flags, AUTO_B), sy, x.static_y, false)
+    t.b[o].x = px_x + k.b.l
+    t.b[o].y = px_y + k.b.t
+}
+
+
+/// Position of the border box along one axis, from the containing block's padding edge.
+priv fn axis_pos(a: f32, z: f32, room: f32, size: f32, m0: f32, m1: f32, auto0: bool, auto1: bool, stat: f32, how: u8, end_wins: bool) -> f32 {
+    if nan(a) && nan(z) {
+        return match how {
+            0 => stat + m0
+            1 => stat - (size + m0 + m1) / 2.0 + m0
+            _ => stat - size - m1
+        }
+    }
+    if nan(z) { return a + m0 }
+    if nan(a) { return room - z - m1 - size }
+    let free = room - a - z - size - m0 - m1
+    if auto0 && auto1 {
+        // Auto margins share the free space; too wide a box keeps to its start edge.
+        return if free >= 0.0 { a + free / 2.0 } else if end_wins { a + free } else { a }
+    }
+    if auto0 { return a + free }
+    if auto1 { return a + m0 }
+    if end_wins { room - z - m1 - size } else { a + m0 }
+}

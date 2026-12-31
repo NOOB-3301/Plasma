@@ -1,1 +1,384 @@
+/// Boxes from styles: where every element and every run of text is.
+///
+/// `Tree` holds one box per rendered element, text node and anonymous wrapper, and keeps them between
+/// updates. A box's position is relative to the box named by `Bx.rel`, so moving a box moves what is in
+/// it for free. Inline content lives beside the boxes in an `Ifc`: glyphs, lines and fragments.
+///
+/// Use: `tree.restyled(..)` after each `Styles.update`, then `tree.update(..)`, then ask with the
+/// functions in `query.blood`, `hit.blood` and `paint.blood`. All lengths are CSS pixels.
+/// NaN stands for "auto" or "not known" throughout.
 namespace layout
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Kind {
+    Free
+    Viewport
+    Block        // block container: holds blocks, or lines when `INLINES` is set
+    Inline       // span and friends; its geometry is the union of its fragments
+    Text
+    Br
+    Replaced     // img, svg, form controls: sized by itself, no boxes inside
+    Flex
+    Grid
+    Table
+    RowGroup
+    Row
+    Cell
+    Caption
+    Column       // col and colgroup
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Pseudo { None, Before, After }
+
+// Bx.flags: what the box is. Set when boxes are built.
+pub const ANON: u32 = 1              // no element of its own; `node` and `own` are the parent's
+pub const INLINE: u32 = 2            // sits in a line
+pub const OOF: u32 = 4               // absolute or fixed
+pub const FLOAT: u32 = 8
+pub const BFC: u32 = 0x10            // block formatting context root
+pub const INLINES: u32 = 0x20        // content is lines, see `ifc`
+pub const CB: u32 = 0x40             // containing block of absolute boxes inside
+pub const CB_FIXED: u32 = 0x80       // and of fixed ones
+pub const FIXED: u32 = 0x100
+pub const SHRINK: u32 = 0x200        // auto width is shrink-to-fit even in a block flow
+pub const BUTTON: u32 = 0x400        // content is centered in the height
+pub const BLOCKIFIED: u32 = 0x800    // built as a flex or grid item
+pub const STATIC_INLINE: u32 = 0x1000 // out of flow, but was inline: static position is in the line
+pub const RTL: u32 = 0x2000
+pub const SCROLLS: u32 = 0x4000      // scroll container (overflow hidden, auto or scroll)
+// Bx.flags: what layout found out
+pub const PCT_H: u32 = 0x1_0000      // content depends on this box's definite height
+pub const FLOATS_OUT: u32 = 0x2_0000 // holds floats that belong to an outer formatting context
+pub const FINAL: u32 = 0x4_0000      // the geometry inside is valid for the `l_*` constraints
+pub const MEASURED: u32 = 0x8_0000   // the `m_*` result is valid
+pub const INTRINSIC: u32 = 0x10_0000 // `min_c`, `max_c` are valid
+pub const EDGES: u32 = 0x20_0000     // margin, border, padding are valid for a basis of `edge_w`
+pub const AUTO_L: u32 = 0x100_0000
+pub const AUTO_R: u32 = 0x200_0000
+pub const AUTO_T: u32 = 0x400_0000
+pub const AUTO_B: u32 = 0x800_0000
+pub const RESTYLED: u32 = 0x40_0000  // its style changed since the last layout
+priv const FOUND: u32 = 0x7F_0000
+
+@derive(Copy, Eq, Show)
+pub struct Sides { pub t: f32 = 0.0, pub r: f32 = 0.0, pub b: f32 = 0.0, pub l: f32 = 0.0 }
+
+/// What the parent decided before a box is laid out. All sizes are border-box sizes.
+@derive(Copy, Eq)
+pub struct Cons {
+    pub w: f32
+    pub h: f32 = std.f32.NAN         // NaN: from the content
+    pub min_h: f32 = 0.0
+    pub max_h: f32 = std.f32.INFINITY
+    pub soft: bool = false           // `h` comes from aspect-ratio: taller content still wins
+    pub measure: bool = false        // only the box's own size is needed
+}
+
+@derive(Copy)
+pub struct Bx {
+    pub kind: Kind = .Free
+    pub pseudo: Pseudo = .None
+    pub static_x: u8 = 0             // where `sx` lies on the margin box: 0 start, 1 center, 2 end
+    pub static_y: u8 = 0
+    pub flags: u32 = 0
+    pub node: u32 = 0                // element, or text node
+    pub own: u32 = 0                 // element whose style applies (for text: its parent)
+    pub parent: u32 = 0
+    pub first: u32 = 0
+    pub last: u32 = 0
+    pub prev: u32 = 0
+    pub next: u32 = 0
+    pub rel: u32 = 0                 // `x`, `y` are relative to this box's border box
+    pub ifc: u32 = 0
+    pub fm: u32 = 0                  // index into Tree.fonts, set for text, inline boxes and line containers
+    pub extra: u32 = 0               // text: index into Tree.gen (0 = the node's own text); table: index into Tree.tables
+    pub oof_first: u32 = 0           // out-of-flow boxes this box is the containing block of
+    pub oof_next: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub b: Sides = Sides {}
+    pub p: Sides = Sides {}
+    pub m: Sides = Sides {}          // auto margins count 0 here and set AUTO_*
+    pub edge_w: f32 = 0.0
+    pub base: f32 = std.f32.NAN      // first baseline from the border top; NaN: none
+    pub last_base: f32 = std.f32.NAN
+    pub auto_h: f32 = 0.0            // border-box height the content asks for
+    pub shift: f32 = 0.0             // how far content was moved down for vertical alignment
+    pub min_c: f32 = 0.0             // min-content and max-content border-box widths, ignoring `width`
+    pub max_c: f32 = 0.0
+    pub pct_h: f32 = std.f32.NAN     // anonymous boxes: the percentage basis they pass through
+    pub sx: f32 = 0.0                // static position of an out-of-flow box, relative to its parent's `rel` space
+    pub sy: f32 = 0.0
+    pub mb_pos: f32 = 0.0            // margins that stick out at the bottom
+    pub mb_neg: f32 = 0.0
+    pub top: Top = Top {}
+    pub top_gen: u32 = 0
+    pub stamp: u32 = 0               // epoch in which it was last built or found clean
+    pub l_cons: Cons = Cons { w: 0.0 }
+    pub m_cons: Cons = Cons { w: 0.0 }
+    pub l_h: f32 = 0.0
+    pub m_h: f32 = 0.0
+    pub m_auto: f32 = 0.0
+    pub m_base: f32 = 0.0
+    pub m_last: f32 = 0.0
+}
+
+/// Margins that meet: the largest positive and the most negative one add up.
+@derive(Copy, Eq, Show)
+pub struct Strut { pub pos: f32 = 0.0, pub neg: f32 = 0.0 }
+
+@inline pub fn Strut.sum(s: Strut) -> f32 { s.pos + s.neg }
+@inline pub fn Strut.of(m: f32) -> Strut { if m >= 0.0 { Strut { pos: m } } else { Strut { neg: m } } }
+@inline pub fn Strut.with(a: Strut, b: Strut) -> Strut {
+    Strut { pos: if a.pos > b.pos { a.pos } else { b.pos }, neg: if a.neg < b.neg { a.neg } else { b.neg } }
+}
+
+/// What a block's top edge does to margins, known before it is laid out.
+@derive(Copy, Eq, Show)
+pub struct Top {
+    pub top: Strut = Strut {}        // its top margin and those of children that collapse with it
+    pub all: Strut = Strut {}        // when `through`: its bottom margin as well
+    pub through: bool = false        // empty: the margins above and below it meet
+}
+
+/// Font and line metrics of one inherited style. `up` and `down` include the leading.
+@derive(Copy, Eq)
+pub struct FontLine {
+    pub font: u32 = 0
+    pub size: f32 = 16.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub x_height: f32 = 0.0
+    pub space: f32 = 0.0
+    pub zero: f32 = 0.0
+    pub avg_char: f32 = 0.0
+    pub max_char: f32 = 0.0
+    pub hyphen: f32 = 0.0
+    pub line: f32 = 0.0              // line height
+    pub up: f32 = 0.0
+    pub down: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum OpKind { Word, Space, Tab, Break, Open, Close, Atomic, Float, Oof, Block }  // Block: a block-level box inside an inline one
+
+/// One piece of inline content that lines are made of. Lines can only break before an op with `brk`,
+/// or inside a word when its text allows it.
+@derive(Copy)
+pub struct Op {
+    pub kind: OpKind
+    pub brk: bool = false
+    pub shy: bool = false            // breaking before this op shows a hyphen
+    pub hang: bool = false           // space that takes no room at the end of a line
+    pub item: u32 = 0                // index into Ifc.items for Word, Space, Tab
+    pub b: u32 = 0
+    pub g0: u32 = 0
+    pub g1: u32 = 0
+    pub w: f32 = 0.0
+}
+
+/// A run of one text node's characters in one direction.
+@derive(Copy)
+pub struct Item {
+    pub b: u32                       // Text box
+    pub fm: u32
+    pub start: u32                   // bytes of Ifc.text
+    pub end: u32
+    pub wrap: bool = true
+    pub anywhere: bool = false       // overflow-wrap
+    pub break_all: bool = false
+    pub min_anywhere: bool = false   // those breaks count for min-content too
+    pub keep: bool = false           // white space is preserved
+    pub level: u8 = 0                // bidi level, odd = right to left
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum FragKind { Text, Box, Atomic }
+
+/// A piece of inline content on one line. Position is relative to the line container's border box.
+@derive(Copy)
+pub struct Frag {
+    pub kind: FragKind
+    pub b: u32                       // Text, Inline or atomic box
+    pub line: u32
+    pub item: u32 = 0
+    pub g0: u32 = 0                  // glyph range for text
+    pub g1: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub baseline: f32 = 0.0          // same space as `y`
+    pub just: f32 = 0.0              // extra advance per space
+    pub hyphen: bool = false         // draw a hyphen after the text
+    pub start: bool = true           // Box: has its left edge here
+    pub end: bool = true
+    pub sub: u32 = 0                 // which group aligned to the line's top or bottom it belongs to
+}
+
+@derive(Copy)
+pub struct Line {
+    pub y: f32
+    pub h: f32
+    pub x: f32                       // content on the line, trailing spaces left out
+    pub w: f32
+    pub baseline: f32
+    pub f0: u32                      // fragments [f0, f1)
+    pub f1: u32
+    pub ellipsis: f32 = std.f32.NAN  // x where "…" is drawn and text stops; NaN: none
+    pub blank: bool = false          // nothing on it: takes no room
+}
+
+/// Inline formatting context: the text and inline boxes of one container, shaped once and broken into
+/// lines whenever the width changes.
+pub struct Ifc {
+    pub text: Vec<u8> = []
+    pub items: Vec<Item> = []
+    pub glyphs: Vec<Glyph> = []   // `at` counts in `text`
+    pub ops: Vec<Op> = []
+    pub lines: Vec<Line> = []
+    pub frags: Vec<Frag> = []
+    pub blank: bool = true           // makes no line at all
+    pub has_floats: bool = false
+    pub bidi: bool = false           // some item runs right to left
+}
+
+/// Everything layout knows about a table that is not a box.
+pub struct Table {
+    pub cols: Vec<f32> = []          // left edges of the columns and the end, from inside border and padding
+    pub row_y: Vec<f32> = []         // top edges of the rows and the end, from the table box
+    pub grid_y: f32 = 0.0            // the bordered grid inside the table box (captions lie outside it)
+    pub grid_w: f32 = 0.0
+    pub grid_h: f32 = 0.0
+    pub slots: Vec<Slot> = []        // cells in row order
+    pub rows: Vec<u32> = []          // row boxes in visual order
+    pub hor: Vec<Border> = []        // collapsed borders: above each row (and below the last) by column
+    pub ver: Vec<Border> = []        // left of each column (and right of the last) by row
+    pub n_cols: u32 = 0
+    pub n_rows: u32 = 0
+    pub built: bool = false
+}
+
+@derive(Copy)
+pub struct Slot { pub b: u32, pub row: u32, pub col: u32, pub rows: u32, pub cols: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Natural { pub w: f32, pub h: f32 }
+
+pub struct Tree {
+    pub b: Vec<Bx> = []              // entry 0 unused, entry 1 the viewport
+    pub free: Vec<u32> = []
+    pub of: Vec<u32> = []            // by node id: its principal box, 0 = not rendered
+    pub before: Map<u32, u32> = Map.new() // pseudo-element boxes by element
+    pub after: Map<u32, u32> = Map.new()
+    pub ifcs: Vec<Ifc> = []
+    pub free_ifcs: Vec<u32> = []
+    pub tables: Vec<Table> = []
+    pub fonts: Vec<FontLine> = []
+    pub font_index: Map<FontKey, u32> = Map.new()
+    priv last_font: u32 = 0
+    priv last_key: FontKey = FontKey { font: 0, size: 0, weight: 0, slant: 0, features: 0, variant: 0, letter: 0, word: 0, line: 0 }
+    pub gen: Vec<str> = [""]         // generated text of pseudo-elements and markers
+    pub natural: Map<u32, Natural> = Map.new() // loaded image sizes by element, see `set_natural`
+    pub controls: Map<u32, Natural> = Map.new() // default content size of form controls, by box
+    pub oofs: Vec<u32> = []
+    pub subs: Map<u32, SubTracks> = Map.new() // tracks subgrids got from their parents, by box
+    pub vw: f32 = 0.0
+    pub vh: f32 = 0.0
+    pub epoch: u32 = 1               // bumped whenever geometry may have changed
+    pub unsupported: Vec<str> = []   // features met that layout does not do; the page reports them
+    pub boxes_built: u64 = 0         // counters for tests and profiling
+    pub boxes_laid: u64 = 0
+    priv dead: Vec<u32> = []
+    priv changed: Vec<Changed> = []  // containers whose content changed since the last layout
+    priv relink: bool = true         // the containing-block lists are stale
+    priv inc: bool = false           // set by a layout that skipped work because only sizes were asked for
+    priv resized: bool = true
+    priv force: bool = false         // rebuild everything met, reuse nothing
+    priv ov: Vec<Over> = []          // cached scrollable overflow by box
+}
+
+@derive(Copy)
+pub struct Over { pub epoch: u32 = 0, pub r: Rect = Rect {} }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// A rebuilt container and what it was before, so that a change that stays inside can be told apart.
+@derive(Copy)
+priv struct Changed { pub b: u32, pub old: Bx }
+
+/// Read-only inputs of one layout run.
+pub struct Env {
+    pub doc: view dom.Doc
+    pub styles: view css.Styles
+    pub init: view css.Computed      // the style of anonymous boxes
+}
+
+pub fn Tree.new() -> Tree {
+    let t = Tree {}
+    t.b.push(Bx {})
+    t.b.push(Bx { kind: .Viewport, flags: BFC | CB | CB_FIXED })
+    t.ifcs.push(Ifc {})
+    t.tables.push(Table {})
+    t.fonts.push(FontLine {})
+    t
+}
+
+/// A loaded image's own size in CSS pixels. Call it when the image arrives, and mark the element
+/// `dom.DIRTY_LAYOUT`.
+pub fn Tree.set_natural(mut t: Tree, node: u32, w: f32, h: f32) { t.natural.insert(node, Natural { w, h }) }
+
+/// Records something layout can't do, once.
+pub fn Tree.report(mut t: Tree, name: str) {
+    if !t.unsupported.contains(name) { t.unsupported.push(name.clone()) }
+}
+
+@inline pub fn has(f: u32, bit: u32) -> bool { f & bit != 0 }
+@inline pub fn nan(x: f32) -> bool { x != x }
+@inline pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// The box's own style; anonymous boxes and text have the initial one.
+@inline
+pub fn sty(e: Env, b: Bx) -> view css.Computed {
+    if has(b.flags, ANON) || b.kind == .Text || b.kind == .Viewport { return e.init }
+    elem_style(e, b)
+}
+
+/// The style inherited properties come from.
+@inline
+pub fn elem_style(e: Env, b: Bx) -> view css.Computed {
+    match b.pseudo {
+        .None => if e.styles.has(b.own) { e.styles.get(b.own) } else { e.init }
+        .Before => e.styles.get_before(b.own)
+        .After => e.styles.get_after(b.own)
+    }
+}
+
+/// The box an element or text node was given, 0 when it has none.
+@inline
+pub fn Tree.box_of(t: Tree, node: u32) -> u32 {
+    if node < t.of.len() { t.of[node] } else { 0 }
+}
+
+/// The nearest ancestor that `x` and `y` of in-flow children count from.
+pub fn Tree.space(t: Tree, b: u32) -> u32 {
+    let c = b
+    while t.b[c].kind == .Inline { c = t.b[c].rel }
+    c
+}
+
+/// Forget what was computed for a box, not its place in the tree.
+@inline
+pub fn Tree.forget(mut t: Tree, b: u32) { t.b[b].flags = t.b[b].flags & ~FOUND }
+
+/// The result of `a` as an owned description, for error messages and tests.
+pub fn Tree.live(t: Tree) -> u64 { t.b.len() - 1 - t.free.len() }

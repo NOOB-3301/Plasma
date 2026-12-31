@@ -1,0 +1,325 @@
+/// Grid placement (CSS Grid section 8): which tracks exist and which cells each item covers.
+namespace layout
+
+/// One item's cells: columns [c0, c1), rows [r0, r1). -1 while not placed.
+@derive(Copy)
+pub struct GridItem {
+    pub b: u32
+    pub order: i32 = 0
+    pub c0: i32 = -1
+    pub c1: i32 = -1
+    pub r0: i32 = -1
+    pub r1: i32 = -1
+    pub up: f32 = std.f32.NAN        // baseline from the margin top, for items aligned by it
+    pub shim: f32 = 0.0
+    pub sub: bool = false            // subgrid whose own items stand in for it when tracks are sized
+}
+
+/// The tracks of one axis before sizing.
+pub struct TrackPlan {
+    pub tracks: Vec<css.Track> = []  // explicit ones, repetitions written out
+    pub fit_from: u32 = 0            // auto-fit range [fit_from, fit_to)
+    pub fit_to: u32 = 0
+    pub names: Vec<Vec<str>> = []    // by line
+}
+
+pub struct GridPlan {
+    pub cols: TrackPlan
+    pub rows: TrackPlan
+    pub items: Vec<GridItem> = []
+    pub before_c: i32 = 0            // implicit tracks in front of the explicit grid
+    pub before_r: i32 = 0
+    pub n_cols: i32 = 0
+    pub n_rows: i32 = 0
+}
+
+/// Writes out `repeat(auto-fill | auto-fit, ..)`. `room` is the inner size, or the least the box must
+/// fill when `at_least`; NaN gives one repetition.
+priv fn plan_tracks(e: Env, l: css.TrackList, room: f32, gap: f32, at_least: bool) -> TrackPlan {
+    let p = TrackPlan {}
+    let insert = l.tracks.len() + 1
+    let times: u64 = 0
+    let unit: u64 = 0
+    let fit = false
+    if l.auto_fill is .Some(r) {
+        insert = r.at
+        unit = r.tracks.len()
+        fit = r.fit
+        times = 1
+        if !nan(room) {
+            let one: f32 = 0.0
+            for k in r.tracks { one += fixed_size(e, k, room) }
+            one += gap * unit.to_f32()
+            let used: f32 = -gap
+            for k in l.tracks { used += fixed_size(e, k, room) + gap }
+            if one > 0.0 {
+                let n = (room - used) / one + 0.0001
+                let whole = if at_least { std.f32.ceil(n - 0.001) } else { n.floor() }
+                times = fmax(fmin(whole, 10000.0), 1.0).to_u64()
+            }
+        }
+    }
+    let i: u64 = 0
+    while i <= l.tracks.len() {
+        if i == insert {
+            p.fit_from = p.tracks.len().to_u32()
+            for _ in 0..times {
+                if l.auto_fill is .Some(r) {
+                    for k in r.tracks {
+                        p.tracks.push(k.clone())
+                        p.names.push(k.names.clone())
+                    }
+                }
+            }
+            if fit { p.fit_to = p.tracks.len().to_u32() } else { p.fit_from = 0 }
+        }
+        if i < l.tracks.len() {
+            p.tracks.push(l.tracks[i].clone())
+            p.names.push(l.tracks[i].names.clone())
+        }
+        i += 1
+    }
+    p.names.push(l.end_names.clone())
+    p
+}
+
+priv fn fixed_size(e: Env, k: css.Track, room: f32) -> f32 {
+    let hi = if k.max.kind is .Fr | .FitContent { std.f32.NAN } else { px(e, k.max, room) }
+    let lo = if k.min.kind is .Fr | .FitContent { std.f32.NAN } else { px(e, k.min, room) }
+    if !nan(hi) { return if nan(lo) { hi } else { fmax(hi, lo) } }
+    if nan(lo) { 0.0 } else { lo }
+}
+
+/// Names `x-start` and `x-end` that grid areas give to lines.
+priv fn area_names(mut cols: TrackPlan, mut rows: TrackPlan, areas: Vec<Vec<str>>) {
+    if areas.is_empty() { return }
+    let w = areas[0].len()
+    while cols.names.len() < w + 1 { cols.names.push([]) }
+    while rows.names.len() < areas.len() + 1 { rows.names.push([]) }
+    for r in 0..areas.len() {
+        for c in 0..areas[r].len() {
+            let n = areas[r][c]
+            if n == "." || n.starts_with(".") { continue }
+            let left = c == 0 || areas[r][c - 1] != n
+            let above = r == 0 || c >= areas[r - 1].len() || areas[r - 1][c] != n
+            if !left || !above { continue }
+            let c1 = c
+            while c1 < areas[r].len() && areas[r][c1] == n { c1 += 1 }
+            let r1 = r
+            while r1 < areas.len() && c < areas[r1].len() && areas[r1][c] == n { r1 += 1 }
+            cols.names[c].push("$n-start")
+            cols.names[c1].push("$n-end")
+            rows.names[r].push("$n-start")
+            rows.names[r1].push("$n-end")
+        }
+    }
+}
+
+/// The line number (0 = first explicit line) a `grid-*-start/end` value names; None for auto and spans.
+priv fn line_at(p: TrackPlan, l: css.GridLine, lines: i32, end: bool) -> Option<i32> {
+    match l.kind {
+        .Auto | .Span | .NamedSpan => .None
+        .Line => .Some(if l.n > 0 { l.n - 1 } else { lines + l.n })
+        .Named => {
+            if l.n == 0 {
+                let want = if end { "${l.name}-end" } else { "${l.name}-start" }
+                for i in 0..p.names.len() { if p.names[i].contains(want) { return .Some(i.to_i32()) } }
+            }
+            let k = if l.n == 0 { 1 } else { l.n }
+            if k > 0 {
+                for i in 0..p.names.len() {
+                    if p.names[i].contains(l.name) {
+                        k -= 1
+                        if k == 0 { return .Some(i.to_i32()) }
+                    }
+                }
+                return .Some(lines - 1 + k)
+            }
+            let i = p.names.len()
+            while i > 0 {
+                i -= 1
+                if p.names[i].contains(l.name) {
+                    k += 1
+                    if k == 0 { return .Some(i.to_i32()) }
+                }
+            }
+            .Some(k)
+        }
+    }
+}
+
+/// Lines [start, end) for one axis; start is `NO_LINE` when the item is to be placed automatically, and
+/// end is then its span.
+const NO_LINE: i32 = -100000
+
+priv fn resolve(p: TrackPlan, a: css.GridLine, z: css.GridLine, lines: i32) -> (i32, i32) {
+    let s = line_at(p, a, lines, false)
+    let e = line_at(p, z, lines, true)
+    let span = if a.kind is .Span | .NamedSpan { std.num.max(a.n, 1) } else if z.kind is .Span | .NamedSpan { std.num.max(z.n, 1) } else { 1 }
+    if s is .Some(x) {
+        if e is .Some(y) {
+            if x == y { return (x, x + 1) }
+            return if x < y { (x, y) } else { (y, x) }
+        }
+        return (x, x + span)
+    }
+    if e is .Some(y) { return (y - span, y) }
+    (NO_LINE, span)
+}
+
+/// Cells taken so far. Rows here are lines across the flow direction and may grow.
+priv struct Taken { pub width: i32, pub cells: Vec<bool> = [] }
+
+priv fn Taken.is_free(k: Taken, r: i32, c: i32, h: i32, w: i32) -> bool {
+    if c < 0 || c + w > k.width { return false }
+    for y in r..r + h {
+        for x in c..c + w {
+            let at = (y * k.width + x).to_u64()
+            if at < k.cells.len() && k.cells[at] { return false }
+        }
+    }
+    true
+}
+
+priv fn Taken.take(mut k: Taken, r: i32, c: i32, h: i32, w: i32) {
+    let need = ((r + h) * k.width).to_u64()
+    while k.cells.len() < need { k.cells.push(false) }
+    for y in r..r + h { for x in c..c + w { k.cells[(y * k.width + x).to_u64()] = true } }
+}
+
+/// Finds the tracks of grid `b` and places its items. `w`, `h`: inner size, NaN when not known.
+fn plan_grid(t: Tree, e: Env, b: u32, w: f32, h: f32, min_h: f32, gap_c: f32, gap_r: f32, sub_c: u32, sub_r: u32) -> GridPlan {
+    let g = e.styles.pool.grid(sty(e, t.b[b]).grid)
+    let plan = GridPlan {
+        cols: plan_tracks(e, g.columns, w, gap_c, false)
+        rows: if nan(h) && min_h > 0.0 { plan_tracks(e, g.rows, min_h, gap_r, true) } else { plan_tracks(e, g.rows, h, gap_r, false) }
+    }
+    area_names(mut plan.cols, mut plan.rows, g.areas)
+    let cols = std.num.max(plan.cols.tracks.len(), if g.areas.is_empty() { 0 } else { g.areas[0].len() }).to_i32()
+    let rows = std.num.max(plan.rows.tracks.len(), g.areas.len()).to_i32()
+    if g.columns.subgrid && sub_c > 0 { cols = sub_c.to_i32() }
+    if g.rows.subgrid && sub_r > 0 { rows = sub_r.to_i32() }
+    let by_col = g.flow is .Column | .ColumnDense
+    let dense = g.flow is .RowDense | .ColumnDense
+    // Places in flow terms: `a` runs along a line of the flow, `l` counts those lines.
+    let kids: Vec<GridItem> = []
+    let pos: Vec<(i32, i32, i32, i32)> = []
+    let sorted = true
+    let k = t.b[b].first
+    while k != 0 {
+        if !has(t.b[k].flags, OOF) {
+            let s = sty(e, t.b[k])
+            if s.order != 0 { sorted = false }
+            kids.push(GridItem { b: k, order: s.order })
+        }
+        k = t.b[k].next
+    }
+    if !sorted { kids.sort_by { p, q => p.order.cmp(q.order) } }
+    let lo_a: i32 = 0
+    let lo_l: i32 = 0
+    let hi_a = if by_col { rows } else { cols }
+    for it in kids {
+        let s = e.styles.pool.grid(sty(e, t.b[it.b]).grid)
+        let c = resolve(plan.cols, s.column_start, s.column_end, cols + 1)
+        let r = resolve(plan.rows, s.row_start, s.row_end, rows + 1)
+        let (a, l) = if by_col { (r, c) } else { (c, r) }
+        if a.0 != NO_LINE {
+            lo_a = std.num.min(lo_a, a.0)
+            hi_a = std.num.max(hi_a, a.1)
+        }
+        if l.0 != NO_LINE { lo_l = std.num.min(lo_l, l.0) }
+        pos.push((a.0, a.1, l.0, l.1))
+    }
+    for p in pos { if p.0 == NO_LINE { hi_a = std.num.max(hi_a, p.1 + lo_a) } }
+    let width = std.num.max(hi_a - lo_a, 1)
+    let taken = Taken { width }
+    let done: Vec<bool> = Vec.filled(kids.len(), false)
+    let out: Vec<(i32, i32, i32, i32)> = Vec.filled(kids.len(), (0, 0, 0, 0))
+    for i in 0..kids.len() {
+        let p = pos[i]
+        if p.0 != NO_LINE && p.2 != NO_LINE {
+            let q = (p.0 - lo_a, p.1 - lo_a, p.2 - lo_l, p.3 - lo_l)
+            taken.take(q.2, q.0, q.3 - q.2, q.1 - q.0)
+            out[i] = q
+            done[i] = true
+        }
+    }
+    // Items locked to a line of the flow.
+    let ends: Map<i32, i32> = Map.new()
+    for i in 0..kids.len() {
+        let p = pos[i]
+        if done[i] || p.2 == NO_LINE { continue }
+        let l = p.2 - lo_l
+        let a: i32 = 0
+        if !dense && ends.get_view(l) is .Some(v) { a = v }
+        while a + p.1 <= width && !taken.is_free(l, a, p.3 - p.2, p.1) { a += 1 }
+        if a + p.1 > width { a = std.num.max(width - p.1, 0) }
+        taken.take(l, a, p.3 - p.2, p.1)
+        ends.insert(l, a + p.1)
+        out[i] = (a, a + p.1, l, l + p.3 - p.2)
+        done[i] = true
+    }
+    let cur_a: i32 = 0
+    let cur_l: i32 = -lo_l
+    if cur_l < 0 { cur_l = 0 }
+    cur_l = 0
+    for i in 0..kids.len() {
+        if done[i] { continue }
+        let p = pos[i]
+        if dense {
+            cur_a = 0
+            cur_l = 0
+        }
+        if p.0 != NO_LINE {
+            let a = p.0 - lo_a
+            if !dense && a < cur_a { cur_l += 1 }
+            while !taken.is_free(cur_l, a, p.3, p.1 - p.0) { cur_l += 1 }
+            taken.take(cur_l, a, p.3, p.1 - p.0)
+            out[i] = (a, a + p.1 - p.0, cur_l, cur_l + p.3)
+            cur_a = a
+        } else {
+            while !taken.is_free(cur_l, cur_a, p.3, p.1) {
+                cur_a += 1
+                if cur_a + p.1 > width {
+                    cur_a = 0
+                    cur_l += 1
+                }
+            }
+            taken.take(cur_l, cur_a, p.3, p.1)
+            out[i] = (cur_a, cur_a + p.1, cur_l, cur_l + p.3)
+        }
+    }
+    let hi_l = (if by_col { cols } else { rows }) - lo_l
+    for i in 0..kids.len() {
+        let q = out[i]
+        hi_l = std.num.max(hi_l, q.3)
+        let it = kids[i]
+        if by_col {
+            it.r0 = q.0
+            it.r1 = q.1
+            it.c0 = q.2
+            it.c1 = q.3
+        } else {
+            it.c0 = q.0
+            it.c1 = q.1
+            it.r0 = q.2
+            it.r1 = q.3
+        }
+        let s = e.styles.pool.grid(sty(e, t.b[it.b]).grid)
+        it.sub = t.b[it.b].kind == .Grid && (s.columns.subgrid || s.rows.subgrid)
+        plan.items.push(it)
+    }
+    let across = if hi_a - lo_a < 0 { 0 } else { hi_a - lo_a }
+    if by_col {
+        plan.n_rows = across
+        plan.n_cols = hi_l
+        plan.before_r = -lo_a
+        plan.before_c = -lo_l
+    } else {
+        plan.n_cols = across
+        plan.n_rows = hi_l
+        plan.before_c = -lo_a
+        plan.before_r = -lo_l
+    }
+    plan
+}

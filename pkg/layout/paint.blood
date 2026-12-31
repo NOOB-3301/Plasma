@@ -1,0 +1,489 @@
+/// What is painted, back to front (CSS 2.1, appendix E), for a painter and for hit testing.
+namespace layout
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum PaintKind {
+    Box          // background, border and shadow of `b`; emitted for every visible box, drawn or not
+    Content      // an image, svg or form control inside `b`
+    Frag         // fragment `frag` of the line container `b`: text, or an inline box's background and border
+    Marker       // the outside marker of list item `b`
+    Outline      // outline of `b`
+    Push         // from here to the matching Pop everything belongs to the group of `b` (opacity, filter)
+    Pop
+}
+
+/// One step for a painter. `x`, `y`: the corner of `b`'s border box in the space of matrix `xf`.
+@derive(Copy)
+pub struct PaintItem {
+    pub kind: PaintKind
+    pub b: u32
+    pub frag: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub clip: u32 = 0                // index into Paint.clips, 0 = none
+    pub xf: u32 = 0                  // index into Paint.xfs, 0 = as is
+}
+
+/// Everything below is cut to this rectangle and to `parent`.
+@derive(Copy)
+pub struct Clip {
+    pub parent: u32
+    pub xf: u32
+    pub r: Rect
+    pub b: u32                       // its rounded corners are those of this box, inside the border; 0 = square
+}
+
+pub struct Paint {
+    pub items: Vec<PaintItem> = []
+    pub clips: Vec<Clip> = []
+    pub xfs: Vec<Matrix> = []
+}
+
+/// Where a box and its content are painted.
+@derive(Copy)
+priv struct Place {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub clip: u32 = 0
+    pub xf: u32 = 0
+    pub cx: f32 = 0.0                // origin its children's positions count from, after scrolling
+    pub cy: f32 = 0.0
+    pub cclip: u32 = 0
+}
+
+/// Something painted on its own, after or before the blocks of its stacking context.
+@derive(Copy)
+priv struct Layer { pub b: u32, pub z: i32, pub real: bool, pub owner: u32 }
+
+priv struct Painter {
+    pub out: Paint
+    pub at: Vec<Place>
+    pub layers: Vec<Layer> = []
+    pub outlines: Vec<u32> = []      // boxes in open contexts whose outline is still to come
+}
+
+/// The paint order of the whole document.
+pub fn Tree.paint(mut t: Tree, e: Env) -> Paint {
+    let p = Painter { out: Paint { clips: [Clip { parent: 0, xf: 0, r: Rect {}, b: 0 }], xfs: [Matrix {}] }, at: Vec.filled(t.b.len(), Place {}) }
+    let (sx, sy) = t.scroll_of(e, 1)
+    p.at[1] = Place { cx: -sx, cy: -sy }
+    let r = t.b[1].first
+    if r != 0 {
+        p.layers.push(Layer { b: r, z: 0, real: true, owner: 0 })
+        place(mut t, e, mut p, r, r)
+        // Children of one context lie next to each other after a stable sort by owner and z.
+        p.layers.sort_by { a, b => a.owner.cmp(b.owner).then(a.z.cmp(b.z)) }
+        context(mut t, e, mut p, r, true)
+        // Modal dialogs and other top-layer boxes come last.
+        for i in 0..p.layers.len() {
+            let l = p.layers[i]
+            if l.owner == TOP { context(mut t, e, mut p, l.b, l.real) }
+        }
+    }
+    std.mem.replace(mut p.out, Paint {})
+}
+
+/// Owner of the layers above everything.
+priv const TOP: u32 = std.u32.MAX
+
+/// Does the box form a stacking context, or paint as if it did?
+priv fn layer_of(t: Tree, e: Env, b: u32) -> Option<(i32, bool)> {
+    let x = t.b[b]
+    if has(x.flags, ANON) { return .None }
+    let s = sty(e, x)
+    let positioned = s.position != css.Position.Static
+    let real = s.opacity < 1.0 || s.isolates || s.contains_fixed || transformed(e, x) || s.position is .Fixed | .Sticky || s.filter != 0 || s.blend
+        || s.clip_path != 0 || s.mask != 0 || s.backdrop_filter != 0
+    if s.z_index is .Some(z) && (positioned || has(x.flags, BLOCKIFIED)) { return .Some((z, true)) }
+    if real { return .Some((0, true)) }
+    if positioned { return .Some((0, false)) }
+    .None
+}
+
+priv fn in_top_layer(t: Tree, e: Env, b: u32) -> bool {
+    let x = t.b[b]
+    if has(x.flags, ANON) || x.pseudo != .None || !e.doc.is_html(x.node, dom.names.DIALOG) { return false }
+    if e.doc.elem(x.node).form is .Some(f) { f.view().modal } else { false }
+}
+
+/// Works out the place of `b` and everything in it, and collects layers. `ctx` is the stacking context.
+priv fn place(mut t: Tree, e: Env, mut p: Painter, b: u32, ctx: u32) {
+    let x = t.b[b]
+    let s = sty(e, x)
+    let from = p.at[x.rel]
+    if x.rel != 0 && t.b[x.rel].kind == .Inline {
+        // Positions inside an inline containing block count from that box.
+        let q = p.at[t.b[x.rel].rel]
+        from = Place { cx: q.cx + t.b[x.rel].x, cy: q.cy + t.b[x.rel].y, ..q }
+    }
+    let me = Place { x: from.cx + x.x, y: from.cy + x.y, clip: from.cclip, xf: from.xf }
+    if has(x.flags, FIXED) && x.rel == 1 {
+        me.x = x.x
+        me.y = x.y
+    }
+    if has(x.flags, CB) && s.position == css.Position.Sticky {
+        let (dx, dy) = sticky_shift(mut t, e, b)
+        me.x += dx
+        me.y += dy
+    }
+    if transformed(e, x) {
+        let m = Matrix { e: me.x, f: me.y }.times(matrix_of(e, x)).times(Matrix { e: -me.x, f: -me.y })
+        p.out.xfs.push(p.out.xfs[me.xf].times(m))
+        me.xf = (p.out.xfs.len() - 1).to_u32()
+    }
+    me.cx = me.x
+    me.cy = me.y
+    me.cclip = me.clip
+    if x.kind != .Inline && (s.overflow_x != css.Overflow.Visible || s.overflow_y != css.Overflow.Visible) && !viewport_overflow(t, e, b) {
+        let r = Rect { x: me.x + x.b.l, y: me.y + x.b.t, w: fmax(x.w - x.b.l - x.b.r, 0.0), h: fmax(x.h - x.b.t - x.b.b, 0.0) }
+        if s.overflow_x == .Visible { r = Rect { x: -1.0e7, w: 2.0e7, ..r } }
+        if s.overflow_y == .Visible { r = Rect { y: -1.0e7, h: 2.0e7, ..r } }
+        p.out.clips.push(Clip { parent: me.clip, xf: me.xf, r, b })
+        me.cclip = (p.out.clips.len() - 1).to_u32()
+        let (sx, sy) = t.scroll_of(e, b)
+        me.cx -= sx
+        me.cy -= sy
+    }
+    p.at[b] = me
+    let c = x.first
+    while c != 0 {
+        let next = t.b[c].next
+        let k = t.b[c].kind
+        if k is .Text | .Br | .Column {
+            c = next
+            continue
+        }
+        if layer_of(t, e, c) is .Some((z, real)) {
+            if in_top_layer(t, e, c) {
+                p.layers.push(Layer { b: c, z: 0, real: true, owner: TOP })
+                place(mut t, e, mut p, c, c)
+            } else {
+                p.layers.push(Layer { b: c, z, real, owner: ctx })
+                place(mut t, e, mut p, c, if real { c } else { ctx })
+            }
+        } else {
+            place(mut t, e, mut p, c, ctx)
+        }
+        c = next
+    }
+}
+
+/// html, and body when its overflow went to the viewport, don't clip.
+priv fn viewport_overflow(t: Tree, e: Env, b: u32) -> bool {
+    let x = t.b[b]
+    if has(x.flags, ANON) { return false }
+    if x.parent == 1 { return true }
+    e.doc.is_html(x.node, dom.names.BODY) && x.pseudo == .None && !has(x.flags, SCROLLS)
+}
+
+priv fn hidden(e: Env, x: Bx) -> bool { elem_style(e, x).inh.visibility != css.Visibility.Visible }
+
+/// Paints `b` and all of its content that has no layer of its own; with `real`, those layers too.
+priv fn context(mut t: Tree, e: Env, mut p: Painter, b: u32, real: bool) {
+    let x = t.b[b]
+    let s = sty(e, x)
+    let group = real && (s.opacity < 1.0 || s.filter != 0 || s.blend || s.mask != 0 || s.clip_path != 0 || s.backdrop_filter != 0)
+    if group { emit(mut p, .Push, b) }
+    let pending = p.outlines.len()
+    if x.kind == .Inline {
+        inline_layer(mut t, e, mut p, b)
+    } else {
+        own_box(t, e, mut p, b)
+    }
+    let first = 0u64
+    let end = 0u64
+    if real {
+        first = find_layers(p.layers, b)
+        end = first
+        while end < p.layers.len() && p.layers[end].owner == b { end += 1 }
+    }
+    let i = first
+    while i < end && p.layers[i].z < 0 {
+        let l = p.layers[i]
+        context(mut t, e, mut p, l.b, l.real)
+        i += 1
+    }
+    if x.kind != .Inline {
+        blocks(t, e, mut p, b)
+        floats(mut t, e, mut p, b)
+        lines(mut t, e, mut p, b)
+    }
+    while i < end {
+        let l = p.layers[i]
+        context(mut t, e, mut p, l.b, l.real)
+        i += 1
+    }
+    if x.kind == .Inline && s.outline_width > 0.0 && s.outline_style != css.BorderStyle.None { p.outlines.push(b) }
+    while p.outlines.len() > pending {
+        let o = p.outlines[pending]
+        let _ = p.outlines.try_remove(pending)
+        emit(mut p, .Outline, o)
+    }
+    if group { emit(mut p, .Pop, b) }
+}
+
+priv fn find_layers(l: Vec<Layer>, owner: u32) -> u64 {
+    let a: u64 = 0
+    let z = l.len()
+    while a < z {
+        let m = (a + z) / 2
+        if l[m].owner < owner { a = m + 1 } else { z = m }
+    }
+    a
+}
+
+@inline
+priv fn emit(mut p: Painter, kind: PaintKind, b: u32) {
+    let q = p.at[b]
+    p.out.items.push(PaintItem { kind, b, x: q.x, y: q.y, clip: q.clip, xf: q.xf })
+}
+
+priv fn own_box(t: Tree, e: Env, mut p: Painter, b: u32) {
+    let x = t.b[b]
+    if has(x.flags, ANON) || hidden(e, x) { return }
+    emit(mut p, .Box, b)
+    if x.kind == .Replaced { emit(mut p, .Content, b) }
+    if sty(e, x).outline_width > 0.0 && sty(e, x).outline_style != css.BorderStyle.None { p.outlines.push(b) }
+    if x.pseudo == .None && sty(e, x).display == css.Display.ListItem { emit(mut p, .Marker, b) }
+}
+
+/// Is `c` painted by somebody else than the walk over its parent's content?
+priv fn apart(t: Tree, e: Env, c: u32) -> bool { layer_of(t, e, c) is .Some(_) }
+
+/// Backgrounds and borders of block-level descendants.
+priv fn blocks(t: Tree, e: Env, mut p: Painter, b: u32) {
+    let x = t.b[b]
+    if has(x.flags, INLINES) || x.kind is .Flex | .Grid { return }
+    let c = x.first
+    while c != 0 {
+        let y = t.b[c]
+        if y.kind != .Column && !has(y.flags, FLOAT) && !apart(t, e, c) {
+            if y.kind != .Replaced { own_box(t, e, mut p, c) }
+            blocks(t, e, mut p, c)
+        }
+        c = y.next
+    }
+}
+
+priv fn floats(mut t: Tree, e: Env, mut p: Painter, b: u32) {
+    let x = t.b[b]
+    if x.kind is .Flex | .Grid { return }
+    if has(x.flags, INLINES) {
+        let k = x.ifc
+        if !t.ifcs[k].has_floats { return }
+        for i in 0..t.ifcs[k].ops.len() {
+            let o = t.ifcs[k].ops[i]
+            if o.kind == .Float && !apart(t, e, o.b) { context(mut t, e, mut p, o.b, false) }
+        }
+        return
+    }
+    let c = x.first
+    while c != 0 {
+        let y = t.b[c]
+        if y.kind != .Column && !apart(t, e, c) {
+            if has(y.flags, FLOAT) { context(mut t, e, mut p, c, false) } else { floats(mut t, e, mut p, c) }
+        }
+        c = y.next
+    }
+}
+
+/// Inline content of `b` and its blocks, and flex and grid items, each painted as a unit.
+priv fn lines(mut t: Tree, e: Env, mut p: Painter, b: u32) {
+    let x = t.b[b]
+    if has(x.flags, INLINES) {
+        frags(mut t, e, mut p, b, 0)
+        return
+    }
+    if x.kind is .Flex | .Grid {
+        for c in ordered(t, e, b) { if !apart(t, e, c) { context(mut t, e, mut p, c, false) } }
+        return
+    }
+    let c = x.first
+    while c != 0 {
+        let y = t.b[c]
+        if y.kind != .Column && !has(y.flags, FLOAT) && !apart(t, e, c) {
+            if y.kind == .Replaced { own_box(t, e, mut p, c) } else { lines(mut t, e, mut p, c) }
+        }
+        c = y.next
+    }
+}
+
+/// Children in `order`.
+priv fn ordered(t: Tree, e: Env, b: u32) -> Vec<u32> {
+    let out: Vec<(i32, u32)> = []
+    let c = t.b[b].first
+    while c != 0 {
+        if !has(t.b[c].flags, OOF) { out.push((sty(e, t.b[c]).order, c)) }
+        c = t.b[c].next
+    }
+    out.sort_by { a, z => a.0.cmp(z.0) }
+    [q.1 for q in out]
+}
+
+/// Fragments of line container `b`, or only those inside inline box `only`.
+priv fn frags(mut t: Tree, e: Env, mut p: Painter, b: u32, only: u32) {
+    let k = t.b[b].ifc
+    let q = p.at[b]
+    // An inline box with a layer of its own takes its fragments with it.
+    let layered = false
+    for i in 0..t.ifcs[k].ops.len() { if t.ifcs[k].ops[i].kind == .Open && apart(t, e, t.ifcs[k].ops[i].b) { layered = true } }
+    for i in 0..t.ifcs[k].frags.len() {
+        let f = t.ifcs[k].frags[i]
+        if layered || only != 0 {
+            let c = f.b
+            while c != b && c != only && !(t.b[c].kind == .Inline && apart(t, e, c)) { c = t.b[c].parent }
+            if c != (if only != 0 { only } else { b }) { continue }
+        }
+        if f.kind == .Atomic {
+            if !apart(t, e, f.b) { context(mut t, e, mut p, f.b, false) }
+            continue
+        }
+        if hidden(e, t.b[f.b]) { continue }
+        p.out.items.push(PaintItem { kind: .Frag, b, frag: i.to_u32(), x: q.cx, y: q.cy, clip: q.cclip, xf: q.xf })
+    }
+}
+
+/// A positioned or translucent inline box: its fragments, wherever its line container is.
+priv fn inline_layer(mut t: Tree, e: Env, mut p: Painter, b: u32) { frags(mut t, e, mut p, t.b[b].rel, b) }
+
+// --- hit testing -------------------------------------------------------------------------------------
+
+/// Whether a point (in the item's own space) lies in the rounded box.
+fn in_rounded(e: Env, x: Bx, r: Rect, inset: bool, px_x: f32, px_y: f32) -> bool {
+    if px_x < r.x || px_y < r.y || px_x >= r.x + r.w || px_y >= r.y + r.h { return false }
+    let s = sty(e, x)
+    let any = false
+    for q in s.radius { if q.px != 0.0 || q.pct != 0.0 { any = true } }
+    if !any { return true }
+    let rad = radii(e, x)
+    if inset {
+        let cut: [f32; 8] = [x.b.l, x.b.t, x.b.r, x.b.t, x.b.r, x.b.b, x.b.l, x.b.b]
+        for i in 0u64..8 { rad[i] = fmax(rad[i] - cut[i], 0.0) }
+    }
+    let dx = px_x - r.x
+    let dy = px_y - r.y
+    let ex = r.x + r.w - px_x
+    let ey = r.y + r.h - px_y
+    corner(dx, dy, rad[0], rad[1]) && corner(ex, dy, rad[2], rad[3]) && corner(ex, ey, rad[4], rad[5]) && corner(dx, ey, rad[6], rad[7])
+}
+
+priv fn corner(dx: f32, dy: f32, rx: f32, ry: f32) -> bool {
+    if dx >= rx || dy >= ry { return true }
+    let a = (rx - dx) / rx
+    let b = (ry - dy) / ry
+    a * a + b * b <= 1.0
+}
+
+/// Border radii in pixels (top-left x, y, then clockwise), scaled down together where they don't fit.
+pub fn radii(e: Env, x: Bx) -> [f32; 8] {
+    let s = sty(e, x)
+    let r: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8 { r[i] = fmax(or0(px(e, s.radius[i], if i % 2 == 0 { x.w } else { x.h })), 0.0) }
+    let f: f32 = 1.0
+    if r[0] + r[2] > x.w { f = fmin(f, x.w / (r[0] + r[2])) }
+    if r[4] + r[6] > x.w { f = fmin(f, x.w / (r[4] + r[6])) }
+    if r[1] + r[7] > x.h { f = fmin(f, x.h / (r[1] + r[7])) }
+    if r[3] + r[5] > x.h { f = fmin(f, x.h / (r[3] + r[5])) }
+    if f < 1.0 { for i in 0u64..8 { r[i] = r[i] * f } }
+    r
+}
+
+/// The frontmost item under a viewport point.
+fn hit_item(mut t: Tree, e: Env, x: f32, y: f32, text_only: bool) -> Option<PaintItem> {
+    let p = t.paint(e)
+    let i = p.items.len()
+    while i > 0 {
+        i -= 1
+        let q = p.items[i]
+        if q.kind is .Push | .Pop | .Outline | .Marker | .Content { continue }
+        let .Some((lx, ly)) = p.xfs[q.xf].back(x, y) else { continue }
+        let target = q.b
+        let inside = false
+        if q.kind == .Frag {
+            let f = t.ifcs[t.b[q.b].ifc].frags[q.frag]
+            target = f.b
+            if t.b[f.b].kind == .Br { continue }
+            let r = Rect { x: q.x + f.x, y: q.y + f.y, w: f.w, h: f.h }
+            inside = lx >= r.x && ly >= r.y && lx < r.x + r.w && ly < r.y + r.h
+        } else {
+            let b = t.b[q.b]
+            inside = in_rounded(e, b, Rect { x: q.x, y: q.y, w: b.w, h: b.h }, false, lx, ly)
+        }
+        if !inside || elem_style(e, t.b[target]).inh.pointer_events_none { continue }
+        if !clipped_in(t, e, p, q.clip, x, y) { continue }
+        let _ = text_only
+        return .Some(q)
+    }
+    .None
+}
+
+/// Is the viewport point inside the clip and all of its parents?
+fn clipped_in(t: Tree, e: Env, p: Paint, clip: u32, x: f32, y: f32) -> bool {
+    let c = clip
+    while c != 0 {
+        let q = p.clips[c]
+        let .Some((lx, ly)) = p.xfs[q.xf].back(x, y) else { return false }
+        if !in_rounded(e, t.b[q.b], q.r, true, lx, ly) { return false }
+        c = q.parent
+    }
+    true
+}
+
+/// `elementFromPoint`: the frontmost element at a viewport point, 0 outside the viewport. Text and
+/// pseudo-elements answer with their element. Inside an svg this names the svg, not the shape.
+pub fn Tree.hit(mut t: Tree, e: Env, x: f32, y: f32) -> u32 {
+    if x < 0.0 || y < 0.0 || x >= t.vw || y >= t.vh { return 0 }
+    if hit_item(mut t, e, x, y, false) is .Some(q) {
+        if q.kind == .Frag { return t.b[t.ifcs[t.b[q.b].ifc].frags[q.frag].b].own }
+        return t.b[q.b].own
+    }
+    e.doc.html()
+}
+
+/// The element a click on the middle of `node` would land on: `node` itself, something inside it, or what
+/// covers it. 0 when the middle is outside the viewport or `node` has no box.
+pub fn Tree.topmost_at_center(mut t: Tree, e: Env, node: u32) -> u32 {
+    let l = t.client_rects(e, node)
+    for r in l {
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        return t.hit(e, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+    0
+}
+
+/// Every box as one line of text, indented by depth: kind, element, position in the document, size.
+pub fn Tree.dump(t: Tree, doc: dom.Doc) -> str {
+    let out = ""
+    dump_box(t, doc, 1, 0, 0.0, 0.0, mut out)
+    out
+}
+
+priv fn num(x: f32) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x.to_f64(), 2)
+    if s == "-0" { "0" } else { s }
+}
+
+priv fn dump_box(t: Tree, doc: dom.Doc, b: u32, depth: u64, ox: f32, oy: f32, mut out: str) {
+    let x = t.b[b]
+    let at_x = ox + x.x
+    let at_y = oy + x.y
+    if has(x.flags, OOF) {
+        let (a, z) = t.offset_from(b, 1)
+        at_x = a
+        at_y = z
+    }
+    for _ in 0..depth { out.push("  ") }
+    out.push("${x.kind}")
+    if has(x.flags, ANON) && x.kind != .Text { out.push(" (anonymous)") } else if x.kind == .Text { out.push(" \"${squeeze(t.raw_text(doc, b).to_owned())}\"") } else if b > 1 {
+        out.push(" <${doc.tag(x.node)}${if x.pseudo == .Before { "::before" } else if x.pseudo == .After { "::after" } else { "" }}>")
+    }
+    out.push(" ${num(at_x)},${num(at_y)} ${num(x.w)}x${num(x.h)}\n")
+    let inline = x.kind == .Inline
+    let c = x.first
+    while c != 0 {
+        dump_box(t, doc, c, depth + 1, if inline { ox } else { at_x }, if inline { oy } else { at_y }, mut out)
+        c = t.b[c].next
+    }
+}

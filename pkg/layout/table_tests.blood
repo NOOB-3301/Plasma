@@ -1,0 +1,66 @@
+/// Tables.
+namespace layout
+
+test "columns take their content's width and rows their tallest cell" {
+    let p = page_at("<table id=t><tr id=r><td id=a>aa</td><td id=b>bbbb</td></tr><tr><td id=c>c</td><td id=d style=\"h:30\">d</td></tr></table>", 400.0, 300.0)
+    assert p.all("t r a b c d") == "0 0 60 40, 0 0 60 10, 0 0 20 10, 20 0 40 10, 0 10 20 30, 20 10 40 30"
+}
+
+test "extra width goes to auto columns by their max-content width" {
+    let p = page_at("<table style=\"w:120\"><tr><td id=a>aa</td><td id=b>bbbb</td></tr></table><table style=\"w:100%\"><tr><td id=c style=\"w:100\"></td><td id=d>x</td></tr></table>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 40 10, 40 0 80 10"
+    assert p.all("c d") == "0 10 100 10, 100 10 300 10"
+}
+
+test "narrow tables shrink columns between min and max content" {
+    let p = page_at("<div style=\"w:50\"><table id=t><tr><td id=a>aa aa</td><td id=b>bb</td></tr></table></div>", 400.0, 300.0)
+    assert p.all("t a b") == "0 0 50 20, 0 0 30 20, 30 0 20 20"
+}
+
+test "spacing, padding and borders" {
+    let p = page_at("<table id=t style=\"border-spacing:2;border:1\"><tr id=r><td id=a style=\"padding:1\">a</td><td id=b style=\"padding:1\">b</td></tr></table>", 400.0, 300.0)
+    assert p.all("t r a b") == "0 0 32 18, 3 3 26 12, 3 3 12 12, 17 3 12 12"
+}
+
+test "colspan and rowspan" {
+    let p = page_at("<table><tr><td id=a colspan=2>aaaa</td><td id=b rowspan=2>b</td></tr><tr><td id=c>c</td><td id=d>d</td></tr></table>", 400.0, 300.0)
+    assert p.all("a b c d") == "0 0 40 10, 40 0 10 20, 0 10 20 10, 20 10 20 10"
+}
+
+test "vertical alignment of cells" {
+    let p = page_at("<table><tr><td style=\"h:50\"></td><td><i id=m>x</i></td><td style=\"vertical-align:top\"><i id=t>x</i></td><td style=\"vertical-align:bottom\"><i id=b>x</i></td><td style=\"vertical-align:baseline;font-size:20\"><i id=k>x</i></td><td style=\"vertical-align:baseline\"><i id=l>x</i></td></tr></table>", 400.0, 300.0)
+    assert p.all("m t b k l") == "0 20 10 10, 10 0 10 10, 20 40 10 10, 30 0 20 20, 50 8 10 10"
+}
+
+test "collapsed borders are shared" {
+    let p = page_at("<table id=t style=\"border-collapse:collapse\"><tr><td id=a style=\"border:2\">a</td><td id=b style=\"border:4\">b</td></tr></table>", 400.0, 300.0)
+    // Left edge 2, middle 4 (the wider wins), right 4; top and bottom 4 for the row.
+    assert p.all("t a b") == "0 0 30 18, 1 2 13 14, 14 2 14 14"
+    let e = p.t.table_edges(p.t.box_of(p.id("t")))
+    assert e.len() > 0
+}
+
+test "fixed layout divides what the first row leaves" {
+    let p = page_at("<table style=\"w:300;table-layout:fixed\"><tr><td id=a style=\"w:100\">a</td><td id=b>b</td><td id=c>cccccccccccccccccc</td></tr></table>", 400.0, 300.0)
+    assert p.all("a b c") == "0 0 100 10, 100 0 100 10, 200 0 100 10"
+}
+
+test "percent columns" {
+    let p = page_at("<table style=\"w:200\"><tr><td id=a style=\"w:25%\">a</td><td id=b>b</td></tr></table>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 50 10, 50 0 150 10"
+}
+
+test "header first, footer last, captions around the grid" {
+    let p = page_at("<table id=t><caption id=c>cap</caption><tfoot><tr><td id=f>f</td></tr></tfoot><tbody><tr><td id=b>b</td></tr></tbody><thead><tr><td id=h>h</td></tr></thead></table>", 400.0, 300.0)
+    assert p.all("t c h b f") == "0 0 30 40, 0 0 30 10, 0 10 30 10, 0 20 30 10, 0 30 30 10"
+}
+
+test "a taller table grows its rows" {
+    let p = page_at("<table style=\"h:60\"><tr><td id=a>a</td></tr><tr><td id=b>b</td></tr></table>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 10 30, 0 30 10 30"
+}
+
+test "parts without a table get one" {
+    let p = page_at("<div style=\"display:table-cell;padding:0 5\" id=a>aa</div><div style=\"display:table-cell\" id=b>b</div>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 30 10, 30 0 10 10"
+}

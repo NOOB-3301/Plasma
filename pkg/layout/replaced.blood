@@ -1,0 +1,247 @@
+/// Boxes that size themselves: images, svg and form controls.
+namespace layout
+
+/// Width over height, when the element has one.
+priv fn ratio_of(t: Tree, e: Env, b: u32, n: Natural) -> f32 {
+    let s = sty(e, t.b[b])
+    let own = natural_ratio(t, e, b, n)
+    if s.aspect_ratio is .Some(ar) && ar > 0.0 && (nan(own) || !s.aspect_auto) { return ar }
+    own
+}
+
+priv fn natural_ratio(t: Tree, e: Env, b: u32, n: Natural) -> f32 {
+    let node = t.b[b].node
+    let name = e.doc.nodes[node].name
+    if e.doc.nodes[node].ns == dom.Ns.Svg {
+        if e.doc.attr(node, dom.names.VIEWBOX) is .Some(v) {
+            let nums = numbers(v)
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 { return nums[2] / nums[3] }
+        }
+    } else if !(name is dom.names.IMG | dom.names.CANVAS | dom.names.VIDEO | dom.names.INPUT) {
+        return std.f32.NAN
+    } else if name == dom.names.INPUT && !e.doc.attr_is(node, dom.names.TYPE, "image") {
+        return std.f32.NAN
+    }
+    if n.w > 0.0 && n.h > 0.0 { n.w / n.h } else { std.f32.NAN }
+}
+
+/// Numbers separated by white space or commas.
+pub fn numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < s.len() && s.byte(j) != ' ' && s.byte(j) != ',' && s.byte(j) != '\n' && s.byte(j) != '\t' && s.byte(j) != '\r' { j += 1 }
+        let v = std.num.parse_f64(s[i..j]) ?? std.f64.NAN
+        if v.is_nan() { return out }
+        out.push(v.to_f32())
+        i = j
+    }
+    out
+}
+
+/// The border-box size of a replaced box (CSS 2.1, 10.3.2 and 10.4). `avail` is the room for its margin box.
+pub fn replaced_size(mut t: Tree, e: Env, b: u32, of: f32, cb_h: f32, avail: f32) -> (f32, f32) {
+    let s = sty(e, t.b[b])
+    let bh = t.b[b].bph()
+    let bv = t.b[b].bpv()
+    let n = natural(t, b)
+    let ar = ratio_of(t, e, b, n)
+    let keyword = s.width.kind is .MinContent | .MaxContent | .FitContent
+    let w = if keyword { std.f32.NAN } else { width_of(mut t, e, b, s.width, of, avail) - bh }
+    let h = height_len(e, t.b[b], s.height, cb_h) - bv
+    let lo_w: f32 = 0.0
+    let hi_w = std.f32.INFINITY
+    if s.max_width.kind != .None && !(s.max_width.kind is .MinContent | .MaxContent | .FitContent) {
+        let m = width_of(mut t, e, b, s.max_width, of, avail)
+        if !nan(m) { hi_w = m - bh }
+    }
+    if s.min_width.kind != .Auto && !(s.min_width.kind is .MinContent | .MaxContent | .FitContent) {
+        let m = width_of(mut t, e, b, s.min_width, of, avail)
+        if !nan(m) { lo_w = m - bh }
+    }
+    let lo_h: f32 = 0.0
+    let hi_h = std.f32.INFINITY
+    if s.max_height.kind != .None {
+        let m = height_len(e, t.b[b], s.max_height, cb_h)
+        if !nan(m) { hi_h = m - bv }
+    }
+    if s.min_height.kind != .Auto {
+        let m = height_len(e, t.b[b], s.min_height, cb_h)
+        if !nan(m) { lo_h = m - bv }
+    }
+    if nan(w) && nan(h) {
+        w = n.w
+        h = n.h
+        if !nan(ar) {
+            // An svg with only a viewBox takes the width it can get.
+            if nan(w) && nan(h) {
+                w = if nan(avail) { 300.0 } else { fmax(avail - bh - t.b[b].mh(), 0.0) }
+                h = w / ar
+            } else if nan(w) {
+                w = h * ar
+            } else if nan(h) || s.aspect_ratio is .Some(_) && !s.aspect_auto {
+                h = w / ar
+            }
+            let w2 = within(lo_w, hi_w, w)
+            if w2 != w { h = w2 / ar }
+            let h2 = within(lo_h, hi_h, h)
+            if h2 != h { w2 = within(lo_w, hi_w, h2 * ar) }
+            return (w2 + bh, h2 + bv)
+        }
+        if nan(w) { w = 300.0 }
+        if nan(h) { h = 150.0 }
+        return (within(lo_w, hi_w, w) + bh, within(lo_h, hi_h, h) + bv)
+    }
+    if nan(h) {
+        w = within(lo_w, hi_w, w)
+        h = if !nan(ar) { w / ar } else if nan(n.h) { 150.0 } else { n.h }
+        return (w + bh, within(lo_h, hi_h, h) + bv)
+    }
+    if nan(w) {
+        h = within(lo_h, hi_h, h)
+        w = if !nan(ar) { h * ar } else if nan(n.w) { 300.0 } else { n.w }
+        return (within(lo_w, hi_w, w) + bh, h + bv)
+    }
+    (within(lo_w, hi_w, w) + bh, within(lo_h, hi_h, h) + bv)
+}
+
+@inline priv fn within(lo: f32, hi: f32, v: f32) -> f32 { fmax(fmin(v, hi), lo) }
+
+/// The content size the element has by itself; NaN where it has none.
+priv fn natural(t: Tree, b: u32) -> Natural {
+    if t.controls.lookup(b) is .Some(n) { return n }
+    Natural { w: 0.0, h: 0.0 }
+}
+
+/// A non-negative number of pixels from a `width` or `height` attribute, NaN otherwise.
+priv fn attr_px(doc: dom.Doc, node: u32, name: u32) -> f32 {
+    let .Some(v) = doc.attr(node, name) else { return std.f32.NAN }
+    if v.ends_with("%") { return std.f32.NAN }
+    let i: u64 = 0
+    while i < v.len() && (v.byte(i) >= '0' && v.byte(i) <= '9' || v.byte(i) == '.') { i += 1 }
+    if i == 0 { return std.f32.NAN }
+    let rest: view str = v[i..]
+    let k = std.num.parse_f64(v[0..i]) ?? std.f64.NAN
+    if rest == "em" || rest == "rem" { return k.to_f32() * 16.0 }
+    k.to_f32()
+}
+
+priv fn width_in<F: Shaper>(t: Tree, mut f: F, fm: u32, s: str) -> f32 {
+    let out: Vec<Glyph> = []
+    f.shape(t.fonts[fm].font, s, mut out)
+}
+
+/// Finds the default content size of a replaced element and remembers it in `t.controls`.
+pub fn measure_control<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
+    let node = t.b[b].node
+    let st = s.get(node)
+    let fm = font_line(mut t, mut f, st.inh, s.pool)
+    t.b[b].fm = fm
+    let m = t.fonts[fm]
+    let none = std.f32.NAN
+    let n = Natural { w: 0.0, h: 0.0 }
+    if doc.nodes[node].ns == dom.Ns.Svg {
+        n = Natural { w: attr_px(doc, node, dom.names.WIDTH), h: attr_px(doc, node, dom.names.HEIGHT) }
+        t.controls.insert(b, n)
+        return
+    }
+    match doc.nodes[node].name {
+        dom.names.IMG => { if t.natural.lookup(node) is .Some(v) { n = v } }
+        dom.names.CANVAS => {
+            let w = attr_px(doc, node, dom.names.WIDTH)
+            let h = attr_px(doc, node, dom.names.HEIGHT)
+            n = Natural { w: if nan(w) { 300.0 } else { w }, h: if nan(h) { 150.0 } else { h } }
+        }
+        dom.names.VIDEO => { n = if t.natural.lookup(node) is .Some(v) { v } else { Natural { w: 300.0, h: 150.0 } } }
+        dom.names.IFRAME | dom.names.EMBED => { n = Natural { w: 300.0, h: 150.0 } }
+        dom.names.AUDIO => { n = Natural { w: 300.0, h: 54.0 } }
+        dom.names.PROGRESS => { n = Natural { w: m.size * 10.0, h: m.size } }
+        dom.names.METER => { n = Natural { w: m.size * 5.0, h: m.size } }
+        dom.names.TEXTAREA => {
+            let cols = attr_count(doc, node, dom.names.COLS, 20)
+            let rows = attr_count(doc, node, dom.names.ROWS, 2)
+            n = Natural { w: std.f32.ceil(m.avg_char * cols), h: m.line * rows }
+        }
+        dom.names.SELECT => { n = select_size(t, doc, s, mut f, node, fm) }
+        dom.names.INPUT => {
+            let kind = std.text.ascii_lower_str(doc.attr_or_empty(node, dom.names.TYPE).to_owned())
+            match kind {
+                "checkbox" | "radio" => { n = Natural { w: 13.0, h: 13.0 } }
+                "range" => { n = Natural { w: 129.0, h: 16.0 } }
+                "color" => { n = Natural { w: 44.0, h: 23.0 } }
+                "button" | "submit" | "reset" => {
+                    let label = if doc.attr(node, dom.names.VALUE) is .Some(v) { v.to_owned() } else if kind == "submit" { "Submit" } else if kind == "reset" { "Reset" } else { "" }
+                    n = Natural { w: width_in(t, mut f, fm, label), h: m.line }
+                }
+                "image" => { if t.natural.lookup(node) is .Some(v) { n = v } }
+                "file" => { n = Natural { w: m.zero * 34.0, h: m.line + 6.0 } }
+                "date" => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy") + 33.0, h: m.line } }
+                "time" => { n = Natural { w: width_in(t, mut f, fm, "--:-- --") + 33.0, h: m.line } }
+                "datetime-local" => { n = Natural { w: width_in(t, mut f, fm, "mm/dd/yyyy, --:-- --") + 33.0, h: m.line } }
+                "month" => { n = Natural { w: width_in(t, mut f, fm, "---------- ----") + 33.0, h: m.line } }
+                "week" => { n = Natural { w: width_in(t, mut f, fm, "Week --, ----") + 33.0, h: m.line } }
+                _ => {
+                    let size = attr_count(doc, node, dom.names.SIZE, 20)
+                    let w = std.f32.ceil(m.avg_char * size)
+                    if m.max_char > m.avg_char { w += m.max_char - m.avg_char }
+                    n = Natural { w, h: m.line }
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = none
+    t.controls.insert(b, n)
+}
+
+priv fn attr_count(doc: dom.Doc, node: u32, name: u32, default: i64) -> f32 {
+    if doc.attr(node, name) is .Some(v) && int_of(v) is .Some(k) && k > 0 { return k.to_f32() }
+    default.to_f32()
+}
+
+/// Space the drop-down arrow and the padding inside a select take beside the widest option.
+const SELECT_START: f32 = 4.0
+const SELECT_END: f32 = 19.0
+
+priv fn select_size<F: Shaper>(t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node: u32, fm: u32) -> Natural {
+    let widest: f32 = 0.0
+    let c = doc.next_in(node, node)
+    while c != 0 {
+        if doc.is_html(c, dom.names.OPTION) {
+            let label = if doc.attr(c, dom.names.LABEL) is .Some(l) && l.len() > 0 { l.to_owned() } else { squeeze(doc.text_content(c)) }
+            let w = width_in(t, mut f, fm, label)
+            if !doc.is_html(doc.nodes[c].parent, dom.names.SELECT) { w += 0.0 }
+            widest = fmax(widest, w)
+        }
+        c = doc.next_in(c, node)
+    }
+    let m = t.fonts[fm]
+    let multiple = doc.has_attr(node, dom.names.MULTIPLE)
+    let rows = attr_count(doc, node, dom.names.SIZE, if multiple { 4 } else { 1 })
+    if multiple || rows > 1.0 { return Natural { w: std.f32.ceil(widest) + 4.0, h: (m.ascent + m.descent + 1.0) * rows } }
+    let extra = if s.get(node).appearance_none { 0.0 } else { SELECT_START + SELECT_END }
+    Natural { w: std.f32.ceil(widest) + extra, h: m.line }
+}
+
+/// Strips and collapses white space, as an option's label does.
+pub fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 {
+            gap = true
+        } else {
+            if gap && out.len() > 0 { out.push_byte(' ') }
+            gap = false
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}

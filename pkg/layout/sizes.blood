@@ -1,0 +1,324 @@
+/// Turning symbolic lengths into border-box pixels: edges, widths, heights and their limits.
+namespace layout
+
+/// Pixels, or NaN for keywords and for percentages of an unknown length.
+@inline
+pub fn px(e: Env, l: css.Len, of: f32) -> f32 {
+    match l.kind {
+        .Px => l.px
+        .Pct => l.pct * of / 100.0
+        .Calc => if l.pct == 0.0 { l.px } else { l.px + l.pct * of / 100.0 }
+        .Math => {
+            if nan(of) && !e.styles.pool.has_pct(l) { return e.styles.pool.px(l, 0.0) }
+            if nan(of) { return of }
+            e.styles.pool.px(l, of)
+        }
+        _ => std.f32.NAN
+    }
+}
+
+
+@inline
+priv fn side(e: Env, l: css.Len, of: f32) -> f32 {
+    if l.kind == .Px { return l.px }
+    or0(px(e, l, of))
+}
+
+/// Resolves margin, border and padding against the containing block's width (NaN: percentages count as 0).
+pub fn set_edges(mut t: Tree, e: Env, b: u32, of: f32) {
+    let x = t.b[b]
+    if has(x.flags, EDGES) && (x.edge_w == of || (nan(of) && nan(x.edge_w))) { return }
+    let fl = (x.flags | EDGES) & ~(AUTO_L | AUTO_R | AUTO_T | AUTO_B)
+    t.b[b].edge_w = of
+    if has(x.flags, ANON) || x.kind is .Text | .Br {
+        t.b[b].flags = fl
+        return
+    }
+    let s = sty(e, x)
+    if x.kind is .Row | .RowGroup | .Column {
+        t.b[b].flags = fl
+        return
+    }
+    let bw = s.border_width
+    if x.kind != .Cell {
+        let m = s.margin
+        if m.left.kind == .Auto { fl = fl | AUTO_L }
+        if m.right.kind == .Auto { fl = fl | AUTO_R }
+        if m.top.kind == .Auto { fl = fl | AUTO_T }
+        if m.bottom.kind == .Auto { fl = fl | AUTO_B }
+        t.b[b].m = Sides { t: side(e, m.top, of), r: side(e, m.right, of), b: side(e, m.bottom, of), l: side(e, m.left, of) }
+    }
+    if x.kind is .Table | .Cell && s.inh.border_collapse {
+        // The table hands out collapsed borders itself.
+        if x.kind == .Cell { t.b[b].p = pads(e, s, of) }
+        t.b[b].flags = fl
+        return
+    }
+    t.b[b].b = Sides { t: bw.top, r: bw.right, b: bw.bottom, l: bw.left }
+    t.b[b].p = pads(e, s, of)
+    t.b[b].flags = fl
+}
+
+priv fn pads(e: Env, s: css.Computed, of: f32) -> Sides {
+    let p = s.padding
+    Sides { t: fmax(side(e, p.top, of), 0.0), r: fmax(side(e, p.right, of), 0.0), b: fmax(side(e, p.bottom, of), 0.0), l: fmax(side(e, p.left, of), 0.0) }
+}
+
+/// Horizontal border and padding.
+@inline pub fn Bx.bph(x: Bx) -> f32 { x.b.l + x.p.l + x.p.r + x.b.r }
+@inline pub fn Bx.bpv(x: Bx) -> f32 { x.b.t + x.p.t + x.p.b + x.b.b }
+@inline pub fn Bx.mh(x: Bx) -> f32 { x.m.l + x.m.r }
+@inline pub fn Bx.mv(x: Bx) -> f32 { x.m.t + x.m.b }
+
+/// A `width`-like length as a border-box width; NaN for `auto` and unknown percentages. `avail` is the
+/// room the margin box has, for `fit-content`.
+pub fn width_of(mut t: Tree, e: Env, b: u32, l: css.Len, of: f32, avail: f32) -> f32 {
+    match l.kind {
+        .Auto | .None | .Normal => std.f32.NAN
+        .MinContent => { intrinsic(mut t, e, b); t.b[b].min_c }
+        .MaxContent => { intrinsic(mut t, e, b); t.b[b].max_c }
+        .FitContent => { intrinsic(mut t, e, b); fit(t.b[b].min_c, t.b[b].max_c, avail - t.b[b].mh()) }
+        _ => {
+            let v = px(e, l, of)
+            if nan(v) { return v }
+            let bp = t.b[b].bph()
+            if border_box(e, t.b[b]) { fmax(v, bp) } else { fmax(v, 0.0) + bp }
+        }
+    }
+}
+
+@inline priv fn border_box(e: Env, x: Bx) -> bool { sty(e, x).box_sizing == css.BoxSizing.BorderBox || x.kind == .Table && !has(x.flags, ANON) && is_table_tag(e, x) }
+
+/// `<table>` counts its border in `width` whatever box-sizing says; the UA sheet states it as border-box.
+priv fn is_table_tag(e: Env, x: Bx) -> bool { x.pseudo == .None && e.doc.is_html(x.node, dom.names.TABLE) }
+
+/// Shrink-to-fit.
+@inline pub fn fit(min_c: f32, max_c: f32, room: f32) -> f32 { fmin(max_c, fmax(min_c, room)) }
+
+/// Applies min-width and max-width to a border-box width.
+pub fn clamp_w(mut t: Tree, e: Env, b: u32, w: f32, of: f32, avail: f32) -> f32 {
+    let s = sty(e, t.b[b])
+    let r = w
+    if s.max_width.kind != .None {
+        let m = width_of(mut t, e, b, s.max_width, of, avail)
+        if !nan(m) && r > m { r = m }
+    }
+    if s.min_width.kind != .Auto {
+        let m = width_of(mut t, e, b, s.min_width, of, avail)
+        if !nan(m) && r < m { r = m }
+    }
+    fmax(r, t.b[b].bph())
+}
+
+/// The used border-box width in a block or inline context. `avail` is the room for the margin box and
+/// `of` what percentages refer to. `shrink`: an auto width hugs the content instead of filling.
+pub fn used_width(mut t: Tree, e: Env, b: u32, of: f32, avail: f32, shrink: bool, cb_h: f32) -> f32 {
+    if t.b[b].kind == .Replaced { return replaced_size(mut t, e, b, of, cb_h, avail).0 }
+    let s = sty(e, t.b[b])
+    let w = width_of(mut t, e, b, s.width, of, avail)
+    if nan(w) {
+        if s.aspect_ratio is .Some(ar) && ar > 0.0 {
+            let h = height_len(e, t.b[b], s.height, cb_h)
+            if !nan(h) { w = by_ratio(e, t.b[b], ar, h, true) }
+        }
+    }
+    if nan(w) {
+        if shrink || has(t.b[b].flags, SHRINK) {
+            intrinsic(mut t, e, b)
+            w = fit(t.b[b].min_c, t.b[b].max_c, avail - t.b[b].mh())
+        } else {
+            w = avail - t.b[b].mh()
+        }
+    }
+    if s.max_width.kind == .None && s.min_width.kind == .Auto {
+        w = fmax(w, t.b[b].bph())
+    } else {
+        w = clamp_w(mut t, e, b, w, of, avail)
+    }
+    if t.b[b].kind == .Table && !(s.table_fixed && s.width.kind != .Auto) {
+        intrinsic(mut t, e, b)
+        w = fmax(w, t.b[b].min_c)
+    }
+    w
+}
+
+/// The other side of a box with `aspect-ratio`, border box to border box.
+pub fn by_ratio(e: Env, x: Bx, ar: f32, v: f32, from_height: bool) -> f32 {
+    let s = sty(e, x)
+    let bb = s.box_sizing == css.BoxSizing.BorderBox && !s.aspect_auto
+    if from_height {
+        if bb { return fmax(v * ar, x.bph()) }
+        return fmax(v - x.bpv(), 0.0) * ar + x.bph()
+    }
+    if bb { return fmax(v / ar, x.bpv()) }
+    fmax(v - x.bph(), 0.0) / ar + x.bpv()
+}
+
+/// A `height`-like length as a border-box height, NaN when it depends on the content.
+pub fn height_len(e: Env, x: Bx, l: css.Len, cb_h: f32) -> f32 {
+    let v = px(e, l, cb_h)
+    if nan(v) { return v }
+    if border_box(e, x) { fmax(v, x.bpv()) } else { fmax(v, 0.0) + x.bpv() }
+}
+
+/// Height constraints from the style, for a box whose border-box width is `w`.
+pub fn height_cons(mut t: Tree, e: Env, b: u32, w: f32, cb_h: f32) -> Cons {
+    let x = t.b[b]
+    let s = sty(e, x)
+    let c = Cons { w }
+    if s.height.kind == .Auto && s.min_height.kind == .Auto && s.max_height.kind == .None && s.aspect_ratio is .None {
+        return c
+    }
+    c.h = height_len(e, x, s.height, cb_h)
+    if s.max_height.kind != .None {
+        let m = height_len(e, x, s.max_height, cb_h)
+        if !nan(m) { c.max_h = m }
+    }
+    if s.min_height.kind != .Auto {
+        let m = height_len(e, x, s.min_height, cb_h)
+        if !nan(m) { c.min_h = m }
+    }
+    if nan(c.h) && x.kind != .Replaced && s.aspect_ratio is .Some(ar) && ar > 0.0 {
+        c.h = by_ratio(e, x, ar, w, false)
+        c.soft = s.overflow_y == css.Overflow.Visible && s.min_height.kind == .Auto
+    }
+    if !nan(c.h) { c.h = fmax(fmin(c.h, c.max_h), c.min_h) }
+    c
+}
+
+/// Does the box's own height, or a limit on it, refer to the containing block's height?
+pub fn height_pct(e: Env, x: Bx) -> bool {
+    let s = sty(e, x)
+    let p = e.styles.pool
+    s.height.kind != .Auto && p.has_pct(s.height) || s.min_height.kind != .Auto && p.has_pct(s.min_height)
+        || s.max_height.kind != .None && p.has_pct(s.max_height)
+}
+
+// --- intrinsic widths -------------------------------------------------------------------------------
+
+/// Computes min-content and max-content border-box widths of the content, unless they are known.
+pub fn intrinsic(mut t: Tree, e: Env, b: u32) {
+    let x = t.b[b]
+    if has(x.flags, INTRINSIC) { return }
+    if !has(x.flags, EDGES) { set_edges(mut t, e, b, std.f32.NAN) }
+    let s = sty(e, x)
+    let r: (f32, f32) = (0.0, 0.0)
+    if s.contain_size || s.container is .InlineSize | .Size {
+        r = (0.0, 0.0)
+    } else {
+        r = match x.kind {
+            .Replaced => {
+                let w = replaced_size(mut t, e, b, std.f32.NAN, std.f32.NAN, std.f32.NAN).0 - t.b[b].bph()
+                (w, w)
+            }
+            .Flex => flex_intrinsic(mut t, e, b)
+            .Grid => grid_intrinsic(mut t, e, b)
+            .Table => table_intrinsic(mut t, e, b)
+            _ => if has(x.flags, INLINES) { inline_intrinsic(mut t, e, b) } else { block_intrinsic(mut t, e, b) }
+        }
+    }
+    if s.column_count > 1 && x.kind == .Block {
+        let n = s.column_count.to_f32()
+        let gap = column_gap(e, x, std.f32.NAN) * (n - 1.0)
+        r = (r.0 * n + gap, r.1 * n + gap)
+    }
+    // A table with collapsed borders knows its border only now.
+    let bp = t.b[b].bph()
+    t.b[b].min_c = r.0 + bp
+    t.b[b].max_c = fmax(r.0, r.1) + bp
+    t.b[b].flags = t.b[b].flags | INTRINSIC
+}
+
+priv fn block_intrinsic(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let floats: f32 = 0.0
+    let c = t.b[b].first
+    while c != 0 {
+        let fl = t.b[c].flags
+        if !has(fl, OOF) && t.b[c].kind != .Column {
+            let (a, z) = contribution(mut t, e, c)
+            lo = fmax(lo, a)
+            if has(fl, FLOAT) {
+                if sty(e, t.b[c]).clear != css.Clear.None { floats = 0.0 }
+                floats += z
+            } else {
+                hi = fmax(hi, z + (if has(fl, BFC) { floats } else { 0.0 }))
+                hi = fmax(hi, floats)
+                floats = 0.0
+            }
+        }
+        c = t.b[c].next
+    }
+    (lo, fmax(hi, floats))
+}
+
+/// What a box adds to its container's min-content and max-content width: its margin box, with `width`
+/// and its limits taken into account and percentages ignored.
+pub fn contribution(mut t: Tree, e: Env, b: u32) -> (f32, f32) {
+    let none = std.f32.NAN
+    set_edges(mut t, e, b, none)
+    let s = sty(e, t.b[b])
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    if t.b[b].kind == .Replaced {
+        let w = replaced_size(mut t, e, b, none, none, none).0
+        hi = w
+        // A percentage lets a replaced box shrink to nothing.
+        let pool = e.styles.pool
+        lo = if pool.has_pct(s.width) || (s.max_width.kind != .None && pool.has_pct(s.max_width)) { t.b[b].bph() } else { w }
+        if s.min_width.kind != .Auto {
+            let m = width_of(mut t, e, b, s.min_width, none, none)
+            if !nan(m) { lo = fmax(lo, m) }
+        }
+    } else {
+        let w = width_of(mut t, e, b, s.width, none, std.f32.INFINITY)
+        if nan(w) && s.aspect_ratio is .Some(ar) {
+            let h = height_len(e, t.b[b], s.height, none)
+            if !nan(h) { w = by_ratio(e, t.b[b], ar, h, true) }
+        }
+        if nan(w) || t.b[b].kind == .Table {
+            intrinsic(mut t, e, b)
+            lo = t.b[b].min_c
+            hi = t.b[b].max_c
+            if !nan(w) {
+                lo = fmax(lo, w)
+                hi = lo
+            }
+        } else {
+            lo = w
+            hi = w
+        }
+        if s.max_width.kind != .None {
+            let m = width_of(mut t, e, b, s.max_width, none, std.f32.INFINITY)
+            if !nan(m) {
+                lo = fmin(lo, m)
+                hi = fmin(hi, m)
+            }
+        }
+        if s.min_width.kind != .Auto {
+            let m = width_of(mut t, e, b, s.min_width, none, std.f32.INFINITY)
+            if !nan(m) {
+                lo = fmax(lo, m)
+                hi = fmax(hi, m)
+            }
+        }
+    }
+    let m = t.b[b].mh()
+    (lo + m, hi + m)
+}
+
+/// `gap` between columns of a grid or flex container (`normal` is 0 there and 1em between text columns).
+pub fn column_gap(e: Env, x: Bx, of: f32) -> f32 {
+    let g = sty(e, x).column_gap
+    if g.kind == .Normal { return if x.kind == .Block { elem_style(e, x).inh.font_size } else { 0.0 } }
+    side(e, g, of)
+}
+
+pub fn row_gap(e: Env, x: Bx, of: f32) -> f32 {
+    let g = sty(e, x).row_gap
+    if g.kind == .Normal { 0.0 } else { side(e, g, of) }
+}
+
+/// `x`, or 0 when it is auto or unknown.
+@inline pub fn or0(x: f32) -> f32 { if nan(x) { 0.0 } else { x } }

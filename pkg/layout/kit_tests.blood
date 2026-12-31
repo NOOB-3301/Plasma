@@ -1,0 +1,425 @@
+/// Test pages without the HTML parser, the cascade or real fonts: a small markup reader, inline styles
+/// only, and a font whose every character is as wide as the font size (ascent 0.8, descent 0.2).
+namespace layout
+
+pub struct Ahem { pub sizes: Vec<(f32, f32)> = [], pub shaped: u64 = 0 }
+
+impl Shaper for Ahem {
+    fn font(mut f: Self, inh: css.Inherited, pool: css.Pool) -> u32 {
+        for i in 0..f.sizes.len() { if f.sizes[i].0 == inh.font_size && f.sizes[i].1 == inh.letter_spacing { return i.to_u32() } }
+        f.sizes.push((inh.font_size, inh.letter_spacing))
+        (f.sizes.len() - 1).to_u32()
+    }
+    fn metrics(mut f: Self, font: u32) -> Metrics {
+        let s = f.sizes[font].0
+        Metrics { ascent: s * 0.8, descent: s * 0.2, line: s, x_height: s * 0.5, zero: s, space: s, avg_char: s, max_char: s }
+    }
+    fn shape(mut f: Self, font: u32, text: [u8], mut out: Vec<Glyph>) -> f32 {
+        f.shaped += 1
+        let (s, ls) = f.sizes[font]
+        let n: f32 = 0.0
+        for i in 0..text.len() {
+            if text[i] >= 128 && text[i] < 192 { continue }
+            out.push(Glyph { at: i.to_u32(), adv: s + ls, gid: text[i].to_u32() })
+            n += s + ls
+        }
+        n
+    }
+}
+
+/// A page laid out for a test.
+pub struct Page {
+    pub doc: dom.Doc
+    pub styles: css.Styles
+    pub fonts: Ahem
+    pub t: Tree
+    pub init: css.Computed
+    pub w: f32
+    pub h: f32
+}
+
+pub fn page(html: str) -> Page { page_at(html, 800.0, 600.0) }
+
+/// Lays out the markup as the body of a document. Body has no margin and a 10px font.
+pub fn page_at(html: str, w: f32, h: f32) -> Page {
+    let p = Page { doc: dom.Doc.new(), styles: css.Styles.new(), fonts: Ahem {}, t: Tree.new(), init: css.Computed.initial(), w, h }
+    let root = p.doc.new_element(dom.names.HTML, .Html)
+    p.doc.append(p.doc.root, root)
+    let hs = css.Computed.initial()
+    hs.display = .Block
+    hs.inh.font_size = 10.0
+    p.styles.set(root, hs)
+    let body = p.doc.new_element(dom.names.BODY, .Html)
+    p.doc.append(root, body)
+    p.styles.set(body, hs)
+    p.fill(body, html)
+    p.relayout()
+    p
+}
+
+pub fn Page.relayout(mut p: Page) { p.t.update(mut p.doc, p.styles, mut p.fonts, p.w, p.h) }
+
+/// Appends parsed markup to `parent`.
+pub fn Page.fill(mut p: Page, parent: u32, html: str) {
+    let stack: Vec<u32> = [parent]
+    let i: u64 = 0
+    while i < html.len() {
+        if html.byte(i) != '<' {
+            let j = i
+            while j < html.len() && html.byte(j) != '<' { j += 1 }
+            let n = p.doc.new_text(unescape(html[i..j].clone()).clone())
+            p.doc.append(stack[stack.len() - 1], n)
+            i = j
+            continue
+        }
+        let j = html.find_from(">", i) ?? html.len()
+        if html.byte(i + 1) == '/' {
+            stack.truncate(stack.len() - 1)
+            i = j + 1
+            continue
+        }
+        let k = i + 1
+        while k < j && html.byte(k) != ' ' && html.byte(k) != '/' { k += 1 }
+        let tag = html[i + 1..k]
+        let name = p.doc.atoms.intern(tag)
+        let n = p.doc.new_element(name, if tag == "svg" { .Svg } else { .Html })
+        let css_text = ""
+        while k < j {
+            while k < j && (html.byte(k) == ' ' || html.byte(k) == '/') { k += 1 }
+            if k >= j { break }
+            let a = k
+            while k < j && html.byte(k) != '=' && html.byte(k) != ' ' { k += 1 }
+            let key = html[a..k]
+            let val = ""
+            if k < j && html.byte(k) == '=' {
+                k += 1
+                let quoted = html.byte(k) == '"'
+                if quoted { k += 1 }
+                let v = k
+                while k < j && (if quoted { html.byte(k) != '"' } else { html.byte(k) != ' ' }) { k += 1 }
+                val = html[v..k].clone()
+                if quoted { k += 1 }
+            }
+            if key == "style" { css_text = val.clone() } else { p.doc.set_attr(n, p.doc.atoms.intern(key), val.clone()) }
+        }
+        let up = stack[stack.len() - 1]
+        p.style(n, up, tag, css_text)
+        p.doc.append(up, n)
+        if !(tag is "br" | "img" | "input" | "wbr" | "col" | "hr") && html.byte(j - 1) != '/' { stack.push(n) }
+        i = j + 1
+    }
+}
+
+priv fn unescape(s: str) -> str { s.replace("&nbsp;", "\u{a0}").replace("&shy;", "\u{ad}").replace("&lt;", "<").replace("&zwsp;", "\u{200b}") }
+
+/// Sets an element's style from its tag, its parent's inherited values and declarations.
+pub fn Page.style(mut p: Page, n: u32, parent: u32, tag: str, decl: str) {
+    let c = css.Computed.initial()
+    if parent != 0 && p.styles.has(parent) { c.inh = p.styles.get(parent).inh }
+    c.display = match tag {
+        "span" | "a" | "b" | "i" | "em" | "code" | "label" | "img" | "svg" | "br" | "wbr" | "sup" => .Inline
+        "button" | "input" | "select" | "textarea" => .InlineBlock
+        "table" => .Table
+        "tr" => .TableRow
+        "td" | "th" => .TableCell
+        "tbody" => .TableRowGroup
+        "thead" => .TableHeaderGroup
+        "tfoot" => .TableFooterGroup
+        "caption" => .TableCaption
+        "col" => .TableColumn
+        "colgroup" => .TableColumnGroup
+        "li" => .ListItem
+        _ => .Block
+    }
+    if tag == "table" { c.box_sizing = .BorderBox }
+    if tag is "td" | "th" | "tr" | "tbody" { c.vertical_align = .Middle }
+    if tag == "button" { c.inh.text_align = .Center }
+    for d in decl.split(";") {
+        let at = d.find(":") ?? 0
+        if at > 0 { apply(mut p.styles.pool, mut c, d[0..at].trim(), d[at + 1..].trim()) }
+    }
+    p.styles.set(n, c)
+}
+
+/// Changes an element's inline style after layout, the way a restyle reports it.
+pub fn Page.restyle(mut p: Page, n: u32, decl: str) {
+    let tag = p.doc.tag(n).to_owned()
+    p.style(n, p.doc.nodes[n].parent, tag, decl)
+    p.styles.changes = [css.Change { node: n, what: css.LAYOUT }]
+    p.t.restyled(mut p.doc, p.styles)
+}
+
+pub fn len_of(s: str) -> css.Len {
+    match s {
+        "auto" => { return css.Len { kind: .Auto } }
+        "none" => { return css.Len { kind: .None } }
+        "normal" => { return css.Len { kind: .Normal } }
+        "min-content" => { return css.Len { kind: .MinContent } }
+        "max-content" | "content" => { return css.Len { kind: .MaxContent } }
+        "fit-content" => { return css.Len { kind: .FitContent } }
+        _ => {}
+    }
+    if s.ends_with("%") { return css.Len { kind: .Pct, pct: f(s[0..s.len() - 1]) } }
+    if s.ends_with("fr") { return css.Len { kind: .Fr, px: f(s[0..s.len() - 2]) } }
+    if s.ends_with("px") { return css.Len { px: f(s[0..s.len() - 2]) } }
+    css.Len { px: f(s) }
+}
+
+priv fn f(s: str) -> f32 { (std.num.parse_f64(s) ?? std.f64.NAN).to_f32() }
+
+priv fn four(v: str) -> css.Edges<css.Len> {
+    let l: Vec<css.Len> = [len_of(x) for x in v.split(" ")]
+    match l.len() {
+        1 => css.Edges.all(l[0])
+        2 => css.Edges { top: l[0], right: l[1], bottom: l[0], left: l[1] }
+        3 => css.Edges { top: l[0], right: l[1], bottom: l[2], left: l[1] }
+        _ => css.Edges { top: l[0], right: l[1], bottom: l[2], left: l[3] }
+    }
+}
+
+priv fn align_of(v: str) -> css.Align {
+    match v {
+        "auto" => .Auto
+        "normal" => .Normal
+        "start" => .Start
+        "end" => .End
+        "flex-start" => .FlexStart
+        "flex-end" => .FlexEnd
+        "center" => .Center
+        "baseline" => .Baseline
+        "stretch" => .Stretch
+        "space-between" => .SpaceBetween
+        "space-around" => .SpaceAround
+        "space-evenly" => .SpaceEvenly
+        "left" => .Left
+        "right" => .Right
+        _ => .Normal
+    }
+}
+
+/// `100px 1fr [name] repeat(auto-fill,50px)`; no spaces inside parentheses.
+priv fn tracks_of(v: str) -> css.TrackList {
+    let r = css.TrackList {}
+    if v == "subgrid" { return css.TrackList { subgrid: true } }
+    let names: Vec<str> = []
+    for w in v.split(" ") {
+        if w.starts_with("[") {
+            names.push(w[1..w.len() - 1].clone())
+        } else if w.starts_with("repeat(auto") {
+            let at = w.find(",") ?? 0
+            r.auto_fill = .Some(css.Repeat { at: r.tracks.len(), fit: w.starts_with("repeat(auto-fit"), tracks: [track(w[at + 1..w.len() - 1])] })
+        } else if w.starts_with("repeat(") {
+            let at = w.find(",") ?? 0
+            for _ in 0..(std.num.parse_u64(w[7..at]) ?? 1) { r.tracks.push(track(w[at + 1..w.len() - 1])) }
+        } else {
+            let k = track(w)
+            k.names = std.mem.replace(mut names, [])
+            r.tracks.push(move k)
+        }
+    }
+    r.end_names = move names
+    r
+}
+
+priv fn track(w: str) -> css.Track {
+    if w.starts_with("minmax(") {
+        let at = w.find(",") ?? 0
+        return css.Track { min: len_of(w[7..at]), max: len_of(w[at + 1..w.len() - 1]) }
+    }
+    if w.starts_with("fit-content(") {
+        let l = len_of(w[12..w.len() - 1])
+        return css.Track { min: css.Len { kind: .Auto }, max: css.Len { kind: .FitContent, px: l.px, pct: l.pct } }
+    }
+    css.Track { min: len_of(w), max: len_of(w) }
+}
+
+priv fn line(v: str) -> css.GridLine {
+    if v == "auto" { return css.GridLine {} }
+    if v.starts_with("span ") { return css.GridLine { kind: .Span, n: f(v[5..]).to_i32() } }
+    let n = std.num.parse_i64(v) ?? 0
+    if n != 0 { return css.GridLine { kind: .Line, n: n.to_i32() } }
+    css.GridLine { kind: .Named, name: v.clone() }
+}
+
+priv fn pair(v: str) -> (css.GridLine, css.GridLine) {
+    let at = v.find("/") ?? 0
+    if at == 0 {
+        let l = line(v)
+        return if l.kind == .Named { (l.clone(), l) } else { (l, css.GridLine {}) }
+    }
+    (line(v[0..at].trim()), line(v[at + 1..].trim()))
+}
+
+priv fn border(v: str) -> css.Len { len_of(v.split(" ")[0]) }
+
+priv fn over(v: str) -> css.Overflow { match v { "hidden" => .Hidden, "auto" => .Auto, "scroll" => .Scroll, "clip" => .Clip, _ => .Visible } }
+
+fn apply(mut pool: css.Pool, mut c: css.Computed, k: str, v: str) {
+    match k {
+        "display" => {
+            c.display = match v {
+                "none" => .None
+                "contents" => .Contents
+                "block" => .Block
+                "flow-root" => .FlowRoot
+                "inline" => .Inline
+                "inline-block" => .InlineBlock
+                "flex" => .Flex
+                "inline-flex" => .InlineFlex
+                "grid" => .Grid
+                "inline-grid" => .InlineGrid
+                "table" => .Table
+                "table-cell" => .TableCell
+                "table-row" => .TableRow
+                _ => .Block
+            }
+        }
+        "position" => { c.position = match v { "relative" => .Relative, "absolute" => .Absolute, "fixed" => .Fixed, "sticky" => .Sticky, _ => .Static } }
+        "float" => { c.float = if v == "left" { .Left } else { .Right } }
+        "clear" => { c.clear = match v { "left" => .Left, "right" => .Right, _ => .Both } }
+        "box-sizing" => { c.box_sizing = if v == "border-box" { .BorderBox } else { .ContentBox } }
+        "overflow" => {
+            c.overflow_x = over(v)
+            c.overflow_y = c.overflow_x
+        }
+        "overflow-x" => { c.overflow_x = over(v) }
+        "z-index" => { c.z_index = .Some(f(v).to_i32()) }
+        "opacity" => { c.opacity = f(v) }
+        "w" | "width" => { c.width = len_of(v) }
+        "h" | "height" => { c.height = len_of(v) }
+        "min-width" => { c.min_width = len_of(v) }
+        "min-height" => { c.min_height = len_of(v) }
+        "max-width" => { c.max_width = len_of(v) }
+        "max-height" => { c.max_height = len_of(v) }
+        "aspect-ratio" => {
+            c.aspect_ratio = .Some(f(v))
+            c.aspect_auto = false
+        }
+        "inset" => { c.inset = four(v) }
+        "left" => { c.inset.left = len_of(v) }
+        "right" => { c.inset.right = len_of(v) }
+        "top" => { c.inset.top = len_of(v) }
+        "bottom" => { c.inset.bottom = len_of(v) }
+        "margin" => { c.margin = four(v) }
+        "margin-left" => { c.margin.left = len_of(v) }
+        "margin-right" => { c.margin.right = len_of(v) }
+        "margin-top" => { c.margin.top = len_of(v) }
+        "margin-bottom" => { c.margin.bottom = len_of(v) }
+        "padding" => { c.padding = four(v) }
+        "border" => {
+            let l = four(v)
+            c.border_width = css.Edges { top: l.top.px, right: l.right.px, bottom: l.bottom.px, left: l.left.px }
+            c.border_style = css.Edges.all(css.BorderStyle.Solid)
+        }
+        "radius" => { for i in 0u64..8 { c.radius[i] = len_of(v) } }
+        "flex-direction" => { c.flex_direction = match v { "column" => .Column, "row-reverse" => .RowReverse, "column-reverse" => .ColumnReverse, _ => .Row } }
+        "flex-wrap" => { c.flex_wrap = match v { "wrap" => .Wrap, "wrap-reverse" => .WrapReverse, _ => .NoWrap } }
+        "flex" => {
+            let l = v.split(" ")
+            c.flex_grow = f(l[0])
+            c.flex_shrink = if l.len() > 1 { f(l[1]) } else { 1.0 }
+            c.flex_basis = if l.len() > 2 { len_of(l[2]) } else { css.Len { kind: .Pct } }
+        }
+        "flex-grow" => { c.flex_grow = f(v) }
+        "flex-shrink" => { c.flex_shrink = f(v) }
+        "flex-basis" => { c.flex_basis = len_of(v) }
+        "order" => { c.order = f(v).to_i32() }
+        "align-items" => { c.align_items = align_of(v) }
+        "align-self" => { c.align_self = align_of(v) }
+        "align-content" => { c.align_content = align_of(v) }
+        "justify-items" => { c.justify_items = align_of(v) }
+        "justify-self" => { c.justify_self = align_of(v) }
+        "justify-content" => { c.justify_content = align_of(v) }
+        "gap" => {
+            c.row_gap = len_of(v.split(" ")[0])
+            c.column_gap = if v.contains(" ") { len_of(v.split(" ")[1]) } else { c.row_gap }
+        }
+        "vertical-align" => {
+            c.vertical_align = match v { "top" => .Top, "middle" => .Middle, "bottom" => .Bottom, "text-top" => .TextTop, "text-bottom" => .TextBottom, "sub" => .Sub, "super" => .Super, "baseline" => .Baseline, _ => .Length }
+            if c.vertical_align == .Length { c.vertical_align_len = len_of(v) }
+        }
+        "table-layout" => { c.table_fixed = v == "fixed" }
+        "translate" => { c.transform = pool.add_transform([css.TransformOp.Translate(len_of(v.split(" ")[0]), len_of(v.split(" ")[1]))]) }
+        "scale" => { c.transform = pool.add_transform([css.TransformOp.Scale(f(v), f(v))]) }
+        "rotate" => { c.transform = pool.add_transform([css.TransformOp.Rotate(f(v))]) }
+        "columns" => { c.column_count = f(v).to_u32() }
+        "text-overflow" => { c.text_overflow = .Ellipsis }
+        "line-clamp" => { c.line_clamp = f(v).to_u32() }
+        "font-size" => { c.inh.font_size = f(v) }
+        "line-height" => { c.inh.line_height = if v.ends_with("px") { len_of(v) } else if v == "normal" { css.Len { kind: .Normal } } else { css.Len { kind: .Pct, pct: f(v) * 100.0 } } }
+        "letter-spacing" => { c.inh.letter_spacing = f(v) }
+        "text-align" => { c.inh.text_align = match v { "center" => .Center, "right" => .Right, "justify" => .Justify, "end" => .End, "left" => .Left, _ => .Start } }
+        "text-indent" => { c.inh.text_indent = len_of(v) }
+        "text-transform" => { c.inh.text_transform = match v { "uppercase" => .Uppercase, "lowercase" => .Lowercase, _ => .Capitalize } }
+        "white-space" => { c.inh.white_space = match v { "nowrap" => .NoWrap, "pre" => .Pre, "pre-wrap" => .PreWrap, "pre-line" => .PreLine, "break-spaces" => .BreakSpaces, _ => .Normal } }
+        "word-break" => { c.inh.word_break = match v { "break-all" => .BreakAll, "keep-all" => .KeepAll, "break-word" => .BreakWord, _ => .Normal } }
+        "overflow-wrap" => { c.inh.overflow_wrap = match v { "break-word" => .BreakWord, "anywhere" => .Anywhere, _ => .Normal } }
+        "direction" => { c.inh.direction = if v == "rtl" { .Rtl } else { .Ltr } }
+        "visibility" => { c.inh.visibility = if v == "hidden" { .Hidden } else { .Visible } }
+        "pointer-events" => { c.inh.pointer_events_none = v == "none" }
+        "list-style" => { c.inh.list_style = match v { "none" => .None, "decimal" => .Decimal, _ => .Disc } }
+        "border-collapse" => { c.inh.border_collapse = v == "collapse" }
+        "border-spacing" => {
+            c.inh.border_spacing_x = f(v)
+            c.inh.border_spacing_y = f(v)
+        }
+        "caption-side" => { c.inh.caption_bottom = v == "bottom" }
+        "columns-tpl" => { change_grid(mut pool, mut c, { mut g => g.columns = tracks_of(v) }) }
+        "rows-tpl" => { change_grid(mut pool, mut c, { mut g => g.rows = tracks_of(v) }) }
+        "auto-rows" => { change_grid(mut pool, mut c, { mut g => g.auto_rows = tracks_of(v).tracks.clone() }) }
+        "auto-columns" => { change_grid(mut pool, mut c, { mut g => g.auto_columns = tracks_of(v).tracks.clone() }) }
+        "auto-flow" => { change_grid(mut pool, mut c, { mut g => g.flow = match v { "column" => .Column, "dense" => .RowDense, "column dense" => .ColumnDense, _ => .Row } }) }
+        "areas" => { change_grid(mut pool, mut c, { mut g => g.areas = [r.split(" ") for r in v.split("|")] }) }
+        "col" => {
+            let (a, z) = pair(v)
+            change_grid(mut pool, mut c, { mut g => { g.column_start = a.clone(); g.column_end = z.clone() } })
+        }
+        "row" => {
+            let (a, z) = pair(v)
+            change_grid(mut pool, mut c, { mut g => { g.row_start = a.clone(); g.row_end = z.clone() } })
+        }
+        "area" => {
+            let l = line(v)
+            change_grid(mut pool, mut c, { mut g => { g.row_start = l.clone(); g.row_end = l.clone(); g.column_start = l.clone(); g.column_end = l.clone() } })
+        }
+        _ => { assert k == "a known property" }
+    }
+}
+
+priv fn change_grid(mut pool: css.Pool, mut c: css.Computed, set: (mut css.GridStyle) -> ()) {
+    let g = pool.grid(c.grid).to_owned()
+    set(mut g)
+    c.grid = pool.add_grid(move g)
+}
+
+/// The element with this id.
+pub fn Page.id(p: Page, id: str) -> u32 {
+    let a = p.doc.atoms.lookup(id) ?? 0
+    p.doc.peek_id(a)
+}
+
+/// "x y w h" of an element's bounding rectangle, two decimals at most.
+pub fn Page.at(mut p: Page, id: str) -> str {
+    let n = p.id(id)
+    let e = env(p.doc, p.styles, p.init)
+    show_rect(p.t.bounding_rect(e, n))
+}
+
+/// Rectangles of several elements, separated by ", ".
+pub fn Page.all(mut p: Page, ids: str) -> str {
+    let out = ""
+    for id in ids.split(" ") {
+        if out.len() > 0 { out.push(", ") }
+        out.push(p.at(id))
+    }
+    out
+}
+
+pub fn show_rect(r: Rect) -> str { "${num(r.x)} ${num(r.y)} ${num(r.w)} ${num(r.h)}" }
+
+pub fn Page.hit(mut p: Page, x: f32, y: f32) -> str {
+    let e = env(p.doc, p.styles, p.init)
+    let n = p.t.hit(e, x, y)
+    if n == 0 { return "" }
+    p.doc.attr_or_empty(n, dom.names.ID).to_owned()
+}

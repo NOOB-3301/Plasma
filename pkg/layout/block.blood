@@ -1,0 +1,581 @@
+/// Laying one box out, and block formatting: stacked blocks, collapsing margins, floats.
+namespace layout
+
+@derive(Copy)
+pub struct FloatBox { pub left: bool, pub x0: f32, pub x1: f32, pub y0: f32, pub y1: f32 }
+
+/// A block formatting context: the floats placed so far, in the coordinates of its root's border box.
+pub struct Bfc {
+    pub fl: Vec<FloatBox> = []
+    pub top: f32 = 0.0               // no later float goes above this
+    pub low: f32 = 0.0               // lowest float edge
+}
+
+/// The horizontal room between floats in [y0, y1), inside [l, r].
+pub fn Bfc.room(f: Bfc, y0: f32, y1: f32, l: f32, r: f32) -> (f32, f32) {
+    let a = l
+    let z = r
+    for i in f.fl {
+        if i.y1 > y0 && (i.y0 < y1 || i.y0 <= y0) && i.y1 > i.y0 {
+            if i.left { if i.x1 > a { a = i.x1 } } else if i.x0 < z { z = i.x0 }
+        }
+    }
+    (a, z)
+}
+
+/// The next float edge below `y`, where more room may open.
+pub fn Bfc.next_edge(f: Bfc, y: f32) -> f32 {
+    let r = std.f32.INFINITY
+    for i in f.fl { if i.y1 > y && i.y1 < r { r = i.y1 } }
+    r
+}
+
+/// Where a box with `clear` has to start at least.
+pub fn Bfc.clear_y(f: Bfc, c: css.Clear) -> f32 {
+    let r = std.f32.NEG_INFINITY
+    for i in f.fl {
+        if (i.left && c is .Left | .Both) || (!i.left && c is .Right | .Both) { r = fmax(r, i.y1) }
+    }
+    r
+}
+
+priv fn same(a: Cons, b: Cons) -> bool {
+    a.w == b.w && (a.h == b.h || (nan(a.h) && nan(b.h))) && a.min_h == b.min_h && a.max_h == b.max_h && a.soft == b.soft
+}
+
+/// The final border-box height: what was asked for, or the content's within the limits.
+@inline
+priv fn final_h(c: Cons, auto_h: f32) -> f32 {
+    if nan(c.h) { return fmax(fmin(auto_h, c.max_h), c.min_h) }
+    if c.soft { fmax(c.h, auto_h) } else { c.h }
+}
+
+/// Lays box `b` out under `c`. Its size, baselines and everything inside are set; its position is the
+/// caller's. (`ox`, `oy`) is its border-box corner in the block formatting context `bf`.
+pub fn lay(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) {
+    let x = t.b[b]
+    let root = has(x.flags, BFC) || !(x.kind is .Block | .Viewport)
+    let touched = !root && (has(x.flags, FLOATS_OUT) || bf.low > oy)
+    if !touched {
+        if has(x.flags, FINAL) {
+            if same(x.l_cons, c) {
+                t.b[b].h = x.l_h
+                return
+            }
+            // A block whose content doesn't look at its height only changes its own height.
+            if x.l_cons.w == c.w && x.kind is .Block | .Cell | .Caption && !has(x.flags, PCT_H | BUTTON) && sty(e, x).column_count == 0 {
+                let h = final_h(c, x.auto_h)
+                t.b[b].h = h
+                t.b[b].l_h = h
+                t.b[b].l_cons = c
+                if !c.measure && x.oof_first != 0 { place_oofs(mut t, e, b) }
+                return
+            }
+        }
+        if c.measure && has(x.flags, MEASURED) && same(x.m_cons, c) {
+            t.b[b].h = x.m_h
+            t.b[b].auto_h = x.m_auto
+            t.b[b].base = x.m_base
+            t.b[b].last_base = x.m_last
+            t.b[b].flags = t.b[b].flags & ~FINAL
+            t.inc = true
+            return
+        }
+    }
+    t.boxes_laid += 1
+    let outer = t.inc
+    t.inc = false
+    t.b[b].flags = t.b[b].flags & ~(FINAL | FLOATS_OUT | PCT_H)
+    t.b[b].w = c.w
+    t.b[b].shift = 0.0
+    t.b[b].base = std.f32.NAN
+    t.b[b].last_base = std.f32.NAN
+    match x.kind {
+        .Replaced => { t.b[b].auto_h = if nan(c.h) { t.b[b].bpv() } else { c.h } }
+        .Flex => lay_flex(mut t, e, b, c)
+        .Grid => lay_grid(mut t, e, b, c)
+        .Table => lay_table(mut t, e, b, c)
+        _ => {
+            if root {
+                let own = Bfc {}
+                lay_block(mut t, e, b, c, mut own, 0.0, 0.0)
+            } else {
+                lay_block(mut t, e, b, c, mut bf, ox, oy)
+            }
+        }
+    }
+    let auto_h = t.b[b].auto_h
+    let h = final_h(c, auto_h)
+    t.b[b].h = h
+    if has(x.flags, BUTTON) { center_content(mut t, b) }
+    if t.b[b].oof_first != 0 {
+        if c.measure { t.inc = true } else { place_oofs(mut t, e, b) }
+    }
+    if !touched && !(!root && has(t.b[b].flags, FLOATS_OUT)) {
+        if !t.inc {
+            t.b[b].flags = t.b[b].flags | FINAL
+            t.b[b].l_cons = c
+            t.b[b].l_h = h
+        }
+        if c.measure {
+            t.b[b].flags = t.b[b].flags | MEASURED
+            t.b[b].m_cons = c
+            t.b[b].m_h = h
+            t.b[b].m_auto = auto_h
+            t.b[b].m_base = t.b[b].base
+            t.b[b].m_last = t.b[b].last_base
+        }
+    }
+    t.inc = t.inc || outer
+}
+
+/// Lays out a box that is a formatting context of its own.
+pub fn lay_root(mut t: Tree, e: Env, b: u32, c: Cons) {
+    let bf = Bfc {}
+    lay(mut t, e, b, c, mut bf, 0.0, 0.0)
+}
+
+/// Button content sits in the middle of the height.
+priv fn center_content(mut t: Tree, b: u32) {
+    let free = t.b[b].h - t.b[b].auto_h
+    shift_content(mut t, b, if free > 0.0 { free / 2.0 } else { 0.0 })
+}
+
+/// Moves everything in a box down so that the total shift is `d`.
+pub fn shift_content(mut t: Tree, b: u32, d: f32) {
+    let by = d - t.b[b].shift
+    if by == 0.0 { return }
+    t.b[b].shift = d
+    if !nan(t.b[b].base) {
+        t.b[b].base += by
+        t.b[b].last_base += by
+    }
+    let k = t.b[b].ifc
+    if k != 0 {
+        for l in mut t.ifcs[k].lines {
+            l.y += by
+            l.baseline += by
+        }
+        for i in 0..t.ifcs[k].frags.len() {
+            t.ifcs[k].frags[i].y += by
+            t.ifcs[k].frags[i].baseline += by
+        }
+        for i in 0..t.ifcs[k].items.len() {
+            let c = t.ifcs[k].items[i].b
+            t.b[c].y += by
+        }
+        for i in 0..t.ifcs[k].ops.len() {
+            let o = t.ifcs[k].ops[i]
+            if o.kind is .Open | .Atomic | .Float | .Block { t.b[o.b].y += by } else if o.kind == .Oof { t.b[o.b].sy += by }
+        }
+        return
+    }
+    let c = t.b[b].first
+    while c != 0 {
+        if has(t.b[c].flags, OOF) { t.b[c].sy += by } else { t.b[c].y += by }
+        c = t.b[c].next
+    }
+}
+
+/// How far `position: relative` moves a box.
+pub fn relative_offset(e: Env, x: Bx, cw: f32, ch: f32) -> (f32, f32) {
+    let s = sty(e, x)
+    if s.position != css.Position.Relative { return (0.0, 0.0) }
+    let l = px(e, s.inset.left, cw)
+    let r = px(e, s.inset.right, cw)
+    let u = px(e, s.inset.top, ch)
+    let d = px(e, s.inset.bottom, ch)
+    (if !nan(l) { l } else if !nan(r) { -r } else { 0.0 }, if !nan(u) { u } else if !nan(d) { -d } else { 0.0 })
+}
+
+/// Sets the position of an in-flow box, moved by `position: relative`.
+@inline
+pub fn put(mut t: Tree, e: Env, b: u32, x: f32, y: f32, cw: f32, ch: f32) {
+    t.b[b].x = x
+    t.b[b].y = y
+    if has(t.b[b].flags, CB) {
+        let (dx, dy) = relative_offset(e, t.b[b], cw, ch)
+        t.b[b].x += dx
+        t.b[b].y += dy
+    }
+}
+
+// --- margins ----------------------------------------------------------------------------------------
+
+/// Can this box have zero height by itself, letting the margins around it meet?
+priv fn no_height(e: Env, x: Bx) -> bool {
+    let s = sty(e, x)
+    if x.b.t + x.p.t + x.p.b + x.b.b > 0.0 { return false }
+    let h = s.height
+    if !(h.kind == .Auto || h.kind == .Px && h.px == 0.0 || h.kind == .Pct) { return false }
+    if s.min_height.kind == .Px && s.min_height.px > 0.0 { return false }
+    s.aspect_ratio is .None
+}
+
+/// The margins that meet at the top edge of block-level box `b`, whose containing block is `cw` wide.
+pub fn top_of(mut t: Tree, e: Env, b: u32, cw: f32) -> Top {
+    set_edges(mut t, e, b, cw)
+    let x = t.b[b]
+    if x.top_gen == t.epoch { return x.top }
+    let s = Strut.of(x.m.t)
+    let r = Top { top: s }
+    if !has(x.flags, BFC) && x.kind == .Block {
+        let stop = false
+        let empty = true
+        if x.b.t + x.p.t == 0.0 {
+            if has(x.flags, INLINES) {
+                empty = t.ifcs[x.ifc].blank
+            } else {
+                let float = false
+                let c = x.first
+                while c != 0 {
+                    let y = t.b[c]
+                    if has(y.flags, OOF) {
+                    } else if has(y.flags, FLOAT) {
+                        float = true
+                    } else if float && sty(e, y).clear != css.Clear.None {
+                        stop = true
+                        break
+                    } else {
+                        let k = top_of(mut t, e, c, cw - x.bph() - x.mh())
+                        if k.through {
+                            s = s.with(k.all)
+                        } else {
+                            s = s.with(k.top)
+                            stop = true
+                            break
+                        }
+                    }
+                    c = y.next
+                }
+                if !stop && list_marker_line(e, x) { stop = true }
+            }
+        }
+        r.top = s
+        if empty && !stop && no_height(e, x) {
+            r.through = true
+            r.all = s.with(Strut.of(x.m.b))
+        }
+    }
+    t.b[b].top = r
+    t.b[b].top_gen = t.epoch
+    r
+}
+
+/// An empty list item still has a line for its marker.
+pub fn list_marker_line(e: Env, x: Bx) -> bool {
+    if has(x.flags, ANON) || x.first != 0 { return false }
+    let s = sty(e, x)
+    s.display == css.Display.ListItem && !s.inh.list_inside && s.inh.list_style != css.ListStyle.None
+}
+
+// --- flow --------------------------------------------------------------------------------------------
+
+priv fn lay_block(mut t: Tree, e: Env, b: u32, c: Cons, mut bf: Bfc, ox: f32, oy: f32) {
+    let x = t.b[b]
+    let top = x.b.t + x.p.t
+    let cw = fmax(c.w - x.bph(), 0.0)
+    let s = sty(e, x)
+    if x.kind == .Block && !has(x.flags, ANON) && (s.column_count > 1 || s.column_width.kind == .Px) {
+        if lay_columns(mut t, e, b, c, cw) { return }
+    }
+    let legend: u32 = 0
+    if !has(x.flags, ANON) && x.pseudo == .None && x.kind == .Block && e.doc.is_html(x.node, dom.names.FIELDSET) {
+        legend = legend_of(t, e, b)
+        if legend != 0 {
+            // The legend sits on the top border and pushes the content below itself.
+            set_edges(mut t, e, legend, cw)
+            let w = used_width(mut t, e, legend, cw, cw, true, std.f32.NAN)
+            let cons = height_cons(mut t, e, legend, w, std.f32.NAN)
+            cons.measure = c.measure
+            lay_root(mut t, e, legend, cons)
+            let lx = x.b.l + x.p.l + t.b[legend].m.l
+            if has(x.flags, RTL) { lx = c.w - x.b.r - x.p.r - t.b[legend].m.r - w }
+            put(mut t, e, legend, lx, t.b[legend].m.t, cw, std.f32.NAN)
+            top = fmax(x.b.t, t.b[legend].h + t.b[legend].mv()) + x.p.t
+        }
+    }
+    let content: f32 = 0.0
+    if has(x.flags, INLINES) {
+        content = lay_lines(mut t, e, b, c, cw, top, mut bf, ox, oy)
+        t.b[b].mb_pos = fmax(x.m.b, 0.0)
+        t.b[b].mb_neg = fmin(x.m.b, 0.0)
+    } else {
+        content = flow(mut t, e, b, c, cw, top, legend, mut bf, ox, oy)
+        if list_marker_line(e, x) { content = fmax(content, t.fonts[x.fm].line) }
+    }
+    if has(x.flags, BFC) { content = fmax(content, bf.low - oy - top) }
+    if s.contain_size { content = 0.0 }
+    t.b[b].auto_h = content + top + x.p.b + x.b.b
+}
+
+priv fn legend_of(t: Tree, e: Env, b: u32) -> u32 {
+    let c = t.b[b].first
+    while c != 0 {
+        if !has(t.b[c].flags, OOF | FLOAT | ANON) && t.b[c].pseudo == .None && e.doc.is_html(t.b[c].node, dom.names.LEGEND) { return c }
+        c = t.b[c].next
+    }
+    0
+}
+
+/// Stacks the block-level children of `b`; returns the height of its content. `top` is where content
+/// starts below the border-box top.
+priv fn flow(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32, top: f32, skip: u32, mut bf: Bfc, ox: f32, oy: f32) -> f32 {
+    let x = t.b[b]
+    let bfc = has(x.flags, BFC) || x.kind != .Block
+    let rtl = has(x.flags, RTL)
+    let cx = x.b.l + x.p.l
+    let ch = if has(x.flags, ANON) && x.kind == .Block { x.pct_h } else if nan(c.h) || c.soft { std.f32.NAN } else { c.h - x.bpv() }
+    let gen = t.epoch
+    let _ = gen
+    let y: f32 = 0.0                 // bottom of what is placed, relative to the content top
+    let st = Strut {}                // margins waiting below it
+    let at_top = !bfc && top == 0.0  // still at the parent's top edge, whose position has the margins already
+    let k = x.first
+    while k != 0 {
+        let f = t.b[k].flags
+        let next = t.b[k].next
+        if k == skip {
+            k = next
+            continue
+        }
+        let here = if at_top { 0.0 } else { y + st.sum() }
+        if has(f, OOF) {
+            t.b[k].sx = if rtl { cx + cw } else { cx }
+            t.b[k].static_x = if rtl { 2 } else { 0 }
+            t.b[k].static_y = 0
+            t.b[k].sy = top + here
+            k = next
+            continue
+        }
+        if has(f, FLOAT) {
+            place_float(mut t, e, b, k, cw, ch, mut bf, ox, oy, cx, top + here, c.measure)
+            k = next
+            continue
+        }
+        if t.b[k].kind == .Column {
+            k = next
+            continue
+        }
+        if height_pct(e, t.b[k]) { t.b[b].flags = t.b[b].flags | PCT_H }
+        if has(f, ANON) { t.b[k].pct_h = ch }
+        let m = top_of(mut t, e, k, cw)
+        let s2 = st.with(m.top)
+        let at = if at_top { 0.0 } else { y + s2.sum() }
+        let cl = sty(e, t.b[k]).clear
+        let cleared = false
+        if cl != css.Clear.None && bf.fl.len() > 0 {
+            let floor = bf.clear_y(if rtl { cl } else { cl }) - oy - top
+            if floor > at {
+                at = floor
+                cleared = true
+                at_top = false
+            }
+        }
+        let w: f32 = 0.0
+        let left = cx                // inline start of the room
+        let room = cw
+        let own = has(f, BFC) || t.b[k].kind != .Block
+        if own && bf.low > oy + top + at {
+            // A formatting context of its own can't overlap floats: it moves aside or down.
+            while true {
+                let y0 = oy + top + at
+                let (l, r) = bf.room(y0, y0 + 1.0, ox + cx, ox + cx + cw)
+                w = used_width(mut t, e, k, cw, r - l, false, ch)
+                let need = w + t.b[k].mh()
+                let whole = l <= ox + cx && r >= ox + cx + cw
+                if need <= r - l + 0.01 || whole {
+                    left = l - ox
+                    room = r - l
+                    break
+                }
+                let n = bf.next_edge(y0)
+                if n == std.f32.INFINITY { break }
+                at = n - oy - top
+            }
+        } else {
+            w = used_width(mut t, e, k, cw, cw, false, ch)
+        }
+        let cons = height_cons(mut t, e, k, w, ch)
+        if t.b[k].kind == .Replaced { cons.h = replaced_size(mut t, e, k, cw, ch, room).1 }
+        cons.measure = c.measure
+        let z = t.b[k]
+        let free = room - w - z.mh()
+        let kx = left + z.m.l
+        if rtl { kx = left + room - w - z.m.r }
+        if free > 0.0 {
+            if has(z.flags, AUTO_L) && has(z.flags, AUTO_R) { kx = left + free / 2.0 + z.m.l } else if has(z.flags, AUTO_L) { kx = left + free + z.m.l } else if has(z.flags, AUTO_R) { kx = left + z.m.l }
+        }
+        lay(mut t, e, k, cons, mut bf, ox + kx, oy + top + at)
+        put(mut t, e, k, kx, top + at, cw, ch)
+        if has(t.b[k].flags, FLOATS_OUT) && !has(t.b[k].flags, BFC) {
+            t.b[b].flags = t.b[b].flags | FLOATS_OUT
+        }
+        if has(t.b[k].flags, PCT_H) && has(f, ANON) { t.b[b].flags = t.b[b].flags | PCT_H }
+        if m.through {
+            if cleared {
+                y = at
+                st = Strut.of(z.m.b)
+            } else {
+                st = st.with(m.all)
+            }
+        } else {
+            y = at + t.b[k].h
+            let q = t.b[k]
+            st = if own { Strut.of(q.m.b) } else { Strut { pos: q.mb_pos, neg: q.mb_neg } }
+            at_top = false
+            if !nan(q.base) {
+                if nan(t.b[b].base) { t.b[b].base = q.y + q.base }
+                t.b[b].last_base = q.y + (if nan(q.last_base) { q.base } else { q.last_base })
+            }
+        }
+        k = next
+    }
+    let own_mb = Strut.of(x.m.b)
+    if at_top {
+        t.b[b].mb_pos = own_mb.pos
+        t.b[b].mb_neg = own_mb.neg
+        return y
+    }
+    let open = !bfc && x.p.b + x.b.b == 0.0 && nan(c.h) && y >= c.min_h
+    if open {
+        let o = st.with(own_mb)
+        t.b[b].mb_pos = o.pos
+        t.b[b].mb_neg = o.neg
+        return y
+    }
+    t.b[b].mb_pos = own_mb.pos
+    t.b[b].mb_neg = own_mb.neg
+    fmax(y + st.sum(), 0.0)
+}
+
+/// Places float `k` of container `b` at or below `at` (from the border-box top of `b`).
+pub fn place_float(mut t: Tree, e: Env, b: u32, k: u32, cw: f32, ch: f32, mut bf: Bfc, ox: f32, oy: f32, cx: f32, at: f32, measure: bool) {
+    set_edges(mut t, e, k, cw)
+    let w = used_width(mut t, e, k, cw, cw, true, ch)
+    let cons = height_cons(mut t, e, k, w, ch)
+    if t.b[k].kind == .Replaced { cons.h = replaced_size(mut t, e, k, cw, ch, cw).1 }
+    cons.measure = measure
+    lay_root(mut t, e, k, cons)
+    let z = t.b[k]
+    let s = sty(e, z)
+    let mw = w + z.mh()
+    let mh = z.h + z.mv()
+    let y = fmax(oy + at, bf.top)
+    if s.clear != css.Clear.None { y = fmax(y, bf.clear_y(s.clear)) }
+    let l = ox + cx
+    let r = l + cw
+    while true {
+        let (a, q) = bf.room(y, y + fmax(mh, 0.01), ox + cx, ox + cx + cw)
+        if mw <= q - a + 0.01 || (a <= ox + cx && q >= ox + cx + cw) {
+            l = a
+            r = q
+            break
+        }
+        let n = bf.next_edge(y)
+        if n == std.f32.INFINITY { break }
+        y = n
+    }
+    let left = s.float == css.Float.Left
+    let fx = if left { l } else { r - mw }
+    if mw > 0.0 && mh > 0.0 { bf.fl.push(FloatBox { left, x0: fx, x1: fx + mw, y0: y, y1: y + mh }) }
+    bf.top = y
+    bf.low = fmax(bf.low, y + mh)
+    put(mut t, e, k, fx - ox + z.m.l, y - oy + z.m.t, cw, ch)
+    if !has(t.b[b].flags, BFC) { t.b[b].flags = t.b[b].flags | FLOATS_OUT }
+}
+
+// --- columns -----------------------------------------------------------------------------------------
+
+/// Multi-column layout with whole children only: a column break falls between children, never inside
+/// one. False when there is a single column.
+priv fn lay_columns(mut t: Tree, e: Env, b: u32, c: Cons, cw: f32) -> bool {
+    let x = t.b[b]
+    let s = sty(e, x)
+    let gap = column_gap(e, x, cw)
+    let n: f32 = s.column_count.to_f32()
+    if s.column_width.kind == .Px {
+        let fit_n = fmax(((cw + gap) / (fmax(s.column_width.px, 1.0) + gap)).floor(), 1.0)
+        n = if n > 0.0 { fmin(n, fit_n) } else { fit_n }
+    }
+    if n <= 1.0 { return false }
+    if has(x.flags, INLINES) {
+        t.report("text split into columns")
+        return false
+    }
+    let w = (cw - gap * (n - 1.0)) / n
+    let kids: Vec<u32> = []
+    let total: f32 = 0.0
+    let tallest: f32 = 0.0
+    let k = x.first
+    while k != 0 {
+        if has(t.b[k].flags, OOF) {
+            t.b[k].sx = x.b.l + x.p.l
+            t.b[k].sy = x.b.t + x.p.t
+        } else {
+            set_edges(mut t, e, k, w)
+            let kw = used_width(mut t, e, k, w, w, false, std.f32.NAN)
+            let cons = height_cons(mut t, e, k, kw, std.f32.NAN)
+            if t.b[k].kind == .Replaced { cons.h = replaced_size(mut t, e, k, w, std.f32.NAN, w).1 }
+            cons.measure = c.measure
+            lay_root(mut t, e, k, cons)
+            let h = t.b[k].h + t.b[k].mv()
+            total += h
+            tallest = fmax(tallest, h)
+            kids.push(k)
+        }
+        k = t.b[k].next
+    }
+    // The shortest column height that still fits everything in `n` columns.
+    let lo = fmax(tallest, total / n)
+    let height = if nan(c.h) { lo } else { c.h - x.bpv() }
+    if nan(c.h) {
+        while columns_needed(t, kids, height) > n {
+            let grow = std.f32.INFINITY
+            let run: f32 = 0.0
+            for q in kids {
+                let h = t.b[q].h + t.b[q].mv()
+                if run + h > height + 0.01 {
+                    grow = fmin(grow, run + h - height)
+                    run = h
+                } else {
+                    run += h
+                }
+            }
+            if grow == std.f32.INFINITY { break }
+            height += grow
+        }
+    }
+    let col: f32 = 0.0
+    let y: f32 = 0.0
+    let low: f32 = 0.0
+    for q in kids {
+        let z = t.b[q]
+        let h = z.h + z.mv()
+        if y > 0.0 && y + h > height + 0.01 {
+            col += 1.0
+            y = 0.0
+        }
+        put(mut t, e, q, x.b.l + x.p.l + col * (w + gap) + z.m.l, x.b.t + x.p.t + y + z.m.t, w, std.f32.NAN)
+        y += h
+        low = fmax(low, y)
+    }
+    t.b[b].auto_h = low + x.bpv()
+    t.b[b].mb_pos = fmax(x.m.b, 0.0)
+    t.b[b].mb_neg = fmin(x.m.b, 0.0)
+    true
+}
+
+priv fn columns_needed(t: Tree, kids: Vec<u32>, height: f32) -> f32 {
+    let n: f32 = 1.0
+    let y: f32 = 0.0
+    for q in kids {
+        let h = t.b[q].h + t.b[q].mv()
+        if y > 0.0 && y + h > height + 0.01 {
+            n += 1.0
+            y = 0.0
+        }
+        y += h
+    }
+    n
+}

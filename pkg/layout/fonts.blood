@@ -1,0 +1,88 @@
+/// What layout asks of fonts. `raster.Fonts` answers in the browser, a fixed-width stand-in in tests.
+namespace layout
+
+/// One glyph of a shaped run.
+@derive(Copy)
+pub struct Glyph {
+    pub at: u32                      // first byte of the characters it draws, in Ifc.text
+    pub adv: f32                     // includes kerning, letter-spacing and word-spacing
+    pub gid: u32 = 0
+    pub inst: u32 = 0                // which face draws it, as `raster` numbers them
+    pub dx: f32 = 0.0                // offset from its place in the run
+    pub dy: f32 = 0.0                // up from the baseline
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub ascent: f32                  // whole pixels
+    pub descent: f32
+    pub line: f32                    // `line-height: normal`
+    pub x_height: f32 = 0.0
+    pub zero: f32 = 0.0              // advance of "0"
+    pub space: f32 = 0.0
+    pub avg_char: f32 = 0.0          // these two size text fields
+    pub max_char: f32 = 0.0
+}
+
+pub trait Shaper {
+    /// A handle for the font this style selects, spacing included.
+    fn font(mut f: Self, inh: css.Inherited, pool: css.Pool) -> u32;
+    fn metrics(mut f: Self, font: u32) -> Metrics;
+    /// Appends glyphs with `at` counted from the start of `text`; returns the total advance.
+    fn shape(mut f: Self, font: u32, text: [u8], mut out: Vec<Glyph>) -> f32;
+}
+
+/// What selects a font and its line height.
+@derive(Copy, Eq, Hash)
+pub struct FontKey {
+    pub font: u32
+    pub size: u32
+    pub weight: u32
+    pub slant: u32
+    pub features: u32
+    pub variant: u32
+    pub letter: u32
+    pub word: u32
+    pub line: u32
+}
+
+/// Index of the font and line metrics for an inherited style.
+pub fn font_line<F: Shaper>(mut t: Tree, mut f: F, inh: css.Inherited, pool: css.Pool) -> u32 {
+    let line_bits = if inh.line_height.kind == .Normal { std.u32.MAX } else { std.f32.to_bits(line_px(inh, 0.0)) }
+    let key = FontKey {
+        font: inh.font, size: std.f32.to_bits(inh.font_size), weight: inh.font_weight, slant: if inh.font_style == .Normal { 0 } else { 1 },
+        features: inh.font_features, variant: inh.font_variant, letter: std.f32.to_bits(inh.letter_spacing), word: std.f32.to_bits(inh.word_spacing), line: line_bits
+    }
+    if t.last_font != 0 && t.last_key == key { return t.last_font }
+    let i: u32 = 0
+    if t.font_index.get_view(key) is .Some(k) {
+        i = k
+    } else {
+        let font = f.font(inh, pool)
+        let m = f.metrics(font)
+        let hy: Vec<Glyph> = []
+        let hyphen = f.shape(font, "-", mut hy)
+        let line = line_px(inh, m.line)
+        let up = m.ascent + ((line - (m.ascent + m.descent)) / 2.0).floor()
+        i = t.fonts.len().to_u32()
+        t.fonts.push(FontLine {
+            font, size: inh.font_size, ascent: m.ascent, descent: m.descent, x_height: m.x_height, space: m.space,
+            zero: m.zero, avg_char: m.avg_char, max_char: m.max_char, hyphen, line, up, down: line - up
+        })
+        t.font_index.insert(key, i)
+    }
+    t.last_font = i
+    t.last_key = key
+    i
+}
+
+/// `line-height` in px, or `normal` when it is that.
+pub fn line_px(inh: css.Inherited, normal: f32) -> f32 {
+    match inh.line_height.kind {
+        .Px => inh.line_height.px
+        .Pct | .Calc => inh.line_height.px + inh.line_height.pct * inh.font_size / 100.0
+        _ => normal
+    }
+}
+
+pub fn round(x: f32) -> f32 { (x + 0.5).floor() }

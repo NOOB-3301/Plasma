@@ -1,3 +1,5 @@
 Package {
     name: "layout"
+    caps: []
+    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }]
 }

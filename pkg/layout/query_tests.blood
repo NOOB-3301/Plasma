@@ -1,0 +1,153 @@
+/// Scrolling, hit testing, paint order, incremental updates.
+namespace layout
+
+priv fn scroll(mut p: Page, id: str, x: f32, y: f32) {
+    let n = p.id(id)
+    let k = p.doc.nodes[n].data
+    p.doc.elems[k].scroll_x = x
+    p.doc.elems[k].scroll_y = y
+}
+
+priv fn size(mut p: Page, id: str) -> str {
+    let e = env(p.doc, p.styles, p.init)
+    let (w, h) = p.t.scroll_size(e, p.id(id))
+    "${num(w)} ${num(h)}"
+}
+
+test "scrollable size includes padding, overflow and absolute boxes, not clipped content" {
+    let p = page_at("<div id=a style=\"overflow:auto;w:100;h:50;padding:5;border:2\"><div style=\"h:80;w:150\"></div></div><div id=b style=\"position:relative;overflow:hidden;w:50;h:50\"><div style=\"overflow:hidden;h:10\"><div style=\"h:500\"></div></div><div style=\"position:absolute;top:60;h:10;w:1\"></div></div><div id=c style=\"w:50;h:50\"></div>", 400.0, 300.0)
+    assert size(mut p, "a") == "160 90"
+    assert size(mut p, "b") == "50 70"
+    assert size(mut p, "c") == "50 50"
+}
+
+test "scrolling moves content, is clamped, and leaves fixed boxes alone" {
+    let p = page_at("<div id=s style=\"overflow:auto;w:100;h:50\"><div id=a style=\"h:20\"></div><div id=b style=\"h:80\"></div></div><div id=f style=\"position:fixed;top:0;left:0;w:5;h:5\"></div>", 400.0, 300.0)
+    scroll(mut p, "s", 0.0, 30.0)
+    assert p.at("b") == "0 -10 100 80"
+    scroll(mut p, "s", 0.0, 1000.0)
+    assert p.at("b") == "0 -30 100 80"
+    assert p.at("f") == "0 0 5 5"
+    let e = env(p.doc, p.styles, p.init)
+    assert p.t.max_scroll(e, p.id("s")).1 == 50.0
+}
+
+test "sticky boxes stay in view inside their container" {
+    let p = page_at("<div id=s style=\"overflow:auto;w:100;h:50\"><div id=sec style=\"h:100\"><div style=\"h:10\"></div><div id=k style=\"position:sticky;top:5;h:10\"></div></div><div style=\"h:200\"></div></div>", 400.0, 300.0)
+    assert p.at("k") == "0 10 100 10"
+    scroll(mut p, "s", 0.0, 40.0)
+    assert p.at("k") == "0 5 100 10"
+    scroll(mut p, "s", 0.0, 95.0)
+    // Its section ends at 100, so it can't go below 90.
+    assert p.at("k") == "0 -5 100 10"
+}
+
+test "hit testing follows paint order" {
+    let p = page_at("<div id=a style=\"h:100;w:100\"><span id=t>xx</span></div><div id=b style=\"position:absolute;top:0;left:0;w:50;h:50\"></div><div id=c style=\"position:absolute;top:0;left:0;w:20;h:20;z-index:-1\"></div><div id=d style=\"position:absolute;top:10;left:10;w:20;h:20;z-index:2\"></div>", 400.0, 300.0)
+    assert p.hit(5.0, 5.0) == "b"
+    assert p.hit(15.0, 15.0) == "d"
+    assert p.hit(60.0, 60.0) == "a"
+    assert p.hit(399.0, 299.0) == ""
+}
+
+test "hit testing: text, clips, pointer-events, visibility, radius and transforms" {
+    let p = page_at("<div id=a style=\"w:100;h:20\"><span id=s>xx</span></div><div id=o style=\"overflow:hidden;w:50;h:20\"><div id=i style=\"w:200;h:20\"></div></div><div id=u style=\"w:50;h:20\"><div id=n style=\"pointer-events:none;w:50;h:20\"></div></div><div id=v style=\"w:50;h:20\"><div id=h style=\"visibility:hidden;w:50;h:20\"></div></div><div id=q style=\"w:50;h:50\"><div id=r style=\"radius:25;w:50;h:50\"></div></div><div id=x style=\"w:10;h:10;translate:100px 0px\"></div>", 400.0, 300.0)
+    assert p.hit(5.0, 5.0) == "s"
+    assert p.hit(50.0, 5.0) == "a"
+    assert p.hit(20.0, 30.0) == "i"
+    assert p.hit(100.0, 30.0) == ""
+    assert p.hit(10.0, 50.0) == "u"
+    assert p.hit(10.0, 70.0) == "v"
+    assert p.hit(1.0, 81.0) == "q"
+    assert p.hit(25.0, 105.0) == "r"
+    assert p.hit(105.0, 135.0) == "x"
+}
+
+test "what covers an element" {
+    let p = page_at("<div id=b style=\"w:100;h:20\">button</div><div id=m style=\"position:fixed;inset:0\"></div>", 400.0, 300.0)
+    let e = env(p.doc, p.styles, p.init)
+    assert p.t.topmost_at_center(e, p.id("b")) == p.id("m")
+    assert p.t.is_visible(e, p.id("b"))
+}
+
+test "visibility" {
+    let p = page_at("<div id=a></div><div id=b style=\"h:1\"></div><div id=c style=\"h:5;visibility:hidden\"><div id=d style=\"h:5\"></div></div><div id=e style=\"display:contents\"><div style=\"h:1\"></div></div>", 400.0, 300.0)
+    let e = env(p.doc, p.styles, p.init)
+    assert !p.t.is_visible(e, p.id("a"))
+    assert p.t.is_visible(e, p.id("b"))
+    assert !p.t.is_visible(e, p.id("c"))
+    assert p.t.is_visible(e, p.id("e"))
+}
+
+test "offset, client and offsetParent" {
+    let p = page_at("<div id=r style=\"position:relative;margin:10;border:3;padding:4;w:100\"><div id=a style=\"margin:5;border:1;h:10;scale:2\"></div></div><div id=b style=\"h:1\"></div>", 400.0, 300.0)
+    let e = env(p.doc, p.styles, p.init)
+    assert p.t.offset_parent(e, p.id("a")) == p.id("r")
+    assert show_rect(p.t.offset_rect(e, p.id("a"))) == "9 9 90 12"
+    assert show_rect(p.t.client_rect(e, p.id("a"))) == "1 1 88 10"
+    assert p.t.offset_parent(e, p.id("b")) == p.doc.body()
+}
+
+test "a changed text only lays out what it touches" {
+    let rows = ""
+    for i in 0u64..200 { rows.push("<tr><td id=n$i>${1000 + i}</td><td>name</td></tr>") }
+    let p = page_at("<table>$rows</table>", 400.0, 300.0)
+    let before = p.t.dump(p.doc)
+    let laid = p.t.boxes_laid
+    let n = p.doc.nodes[p.id("n7")].first
+    p.doc.set_data(n, "9999")
+    p.relayout()
+    assert p.t.boxes_laid - laid < 5
+    assert p.t.dump(p.doc) == before.replace("1007", "9999")
+    // A longer text widens the column, everywhere.
+    p.doc.set_data(n, "999999")
+    p.relayout()
+    assert p.at("n150") == "0 1500 60 10"
+}
+
+test "updates give the same result as a fresh layout" {
+    let html = "<div id=a>one <b id=b>two</b> three</div><div id=f style=\"display:flex\"><div id=x>x</div><div id=y style=\"flex:1\">y</div></div><ul id=l style=\"list-style:none\"><li id=i1>1</li><li id=i2>2</li></ul><div id=p style=\"position:relative\"><div id=q style=\"position:absolute;right:0\">q</div>z</div>"
+    let p = page_at(html, 400.0, 300.0)
+    p.fill(p.id("l"), "<li id=i3>3 <span>s</span></li>")
+    assert settled(mut p)
+    p.doc.remove(p.id("i1"))
+    assert settled(mut p)
+    p.restyle(p.id("b"), "display:block;h:20")
+    assert settled(mut p) && p.at("b") == "0 10 400 20"
+    p.restyle(p.id("b"), "display:none")
+    assert settled(mut p)
+    p.restyle(p.id("b"), "position:absolute;top:3;left:4")
+    assert settled(mut p) && p.at("b") == "4 3 30 10"
+    p.restyle(p.id("x"), "w:30")
+    assert settled(mut p) && p.at("y") == "30 10 370 10"
+    p.fill(p.id("p"), "<i style=\"position:absolute;top:0;left:0\">new</i>")
+    assert settled(mut p)
+    p.doc.insert_before(p.id("f"), p.id("y"), p.id("x"))
+    assert settled(mut p) && p.at("x") == "370 10 30 10"
+    p.doc.append(p.id("a"), p.id("l"))
+    assert settled(mut p)
+    let n = p.t.live()
+    p.doc.remove(p.id("f"))
+    assert settled(mut p) && p.t.live() < n
+}
+
+/// Updates, then compares with a rebuild of everything.
+priv fn settled(mut p: Page) -> bool {
+    p.relayout()
+    let a = p.t.dump(p.doc)
+    p.t.fonts_changed()
+    p.relayout()
+    let b = p.t.dump(p.doc)
+    if a != b { dbg("\n--- updated\n$a--- fresh\n$b") }
+    a == b
+}
+
+test "form controls have their usual sizes" {
+    let p = page_at("<div id=d><input id=t type=text style=\"padding:1 2;border:2\"><input id=c type=checkbox></div><div><button id=b style=\"padding:1 6;border:2;h:40\"><i id=i>ok</i></button><img id=m width=20 height=10 style=\"w:20;h:10\"></div><textarea id=a rows=3 cols=5></textarea>", 800.0, 300.0)
+    assert p.at("t") == "0 2 208 16"
+    assert p.at("c").ends_with("13 13")
+    assert p.at("b") == "0 18 36 46"
+    // Button text is in the middle of the height.
+    assert p.at("i") == "8 36 20 10"
+    assert p.at("a").ends_with("50 30")
+}

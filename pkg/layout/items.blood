@@ -1,0 +1,352 @@
+/// Turning inline boxes into an `Ifc`: collapse white space, shape the text, find the break points.
+namespace layout
+
+/// What stands before the next character.
+priv struct Before {
+    pub space: bool = true           // collapsible space ends here (or a line starts): drop the next one
+    pub cls: Lb = .None
+    pub cls2: Lb = .None             // and what is before that
+    pub gap: bool = false            // white space since `cls`
+    pub wrap: bool = true            // that text (or gap) allows wrapping
+    pub solid: bool = false          // something that makes a line exist
+}
+
+/// Builds the inline content of `b` from its child boxes.
+pub fn make_ifc<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, b: u32, mut f: F) {
+    let k: u32 = 0
+    if t.free_ifcs.try_pop() is .Some(i) { k = i } else {
+        k = t.ifcs.len().to_u32()
+        t.ifcs.push(Ifc {})
+    }
+    t.b[b].ifc = k
+    let i = std.mem.replace(mut t.ifcs[k], Ifc {})
+    let st = Before {}
+    walk(mut t, doc, s, mut f, mut i, mut st, b, b)
+    i.blank = !st.solid
+    if i.bidi || has(t.b[b].flags, RTL) { set_levels(mut i, if has(t.b[b].flags, RTL) { 1 } else { 0 }) }
+    let _ = std.mem.replace(mut t.ifcs[k], move i)
+}
+
+priv fn walk<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, mut i: Ifc, mut st: Before, root: u32, p: u32) {
+    let c = t.b[p].first
+    while c != 0 {
+        let x = t.b[c]
+        if has(x.flags, OOF) {
+            i.ops.push(Op { kind: .Oof, b: c })
+        } else if has(x.flags, FLOAT) {
+            t.b[c].rel = root
+            i.has_floats = true
+            i.ops.push(Op { kind: .Float, b: c })
+        } else if !has(x.flags, INLINE) {
+            t.b[c].rel = root
+            i.ops.push(Op { kind: .Block, b: c })
+            st = Before { solid: true }
+        } else {
+            t.b[c].rel = root
+            match x.kind {
+                .Text => text_item(mut t, doc, s, mut f, mut i, mut st, c)
+                .Br => {
+                    i.ops.push(Op { kind: .Break, b: c })
+                    st = Before { solid: true }
+                }
+                .Inline => {
+                    i.ops.push(Op { kind: .Open, b: c })
+                    if !st.solid && has_edges(elem_of(s, x)) { st.solid = true }
+                    walk(mut t, doc, s, mut f, mut i, mut st, root, c)
+                    i.ops.push(Op { kind: .Close, b: c })
+                }
+                _ => {
+                    let wrap = wraps(elem_of(s, t.b[p]).inh.white_space)
+                    let brk = (if st.gap { st.wrap } else { wrap && st.wrap }) && may_break(st.cls, .Obj, st.gap, false)
+                    push_op(mut i, Op { kind: .Atomic, b: c }, brk, false)
+                    st = Before { space: false, cls: .Obj, wrap, solid: true }
+                }
+            }
+        }
+        c = x.next
+    }
+}
+
+priv fn elem_of(s: css.Styles, x: Bx) -> view css.Computed {
+    match x.pseudo {
+        .None => s.get(x.own)
+        .Before => s.get_before(x.own)
+        .After => s.get_after(x.own)
+    }
+}
+
+priv fn has_edges(c: css.Computed) -> bool {
+    let w = c.border_width
+    w.left + w.right > 0.0 || some(c.padding.left) || some(c.padding.right) || some(c.margin.left) || some(c.margin.right)
+}
+
+priv fn some(l: css.Len) -> bool { l.kind != .Auto && (l.px != 0.0 || l.pct != 0.0 || l.kind == .Math) }
+
+@inline pub fn wraps(w: css.WhiteSpace) -> bool { !(w is .NoWrap | .Pre) }
+
+/// A break before an op moves in front of the inline boxes that open there.
+priv fn push_op(mut i: Ifc, op: Op, brk: bool, shy: bool) {
+    let at = i.ops.len()
+    i.ops.push(op)
+    if !brk { return }
+    while at > 0 && i.ops[at - 1].kind == .Open { at -= 1 }
+    i.ops[at].brk = true
+    i.ops[at].shy = shy
+}
+
+priv fn text_item<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, mut i: Ifc, mut st: Before, c: u32) {
+    let x = t.b[c]
+    let inh = elem_of(s, x).inh
+    let ws = inh.white_space
+    let keep = ws is .Pre | .PreWrap | .BreakSpaces
+    let from = i.text.len()
+    if inh.text_transform == .None {
+        collapse(t.raw_text(doc, c), ws, mut i.text, mut st.space)
+    } else {
+        let raw = transform(t.raw_text(doc, c).to_owned(), inh.text_transform)
+        collapse(raw, ws, mut i.text, mut st.space)
+    }
+    let to = i.text.len()
+    if to == from { return }
+    let it = Item {
+        b: c, fm: x.fm, start: from.to_u32(), end: to.to_u32(), wrap: wraps(ws), keep
+        anywhere: inh.overflow_wrap != .Normal || inh.word_break == .BreakWord
+        break_all: inh.word_break == .BreakAll
+        min_anywhere: inh.overflow_wrap == .Anywhere || inh.word_break is .BreakWord | .BreakAll
+    }
+    let keep_all = inh.word_break == .KeepAll
+    let spaces = ws == .BreakSpaces
+    if !keep && ws != .PreLine {
+        shape_item(mut t, mut f, mut i, mut st, it, keep_all, spaces)
+        return
+    }
+    // Preserved line feeds and tabs are ops of their own.
+    let a = from
+    let p = from
+    while p <= to {
+        let ch: u8 = if p < to { i.text[p] } else { 0 }
+        if p == to || ch == '\n' || ch == '\t' {
+            if p > a {
+                shape_item(mut t, mut f, mut i, mut st, Item { start: a.to_u32(), end: p.to_u32(), ..it }, keep_all, spaces)
+            }
+            if p < to {
+                let n = i.items.len().to_u32()
+                let g = i.glyphs.len().to_u32()
+                i.items.push(Item { start: p.to_u32(), end: (p + 1).to_u32(), ..it })
+                i.glyphs.push(Glyph { at: p.to_u32(), adv: 0.0, gid: NO_GLYPH })
+                if ch == '\n' {
+                    i.ops.push(Op { kind: .Break, item: n, b: c, g0: g, g1: g + 1 })
+                    st = Before { solid: true }
+                } else {
+                    i.ops.push(Op { kind: .Tab, item: n, b: c, g0: g, g1: g + 1 })
+                    st.gap = true
+                    st.wrap = it.wrap
+                    st.solid = true
+                }
+            }
+            a = p + 1
+        }
+        p += 1
+    }
+}
+
+/// The character whose first byte is at `at`.
+pub fn decode_at(d: [u8], at: u64) -> u32 {
+    let a = d[at].to_u32()
+    if a < 0x80 { return a }
+    let n: u64 = if a >= 0xF0 { 4 } else if a >= 0xE0 { 3 } else { 2 }
+    if at + n > d.len() { return 0xFFFD }
+    let c = if n == 4 { a & 7 } else if n == 3 { a & 15 } else { a & 31 }
+    for k in 1..n { c = (c << 6) | (d[at + k].to_u32() & 63) }
+    c
+}
+
+/// A glyph that takes its place but draws nothing.
+pub const NO_GLYPH: u32 = std.u32.MAX
+
+/// Shapes one item and cuts it into words and spaces.
+priv fn shape_item<F: Shaper>(mut t: Tree, mut f: F, mut i: Ifc, mut st: Before, it: Item, keep_all: bool, split_spaces: bool) {
+    let n = i.items.len().to_u32()
+    i.items.push(it)
+    let g = i.glyphs.len()
+    let _ = f.shape(t.fonts[it.fm].font, i.text.view_of()[it.start.to_u64()..it.end.to_u64()], mut i.glyphs)
+    let end = i.glyphs.len()
+    let cur: u64 = std.u64.MAX       // the op being filled
+    let in_space = false
+    let last_at = std.u32.MAX
+    while g < end {
+        let at = i.glyphs[g].at + it.start
+        i.glyphs[g].at = at
+        if at == last_at && cur != std.u64.MAX {
+            i.ops[cur].g1 += 1
+            i.ops[cur].w += i.glyphs[g].adv
+            g += 1
+            continue
+        }
+        last_at = at
+        let c: u32 = i.text[at].to_u32()
+        if c >= 128 {
+            c = decode_at(i.text.view_of(), at.to_u64())
+            if c >= 0x590 && rtl_char(c) { i.bidi = true }
+            if hidden_char(c) {
+                i.glyphs[g].adv = 0.0
+                i.glyphs[g].gid = NO_GLYPH
+            }
+        }
+        let adv = i.glyphs[g].adv
+        let g32 = g.to_u32()
+        g += 1
+        let cls = lb_of(c)
+        if cls == .Cm && cur != std.u64.MAX && !in_space {
+            i.ops[cur].g1 += 1
+            i.ops[cur].w += adv
+            continue
+        }
+        if cls == .Space {
+            if !in_space || cur == std.u64.MAX || split_spaces {
+                cur = i.ops.len()
+                i.ops.push(Op { kind: .Space, brk: split_spaces && st.gap, hang: !split_spaces && (!it.keep || it.wrap), item: n, b: it.b, g0: g32, g1: g32 + 1, w: adv })
+                in_space = true
+            } else {
+                i.ops[cur].g1 += 1
+                i.ops[cur].w += adv
+            }
+            if it.keep { st.solid = true }
+            st.gap = true
+            st.wrap = it.wrap
+            continue
+        }
+        let ok = if st.gap { st.wrap } else { st.wrap && it.wrap }
+        let brk = ok && may_break(st.cls, cls, st.gap, keep_all)
+        // A hyphen that starts a word, as in "--flag", isn't a place to break.
+        if brk && !st.gap && st.cls == .Hy && st.cls2 is .None | .Space | .Hy | .Op { brk = false }
+        if brk || in_space || cur == std.u64.MAX {
+            cur = i.ops.len()
+            push_op(mut i, Op { kind: .Word, item: n, b: it.b, g0: g32, g1: g32 + 1, w: adv }, brk, st.cls == .Shy && !st.gap)
+            in_space = false
+        } else {
+            i.ops[cur].g1 += 1
+            i.ops[cur].w += adv
+        }
+        st.cls2 = if st.gap { .Space } else { st.cls }
+        st.cls = cls
+        st.gap = false
+        st.wrap = it.wrap
+        st.solid = true
+    }
+}
+
+priv fn hidden_char(c: u32) -> bool {
+    c == 0xAD || c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x2064 || c == 0xFEFF
+}
+
+pub fn rtl_char(c: u32) -> bool {
+    c >= 0x590 && c <= 0x8FF || c >= 0xFB1D && c <= 0xFDFF || c >= 0xFE70 && c <= 0xFEFC || c >= 0x10800 && c <= 0x10FFF || c >= 0x1E800 && c <= 0x1EFFF
+}
+
+/// Appends `s` with white space treated as `ws` asks. `space` says whether a collapsible space came just before.
+pub fn collapse(s: str, ws: css.WhiteSpace, mut out: Vec<u8>, mut space: bool) {
+    let n = s.len()
+    if ws is .Pre | .PreWrap | .BreakSpaces {
+        for i in 0..n {
+            let c = s.byte(i)
+            if c == '\r' { continue }
+            out.push(c)
+        }
+        space = false
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 {
+            if ws == .PreLine {
+                // Line feeds stay; white space around them goes.
+                let lf = false
+                let j = i
+                while j < n && (s.byte(j) == ' ' || s.byte(j) == '\t' || s.byte(j) == '\n' || s.byte(j) == '\r') {
+                    if s.byte(j) == '\n' {
+                        lf = true
+                        if out.len() > 0 && out[out.len() - 1] == ' ' && space { out.truncate(out.len() - 1) }
+                        out.push('\n')
+                        space = true
+                    }
+                    j += 1
+                }
+                if !lf && !space {
+                    out.push(' ')
+                    space = true
+                }
+                i = j
+                continue
+            }
+            if !space {
+                out.push(' ')
+                space = true
+            }
+            i += 1
+            continue
+        }
+        space = false
+        let j = i + 1
+        while j < n && s.byte(j) > 32 { j += 1 }
+        out.push_str_range(s, i, j - i)
+        i = j
+    }
+}
+
+pub fn transform(s: str, how: css.TextTransform) -> str {
+    match how {
+        .Uppercase => std.text.upper(s)
+        .Lowercase => std.text.lower(s)
+        .Capitalize => {
+            let out = ""
+            let start = true
+            let at: u64 = 0
+            for i in 0..s.len() {
+                let c = s.byte(i)
+                let letter = c >= 128 || std.text.is_ascii_alnum(c)
+                if letter && start && c < 128 && std.text.is_ascii_lower(c) {
+                    out.push(s[at..i])
+                    out.push_byte(std.text.ascii_upper(c))
+                    at = i + 1
+                } else if letter && start && c >= 192 {
+                    let e = i + 1
+                    while e < s.len() && s.byte(e) >= 128 && s.byte(e) < 192 { e += 1 }
+                    out.push(s[at..i])
+                    out.push(std.text.upper(s[i..e]))
+                    at = e
+                }
+                start = !letter && c != '\''
+            }
+            out.push(s[at..])
+            out
+        }
+        .None => s.clone()
+    }
+}
+
+/// Bidi levels per item: explicit direction plus the first strong character, which is enough for text that
+/// doesn't mix scripts inside one run.
+priv fn set_levels(mut i: Ifc, base: u8) {
+    for k in 0..i.items.len() {
+        let it = i.items[k]
+        let level = base
+        let p = it.start.to_u64()
+        while p < it.end {
+            let c = decode_at(i.text.view_of(), p)
+            if rtl_char(c) {
+                level = 1
+                break
+            }
+            if c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 0xC0 {
+                level = if base == 1 { 2 } else { 0 }
+                break
+            }
+            if c >= 48 && c <= 57 && base == 1 { level = 2 }
+            p += 1
+            while p < it.end && i.text[p] >= 128 && i.text[p] < 192 { p += 1 }
+        }
+        i.items[k].level = level
+    }
+}

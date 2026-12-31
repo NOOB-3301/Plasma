@@ -1,0 +1,101 @@
+/// Flexible boxes, with numbers worked out from section 9 of the specification.
+namespace layout
+
+test "grow shares free space, basis zero ignores content" {
+    let p = page_at("<div style=\"display:flex;w:300;h:20\"><div id=a style=\"flex:1\">aa</div><div id=b style=\"flex:2\"></div><div id=c style=\"flex:0 0 60\"></div></div>", 400.0, 300.0)
+    assert p.all("a b c") == "0 0 80 20, 80 0 160 20, 240 0 60 20"
+}
+
+test "shrink is weighted by the base size and stops at min-content" {
+    let p = page_at("<div style=\"display:flex;w:100;h:10\"><div id=a style=\"w:100;overflow:hidden\"></div><div id=b style=\"w:50;overflow:hidden\"></div></div><div style=\"display:flex;w:50\"><div id=c style=\"w:100\">aaaa</div><div id=d>bb bb</div></div>", 400.0, 300.0)
+    // 50 too much, taken 2:1.
+    assert p.all("a b") == "0 0 66.67 10, 66.67 0 33.33 10"
+    // c stops at "aaaa", d at "bb".
+    assert p.all("c d") == "0 10 40 20, 40 10 20 20"
+}
+
+test "fractions below one leave space free" {
+    let p = page_at("<div style=\"display:flex;w:200;h:10\"><div id=a style=\"flex:0.25 1 0\"></div><div id=b style=\"flex:0.25 1 0\"></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 50 10, 50 0 50 10"
+}
+
+test "max sizes freeze and the rest is shared again" {
+    let p = page_at("<div style=\"display:flex;w:300;h:10\"><div id=a style=\"flex:1;max-width:40\"></div><div id=b style=\"flex:1\"></div><div id=c style=\"flex:1;min-width:150\"></div></div>", 400.0, 300.0)
+    assert p.all("a b c") == "0 0 40 10, 40 0 110 10, 150 0 150 10"
+}
+
+test "justify-content" {
+    let k = "<div id=a style=\"w:20;h:5\"></div><div id=b style=\"w:20;h:5\"></div>"
+    for v in ["center|80 100", "flex-end|160 180", "space-between|0 180", "space-around|40 140", "space-evenly|53.33 126.67"] {
+        let at = v.find("|")?
+        let p = page_at("<div style=\"display:flex;w:200;justify-content:${v[0..at]}\">$k</div>", 400.0, 300.0)
+        let e = env(p.doc, p.styles, p.init)
+        assert "${num(p.t.bounding_rect(e, p.id("a")).x)} ${num(p.t.bounding_rect(e, p.id("b")).x)}" == v[at + 1..]
+    }
+}
+
+test "align-items and align-self" {
+    let p = page_at("<div style=\"display:flex;w:200;h:50;align-items:center\"><div id=a style=\"w:20;h:10\"></div><div id=b style=\"w:20;align-self:stretch\"></div><div id=c style=\"w:20;h:10;align-self:flex-end\"></div><div id=d style=\"align-self:flex-start\">x</div></div>", 400.0, 300.0)
+    assert p.all("a b c d") == "0 20 20 10, 20 0 20 50, 40 40 20 10, 60 0 10 10"
+}
+
+test "baseline alignment" {
+    let p = page_at("<div id=f style=\"display:flex;w:200;align-items:baseline\"><div id=a style=\"font-size:20\">a</div><div id=b style=\"padding:5 0 0 0\">b</div></div>", 400.0, 300.0)
+    // Baselines at 16 and 13.
+    assert p.all("f a b") == "0 0 200 20, 0 0 20 20, 20 3 10 15"
+}
+
+test "auto margins eat free space before justify-content" {
+    let p = page_at("<div style=\"display:flex;w:200;h:40;justify-content:center\"><div id=a style=\"w:20;h:10\"></div><div id=b style=\"w:20;h:10;margin:auto 0 auto auto\"></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "0 0 20 10, 180 15 20 10"
+}
+
+test "wrapping, gaps and stretched lines" {
+    let p = page_at("<div id=f style=\"display:flex;flex-wrap:wrap;w:100;gap:5 10\"><div id=a style=\"w:50;h:10\"></div><div id=b style=\"w:40;h:20\"></div><div id=c style=\"w:50\">x</div></div><div style=\"display:flex;flex-wrap:wrap;w:100;h:100\"><div id=d style=\"w:60\"></div><div id=e style=\"w:60\"></div></div>", 400.0, 300.0)
+    assert p.all("f a b c") == "0 0 100 35, 0 0 50 10, 60 0 40 20, 0 25 50 10"
+    assert p.all("d e") == "0 35 60 50, 0 85 60 50"
+}
+
+test "wrap-reverse and row-reverse" {
+    let p = page_at("<div style=\"display:flex;flex-wrap:wrap-reverse;w:100\"><div id=a style=\"w:60;h:10\"></div><div id=b style=\"w:60;h:20\"></div></div><div style=\"display:flex;flex-direction:row-reverse;w:100\"><div id=c style=\"w:20;h:5\"></div><div id=d style=\"w:20;h:5\"></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "0 20 60 10, 0 0 60 20"
+    assert p.all("c d") == "80 30 20 5, 60 30 20 5"
+}
+
+test "columns: definite height grows items, indefinite does not" {
+    let p = page_at("<div id=f style=\"display:flex;flex-direction:column;w:100;h:100\"><div id=a style=\"flex:1\"></div><div id=b style=\"h:20\"></div><div id=c style=\"flex:1\"><div id=i style=\"height:50%\"></div></div></div><div id=g style=\"display:flex;flex-direction:column;w:100\"><div id=d style=\"flex:1\">x</div><div id=e style=\"align-self:flex-start\">yy</div></div>", 400.0, 300.0)
+    assert p.all("a b c i") == "0 0 100 40, 0 40 100 20, 0 60 100 40, 0 60 100 20"
+    assert p.all("g d e") == "0 100 100 20, 0 100 100 10, 0 110 20 10"
+}
+
+test "min-height on a column is room to grow and to center in" {
+    let p = page_at("<div id=f style=\"display:flex;flex-direction:column;min-height:100;justify-content:center;align-items:center;w:100\"><div id=a style=\"w:20;h:20\"></div></div><div style=\"display:flex;flex-direction:column;min-height:50\"><div id=b style=\"flex:1\"></div></div>", 400.0, 300.0)
+    assert p.all("f a") == "0 0 100 100, 40 40 20 20"
+    assert p.at("b") == "0 100 400 50"
+}
+
+test "order, text runs and collapsed white space" {
+    let p = page_at("<div style=\"display:flex;w:200\">\n  aa <div id=a style=\"order:1\">b</div>  <div id=b style=\"order:-1\">c</div>\n</div>", 400.0, 300.0)
+    assert p.all("a b") == "30 0 10 10, 0 0 10 10"
+}
+
+test "percentage sizes and nested containers" {
+    let p = page_at("<div style=\"display:flex;w:200;h:100\"><div id=a style=\"w:25%;height:50%\"></div><div id=n style=\"display:flex;flex:1;flex-direction:column\"><div id=b style=\"flex:1\"></div><div id=c style=\"h:10\"></div></div></div>", 400.0, 300.0)
+    assert p.all("a n b c") == "0 0 50 50, 50 0 150 100, 50 0 150 90, 50 90 150 10"
+}
+
+test "absolute children take their static position from the container" {
+    let p = page_at("<div style=\"display:flex;w:200;h:100;justify-content:center;align-items:center;position:relative\"><div id=a style=\"position:absolute;w:20;h:10\"></div><div id=b style=\"position:absolute;w:20;h:10;left:0\"></div></div>", 400.0, 300.0)
+    assert p.all("a b") == "90 45 20 10, 0 45 20 10"
+}
+
+test "a flex container's own width: items side by side, or the widest when they wrap" {
+    let p = page_at("<div id=a style=\"display:inline-flex;gap:5\"><div>aa</div><div>b</div></div><div style=\"w:40\"><div id=b style=\"display:inline-flex;flex-wrap:wrap\"><div>aaa</div><div>bb</div></div></div>", 400.0, 300.0)
+    assert p.at("a") == "0 0 35 10"
+    assert p.at("b") == "0 10 40 20"
+}
+
+test "aspect ratio items take their width from the stretched height" {
+    let p = page_at("<div style=\"display:flex;w:200;h:40\"><div id=a style=\"aspect-ratio:2\"></div></div>", 400.0, 300.0)
+    assert p.at("a") == "0 0 80 40"
+}
