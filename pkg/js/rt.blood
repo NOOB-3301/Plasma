@@ -85,6 +85,8 @@ pub struct Unit {
     pub by_slot: Vec<Vec<u32>> = [] // scope -> environment slot -> binding, filled as needed
     pub outer_derived: bool = false // direct eval inside a derived constructor
     pub line_base: u32 = 0         // lines to subtract (new Function wraps the source)
+    opts: js.ast.ParseOptions = js.ast.ParseOptions {}
+    resting: bool = false          // the big parts of `ast` are gone until `Rt.wake`
 }
 
 /// Lookup cache shared by all property sites that saw many shapes.

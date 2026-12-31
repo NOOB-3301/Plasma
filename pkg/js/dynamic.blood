@@ -83,6 +83,7 @@ fn Rt.resolve(mut rt: Rt, w: u64, env: u64, skip: bool) -> Found {
     let e: u64 = env
     let unit: u32 = rt.running_unit(rt.base)
     while true {
+        rt.wake(unit)
         while s != 0 {
             let f: u32 = rt.units[unit].ast.scopes[s].func
             let has_env: bool = rt.units[unit].ast.scopes[s].env_slots > 0
@@ -233,8 +234,36 @@ fn Rt.load(mut rt: Rt, src: str, url: str, opts: js.ast.ParseOptions) -> u32 {
             return 0
         }
     }
-    rt.units.push(Unit { ast, src: src.clone(), url: url.clone() })
+    rt.units.push(Unit { ast, src: src.clone(), url: url.clone(), opts })
     (rt.units.len() - 1).to_u32()
+}
+
+/// Frees the syntax trees, most of what an idle page's scripts take. Compiled code runs on without them;
+/// whatever needs a tree again calls `wake`. Only between turns.
+pub fn Rt.rest(mut rt: Rt) {
+    for u in mut rt.units {
+        if u.resting || u.ast.nodes.len() == 0 { continue }
+        u.ast.nodes = []
+        u.ast.lists = []
+        u.ast.refs = []
+        u.ast.nums = []
+        u.ast.strs = []
+        u.ast.scopes = []
+        u.resting = true
+    }
+}
+
+/// Brings a unit's tree back. Parsing the same text gives the same numbers, so compiled code, `fn_ids` and
+/// `atoms` still fit. Call it before reading anything of `Ast` that `rest` drops.
+@inline
+fn Rt.wake(mut rt: Rt, unit: u32) { if rt.units[unit].resting { rt.parse_again(unit) } }
+
+fn Rt.parse_again(mut rt: Rt, unit: u32) {
+    let ast: js.ast.Ast = js.parse.parse(rt.units[unit].src, rt.units[unit].opts) catch {
+        js.ast.SyntaxError { .. } => { assert false; return }   // it parsed before
+    }
+    rt.units[unit].ast = ast
+    rt.units[unit].resting = false
 }
 
 fn text_line_col(src: str, pos: u32) -> (u32, u32) {
@@ -324,6 +353,8 @@ fn Rt.direct_eval(mut rt: Rt, src: u64, w: u64, t: u64, base: u64) -> u64 {
     let field: bool = false
     let un: u32 = unit
     let sc: u32 = s
+    while un != 0 { rt.wake(un); un = rt.units[un].outer_unit }
+    un = unit
     while true {
         while sc != 0 {
             let fd: js.ast.Fn = rt.units[un].ast.fns[rt.units[un].ast.scopes[sc].func]

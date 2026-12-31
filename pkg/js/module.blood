@@ -102,6 +102,7 @@ fn Rt.resolve_export(mut rt: Rt, m: u32, name: u32, mut seen: Vec<(u32, u32)>) -
     let env: u64 = ref_of(rt.modules[m].values[MV_ENV])
     if rt.modules[m].synthetic { return if name == A_default { .At(env) } else { .Missing } }
     let u: u32 = rt.modules[m].unit
+    rt.wake(u)
     let es: Vec<js.ast.ExportEntry> = rt.units[u].ast.exports.clone()
     for e in es {
         if e.exported == 0 || rt.unit_atom(u, e.exported) != name { continue }
@@ -246,6 +247,7 @@ pub fn Rt.link_module(mut rt: Rt, m: u32) -> bool {
 
 fn Rt.make_module_env(mut rt: Rt, m: u32) {
     let u: u32 = rt.modules[m].unit
+    rt.wake(u)
     let n: u64 = rt.units[u].ast.scopes[1].env_slots.to_u64()
     let e: u64 = rt.alloc_exact((K_ENV << 32) | (n << 40), n, UNDEF)
     for b in rt.units[u].ast.scopes[1].bindings { if b.captured && lexical(b.kind) { rt.heap[e + 1 + b.slot.to_u64()] = TDZ } }
@@ -258,6 +260,7 @@ fn Rt.link_imports(mut rt: Rt, m: u32) -> bool {
     let u: u32 = rt.modules[m].unit
     let e: u64 = ref_of(rt.modules[m].values[MV_ENV])
     // Every indirect export must exist.
+    rt.wake(u)
     for x in rt.units[u].ast.exports.clone() {
         if x.exported == 0 || x.module == std.u32.MAX { continue }
         let k: u32 = rt.unit_atom(u, x.exported)
@@ -300,6 +303,7 @@ fn Rt.found_export(mut rt: Rt, r: Export, m: u32, request: u32, k: u32) -> bool 
 }
 
 fn Rt.decl_closure(mut rt: Rt, unit: u32, f: u32, env: u64) -> u64 {
+    rt.wake(unit)
     let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
     let id: u32 = fn_id(mut rt, mut u, unit, f)
     rt.units[unit] = move u

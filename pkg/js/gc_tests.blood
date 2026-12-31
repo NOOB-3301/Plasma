@@ -112,3 +112,22 @@ test "arguments still works once so many shapes exist that unused ones go" {
     // New shapes take the numbers of those that went.
     assert ev_in(mut rt, "for (let i = 0; i < 100; i++) keep.push({ ['z' + i]: 1 }); loose(7, 8) + ' ' + strict(7, 8)") == "2:7:2 2:7:2"
 }
+
+test "scripts go on after their syntax trees were dropped" {
+    let rt: Rt = fresh()
+    assert ev_in(mut rt, "class A { #p = 3; read() { return eval('this.#p + 1') } } const late = (a, ...r) => { const f = ([x, y = 2] = [1]) => `$${x}$${y}$${/b+/.exec('abbc')[0]}`; return f() + r.length + a }; function sloppy(q) { return eval('var z = q * 2; z') + eval('() => q')() } 0") == "0"
+    rt.rest()
+    let gone: bool = true
+    for u in rt.units { if u.ast.nodes.len() != 0 { gone = false } }
+    assert gone
+    assert ev_in(mut rt, "late('!', 1, 2)") == "12bb2!"
+    rt.rest()
+    assert ev_in(mut rt, "sloppy(5) + new A().read()") == "19"
+    rt.rest()
+    let texts: str = ev_in(mut rt, "A.toString() + late.toString()")
+    assert texts.starts_with("class A { #p = 3;") && texts.ends_with("return f() + r.length + a }")
+    rt.rest()
+    assert ev_in(mut rt, "with ({ w: 7 }) { var g = () => w } g()") == "7"
+    rt.rest()
+    assert ev_in(mut rt, "g()") == "7"
+}

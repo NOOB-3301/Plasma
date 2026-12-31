@@ -535,7 +535,7 @@ fn fn_to_string(mut rt: Rt, a: Args) -> u64 {
         let f: FnInfo = rt.fns[rt.fn_of(o)]
         let from: u32 = 0
         let to: u32 = 0
-        if f.class_scope != 0 { from = rt.units[f.unit].ast.scopes[f.class_scope].start; to = rt.units[f.unit].ast.scopes[f.class_scope].end }
+        if f.class_scope != 0 { rt.wake(f.unit); from = rt.units[f.unit].ast.scopes[f.class_scope].start; to = rt.units[f.unit].ast.scopes[f.class_scope].end }
         else { from = rt.units[f.unit].ast.fns[f.node].start; to = rt.units[f.unit].ast.fns[f.node].end }
         let s: str = rt.units[f.unit].src[from..to]
         return rt.str(s)

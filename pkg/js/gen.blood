@@ -191,6 +191,7 @@ fn fn_id(mut rt: Rt, mut u: Unit, unit: u32, f: u32) -> u32 {
 /// Makes sure function `id` has code. False when it threw (an unsupported construct).
 fn Rt.compile(mut rt: Rt, id: u32) -> bool {
     let unit: u32 = rt.fns[id].unit
+    rt.wake(unit)
     let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
     let c: Fc = Fc { fnode: rt.fns[id].node, id }
     // Two header words: how many registers must start undefined, then the frame's shape.

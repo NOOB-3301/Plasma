@@ -303,7 +303,7 @@ pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io } {
         // Observers look at layout; bring it up to date once per round so that they get their say.
         let why = ""
         for i in 0..b.tabs.len() { if !b.tabs[i].closed && why.is_empty() { why = b.busy_with(i, frames) } }
-        if why.is_empty() { return "" }
+        if why.is_empty() { b.rest_others(); return "" }
         if now_ms() - start >= limit_ms { return why }
         let nap = 50.0
         for i in 0..b.tabs.len() {
@@ -315,6 +315,9 @@ pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io } {
     }
     ""
 }
+
+/// Tabs nobody looks at keep running, but without what only new code needs.
+fn Browser.rest_others(mut b: Browser) { for i in 0..b.tabs.len() { if i != b.at { b.tabs[i].rt.rest() } } }
 
 /// Drops closed tabs; the one before takes over.
 pub fn Browser.drop_closed(mut b: Browser) needs { Io } {
