@@ -118,6 +118,21 @@ priv fn Doc.is_watched(d: Doc, name: u32) -> bool {
     word < d.watched.len() && (d.watched[word] >> (name.to_u64() % 64)) & 1 == 1
 }
 
+@derive(Copy, Eq, Show)
+pub enum AttrNs { None, XLink, Xml, Xmlns }
+
+/// The namespace an attribute is in. Only SVG and MathML elements have attributes with one; the parser and
+/// `setAttributeNS` keep them under their qualified name.
+pub fn Doc.attr_ns(d: Doc, n: u32, name: u32) -> AttrNs {
+    if name == dom.names.XMLNS { return .Xmlns }
+    if d.nodes[n].ns == Ns.Html { return .None }
+    let s: view str = d.atoms.text(name)
+    if s.starts_with("xlink:") { return .XLink }
+    if s.starts_with("xml:") { return .Xml }
+    if s.starts_with("xmlns:") { return .Xmlns }
+    .None
+}
+
 /// Whether the element's class list has this atom.
 @inline
 pub fn Doc.has_class(d: Doc, n: u32, class: u32) -> bool {
@@ -270,8 +285,9 @@ priv fn Doc.attr_changed(mut d: Doc, n: u32, name: u32, move old: Option<str>, s
         d.style_note(.Attr, n, name)
         d.mark_style(n, false)
     }
-    // The text of a placeholder, a value or an image size changes the box itself.
-    if d.nodes[n].flags & CONNECTED != 0 { d.mark_layout(n) }
+    // The text of a placeholder, a value or an image size changes the box itself, and SVG draws from its attributes.
+    let boxed = d.nodes[n].ns != Ns.Html || dom.names.bits_of(name) & dom.names.BOX_ATTR != 0
+    if boxed && d.nodes[n].flags & CONNECTED != 0 { d.mark_layout(n) }
 }
 
 /// A custom element by its name, or by `is` at creation.

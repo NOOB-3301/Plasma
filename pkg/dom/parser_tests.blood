@@ -176,3 +176,27 @@ test "encodings" {
     assert decode_text(b"\xff\xfea\x00=\xd8\x00\xde\x00", .Utf16Le) == "a\u{1f600}\u{fffd}"
     assert decode_text(b"\xfe\xff\x00a", .Utf16Be) == "a"
 }
+
+test "nesting stops at 512 levels, and text is kept" {
+    let html = ""
+    for _ in 0u32..3000 { html.push("<span>") }
+    html.push("deep")
+    let d = parsed("<!doctype html><body>$html")
+    let depth: u32 = 0
+    let at = d.next_in(d.root, d.root)
+    let count: u32 = 0
+    while at != 0 {
+        let k = d.depth(at)
+        if k > depth { depth = k }
+        if d.is_html(at, dom.names.SPAN) { count += 1 }
+        at = d.next_in(at, d.root)
+    }
+    assert depth <= 514 && count == 3000 && d.text_content(d.body()) == "deep"
+}
+
+test "attributes with a namespace" {
+    let d = parsed("<!doctype html><body xlink:href=x><svg xlink:href=y xml:lang=en width=1>")
+    let svg = d.first_elem(d.body())
+    assert d.attr_ns(d.body(), dom.names.XLINK_HREF) == AttrNs.None && d.attr_ns(svg, dom.names.XLINK_HREF) == AttrNs.XLink
+    assert d.attr_ns(svg, dom.names.XML_LANG) == AttrNs.Xml && d.attr_ns(svg, dom.names.WIDTH) == AttrNs.None
+}

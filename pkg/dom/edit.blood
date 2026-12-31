@@ -435,10 +435,7 @@ pub fn Doc.normalize(mut d: Doc, n: u32) {
             more.push(d.texts[d.nodes[last].data])
             last = d.nodes[last].next
         }
-        if more.len() > 0 {
-            let size = len16(d.texts[d.nodes[at].data])
-            d.replace_data(at, size, 0, more) catch { _ => {} }
-        }
+        if more.len() > 0 { d.append_data(at, more) }
         while d.nodes[at].next != 0 && d.nodes[d.nodes[at].next].kind == Kind.Text {
             let gone = d.nodes[at].next
             if d.ranges.len() > 0 { d.ranges_joined(at, gone) }
@@ -569,14 +566,12 @@ pub fn Doc.free_loose(mut d: Doc) -> u64 {
     let before = d.parked.len()
     if d.records.len() + d.events.len() > 0 { return 0 }
     let list = std.mem.replace(mut d.loose, [])
+    list.sort()
+    list.dedup()
     for n in list {
         if d.nodes[n].kind == Kind.Free || d.nodes[n].parent != 0 || n == d.root { continue }
         if d.nodes[n].kind == Kind.ShadowRoot { continue }
-        if d.is_held(n) {
-            if !d.loose.contains(n) { d.loose.push(n) }
-        } else {
-            d.free_subtree(n)
-        }
+        if d.is_held(n) { d.loose.push(n) } else { d.free_subtree(n) }
     }
     d.parked.len() - before
 }

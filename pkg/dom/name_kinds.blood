@@ -19,6 +19,8 @@ pub const SVG_TAG: u16 = 128
 pub const SVG_ATTR: u16 = 256
 /// Connecting it, or changing it once connected, is reported in `Doc.events`.
 pub const NOTIFY: u16 = 64
+/// An HTML attribute whose change can move or redraw a box although no style rule reads it.
+pub const BOX_ATTR: u16 = 512
 
 /// Void elements, with the obsolete ones the serializer also leaves open.
 priv const VOIDS: [u32; 18] = [
@@ -60,6 +62,12 @@ priv const IMPLIEDS: [u32; 10] = [
 priv const NOTIFIES: [u32; 15] = [
     SCRIPT, STYLE, LINK, IMG, IFRAME, OBJECT, EMBED, VIDEO, AUDIO, SOURCE, BASE, META, TITLE, TEMPLATE,
     SLOT,
+]
+
+/// Attributes that boxes, markers or the text of a control come from.
+priv const BOX_ATTRS: [u32; 28] = [
+    ALT, CHECKED, COLS, COLSPAN, CONTENTEDITABLE, DATA, DIR, HEIGHT, HIDDEN, HREF, LABEL, LOW, HIGH, MAX, MIN, OPEN,
+    PLACEHOLDER, REVERSED, ROWS, ROWSPAN, SELECTED, SIZE, SPAN, SRC, SRCSET, START, TYPE, VALUE,
 ]
 
 /// SVG tags with a capital letter. The tokenizer lowers tags, so tree construction restores them.
@@ -137,6 +145,8 @@ priv fn build() -> Built {
     mark(mut bits, RAWS, RAW)
     mark(mut bits, IMPLIEDS, IMPLIED)
     mark(mut bits, NOTIFIES, NOTIFY)
+    mark(mut bits, BOX_ATTRS, BOX_ATTR)
+    mark(mut bits, [WIDTH, WRAP, MULTIPLE, SLOT], BOX_ATTR)
     for id in SVG_TAGS {
         let low = lower_of(starts, words_in(starts[id.to_u64() - 1].to_u64(), starts[id.to_u64()].to_u64() - 1))
         assert low != 0

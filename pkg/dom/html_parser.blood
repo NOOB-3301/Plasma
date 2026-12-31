@@ -43,6 +43,7 @@ struct Open {
     key: u32
 }
 
+const MAX_DEPTH: u64 = 512
 const SVG_KEY: u32 = 1073741824
 const MATH_KEY: u32 = 2147483648
 
@@ -492,6 +493,8 @@ fn Parser.reset_mode(mut p: Parser) {
 @inline
 fn Parser.place(p: Parser, d: Doc, target: u32) -> (u32, u32) {
     let at = if target != 0 { target } else { p.top() }
+    // Browsers stop nesting here too: what is deeper becomes a sibling. It keeps every later walk of the tree safe.
+    if p.open.len() > MAX_DEPTH && target == 0 { at = p.open[MAX_DEPTH - 1].node }
     if p.foster && d.nodes[at].kind == Kind.Element && d.nodes[at].ns == Ns.Html { return p.foster_place(d, at) }
     (inside(d, at), 0)
 }

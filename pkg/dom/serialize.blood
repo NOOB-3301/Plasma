@@ -1,6 +1,7 @@
 /// HTML serialization (`innerHTML`, `outerHTML`, `getHTML`) and XML serialization (`XMLSerializer`).
 namespace dom
 
+@derive(Copy)
 pub struct HtmlOptions {
     /// `<noscript>` content is raw text when scripting is on.
     pub scripting: bool = true

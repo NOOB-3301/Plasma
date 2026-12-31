@@ -1,6 +1,11 @@
+/// The test files are data from two public repositories, not kept here:
+/// `git clone --depth 1 https://github.com/html5lib/html5lib-tests` (folder `tokenizer`), and
+/// `html/syntax/parsing/resources` of https://github.com/web-platform-tests/wpt.
+///
 /// `domtest tree DIR`   tree construction tests (`*.dat`)
 /// `domtest tokens DIR` tokenizer tests (`*.test`)
 /// `domtest empty -`      cost of an empty document
+/// `domtest edits -`      speed of tree edits
 /// `domtest once FILE`   parses a file one time, for a profiler
 /// `domtest speed FILE...` parse speed and size of the tree
 namespace domtest
@@ -20,8 +25,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 let start = std.perf.now_ns()
                 for _ in 0u32..10000 { nodes += dom.Doc.new().nodes.len() }
                 let took = std.perf.now_ns() - start
-                std.sys.Stdio.write_out("an empty document: ${took / 10000} ns\n")?
+                std.sys.Stdio.write_out("an empty document: ${took / 10000} ns; Node ${std.mem.size_of<dom.Node>()}, Elem ${std.mem.size_of<dom.Elem>()}, Attr ${std.mem.size_of<dom.Attr>()} bytes\n")?
                 nodes > 0
+            }
+            "edits" => {
+                edits()?
+                true
             }
             "once" => {
                 let d = dom.Doc.new()
@@ -237,7 +246,6 @@ fn speed(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
     if rounds > 300 { rounds = 300 }
     for _ in 0..rounds + 3 {
         let copy = text.clone()
-        let before = std.perf.heap_bytes()
         let start = std.perf.now_ns()
         let d = dom.Doc.new()
         d.parse_document(d.root, move copy, true)
@@ -271,4 +279,53 @@ fn size_of(d: dom.Doc) -> u64 {
     }
     for s in d.atoms.strs { sum += 28 + (if s.len() > 23 { s.len() } else { 0 }) }
     sum
+}
+
+fn report(what: str, count: u64, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$what: ${ns / count} ns each\n")?
+}
+
+fn edits() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = dom.Doc.new()
+    d.parse_document(d.root, "<!doctype html><div id=root></div>", true)
+    let list = d.first_elem(d.body())
+    let start = std.perf.now_ns()
+    for i in 0u64..10000 {
+        let row = d.new_element(dom.names.DIV, .Html)
+        d.set_attr(row, dom.names.CLASS, "row item")
+        d.set_attr(row, dom.names.ID, "row$i")
+        let text = d.new_text("Item $i")
+        d.append(row, text)
+        d.append(list, row)
+    }
+    report("make a row (element, id, class, text)", 10000, std.perf.now_ns() - start)?
+    start = std.perf.now_ns()
+    let copy: u32 = 0
+    for _ in 0u32..10 { copy = d.clone_node(list, true) }
+    report("clone a node", 200000, std.perf.now_ns() - start)?
+    start = std.perf.now_ns()
+    for i in 0u64..10000 {
+        let atom = d.atoms.intern("row$i")
+        let row = d.by_id(atom)
+        d.set_text_content(row, "other")
+    }
+    report("find by id and set the text", 10000, std.perf.now_ns() - start)?
+    start = std.perf.now_ns()
+    for _ in 0u32..10000 {
+        let last = d.nodes[list].last
+        d.insert_before(list, last, d.nodes[list].first)
+    }
+    report("move a row", 10000, std.perf.now_ns() - start)?
+    start = std.perf.now_ns()
+    for _ in 0u32..10000 {
+        let f = d.parse_fragment(copy, "<b class=\"x\">hi</b><i>there</i>")
+        d.replace_children(copy, f)
+    }
+    report("small innerHTML", 10000, std.perf.now_ns() - start)?
+    start = std.perf.now_ns()
+    d.replace_children(list, 0)
+    d.events.clear()
+    let freed = d.free_loose()
+    d.recycle()
+    report("remove and free a node ($freed)", freed, std.perf.now_ns() - start)?
 }
