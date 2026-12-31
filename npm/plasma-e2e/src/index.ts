@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import type { Engine, EngineCall, EngineService, LocatorAction, SemanticNode } from "@e2e-dev/core/engine";
 import { core } from "./core.ts";
-import { Network } from "./network.ts";
+import { glob, Network } from "./network.ts";
 import { findProgram, Program, type Message, type PageEvent } from "./program.ts";
 import type { ActionKind } from "./public.ts";
 import type { ClockTime, Cookie, CookieFilter, DownloadedFile, PlasmaOptions } from "./types.ts";
@@ -239,7 +239,10 @@ class Client {
           evaluate: on({ name: "screen.evaluate" }, async (call: EngineCall, fn: unknown, arg?: unknown) => unpack(await this.ask("eval", { code: pageCode(fn, arg) }, call))),
           reload: on({ name: "screen.reload", timeout: "navigation" }, async (call: EngineCall) => { await this.ask("reload", {}, call); }),
           forward: on({ name: "screen.forward", timeout: "navigation" }, async (call: EngineCall) => { await this.ask("forward", {}, call); }),
-          waitForURL: on({ name: "screen.waitForURL", timeout: (_: unknown, o?: { timeout?: number }) => o?.timeout ?? "navigation", verifies: true }, async (call: EngineCall, url: string | RegExp) => { await this.until(async () => (core.urlMatches((await this.current(call)).location, url, this.base.href) ? true : undefined), call); }),
+          waitForURL: on({ name: "screen.waitForURL", timeout: (_: unknown, o?: { timeout?: number }) => o?.timeout ?? "navigation", verifies: true }, async (call: EngineCall, url: string | RegExp) => {
+            const wild = url === "" ? /^/ : typeof url === "string" && /[*{\\]/.test(url) ? glob(url, this.base.href) : undefined;
+            await this.until(async () => { const { location } = await this.current(call); return (wild ? wild.test(location) : core.urlMatches(location, url, this.base.href)) || undefined; }, call);
+          }),
           /** The page as short text for a model. */
           look: on({ name: "screen.look" }, (call: EngineCall, options?: { all?: boolean }) => this.ask("look", { all: options?.all ?? false }, call)),
           mouse: { move: mouse("move"), down: mouse("down"), up: mouse("up"), wheel: mouse("wheel") },

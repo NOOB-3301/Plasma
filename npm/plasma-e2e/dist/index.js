@@ -2,7 +2,7 @@
 // this file translates between e2e's engine contract and the messages of `plasma serve --connect`.
 import { readFileSync } from "node:fs";
 import { core } from "./core.js";
-import { Network } from "./network.js";
+import { glob, Network } from "./network.js";
 import { findProgram, Program } from "./program.js";
 export { findProgram } from "./program.js";
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -281,7 +281,10 @@ class Client {
                     evaluate: on({ name: "screen.evaluate" }, async (call, fn, arg) => unpack(await this.ask("eval", { code: pageCode(fn, arg) }, call))),
                     reload: on({ name: "screen.reload", timeout: "navigation" }, async (call) => { await this.ask("reload", {}, call); }),
                     forward: on({ name: "screen.forward", timeout: "navigation" }, async (call) => { await this.ask("forward", {}, call); }),
-                    waitForURL: on({ name: "screen.waitForURL", timeout: (_, o) => o?.timeout ?? "navigation", verifies: true }, async (call, url) => { await this.until(async () => (core.urlMatches((await this.current(call)).location, url, this.base.href) ? true : undefined), call); }),
+                    waitForURL: on({ name: "screen.waitForURL", timeout: (_, o) => o?.timeout ?? "navigation", verifies: true }, async (call, url) => {
+                        const wild = url === "" ? /^/ : typeof url === "string" && /[*{\\]/.test(url) ? glob(url, this.base.href) : undefined;
+                        await this.until(async () => { const { location } = await this.current(call); return (wild ? wild.test(location) : core.urlMatches(location, url, this.base.href)) || undefined; }, call);
+                    }),
                     /** The page as short text for a model. */
                     look: on({ name: "screen.look" }, (call, options) => this.ask("look", { all: options?.all ?? false }, call)),
                     mouse: { move: mouse("move"), down: mouse("down"), up: mouse("up"), wheel: mouse("wheel") },

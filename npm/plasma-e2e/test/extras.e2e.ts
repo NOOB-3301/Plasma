@@ -97,3 +97,10 @@ test("tabs, downloads, scripts, viewport", async ({ screen, context }) => {
 test("WRONG canvas", async ({ screen }) => { await screen.navigate("/canvas"); await screen.getByRole("button", "Draw").click(); await expect(screen).toHaveTitle("Canvas"); });
 test("WRONG dialog", async ({ screen }) => { await screen.navigate("/"); await screen.getByRole("button", "Ask").click(); await expect(screen).toHaveTitle("Home"); });
 test("WRONG frames", async ({ screen }) => { await screen.navigate("/"); await expect(screen.frameLocator("iframe").getByText("x")).toBeVisible(); });
+
+test("waitForURL reads wildcards, paths and patterns", async ({ screen }) => {
+  await screen.navigate("/");
+  await screen.getByRole("link", "Two").click();
+  for (const url of ["**/two", "**/two**", "**/{one,two}", "/two", /two$/, ""]) await screen.waitForURL(url);
+  for (const url of ["**/tw", "*/two", "/one"]) await expect(screen.waitForURL(url, { timeout: 200 })).rejects.toThrow();
+});
