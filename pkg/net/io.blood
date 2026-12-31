@@ -1,0 +1,8 @@
+/// The host services the network needs.
+namespace net
+
+/// Every host service the loop touches. `std.sys.Host` provides all of them.
+pub layer Io = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+    std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.SystemEnv
+}

@@ -102,7 +102,7 @@ pub fn percent_encode(s: str, set: EncodeSet) -> str {
     out.to_str() ?? ""
 }
 
-priv fn hex_val(c: u8) -> Option<u8> {
+pub fn hex_val(c: u8) -> Option<u8> {
     if c >= '0' && c <= '9' { return .Some(c - '0') }
     let l = c | 32
     if l >= 'a' && l <= 'f' { return .Some(l - 'a' + 10) }

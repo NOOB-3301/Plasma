@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Random]
     test_caps: [.Process, .Stdio, .Scheduler]
     deps: [
+        Dep { name: "netbase" }
         Dep { name: "brotli", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

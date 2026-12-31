@@ -23,6 +23,7 @@ done, say so through `Page.unsupported(name)` rather than returning a plausible 
 | `css` | tokenizer, parser, selectors, media queries, variables, cascade, `Computed` styles |
 | `raster` | fonts (find, load, measure, glyphs), path filling, images, PNG output |
 | `layout` | boxes from styles: block, inline, flex, grid, table, positioned, scrolling, hit testing |
+| `netbase` | the pure part of `net`, same namespace: URLs, headers, MIME, request types. No I/O, so `page` and `web` may depend on it |
 | `net` | HTTP/1.1 client, TLS, cookies, decompression, WebSocket, one poll loop |
 | `page` | `Page`: one tab's plain data (document, styles, layout, queues, logs, storage). No JavaScript |
 | `js` | the JavaScript engine. `Rt.page` is a `page.Page`, touched only by the garbage collector hook |
@@ -71,7 +72,8 @@ request beyond a few; long polls and WebSockets don't count. `do` returns after 
   the media `env`, URL and history entries, timers and animation frames, observers, storage, console and page errors, dialogs,
   images, the clock, the list of unsupported features met, and two queues: `out: Vec<Command>` (what scripts asked of the
   outside: fetch, abort, socket, navigate, load script/style/image/font, download, ...) and replies the driver hands back by calling
-  `web` functions with the command's id. `page` depends on dom, css, layout, raster and net (for its types).
+  `web` functions with the command's id. `page` depends on dom, css, layout, raster and netbase (the types of net).
+  `page.Command` is in `pkg/page/command.blood`.
 - `web` is pure (no `needs`): `web.install(mut rt)` registers every class; `web.run_due(mut rt, now_ms)` runs due timers, frames,
   observers; `web.on_*` functions take replies. Files are one topic each and register through one list in `web/install.blood`.
 - `agent/driver` holds `Tab { rt: js.Rt, ... }` and `Browser` (tabs, contexts, the one `net.Loop`): it does all I/O, feeds the

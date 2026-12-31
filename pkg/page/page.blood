@@ -3,4 +3,7 @@ namespace page
 
 pub struct Page {
     pub doc: dom.Doc
+    /// Work for the driver, in the order scripts asked for it.
+    pub out: Vec<Command> = []
+    pub io: Io = Io {}
 }

@@ -1,12 +1,6 @@
 /// What goes into the network loop and what comes out of it.
 namespace net
 
-/// Every host service the loop touches. `std.sys.Host` provides all of them.
-pub layer Io = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
-    std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.SystemEnv
-}
-
 /// Who a request is for: decides `Accept`, `Sec-Fetch-Dest` and the type shown in the log.
 @derive(Copy, Eq, Show)
 pub enum Dest { Document, Script, Style, Image, Font, Fetch, Xhr, EventSource, WebSocket, Ping, Manifest, Other }

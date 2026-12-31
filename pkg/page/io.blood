@@ -1,0 +1,29 @@
+/// What the network and data classes keep outside the JavaScript heap.
+namespace page
+
+/// Something a script waits for from the driver: a fetch, an XMLHttpRequest, a socket.
+@derive(Copy)
+pub struct Pending {
+    pub id: u64
+    /// Which class gets the answer; `web` defines the numbers.
+    pub kind: u32
+    /// `rt.persist` handle of the object that waits.
+    pub held: u32
+    /// Does not hold up "the page has settled": sockets and event streams.
+    pub background: bool = false
+}
+
+pub struct BlobUrl { pub url: str, pub held: u32 }
+
+pub struct Io {
+    pub next_id: u64 = 1
+    pub pending: Vec<Pending> = []
+    pub blob_urls: Vec<BlobUrl> = []
+    /// `BroadcastChannel` objects that are open, as `rt.persist` handles.
+    pub channels: Vec<u32> = []
+    /// Class number of the first class `web.install_io` registered.
+    pub class0: u32 = 0
+    /// Number of the first of its iterators, and the iterators' prototypes as `rt.persist` handles.
+    pub iter0: u32 = 0
+    pub iter_protos: Vec<u32> = []
+}

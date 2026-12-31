@@ -1,3 +1,5 @@
 Package {
     name: "web"
+    caps: []
+    deps: [Dep { name: "js" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "netbase" }]
 }
