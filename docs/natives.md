@@ -180,6 +180,13 @@ rt.run_jobs()
   `Unhandled` and `Handled` rejections, `Uncaught` errors. Take them after every turn.
 - Modules: `add_module(url, src)`, then for each of `missing_requests(m)` find or add the module and `link_request`, until none
   is missing; then `evaluate_module(m)` answers a promise. `pkg/jstools/host.blood` is a complete small host.
+- **Time.** `rt.set_clock(ms)` once with the wall clock (milliseconds since 1970); `rt.clock_fixed = .Some(ms)` makes time stand
+  still. `rt.zone` is local time, UTC until the host sets it: `jslib.date.Zone.from_tzif(name, bytes)` reads a file of
+  `/usr/share/zoneinfo`. A script that names another zone in `Intl` needs it in `rt.zones`, by canonical name, else it gets a
+  RangeError that says `unsupported`. `set_time` in `pkg/jstools/host.blood` shows how.
+- `rt.seed` makes `Math.random` repeatable.
+- Made for hosts: `rt.json_read(s)`, `rt.new_date(ms)`, `rt.new_buffer(bytes)`, `rt.new_typed(T_U8, buffer, offset, length)`,
+  `rt.detach_buffer(b)`, `rt.new_error(..)`.
 - `rt.max_steps` limits how long scripts may run, in units of 65,536 calls and loop turns. Past it everything unwinds and
   `rt.stopped` is true.
 - `rt.syntax_at` is `url:line:column` after a script failed to parse.

@@ -106,7 +106,6 @@ fn thrown(mut rt: js.Rt) -> (str, str) {
 /// "" when it passed, else why not.
 fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
     let rt: js.Rt = jstools.host.new_rt()
-    jstools.host.add_shim(mut rt)
     rt.max_steps = 400
     let h: u64 = rt.new_object()
     let ho: u64 = js.ref_of(h)

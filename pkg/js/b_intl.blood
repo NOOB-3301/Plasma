@@ -1,0 +1,857 @@
+/// Intl, and the `toLocaleString` family. The formats themselves are in `jslib.intl`: English (US, GB, IN).
+///
+/// A formatter is made once for each set of options and kept, because pages make the same ones over and over.
+/// An Intl object is a K_OTHER whose [2] is the formatter's number and [3] says which service, from 10.
+namespace js
+
+struct IntlTables {
+    ids: Map<str, u32> = Map.new()
+    first_class: u32 = 0
+    numbers: Vec<jslib.intl.NumberFormat> = []
+    dates: Vec<jslib.intl.DateTimeFormat> = []
+    plurals: Vec<jslib.intl.PluralRules> = []
+    relatives: Vec<jslib.intl.RelativeTimeFormat> = []
+    lists: Vec<jslib.intl.ListFormat> = []
+    collators: Vec<jslib.intl.Collator> = []
+    segmenters: Vec<(str, str)> = []   // locale, granularity
+    locales: Vec<str> = []
+}
+
+const IN_NUMBER: u32 = 0
+const IN_DATE: u32 = 1
+const IN_PLURAL: u32 = 2
+const IN_RELATIVE: u32 = 3
+const IN_LIST: u32 = 4
+const IN_COLLATOR: u32 = 5
+const IN_SEGMENTER: u32 = 6
+const IN_LOCALE: u32 = 7
+const IN_SEGMENTS: u32 = 8
+
+fn make_intl(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    let v: u64 = rt.new_object()
+    let o: u64 = ref_of(v)
+    rt.root(v)
+    let base: u32 = rt.classes.len().to_u32()
+    rt.intl.first_class = base
+    rt.add_class(Class { hidden: true, ..Class.new("NumberFormat", 0, { rt, a => rt.intl_new(a, IN_NUMBER) }, number_format_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("DateTimeFormat", 0, { rt, a => rt.intl_new(a, IN_DATE) }, date_format_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("PluralRules", 0, { rt, a => rt.intl_new(a, IN_PLURAL) }, plural_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("RelativeTimeFormat", 0, { rt, a => rt.intl_new(a, IN_RELATIVE) }, relative_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("ListFormat", 0, { rt, a => rt.intl_new(a, IN_LIST) }, list_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("Collator", 0, { rt, a => rt.intl_new(a, IN_COLLATOR) }, collator_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("Segmenter", 0, { rt, a => rt.intl_new(a, IN_SEGMENTER) }, segmenter_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("Locale", 1, { rt, a => rt.intl_new(a, IN_LOCALE) }, locale_init) })
+    rt.add_class(Class { hidden: true, ..Class.new("Segments", 0, illegal_constructor, segments_init) })
+    for i in 0u32..8 {
+        let k: u32 = rt.atom(rt.classes[base + i].name.clone())
+        rt.def(o, k, LAZY0 | LAZY_CLASS | (base + i).to_u64(), WC)
+    }
+    rt.members(o, [.{ name: "getCanonicalLocales", f: intl_canonical, len: 1 }, .{ name: "supportedValuesOf", f: intl_supported_values, len: 1 }])
+    rt.tag(o, "Intl")
+    v
+}
+
+// ---- Reading arguments
+
+/// Throws what an algorithm complained about. Always NONE.
+fn Rt.bad_option(mut rt: Rt, e: jslib.intl.BadOption) -> u32 { if e.type_error { rt.throw_type(e.message) } else { rt.throw_range(e.message) }; NONE }
+
+/// CanonicalizeLocaleList. `.None` when it threw.
+fn Rt.locale_list(mut rt: Rt, v: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if v == UNDEF { return .Some(out) }
+    let items: Vec<u64> = [v]
+    if !is_str(v) && !rt.is_intl(v, IN_LOCALE) {
+        let o: u64 = rt.to_object(v)
+        if o == EXC { return .None }
+        rt.root(o)
+        items = []
+        let n: u64 = rt.length_of(o)?
+        for i in 0..n {
+            let k: u32 = rt.index_name(i)
+            let h: u64 = rt.has(ref_of(o), k)
+            if h == EXC { return .None }
+            if h == FALSE { continue }
+            let x: u64 = rt.get(o, k)
+            if x == EXC { return .None }
+            if !is_str(x) && !is_obj(x) { rt.throw_type("Incorrect locale information provided"); return .None }
+            rt.root(x)
+            items.push(x)
+        }
+    }
+    for x in items {
+        let t: str = if rt.is_intl(x, IN_LOCALE) { rt.intl.locales[rt.heap[ref_of(x) + 2]].clone() } else { rt.to_text(x)? }
+        let .Some(c) = jslib.intl.canonical_tag(t) else { rt.throw_range("Incorrect locale information provided"); return .None }
+        if !out.contains(c) { out.push(c) }
+    }
+    .Some(out)
+}
+
+/// A string option. The outer `.None` means it threw. What was read goes into `key`, which names the formatter.
+fn Rt.opt(mut rt: Rt, o: u64, name: str, mut key: str) -> Option<Option<str>> {
+    if o == UNDEF { return .Some(.None) }
+    let v: u64 = rt.get_named(o, name)
+    if v == EXC { return .None }
+    if v == UNDEF { return .Some(.None) }
+    let t: str = rt.to_text(v)?
+    key.push(";$name=$t")
+    .Some(.Some(t))
+}
+fn Rt.opt_bool(mut rt: Rt, o: u64, name: str, mut key: str) -> Option<Option<bool>> {
+    if o == UNDEF { return .Some(.None) }
+    let v: u64 = rt.get_named(o, name)
+    if v == EXC { return .None }
+    if v == UNDEF { return .Some(.None) }
+    let b: bool = rt.truthy(v)
+    key.push(";$name=$b")
+    .Some(.Some(b))
+}
+fn Rt.opt_num(mut rt: Rt, o: u64, name: str, mut key: str) -> Option<Option<f64>> {
+    if o == UNDEF { return .Some(.None) }
+    let v: u64 = rt.get_named(o, name)
+    if v == EXC { return .None }
+    if v == UNDEF { return .Some(.None) }
+    let x: f64 = rt.to_f64(v)?
+    key.push(";$name=$x")
+    .Some(.Some(x))
+}
+/// Reads an option that only one value of is supported.
+fn Rt.opt_fixed(mut rt: Rt, o: u64, name: str, only: [str], mut key: str) -> bool {
+    let .Some(v) = rt.opt(o, name, mut key) else { return false }
+    let .Some(x) = v else { return true }
+    for w in only { if w == x { return true } }
+    rt.throw_range("unsupported: Intl option $name: $x")
+    false
+}
+
+fn Rt.known(rt: Rt, key: str) -> u32 { if rt.intl.ids.get_view(key) is .Some(i) { i } else { NONE } }
+
+/// The number of the NumberFormat for these arguments, or NONE after throwing.
+fn Rt.number_format(mut rt: Rt, locales: u64, options: u64) -> u32 {
+    if locales == UNDEF && options == UNDEF { let i: u32 = rt.known("n"); if i != NONE { return i } }
+    let .Some(tags) = rt.locale_list(locales) else { return NONE }
+    let key: str = "n"
+    let .Some(o) = rt.number_options(options, mut key) else { return NONE }
+    for t in tags { key.push("|$t") }
+    let i: u32 = rt.known(key)
+    if i != NONE { return i }
+    let f: jslib.intl.NumberFormat = jslib.intl.NumberFormat.new(jslib.intl.Locale.pick(tags), o) catch { e => return rt.bad_option(e) }
+    rt.intl.numbers.push(move f)
+    let id: u32 = (rt.intl.numbers.len() - 1).to_u32()
+    rt.intl.ids.insert(key, id)
+    id
+}
+fn Rt.number_options(mut rt: Rt, options: u64, mut key: str) -> Option<jslib.intl.NumberOptions> {
+    let o: u64 = options
+    if o != UNDEF { o = rt.to_object(o); if o == EXC { return .None }; rt.root(o) }
+    let _m: Option<str> = rt.opt(o, "localeMatcher", mut key)?
+    if !rt.opt_fixed(o, "numberingSystem", ["latn"], mut key) { return .None }
+    let r: jslib.intl.NumberOptions = jslib.intl.NumberOptions {}
+    r.style = rt.opt(o, "style", mut key)?
+    r.currency = rt.opt(o, "currency", mut key)?
+    r.currency_display = rt.opt(o, "currencyDisplay", mut key)?
+    r.currency_sign = rt.opt(o, "currencySign", mut key)?
+    r.unit = rt.opt(o, "unit", mut key)?
+    r.unit_display = rt.opt(o, "unitDisplay", mut key)?
+    r.notation = rt.opt(o, "notation", mut key)?
+    r.min_integer = rt.opt_num(o, "minimumIntegerDigits", mut key)?
+    r.min_fraction = rt.opt_num(o, "minimumFractionDigits", mut key)?
+    r.max_fraction = rt.opt_num(o, "maximumFractionDigits", mut key)?
+    r.min_significant = rt.opt_num(o, "minimumSignificantDigits", mut key)?
+    r.max_significant = rt.opt_num(o, "maximumSignificantDigits", mut key)?
+    if !rt.opt_fixed(o, "roundingIncrement", ["1"], mut key) { return .None }
+    r.rounding_mode = rt.opt(o, "roundingMode", mut key)?
+    if !rt.opt_fixed(o, "roundingPriority", ["auto"], mut key) { return .None }
+    r.trailing_zero_display = rt.opt(o, "trailingZeroDisplay", mut key)?
+    r.compact_display = rt.opt(o, "compactDisplay", mut key)?
+    if o != UNDEF {
+        let g: u64 = rt.get_named(o, "useGrouping")
+        if g == EXC { return .None }
+        if g != UNDEF {
+            let t: str = if g == TRUE { "always" } else { if !rt.truthy(g) { "false" } else { let s: str = rt.to_text(g)?; if s == "true" || s == "false" { "auto" } else { s } } }
+            key.push(";useGrouping=$t")
+            r.use_grouping = .Some(t)
+        }
+    }
+    r.sign_display = rt.opt(o, "signDisplay", mut key)?
+    .Some(r)
+}
+
+/// The zone a `timeZone` option names; `.None` after throwing.
+fn Rt.zone_named(mut rt: Rt, name: str) -> Option<jslib.date.Zone> {
+    if jslib.date.Zone.built_in(name) is .Some(z) { return .Some(z) }
+    let .Some(c) = jslib.date.canonical_zone(name) else { rt.throw_range("Invalid time zone specified: $name"); return .None }
+    if jslib.date.Zone.built_in(c) is .Some(z) { return .Some(z) }
+    if rt.zone.name == c { return .Some(rt.zone.clone()) }
+    if rt.zones.get_view(c) is .Some(z) { return .Some(z.to_owned()) }
+    rt.throw_range("unsupported: no data for time zone $c")
+    .None
+}
+/// The number of the DateTimeFormat for these arguments, or NONE after throwing.
+fn Rt.date_format(mut rt: Rt, locales: u64, options: u64, want: jslib.intl.Want) -> u32 {
+    let key: str = match want { .Any => "d0", .All => "d1", .Date => "d2", .Time => "d3" }
+    key.push(rt.zone.name)
+    if locales == UNDEF && options == UNDEF { let i: u32 = rt.known(key); if i != NONE { return i } }
+    let .Some(tags) = rt.locale_list(locales) else { return NONE }
+    let zone: str = ""
+    let .Some(o) = rt.date_options(options, mut key, mut zone) else { return NONE }
+    for t in tags { key.push("|$t") }
+    let i: u32 = rt.known(key)
+    if i != NONE { return i }
+    let z: jslib.date.Zone = rt.zone.clone()
+    if zone != "" { let .Some(x) = rt.zone_named(zone) else { return NONE }; z = x }
+    let f: jslib.intl.DateTimeFormat = jslib.intl.DateTimeFormat.new(jslib.intl.Locale.pick(tags), move z, o, want) catch { e => return rt.bad_option(e) }
+    rt.intl.dates.push(move f)
+    let id: u32 = (rt.intl.dates.len() - 1).to_u32()
+    rt.intl.ids.insert(key, id)
+    id
+}
+fn Rt.date_options(mut rt: Rt, options: u64, mut key: str, mut zone: str) -> Option<jslib.intl.DateOptions> {
+    let o: u64 = options
+    if o != UNDEF { o = rt.to_object(o); if o == EXC { return .None }; rt.root(o) }
+    let _m: Option<str> = rt.opt(o, "localeMatcher", mut key)?
+    if !rt.opt_fixed(o, "calendar", ["gregory"], mut key) || !rt.opt_fixed(o, "numberingSystem", ["latn"], mut key) { return .None }
+    let r: jslib.intl.DateOptions = jslib.intl.DateOptions {}
+    r.hour12 = rt.opt_bool(o, "hour12", mut key)?
+    r.hour_cycle = rt.opt(o, "hourCycle", mut key)?
+    if rt.opt(o, "timeZone", mut key)? is .Some(z) { if z == "" { rt.throw_range("Invalid time zone specified: "); return .None }; zone = z.clone() }
+    r.weekday = rt.opt(o, "weekday", mut key)?
+    r.era = rt.opt(o, "era", mut key)?
+    r.year = rt.opt(o, "year", mut key)?
+    r.month = rt.opt(o, "month", mut key)?
+    r.day = rt.opt(o, "day", mut key)?
+    r.day_period = rt.opt(o, "dayPeriod", mut key)?
+    r.hour = rt.opt(o, "hour", mut key)?
+    r.minute = rt.opt(o, "minute", mut key)?
+    r.second = rt.opt(o, "second", mut key)?
+    r.fractional_digits = rt.opt_num(o, "fractionalSecondDigits", mut key)?
+    r.time_zone_name = rt.opt(o, "timeZoneName", mut key)?
+    let _f: Option<str> = rt.opt(o, "formatMatcher", mut key)?
+    r.date_style = rt.opt(o, "dateStyle", mut key)?
+    r.time_style = rt.opt(o, "timeStyle", mut key)?
+    .Some(r)
+}
+fn Rt.collator(mut rt: Rt, locales: u64, options: u64) -> u32 {
+    if locales == UNDEF && options == UNDEF { let i: u32 = rt.known("c"); if i != NONE { return i } }
+    let .Some(tags) = rt.locale_list(locales) else { return NONE }
+    let key: str = "c"
+    let o: u64 = options
+    if o != UNDEF { o = rt.to_object(o); if o == EXC { return NONE }; rt.root(o) }
+    let r: jslib.intl.CollatorOptions = jslib.intl.CollatorOptions {}
+    let .Some(usage) = rt.opt(o, "usage", mut key) else { return NONE }
+    let .Some(_) = rt.opt(o, "localeMatcher", mut key) else { return NONE }
+    if !rt.opt_fixed(o, "collation", ["default"], mut key) { return NONE }
+    let .Some(numeric) = rt.opt_bool(o, "numeric", mut key) else { return NONE }
+    let .Some(case_first) = rt.opt(o, "caseFirst", mut key) else { return NONE }
+    let .Some(sensitivity) = rt.opt(o, "sensitivity", mut key) else { return NONE }
+    let .Some(ignore) = rt.opt_bool(o, "ignorePunctuation", mut key) else { return NONE }
+    r.usage = usage
+    r.numeric = numeric
+    r.case_first = case_first
+    r.sensitivity = sensitivity
+    r.ignore_punctuation = ignore
+    if r.numeric is .None && tags.len() > 0 { if jslib.intl.unicode_keyword(tags[0], "kn") is .Some(k) { r.numeric = .Some(k != "false") } }
+    for t in tags { key.push("|$t") }
+    let i: u32 = rt.known(key)
+    if i != NONE { return i }
+    let c: jslib.intl.Collator = jslib.intl.Collator.new(jslib.intl.Locale.pick(tags), r) catch { e => return rt.bad_option(e) }
+    rt.intl.collators.push(move c)
+    let id: u32 = (rt.intl.collators.len() - 1).to_u32()
+    rt.intl.ids.insert(key, id)
+    id
+}
+/// The smaller services: everything that takes a locale and a few words.
+fn Rt.small_service(mut rt: Rt, locales: u64, options: u64, which: u32) -> u32 {
+    let .Some(tags) = rt.locale_list(locales) else { return NONE }
+    let key: str = "s$which"
+    let o: u64 = options
+    if o != UNDEF {
+        if which == IN_LIST || which == IN_SEGMENTER { if !is_obj(o) { rt.throw_type("Incorrect options information provided"); return NONE } }
+        o = rt.to_object(o)
+        if o == EXC { return NONE }
+        rt.root(o)
+    }
+    let locale: jslib.intl.Locale = jslib.intl.Locale.pick(tags)
+    for t in tags { key.push("|$t") }
+    match which {
+        IN_PLURAL => {
+            let .Some(kind) = rt.opt(o, "type", mut key) else { return NONE }
+            let .Some(n) = rt.number_options(o, mut key) else { return NONE }
+            let i: u32 = rt.known(key)
+            if i != NONE { return i }
+            let p: jslib.intl.PluralRules = jslib.intl.PluralRules.new(move locale, kind ?? "cardinal", n) catch { e => return rt.bad_option(e) }
+            rt.intl.plurals.push(move p)
+            rt.intl.ids.insert(key.clone(), (rt.intl.plurals.len() - 1).to_u32())
+        }
+        IN_RELATIVE => {
+            let .Some(style) = rt.opt(o, "style", mut key) else { return NONE }
+            let .Some(numeric) = rt.opt(o, "numeric", mut key) else { return NONE }
+            let i: u32 = rt.known(key)
+            if i != NONE { return i }
+            let f: jslib.intl.RelativeTimeFormat = jslib.intl.RelativeTimeFormat.new(move locale, style, numeric) catch { e => return rt.bad_option(e) }
+            rt.intl.relatives.push(move f)
+            rt.intl.ids.insert(key.clone(), (rt.intl.relatives.len() - 1).to_u32())
+        }
+        IN_LIST => {
+            let .Some(kind) = rt.opt(o, "type", mut key) else { return NONE }
+            let .Some(style) = rt.opt(o, "style", mut key) else { return NONE }
+            let i: u32 = rt.known(key)
+            if i != NONE { return i }
+            let f: jslib.intl.ListFormat = jslib.intl.ListFormat.new(move locale, kind, style) catch { e => return rt.bad_option(e) }
+            rt.intl.lists.push(move f)
+            rt.intl.ids.insert(key.clone(), (rt.intl.lists.len() - 1).to_u32())
+        }
+        _ => {
+            let .Some(g) = rt.opt(o, "granularity", mut key) else { return NONE }
+            let i: u32 = rt.known(key)
+            if i != NONE { return i }
+            let by: str = g ?? "grapheme"
+            if by != "grapheme" && by != "word" && by != "sentence" { rt.throw_range("Value $by out of range for Intl.Segmenter options property granularity"); return NONE }
+            rt.intl.segmenters.push((locale.tag.clone(), by))
+            rt.intl.ids.insert(key.clone(), (rt.intl.segmenters.len() - 1).to_u32())
+        }
+    }
+    rt.known(key)
+}
+
+// ---- Objects
+
+fn Rt.is_intl(rt: Rt, v: u64, which: u32) -> bool { rt.is_kind(v, K_OTHER) && rt.heap[ref_of(v) + 3] == INT0 | (which + 10).to_u64() }
+fn Rt.intl_name(mut rt: Rt, which: u32) -> str { rt.classes[rt.intl.first_class + which].name.clone() }
+
+fn Rt.intl_new(mut rt: Rt, a: Args, which: u32) -> u64 {
+    let nt: u64 = a.nt
+    if nt == UNDEF {
+        if which != IN_NUMBER && which != IN_DATE && which != IN_COLLATOR { return rt.throw_type("Constructor Intl.${rt.intl_name(which)} requires 'new'") }
+        nt = OBJ0 | a.callee.to_u64()
+    }
+    let p: u64 = rt.proto_from(nt, rt.intl.first_class + which)
+    if p == 0 { return EXC }
+    rt.root(OBJ0 | p)
+    let (l, o): (u64, u64) = (rt.arg(a, 0), rt.arg(a, 1))
+    let id: u32 = match which {
+        IN_NUMBER => rt.number_format(l, o)
+        IN_DATE => rt.date_format(l, o, .Any)
+        IN_COLLATOR => rt.collator(l, o)
+        IN_LOCALE => rt.new_locale(l, o)
+        _ => rt.small_service(l, o, which)
+    }
+    if id == NONE { return EXC }
+    rt.intl_cell(p, which, id)
+}
+fn Rt.intl_cell(mut rt: Rt, proto: u64, which: u32, id: u32) -> u64 {
+    let x: u64 = rt.new_kind(K_OTHER, proto, 0)
+    rt.heap[x + 2] = id.to_u64()
+    rt.heap[x + 3] = INT0 | (which + 10).to_u64()
+    OBJ0 | x
+}
+/// The formatter number of `this`, or NONE after throwing.
+fn Rt.intl_this(mut rt: Rt, a: Args, which: u32, name: str) -> u32 {
+    if rt.is_intl(a.this, which) { return rt.heap[ref_of(a.this) + 2].to_u32() }
+    rt.throw_type("Method Intl.${rt.intl_name(which)}.prototype.$name called on incompatible receiver ${rt.describe(a.this)}")
+    NONE
+}
+fn Rt.intl_class(mut rt: Rt, c: u64, p: u64, name: str) {
+    rt.method(c, "supportedLocalesOf", 1, intl_supported)
+    rt.tag(p, "Intl.$name")
+}
+fn intl_supported(mut rt: Rt, a: Args) -> u64 {
+    let .Some(tags) = rt.locale_list(rt.arg(a, 0)) else { return EXC }
+    let out: u64 = rt.array_with(tags.len())
+    for t in tags { if t == "en" || t.starts_with("en-") { let s: u64 = rt.str(t); rt.array_push(out, s) } }
+    out
+}
+fn intl_canonical(mut rt: Rt, a: Args) -> u64 {
+    let .Some(tags) = rt.locale_list(rt.arg(a, 0)) else { return EXC }
+    let out: u64 = rt.array_with(tags.len())
+    for t in tags { let s: u64 = rt.str(t); rt.array_push(out, s) }
+    out
+}
+fn intl_supported_values(mut rt: Rt, a: Args) -> u64 {
+    let .Some(k) = rt.to_text(rt.arg(a, 0)) else { return EXC }
+    let list: Vec<str> = match k {
+        "calendar" => ["gregory"]
+        "collation" => ["default"]
+        "numberingSystem" => ["latn"]
+        "currency" => jslib.intl.currency_codes()
+        "unit" => jslib.intl.unit_names()
+        "timeZone" => jslib.date.zone_names()
+        _ => return rt.throw_range("Invalid key : $k")
+    }
+    let out: u64 = rt.array_with(list.len())
+    for t in list { let s: u64 = rt.str(t); rt.array_push(out, s) }
+    out
+}
+
+fn Rt.parts(mut rt: Rt, parts: Vec<jslib.intl.Part>, unit: str) -> u64 {
+    let out: u64 = rt.array_with(parts.len())
+    for p in parts {
+        let o: u64 = rt.object_with(3)
+        let k: u64 = rt.str(p.kind)
+        rt.put(o, A_type, k)
+        let v: u64 = rt.str(p.text)
+        rt.put(o, A_value, v)
+        if p.source != "" { let s: u64 = rt.str(p.source); rt.put(o, A_source, s) }
+        if unit != "" && p.kind != "literal" { let s: u64 = rt.str(unit); rt.put_named(o, "unit", s) }
+        rt.array_push(out, o)
+    }
+    out
+}
+fn Rt.put_text(mut rt: Rt, o: u64, name: str, v: str) { if v != "" { let s: u64 = rt.str(v); rt.put_named(o, name, s) } }
+
+/// ToIntlMathematicalValue. `.None` when it threw.
+fn Rt.intl_number(mut rt: Rt, v: u64) -> Option<jslib.intl.Value> {
+    let p: u64 = rt.to_primitive(v, HINT_NUMBER)
+    if p == EXC { return .None }
+    if is_big(p) { let s: u64 = rt.big_str(p, 10); return .Some(.Text(rt.to_utf8(s))) }
+    .Some(.Number(rt.to_f64(p)?))
+}
+
+/// The function a `format` or `compare` getter answers, one for each object, kept in [4].
+fn Rt.bound_method(mut rt: Rt, a: Args, name: str, len: u32, f: fn(mut Rt, Args) -> u64) -> u64 {
+    let o: u64 = ref_of(a.this)
+    if rt.heap[o + 4] == UNDEF { let g: u64 = rt.closure(name, len, f, a.this, UNDEF); rt.heap[o + 4] = g }
+    rt.heap[o + 4]
+}
+
+// ---- NumberFormat
+
+fn number_format_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "NumberFormat")
+    rt.members(p, [
+        .{ name: "format", f: { rt, a => if rt.intl_this(a, IN_NUMBER, "format") == NONE { EXC } else { rt.bound_method(a, "%number format", 1, number_format_bound) } }, kind: GETTER },
+        .{ name: "formatToParts", f: number_format_parts, len: 1 }, .{ name: "resolvedOptions", f: number_format_options },
+    ])
+}
+fn Rt.write_number(mut rt: Rt, id: u32, v: u64) -> u64 {
+    let .Some(x) = rt.intl_number(v) else { return EXC }
+    let s: str = rt.intl.numbers[id].format(x)
+    rt.str(s)
+}
+fn number_format_bound(mut rt: Rt, a: Args) -> u64 { let id: u32 = rt.heap[ref_of(rt.data(a, 0)) + 2].to_u32(); rt.write_number(id, rt.arg(a, 0)) }
+fn number_format_parts(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_NUMBER, "formatToParts")
+    if id == NONE { return EXC }
+    let .Some(x) = rt.intl_number(rt.arg(a, 0)) else { return EXC }
+    let ps: Vec<jslib.intl.Part> = rt.intl.numbers[id].format_to_parts(x)
+    rt.parts(ps, "")
+}
+fn number_format_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_NUMBER, "resolvedOptions")
+    if id == NONE { return EXC }
+    let f: jslib.intl.NumberFormat = rt.intl.numbers[id].clone()
+    let o: u64 = rt.new_object()
+    rt.put_text(o, "locale", f.locale.tag)
+    rt.put_text(o, "numberingSystem", "latn")
+    rt.put_text(o, "style", f.style)
+    if f.style == "currency" { rt.put_text(o, "currency", f.currency); rt.put_text(o, "currencyDisplay", f.currency_display); rt.put_text(o, "currencySign", f.currency_sign) }
+    if f.style == "unit" { rt.put_text(o, "unit", f.unit); rt.put_text(o, "unitDisplay", f.unit_display) }
+    rt.digit_options(o, f)
+    if f.use_grouping == "false" { rt.put_named(o, "useGrouping", FALSE) } else { rt.put_text(o, "useGrouping", f.use_grouping) }
+    rt.put_text(o, "notation", f.notation)
+    if f.notation == "compact" { rt.put_text(o, "compactDisplay", f.compact_display) }
+    rt.put_text(o, "signDisplay", f.sign_display)
+    rt.rounding_options(o, f)
+    o
+}
+fn Rt.digit_options(mut rt: Rt, o: u64, f: jslib.intl.NumberFormat) {
+    rt.put_named(o, "minimumIntegerDigits", uint(f.min_integer))
+    if f.max_significant > 0 {
+        rt.put_named(o, "minimumSignificantDigits", uint(f.min_significant))
+        rt.put_named(o, "maximumSignificantDigits", uint(f.max_significant))
+    } else {
+        rt.put_named(o, "minimumFractionDigits", uint(f.min_fraction))
+        rt.put_named(o, "maximumFractionDigits", uint(f.max_fraction))
+        // Compact numbers round to two digits or a whole number, whichever says more.
+        if f.notation == "compact" && f.max_fraction == 0 { rt.put_named(o, "minimumSignificantDigits", int(1)); rt.put_named(o, "maximumSignificantDigits", int(2)) }
+    }
+}
+fn Rt.rounding_options(mut rt: Rt, o: u64, f: jslib.intl.NumberFormat) {
+    rt.put_named(o, "roundingIncrement", int(1))
+    rt.put_text(o, "roundingMode", f.rounding_mode)
+    rt.put_text(o, "roundingPriority", if f.notation == "compact" && f.max_fraction == 0 && f.max_significant == 0 { "morePrecision" } else { "auto" })
+    rt.put_text(o, "trailingZeroDisplay", f.trailing_zero_display)
+}
+fn number_to_locale(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_num(a, "toLocaleString")
+    if v == EXC { return EXC }
+    let id: u32 = rt.number_format(rt.arg(a, 0), rt.arg(a, 1))
+    if id == NONE { EXC } else { rt.write_number(id, v) }
+}
+fn bigint_to_locale(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_big(a, "toLocaleString")
+    if v == EXC { return EXC }
+    let id: u32 = rt.number_format(rt.arg(a, 0), rt.arg(a, 1))
+    if id == NONE { EXC } else { rt.write_number(id, v) }
+}
+
+// ---- DateTimeFormat
+
+fn date_format_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "DateTimeFormat")
+    rt.members(p, [
+        .{ name: "format", f: { rt, a => if rt.intl_this(a, IN_DATE, "format") == NONE { EXC } else { rt.bound_method(a, "%date format", 1, date_format_bound) } }, kind: GETTER },
+        .{ name: "formatToParts", f: date_format_parts, len: 1 }, .{ name: "formatRange", f: { rt, a => rt.date_range(a, "formatRange", false) }, len: 2 },
+        .{ name: "formatRangeToParts", f: { rt, a => rt.date_range(a, "formatRangeToParts", true) }, len: 2 }, .{ name: "resolvedOptions", f: date_format_options },
+    ])
+}
+/// A date argument as a time; `.None` after throwing.
+fn Rt.intl_time(mut rt: Rt, v: u64) -> Option<f64> {
+    let t: f64 = if v == UNDEF { rt.now_ms() } else { if rt.is_kind(v, K_DATE) { f64_of(rt.heap[ref_of(v) + 2]) } else { jslib.date.time_clip(rt.to_f64(v)?) } }
+    if t != t { rt.throw_range("Invalid time value"); return .None }
+    .Some(t)
+}
+fn date_format_bound(mut rt: Rt, a: Args) -> u64 {
+    let id: u64 = rt.heap[ref_of(rt.data(a, 0)) + 2]
+    let .Some(t) = rt.intl_time(rt.arg(a, 0)) else { return EXC }
+    let s: str = rt.intl.dates[id].format(t)
+    rt.str(s)
+}
+fn date_format_parts(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_DATE, "formatToParts")
+    if id == NONE { return EXC }
+    let .Some(t) = rt.intl_time(rt.arg(a, 0)) else { return EXC }
+    let ps: Vec<jslib.intl.Part> = rt.intl.dates[id].format_to_parts(t)
+    rt.parts(ps, "")
+}
+fn Rt.date_range(mut rt: Rt, a: Args, name: str, parts: bool) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_DATE, name)
+    if id == NONE { return EXC }
+    if rt.arg(a, 0) == UNDEF || rt.arg(a, 1) == UNDEF { return rt.throw_type("startDate or endDate cannot be undefined") }
+    let .Some(x) = rt.intl_time(rt.arg(a, 0)) else { return EXC }
+    let .Some(y) = rt.intl_time(rt.arg(a, 1)) else { return EXC }
+    if parts { let ps: Vec<jslib.intl.Part> = rt.intl.dates[id].format_range_to_parts(x, y); return rt.parts(ps, "") }
+    let s: str = rt.intl.dates[id].format_range(x, y)
+    rt.str(s)
+}
+fn date_format_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_DATE, "resolvedOptions")
+    if id == NONE { return EXC }
+    let f: jslib.intl.DateTimeFormat = rt.intl.dates[id].clone()
+    let o: u64 = rt.new_object()
+    rt.put_text(o, "locale", f.locale.tag)
+    rt.put_text(o, "calendar", "gregory")
+    rt.put_text(o, "numberingSystem", "latn")
+    rt.put_text(o, "timeZone", f.zone.name)
+    if f.hour != "" || f.time_style != "" {
+        rt.put_text(o, "hourCycle", f.hour_cycle)
+        rt.put_named(o, "hour12", bool(f.hour_cycle == "h11" || f.hour_cycle == "h12"))
+    }
+    if f.date_style == "" && f.time_style == "" {
+        for (n, v) in [("weekday", f.weekday), ("era", f.era), ("year", f.year), ("month", f.month), ("day", f.day), ("dayPeriod", f.day_period), ("hour", f.hour), ("minute", f.minute), ("second", f.second)] { rt.put_text(o, n, v) }
+        if f.fractional_digits > 0 { rt.put_named(o, "fractionalSecondDigits", uint(f.fractional_digits)) }
+        rt.put_text(o, "timeZoneName", f.time_zone_name)
+    }
+    rt.put_text(o, "dateStyle", f.date_style)
+    rt.put_text(o, "timeStyle", f.time_style)
+    o
+}
+
+// ---- PluralRules, RelativeTimeFormat, ListFormat
+
+fn plural_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "PluralRules")
+    rt.members(p, [.{ name: "select", f: plural_select, len: 1 }, .{ name: "resolvedOptions", f: plural_options }])
+}
+fn plural_select(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_PLURAL, "select")
+    if id == NONE { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let s: str = rt.intl.plurals[id].select(x)
+    rt.str(s)
+}
+fn plural_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_PLURAL, "resolvedOptions")
+    if id == NONE { return EXC }
+    let p: jslib.intl.PluralRules = rt.intl.plurals[id].clone()
+    let o: u64 = rt.new_object()
+    rt.put_text(o, "locale", p.digits.locale.tag)
+    rt.put_text(o, "type", if p.ordinal { "ordinal" } else { "cardinal" })
+    rt.digit_options(o, p.digits)
+    let list: u64 = rt.array_with(4)
+    for c in p.categories() { let s: u64 = rt.str(c); rt.array_push(list, s) }
+    rt.put_named(o, "pluralCategories", list)
+    rt.rounding_options(o, p.digits)
+    o
+}
+fn relative_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "RelativeTimeFormat")
+    rt.members(p, [
+        .{ name: "format", f: { rt, a => rt.relative(a, "format", false) }, len: 2 }, .{ name: "formatToParts", f: { rt, a => rt.relative(a, "formatToParts", true) }, len: 2 },
+        .{ name: "resolvedOptions", f: relative_options },
+    ])
+}
+fn Rt.relative(mut rt: Rt, a: Args, name: str, parts: bool) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_RELATIVE, name)
+    if id == NONE { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let .Some(unit) = rt.to_text(rt.arg(a, 1)) else { return EXC }
+    if !x.is_finite() { return rt.throw_range("Invalid number value for Intl.RelativeTimeFormat.prototype.$name()") }
+    if parts {
+        let ps: Vec<jslib.intl.Part> = rt.intl.relatives[id].format_to_parts(x, unit) catch { e => { let _: u32 = rt.bad_option(e); return EXC } }
+        return rt.parts(ps, if unit.ends_with("s") { unit[0..unit.len() - 1].clone() } else { unit })
+    }
+    let s: str = rt.intl.relatives[id].format(x, unit) catch { e => { let _: u32 = rt.bad_option(e); return EXC } }
+    rt.str(s)
+}
+fn relative_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_RELATIVE, "resolvedOptions")
+    if id == NONE { return EXC }
+    let (l, s, n): (str, str, str) = (rt.intl.relatives[id].locale.tag.clone(), rt.intl.relatives[id].style.clone(), rt.intl.relatives[id].numeric.clone())
+    let o: u64 = rt.new_object()
+    for (k, v) in [("locale", l), ("style", s), ("numeric", n), ("numberingSystem", "latn")] { rt.put_text(o, k, v) }
+    o
+}
+fn list_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "ListFormat")
+    rt.members(p, [
+        .{ name: "format", f: { rt, a => rt.list_text(a, "format", false) }, len: 1 }, .{ name: "formatToParts", f: { rt, a => rt.list_text(a, "formatToParts", true) }, len: 1 },
+        .{ name: "resolvedOptions", f: list_options },
+    ])
+}
+fn Rt.list_text(mut rt: Rt, a: Args, name: str, parts: bool) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_LIST, name)
+    if id == NONE { return EXC }
+    let items: Vec<u64> = []
+    if rt.arg(a, 0) != UNDEF {
+        let r: u64 = rt.iterate(rt.arg(a, 0)) { rt, v =>
+            if !is_str(v) { return rt.throw_type("Iterable yielded ${rt.describe(v)} which is not a string") }
+            items.push(v)
+            TRUE
+        }
+        if r == EXC { return EXC }
+    }
+    let out: Buf = Buf {}
+    let ps: Vec<jslib.intl.Part> = []
+    for i in 0..items.len() {
+        let sep: str = if i == 0 { "" } else { rt.intl.lists[id].before(i, items.len()) }
+        if parts {
+            if sep != "" { ps.push(jslib.intl.Part { kind: "literal", text: sep }) }
+            ps.push(jslib.intl.Part { kind: "element", text: rt.to_utf8(items[i]) })
+        } else { let s: u64 = rt.str(sep); rt.buf_str(mut out, s); rt.buf_str(mut out, items[i]) }
+    }
+    if parts { rt.parts(ps, "") } else { rt.buf_done(out) }
+}
+fn list_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_LIST, "resolvedOptions")
+    if id == NONE { return EXC }
+    let (l, t, s): (str, str, str) = (rt.intl.lists[id].locale.tag.clone(), rt.intl.lists[id].kind.clone(), rt.intl.lists[id].style.clone())
+    let o: u64 = rt.new_object()
+    for (k, v) in [("locale", l), ("type", t), ("style", s)] { rt.put_text(o, k, v) }
+    o
+}
+
+// ---- Collator
+
+fn collator_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "Collator")
+    rt.members(p, [
+        .{ name: "compare", f: { rt, a => if rt.intl_this(a, IN_COLLATOR, "compare") == NONE { EXC } else { rt.bound_method(a, "%collator compare", 2, collator_bound) } }, kind: GETTER },
+        .{ name: "resolvedOptions", f: collator_options },
+    ])
+}
+fn Rt.collate(mut rt: Rt, id: u32, x: u64, y: u64) -> u64 {
+    if x == y { return int(0) }
+    let (s, t): (Text, Text) = (rt.text(x), rt.text(y))
+    // Two wide texts at once don't fit `wide`.
+    let other: Vec<u16> = if t.wide { rt.units(t) } else { [] }
+    if s.wide { rt.load_wide(s) }
+    // Accents may come in any order: compare in one normal form.
+    if s.wide { if jslib.text.normalize(.Utf16(rt.wide), .Nfc) is .Some(n) { let v: u64 = rt.str_text(n); return rt.collate(id, v, y) } }
+    if t.wide { if jslib.text.normalize(.Utf16(other), .Nfc) is .Some(n) { let v: u64 = rt.str_text(n); return rt.collate(id, x, v) } }
+    let b: jslib.Subject = if t.wide { .Utf16(other) } else { .Latin1(rt.bytes.view_of()[t.off..t.off + t.len]) }
+    int(match rt.intl.collators[id].compare(rt.subject(s), b) { .Less => -1, .Equal => 0, .Greater => 1 })
+}
+fn collator_bound(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.heap[ref_of(rt.data(a, 0)) + 2].to_u32()
+    let x: u64 = rt.arg_str(a, 0)
+    if x == EXC { return EXC }
+    let y: u64 = rt.arg_str(a, 1)
+    if y == EXC { EXC } else { rt.collate(id, x, y) }
+}
+fn collator_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_COLLATOR, "resolvedOptions")
+    if id == NONE { return EXC }
+    let (l, u, s, f): (str, str, str, str) = (rt.intl.collators[id].locale.tag.clone(), rt.intl.collators[id].usage.clone(), rt.intl.collators[id].sensitivity.clone(), rt.intl.collators[id].case_first.clone())
+    let o: u64 = rt.new_object()
+    for (k, v) in [("locale", l), ("usage", u), ("sensitivity", s)] { rt.put_text(o, k, v) }
+    rt.put_named(o, "ignorePunctuation", bool(rt.intl.collators[id].ignore_punctuation))
+    rt.put_text(o, "collation", "default")
+    rt.put_named(o, "numeric", bool(rt.intl.collators[id].numeric))
+    rt.put_text(o, "caseFirst", f)
+    o
+}
+fn string_locale_compare(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "localeCompare")
+    if s == EXC { return EXC }
+    let t: u64 = rt.arg_str(a, 0)
+    if t == EXC { return EXC }
+    let id: u32 = rt.collator(rt.arg(a, 1), rt.arg(a, 2))
+    if id == NONE { EXC } else { rt.collate(id, s, t) }
+}
+
+// ---- Segmenter
+
+fn segmenter_init(mut rt: Rt, c: u64, p: u64) {
+    rt.intl_class(c, p, "Segmenter")
+    rt.members(p, [.{ name: "segment", f: segmenter_segment, len: 1 }, .{ name: "resolvedOptions", f: segmenter_options }])
+}
+/// A Segments object keeps [string, word?, ends...] in [4]; for words an end is negative when the piece isn't one.
+fn segmenter_segment(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_SEGMENTER, "segment")
+    if id == NONE { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let by: str = rt.intl.segmenters[id].1.clone()
+    let t: Text = rt.ready(s)
+    let g: jslib.intl.Segments = if by == "word" { jslib.intl.words(rt.subject(t)) } else { if by == "sentence" { jslib.intl.sentences(rt.subject(t)) } else { jslib.intl.graphemes(rt.subject(t)) } }
+    let words: bool = by == "word"
+    let list: Vec<u64> = [s, bool(words)]
+    for i in 0..g.ends.len() { list.push(if words && !g.word_like[i] { num(-(g.ends[i].to_f64())) } else { uint(g.ends[i].to_u64()) }) }
+    let arr: u64 = rt.new_array(list)
+    let p: u64 = rt.proto(rt.intl.first_class + IN_SEGMENTS)
+    let r: u64 = rt.intl_cell(p, IN_SEGMENTS, id)
+    rt.heap[ref_of(r) + 4] = arr
+    r
+}
+fn segments_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "containing", f: segments_containing, len: 1 }, .{ name: "@@iterator", f: segments_iterator }])
+}
+/// The data object of piece `i` of a list as `segmenter_segment` makes it.
+fn Rt.segment_data(mut rt: Rt, list: u64, i: u64) -> u64 {
+    let l: u64 = ref_of(list)
+    let s: u64 = rt.elem_raw(l, 0)
+    let from: u64 = if i == 0 { 0 } else { f64_of(rt.elem_raw(l, i + 1)).abs().to_u64() }
+    let end: f64 = f64_of(rt.elem_raw(l, i + 2))
+    let o: u64 = rt.object_with(4)
+    let part: u64 = rt.substring(s, from, end.abs().to_u64())
+    rt.put_named(o, "segment", part)
+    rt.put(o, A_index, uint(from))
+    rt.put(o, A_input, s)
+    if rt.elem_raw(l, 1) == TRUE { rt.put_named(o, "isWordLike", bool(end > 0.0)) }
+    o
+}
+fn segments_containing(mut rt: Rt, a: Args) -> u64 {
+    if rt.intl_this(a, IN_SEGMENTS, "containing") == NONE { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    let list: u64 = rt.heap[ref_of(a.this) + 4]
+    let l: u64 = ref_of(list)
+    if x < 0.0 || x >= rt.str_len(rt.elem_raw(l, 0)).to_f64() { return UNDEF }
+    for i in 0..rt.array_len(l) - 2 { if f64_of(rt.elem_raw(l, i + 2)).abs() > x { return rt.segment_data(list, i) } }
+    UNDEF
+}
+fn segments_iterator(mut rt: Rt, a: Args) -> u64 {
+    if rt.intl_this(a, IN_SEGMENTS, "[Symbol.iterator]") == NONE { return EXC }
+    if rt.native_ids.get_view_str("%segments") is .None {
+        let w: u32 = rt.add_iterator(segments_step)
+        rt.native_ids.insert("%segments", w)
+        let p: u64 = rt.host_iter_proto("Segmenter String Iterator")
+        rt.native_ids.insert("%segments proto", rt.persist(p))
+    }
+    let w: u32 = rt.native_ids.get("%segments") ?? 0
+    let h: u32 = rt.native_ids.get("%segments proto") ?? 0
+    rt.host_iter(w, ref_of(rt.held[h]), rt.heap[ref_of(a.this) + 4])
+}
+fn segments_step(mut rt: Rt, it: u64) -> u64 {
+    let i: u64 = f64_of(rt.heap[it + 4]).to_u64()
+    let list: u64 = rt.heap[it + 3]
+    if i + 2 >= rt.array_len(ref_of(list)) { return ABSENT }
+    rt.heap[it + 4] = uint(i + 1)
+    rt.segment_data(list, i)
+}
+fn segmenter_options(mut rt: Rt, a: Args) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_SEGMENTER, "resolvedOptions")
+    if id == NONE { return EXC }
+    let (l, g): (str, str) = (rt.intl.segmenters[id].0.clone(), rt.intl.segmenters[id].1.clone())
+    let o: u64 = rt.new_object()
+    rt.put_text(o, "locale", l)
+    rt.put_text(o, "granularity", g)
+    o
+}
+
+// ---- Locale: the parts of a tag.
+
+fn Rt.new_locale(mut rt: Rt, tag: u64, options: u64) -> u32 {
+    if !is_str(tag) && !is_obj(tag) { rt.throw_type("First argument to Intl.Locale constructor can't be empty or missing"); return NONE }
+    let t: str = ""
+    if rt.is_intl(tag, IN_LOCALE) { t = rt.intl.locales[rt.heap[ref_of(tag) + 2]].clone() } else { let .Some(x) = rt.to_text(tag) else { return NONE }; t = x }
+    let .Some(c) = jslib.intl.canonical_tag(t) else { rt.throw_range("Incorrect locale information provided"); return NONE }
+    let key: str = "l$c"
+    let o: u64 = options
+    if o != UNDEF {
+        o = rt.to_object(o)
+        if o == EXC { return NONE }
+        rt.root(o)
+        let .Some(lang) = rt.opt(o, "language", mut key) else { return NONE }
+        let .Some(script) = rt.opt(o, "script", mut key) else { return NONE }
+        let .Some(place) = rt.opt(o, "region", mut key) else { return NONE }
+        let (base, ext): (str, str) = split_tag(c)
+        let (l, s, r, rest): (str, str, str, str) = tag_parts(base)
+        let made: str = lang ?? l
+        for p in [script ?? s, place ?? r, rest] { if p != "" { made.push("-$p") } }
+        let words: str = ext
+        for (name, k) in [("calendar", "ca"), ("collation", "co"), ("hourCycle", "hc"), ("caseFirst", "kf"), ("numeric", "kn"), ("numberingSystem", "nu")] {
+            let .Some(v) = rt.opt(o, name, mut key) else { return NONE }
+            if v is .Some(x) { if words == "" { words = "-u" }; words.push(if x == "true" { "-$k" } else { "-$k-$x" }) }
+        }
+        let .Some(again) = jslib.intl.canonical_tag("$made$words") else { rt.throw_range("Incorrect locale information provided"); return NONE }
+        c = again
+    }
+    for i in 0..rt.intl.locales.len() { if rt.intl.locales[i] == c { return i.to_u32() } }
+    rt.intl.locales.push(c)
+    (rt.intl.locales.len() - 1).to_u32()
+}
+/// A tag's own part and its extensions, which start with `-u` or the like.
+fn split_tag(t: str) -> (str, str) {
+    let at: u64 = 0
+    for p in t.split("-") {
+        if p.len() == 1 && at > 0 { return (t[0..at - 1].clone(), t[at - 1..].clone()) }
+        at += p.len() + 1
+    }
+    (t.clone(), "")
+}
+/// Language, script, region and variants.
+fn tag_parts(base: str) -> (str, str, str, str) {
+    let (l, s, r, rest): (str, str, str, str) = ("", "", "", "")
+    for p in base.split("-") {
+        if l == "" { l = p.clone() }
+        else if p.len() == 4 && s == "" && r == "" && rest == "" && p.byte(0) > '9' { s = p.clone() }
+        else if (p.len() == 2 || p.len() == 3) && r == "" && rest == "" { r = p.clone() }
+        else { rest = if rest == "" { p.clone() } else { "$rest-$p" } }
+    }
+    (l, s, r, rest)
+}
+fn Rt.locale_part(mut rt: Rt, a: Args, name: str) -> u64 {
+    let id: u32 = rt.intl_this(a, IN_LOCALE, name)
+    if id == NONE { return EXC }
+    let t: str = rt.intl.locales[id].clone()
+    let (base, _): (str, str) = split_tag(t)
+    let (l, s, r, _): (str, str, str, str) = tag_parts(base)
+    let v: str = match name {
+        "toString" => t
+        "baseName" => base
+        "language" => l
+        "script" => s
+        "region" => r
+        "numeric" => return bool(jslib.intl.unicode_keyword(t, "kn") is .Some(k) && k != "false")
+        _ => {
+            let k: str = match name { "calendar" => "ca", "collation" => "co", "hourCycle" => "hc", "caseFirst" => "kf", _ => "nu" }
+            jslib.intl.unicode_keyword(t, k) ?? ""
+        }
+    }
+    if v == "" { UNDEF } else { rt.str(v) }
+}
+fn locale_init(mut rt: Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.tag(p, "Intl.Locale")
+    rt.members(p, [
+        .{ name: "toString", f: { rt, a => rt.locale_part(a, "toString") } }, .{ name: "baseName", f: { rt, a => rt.locale_part(a, "baseName") }, kind: GETTER },
+        .{ name: "language", f: { rt, a => rt.locale_part(a, "language") }, kind: GETTER }, .{ name: "script", f: { rt, a => rt.locale_part(a, "script") }, kind: GETTER },
+        .{ name: "region", f: { rt, a => rt.locale_part(a, "region") }, kind: GETTER }, .{ name: "calendar", f: { rt, a => rt.locale_part(a, "calendar") }, kind: GETTER },
+        .{ name: "collation", f: { rt, a => rt.locale_part(a, "collation") }, kind: GETTER }, .{ name: "hourCycle", f: { rt, a => rt.locale_part(a, "hourCycle") }, kind: GETTER },
+        .{ name: "caseFirst", f: { rt, a => rt.locale_part(a, "caseFirst") }, kind: GETTER }, .{ name: "numeric", f: { rt, a => rt.locale_part(a, "numeric") }, kind: GETTER },
+        .{ name: "numberingSystem", f: { rt, a => rt.locale_part(a, "numberingSystem") }, kind: GETTER },
+    ])
+}

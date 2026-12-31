@@ -372,8 +372,8 @@ priv fn template(mut p: Parser, tagged: bool) -> u32 fails { Stop } {
     node(mut p, .Template, a, b, exprs, 0, start)
 }
 
-/// Reads a regular expression whose `/` or `/=` is the current token. Whether the pattern itself is valid
-/// is for the regular expression compiler to say: a hook that runs it here would make its errors early.
+/// Reads a regular expression whose `/` or `/=` is the current token, and checks its pattern: mistakes there are
+/// errors of the whole source.
 priv fn regex(mut p: Parser) -> u32 fails { Stop } {
     let start = p.t.start
     let i: u64 = start.to_u64() + 1
@@ -420,6 +420,14 @@ priv fn regex(mut p: Parser) -> u32 fails { Stop } {
     }
     if seen & 96 == 96 { fail stop(mut p, start, "Invalid regular expression flags") }
     let flags = raw_str(mut p, from, i)
+    let why: str = ""
+    let set = jslib.regex.Flags {
+        multiline: seen & 8 != 0, dot_all: seen & 16 != 0, unicode: seen & 32 != 0, unicode_sets: seen & 64 != 0,
+    }
+    try { jslib.regex.check_pattern(p.src[start.to_u64() + 1..from - 1], set)? } catch {
+        e => { why = e.describe(std.text.from_utf8_lossy(p.src[start.to_u64() + 1..from - 1]), std.text.from_utf8_lossy(p.src[from..i])) }
+    }
+    if why.len() > 0 { fail stop(mut p, start, move why) }
     p.t.end = i.to_u32()
     p.pos = i
     next(mut p)?

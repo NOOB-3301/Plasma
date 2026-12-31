@@ -1,0 +1,355 @@
+/// Number, Math and the global functions on numbers and URIs.
+namespace js
+
+fn number_ctor(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = if a.n == 0 { int(0) } else { rt.to_numeric(rt.arg(a, 0)) }
+    if is_big(v) { v = num(rt.big_f64(v)) }
+    if v == EXC || a.nt == UNDEF { return v }
+    let p: u64 = rt.proto_from(a.nt, C_NUMBER)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = v
+    OBJ0 | o
+}
+fn number_init(mut rt: Rt, c: u64, p: u64) {
+    rt.heap[p + 2] = int(0)
+    let consts: [(str, f64); 8] = [
+        ("MAX_VALUE", std.f64.MAX), ("MIN_VALUE", 5e-324), ("NaN", std.f64.NAN), ("NEGATIVE_INFINITY", std.f64.NEG_INFINITY),
+        ("POSITIVE_INFINITY", std.f64.INFINITY), ("MAX_SAFE_INTEGER", 9007199254740991.0), ("MIN_SAFE_INTEGER", -9007199254740991.0),
+        ("EPSILON", 2.220446049250313e-16),
+    ]
+    for (name, x) in consts { let k: u32 = rt.atom(name); rt.def(c, k, num(x), 0) }
+    rt.members(c, [
+        .{ name: "isFinite", f: number_is_finite, len: 1 }, .{ name: "isInteger", f: number_is_integer, len: 1 },
+        .{ name: "isNaN", f: number_is_nan, len: 1 }, .{ name: "isSafeInteger", f: number_is_safe, len: 1 },
+    ])
+    for n in ["parseFloat", "parseInt"] {
+        let f: u64 = rt.get_named(OBJ0 | rt.global, n)
+        let k: u32 = rt.atom(n)
+        rt.def(c, k, f, WC)
+    }
+    rt.members(p, [
+        .{ name: "toExponential", f: number_to_exponential, len: 1 }, .{ name: "toFixed", f: number_to_fixed, len: 1 },
+        .{ name: "toPrecision", f: number_to_precision, len: 1 }, .{ name: "toString", f: number_to_string, len: 1 },
+        .{ name: "valueOf", f: number_value }, .{ name: "toLocaleString", f: number_to_locale },
+    ])
+}
+/// The number in `this`, or EXC.
+fn Rt.this_num(mut rt: Rt, a: Args, name: str) -> u64 {
+    if is_num(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_num(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("Number.prototype.$name requires that 'this' be a Number")
+}
+fn number_value(mut rt: Rt, a: Args) -> u64 { rt.this_num(a, "valueOf") }
+fn number_to_string(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_num(a, "toString")
+    if v == EXC { return EXC }
+    let r: f64 = 10.0
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }; r = x }
+    if r < 2.0 || r > 36.0 { return rt.throw_range("toString() radix must be between 2 and 36") }
+    if r == 10.0 { return rt.num_str(f64_of(v)) }
+    let s: str = jslib.num.to_radix(f64_of(v), r.to_u32())
+    rt.str(s)
+}
+fn number_to_fixed(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_num(a, "toFixed")
+    if v == EXC { return EXC }
+    let .Some(d) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    if d < 0.0 || d > 100.0 { return rt.throw_range("toFixed() digits argument must be between 0 and 100") }
+    let x: f64 = f64_of(v)
+    if !x.is_finite() || x.abs() >= 1e21 { return rt.num_str(x) }
+    let s: str = jslib.num.to_fixed(x, d.to_u64())
+    rt.str(s)
+}
+fn number_to_exponential(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_num(a, "toExponential")
+    if v == EXC { return EXC }
+    let .Some(d) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    let x: f64 = f64_of(v)
+    if !x.is_finite() { return rt.num_str(x) }
+    if d < 0.0 || d > 100.0 { return rt.throw_range("toExponential() argument must be between 0 and 100") }
+    let n: Option<u64> = if rt.arg(a, 0) == UNDEF { .None } else { .Some(d.to_u64()) }
+    let s: str = jslib.num.to_exponential(x, n)
+    rt.str(s)
+}
+fn number_to_precision(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_num(a, "toPrecision")
+    if v == EXC { return EXC }
+    let x: f64 = f64_of(v)
+    if rt.arg(a, 0) == UNDEF { return rt.num_str(x) }
+    let .Some(d) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    if !x.is_finite() { return rt.num_str(x) }
+    if d < 1.0 || d > 100.0 { return rt.throw_range("toPrecision() argument must be between 1 and 100") }
+    let s: str = jslib.num.to_precision(x, d.to_u64())
+    rt.str(s)
+}
+fn is_whole(v: u64) -> bool { is_int(v) || is_num(v) && f64_of(v).is_finite() && f64_of(v).trunc() == f64_of(v) }
+fn number_is_finite(mut rt: Rt, a: Args) -> u64 { let v: u64 = rt.arg(a, 0); bool(is_num(v) && f64_of(v).is_finite()) }
+fn number_is_nan(mut rt: Rt, a: Args) -> u64 { let v: u64 = rt.arg(a, 0); bool(is_num(v) && f64_of(v) != f64_of(v)) }
+fn number_is_integer(mut rt: Rt, a: Args) -> u64 { bool(is_whole(rt.arg(a, 0))) }
+fn number_is_safe(mut rt: Rt, a: Args) -> u64 { let v: u64 = rt.arg(a, 0); bool(is_whole(v) && f64_of(v).abs() <= 9007199254740991.0) }
+
+// ---- Global functions
+
+fn Rt.add_number_functions(mut rt: Rt) {
+    let g: u64 = rt.global
+    rt.members(g, [
+        .{ name: "isFinite", f: global_is_finite, len: 1 }, .{ name: "isNaN", f: global_is_nan, len: 1 },
+        .{ name: "parseFloat", f: global_parse_float, len: 1 }, .{ name: "parseInt", f: global_parse_int, len: 2 },
+        .{ name: "decodeURI", f: global_decode_uri, len: 1 }, .{ name: "decodeURIComponent", f: global_decode_component, len: 1 },
+        .{ name: "encodeURI", f: global_encode_uri, len: 1 }, .{ name: "encodeURIComponent", f: global_encode_component, len: 1 },
+        .{ name: "escape", f: global_escape, len: 1 }, .{ name: "unescape", f: global_unescape, len: 1 },
+    ])
+    rt.lazy_value(g, "Math", make_math, WC)
+    rt.lazy_value(g, "JSON", make_json, WC)
+    rt.lazy_value(g, "Intl", make_intl, WC)
+}
+fn global_is_finite(mut rt: Rt, a: Args) -> u64 { let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }; bool(x.is_finite()) }
+fn global_is_nan(mut rt: Rt, a: Args) -> u64 { let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }; bool(x != x) }
+fn global_parse_float(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if is_int(v) { return v }
+    let s: u64 = rt.to_str(v)
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    num(if t.wide { jslib.num.parse_float_utf16(rt.wide) } else { jslib.num.parse_float_latin1(rt.latin1(t)) })
+}
+fn global_parse_int(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    let r: u64 = rt.arg(a, 1)
+    if is_int(v) && (r == UNDEF || r == int(10) || r == ZERO) { return v }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let .Some(radix) = rt.to_i32(r) else { return EXC }
+    let t: Text = rt.ready(s)
+    num(if t.wide { jslib.num.parse_int_utf16(rt.wide, radix) } else { jslib.num.parse_int_latin1(rt.latin1(t), radix) })
+}
+fn Rt.uri(mut rt: Rt, a: Args, encode: bool, whole: bool) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    let bad: bool = false
+    if encode {
+        let b: Vec<u8> = jslib.text.encode_uri(rt.subject(t), whole) catch { _ => { bad = true; [] } }
+        if !bad { return rt.str_latin1(b) }
+    } else {
+        let x: jslib.text.Text = jslib.text.decode_uri(rt.subject(t), whole) catch { _ => { bad = true; .Latin1([]) } }
+        if !bad { return rt.str_text(x) }
+    }
+    rt.throw_new(C_URI_ERROR, "URI malformed")
+}
+fn global_encode_uri(mut rt: Rt, a: Args) -> u64 { rt.uri(a, true, true) }
+fn global_encode_component(mut rt: Rt, a: Args) -> u64 { rt.uri(a, true, false) }
+fn global_decode_uri(mut rt: Rt, a: Args) -> u64 { rt.uri(a, false, true) }
+fn global_decode_component(mut rt: Rt, a: Args) -> u64 { rt.uri(a, false, false) }
+fn global_escape(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    let b: Vec<u8> = jslib.text.escape(rt.subject(t))
+    rt.str_latin1(b)
+}
+fn global_unescape(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    let x: jslib.text.Text = jslib.text.unescape(rt.subject(t))
+    rt.str_text(x)
+}
+
+// ---- Math
+
+fn make_math(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    let m: u64 = rt.new_object()
+    let o: u64 = ref_of(m)
+    let consts: [(str, f64); 8] = [
+        ("E", 2.718281828459045), ("LN10", 2.302585092994046), ("LN2", 0.6931471805599453), ("LOG10E", 0.4342944819032518),
+        ("LOG2E", 1.4426950408889634), ("PI", 3.141592653589793), ("SQRT1_2", 0.7071067811865476), ("SQRT2", 1.4142135623730951),
+    ]
+    for (name, x) in consts { let k: u32 = rt.atom(name); rt.def(o, k, num(x), 0) }
+    rt.members(o, [
+        .{ name: "abs", f: math_abs, len: 1 }, .{ name: "acos", f: math_acos, len: 1 }, .{ name: "acosh", f: math_acosh, len: 1 },
+        .{ name: "asin", f: math_asin, len: 1 }, .{ name: "asinh", f: math_asinh, len: 1 }, .{ name: "atan", f: math_atan, len: 1 },
+        .{ name: "atanh", f: math_atanh, len: 1 }, .{ name: "atan2", f: math_atan2, len: 2 }, .{ name: "ceil", f: math_ceil, len: 1 },
+        .{ name: "cbrt", f: math_cbrt, len: 1 }, .{ name: "expm1", f: math_expm1, len: 1 }, .{ name: "clz32", f: math_clz32, len: 1 },
+        .{ name: "cos", f: math_cos, len: 1 }, .{ name: "cosh", f: math_cosh, len: 1 }, .{ name: "exp", f: math_exp, len: 1 },
+        .{ name: "floor", f: math_floor, len: 1 }, .{ name: "fround", f: math_fround, len: 1 }, .{ name: "f16round", f: math_f16round, len: 1 },
+        .{ name: "hypot", f: math_hypot, len: 2 }, .{ name: "imul", f: math_imul, len: 2 }, .{ name: "log", f: math_log, len: 1 },
+        .{ name: "log1p", f: math_log1p, len: 1 }, .{ name: "log2", f: math_log2, len: 1 }, .{ name: "log10", f: math_log10, len: 1 },
+        .{ name: "max", f: math_max, len: 2 }, .{ name: "min", f: math_min, len: 2 }, .{ name: "pow", f: math_pow, len: 2 },
+        .{ name: "random", f: math_random }, .{ name: "round", f: math_round, len: 1 }, .{ name: "sign", f: math_sign, len: 1 },
+        .{ name: "sin", f: math_sin, len: 1 }, .{ name: "sinh", f: math_sinh, len: 1 }, .{ name: "sqrt", f: math_sqrt, len: 1 },
+        .{ name: "sumPrecise", f: math_sum_precise, len: 1 }, .{ name: "tan", f: math_tan, len: 1 }, .{ name: "tanh", f: math_tanh, len: 1 },
+        .{ name: "trunc", f: math_trunc, len: 1 },
+    ])
+    rt.tag(o, "Math")
+    m
+}
+
+/// A function of one number.
+@inline(always)
+fn Rt.math1(mut rt: Rt, a: Args, f: (f64) -> f64) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    let x: f64 = 0.0
+    if is_double(v) { x = std.f64.from_bits(v) } else { let .Some(y) = rt.to_f64(v) else { return EXC }; x = y }
+    num(f(x))
+}
+fn math_floor(mut rt: Rt, a: Args) -> u64 { if is_int(rt.arg(a, 0)) { return rt.arg(a, 0) }; rt.math1(a, { x => x.floor() }) }
+fn math_ceil(mut rt: Rt, a: Args) -> u64 { if is_int(rt.arg(a, 0)) { return rt.arg(a, 0) }; rt.math1(a, { x => x.ceil() }) }
+fn math_trunc(mut rt: Rt, a: Args) -> u64 { if is_int(rt.arg(a, 0)) { return rt.arg(a, 0) }; rt.math1(a, { x => x.trunc() }) }
+fn math_round(mut rt: Rt, a: Args) -> u64 {
+    if is_int(rt.arg(a, 0)) { return rt.arg(a, 0) }
+    rt.math1(a, { x => if !(x.abs() < 4503599627370496.0) { x } else { let f: f64 = x.floor(); (if x - f >= 0.5 { f + 1.0 } else { f }).copysign(x) } })
+}
+fn math_abs(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.abs() }) }
+fn math_sqrt(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.sqrt() }) }
+fn math_acos(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.acos() }) }
+fn math_asin(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.asin() }) }
+fn math_atan(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.atan() }) }
+fn math_cos(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.cos() }) }
+fn math_sin(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.sin() }) }
+fn math_tan(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.tan() }) }
+fn math_cosh(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.cosh() }) }
+fn math_sinh(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.sinh() }) }
+fn math_tanh(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.tanh() }) }
+fn math_cbrt(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.cbrt() }) }
+fn math_exp(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.exp() }) }
+fn math_expm1(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.expm1() }) }
+fn math_log(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.ln() }) }
+fn math_log1p(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.log1p() }) }
+fn math_log2(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.log2() }) }
+fn math_log10(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.log10() }) }
+fn math_fround(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => x.to_f32().to_f64() }) }
+fn math_f16round(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => f16_value(x.to_f16().to_bits().to_u32()) }) }
+fn math_sign(mut rt: Rt, a: Args) -> u64 { rt.math1(a, { x => if x > 0.0 { 1.0 } else { if x < 0.0 { -1.0 } else { x } } }) }
+fn math_asinh(mut rt: Rt, a: Args) -> u64 {
+    rt.math1(a, { x => {
+        let t: f64 = x.abs()
+        if t < 3.7252902984619140625e-9 || !t.is_finite() { x } else {
+            let w: f64 = if t > 268435456.0 { t.ln() + 0.6931471805599453 }
+                else { if t > 2.0 { (2.0 * t + 1.0 / ((x * x + 1.0).sqrt() + t)).ln() } else { let q: f64 = x * x; (t + q / (1.0 + (1.0 + q).sqrt())).log1p() } }
+            w.copysign(x)
+        }
+    } })
+}
+fn math_acosh(mut rt: Rt, a: Args) -> u64 {
+    rt.math1(a, { x => {
+        if x < 1.0 || x != x { std.f64.NAN } else {
+            if x >= 268435456.0 { x.ln() + 0.6931471805599453 } else {
+                if x == 1.0 { 0.0 } else {
+                    if x > 2.0 { (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln() } else { let t: f64 = x - 1.0; (t + (2.0 * t + t * t).sqrt()).log1p() }
+                }
+            }
+        }
+    } })
+}
+fn math_atanh(mut rt: Rt, a: Args) -> u64 {
+    rt.math1(a, { x => {
+        let t: f64 = x.abs()
+        if t > 1.0 || x != x { std.f64.NAN } else {
+            if t == 1.0 { std.f64.INFINITY.copysign(x) } else {
+                if t < 3.7252902984619140625e-9 { x } else {
+                    let u: f64 = t + t
+                    let r: f64 = if t < 0.5 { 0.5 * (u + u * t / (1.0 - t)).log1p() } else { 0.5 * (u / (1.0 - t)).log1p() }
+                    r.copysign(x)
+                }
+            }
+        }
+    } })
+}
+fn math_clz32(mut rt: Rt, a: Args) -> u64 {
+    let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let n: i32 = 0
+    let u: u32 = x.to_u32()
+    if u == 0 { return int(32) }
+    while (u >> 31) == 0 { u = (u & 0x7FFF_FFFF) << 1; n += 1 }
+    int(n)
+}
+fn math_imul(mut rt: Rt, a: Args) -> u64 {
+    let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return EXC }
+    let .Some(y) = rt.to_i32(rt.arg(a, 1)) else { return EXC }
+    int(x.wrapping_mul(y))
+}
+fn math_atan2(mut rt: Rt, a: Args) -> u64 {
+    let .Some(y) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 1)) else { return EXC }
+    num(y.atan2(x))
+}
+fn math_pow(mut rt: Rt, a: Args) -> u64 {
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    let .Some(y) = rt.to_f64(rt.arg(a, 1)) else { return EXC }
+    num(pow(x, y))
+}
+@overflow(wrap)
+fn math_random(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    if rt.seed == 0 { rt.seed = std.perf.now_ns() | 1 }
+    // SplitMix64.
+    rt.seed += 0x9E37_79B9_7F4A_7C15
+    let z: u64 = rt.seed
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z = z ^ (z >> 31)
+    num((z >> 11).to_f64() / 9007199254740992.0)
+}
+fn math_max(mut rt: Rt, a: Args) -> u64 {
+    if a.n == 2 && is_int(rt.arg(a, 0)) && is_int(rt.arg(a, 1)) { return if as_int(rt.arg(a, 0)) > as_int(rt.arg(a, 1)) { rt.arg(a, 0) } else { rt.arg(a, 1) } }
+    let r: f64 = std.f64.NEG_INFINITY
+    for i in 0..a.n { let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }; r = if x != x || r != r { std.f64.NAN } else { if x > r || x == r && x == 0.0 && (r.to_bits() >> 63) == 1 { x } else { r } } }
+    num(r)
+}
+fn math_min(mut rt: Rt, a: Args) -> u64 {
+    if a.n == 2 && is_int(rt.arg(a, 0)) && is_int(rt.arg(a, 1)) { return if as_int(rt.arg(a, 0)) < as_int(rt.arg(a, 1)) { rt.arg(a, 0) } else { rt.arg(a, 1) } }
+    let r: f64 = std.f64.INFINITY
+    for i in 0..a.n { let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }; r = if x != x || r != r { std.f64.NAN } else { if x < r || x == r && x == 0.0 && (x.to_bits() >> 63) == 1 { x } else { r } } }
+    num(r)
+}
+fn math_hypot(mut rt: Rt, a: Args) -> u64 {
+    let xs: Vec<f64> = []
+    for i in 0..a.n { let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }; xs.push(x.abs()) }
+    let big: f64 = 0.0
+    let nan: bool = false
+    for x in xs { if x.is_infinite() { return num(std.f64.INFINITY) }; if x != x { nan = true }; if x > big { big = x } }
+    if nan { return NAN }
+    if big == 0.0 { return int(0) }
+    // Kahan summation of the scaled squares, as V8 has it.
+    let sum: f64 = 0.0
+    let lost: f64 = 0.0
+    for x in xs { let n: f64 = x / big; let y: f64 = n * n - lost; let t: f64 = sum + y; lost = (t - sum) - y; sum = t }
+    num(sum.sqrt() * big)
+}
+/// The exactly rounded sum: adds the numbers as integers in units of the smallest double.
+fn math_sum_precise(mut rt: Rt, a: Args) -> u64 {
+    if is_nullish(rt.arg(a, 0)) { return rt.throw_type("${rt.describe(rt.arg(a, 0))} is not iterable") }
+    let total: std.bigint.BigInt = std.bigint.BigInt.zero()
+    let (inf, neg, nan, minus_zero): (bool, bool, bool, bool) = (false, false, false, true)
+    let r: u64 = rt.iterate(rt.arg(a, 0)) { rt, v =>
+        if !is_num(v) { return rt.throw_type("${rt.describe(v)} is not a number") }
+        let x: f64 = f64_of(v)
+        if x != x { nan = true } else if x.is_infinite() { if x > 0.0 { inf = true } else { neg = true } }
+        else if x != 0.0 {
+            minus_zero = false
+            let e: u64 = (x.to_bits() >> 52) & 0x7FF
+            let m: u64 = (x.to_bits() & 0xF_FFFF_FFFF_FFFF) | (if e == 0 { 0 } else { 0x10_0000_0000_0000 })
+            let b: std.bigint.BigInt = std.bigint.BigInt.from_u64(m).shl(if e == 0 { 0 } else { e - 1 })
+            total = if x < 0.0 { total.sub(b) } else { total.add(b) }
+        } else if x.to_bits() == 0 { minus_zero = false }
+        TRUE
+    }
+    if r == EXC { return EXC }
+    if nan || inf && neg { return NAN }
+    if inf || neg { return num(if inf { std.f64.INFINITY } else { std.f64.NEG_INFINITY }) }
+    if total.is_zero() { return num(if minus_zero { -0.0 } else { 0.0 }) }
+    let bits: u64 = total.bit_len()
+    let mag: std.bigint.BigInt = total.abs()
+    let shift: u64 = if bits > 64 { bits - 64 } else { 0 }
+    let top: std.bigint.BigInt = mag.shr(shift)
+    let w: u64 = top.to_u64_wrapping()
+    if shift > 0 && top.shl(shift) != mag { w |= 1 }
+    // In two steps, each exact, so that nothing is rounded twice.
+    let x: f64 = w.to_f64()
+    let e: f64 = shift.to_f64() - 1074.0
+    x = if e < -500.0 { x * std.f64.exp2(-500.0) * std.f64.exp2(e + 500.0) } else { x * std.f64.exp2(e) }
+    num(if total.is_neg() { -x } else { x })
+}

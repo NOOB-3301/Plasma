@@ -1,6 +1,22 @@
 /// What the command-line tools give a script: print, timers, a clock and modules from files.
 namespace jstools.host
 
+/// Gives scripts the real time, and the zone the TZ variable names or the machine's own.
+pub fn set_time(mut rt: js.Rt) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    rt.set_clock(std.sys.Clock.wall().ns.to_f64() / 1e6)
+    let name: str = ""
+    if std.sys.Env.var_non_empty("TZ") is .Some(t) { name = t.clone() }
+    let path: str = "/etc/localtime"
+    if name != "" {
+        let .Some(c) = jslib.date.canonical_zone(name) else { return }
+        if jslib.date.Zone.built_in(c) is .Some(z) { rt.zone = z.clone(); return }
+        name = c.clone()
+        path = "/usr/share/zoneinfo/${jslib.date.zone_file(c) ?? c}"
+    } else { name = "UTC" }
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { _ => return }
+    if jslib.date.Zone.from_tzif(name, data) is .Some(z) { rt.zone = z.clone() }
+}
+
 pub fn new_rt() -> js.Rt {
     let rt: js.Rt = js.Rt.new(move page.Page { doc: dom.Doc.new() })
     let g: u64 = rt.global
@@ -15,50 +31,6 @@ pub fn new_rt() -> js.Rt {
     let _p: u64 = rt.set_named(js.OBJ0 | g, "performance", p)
     rt
 }
-
-/// Defines the library functions the engine doesn't have yet, written in JavaScript.
-pub fn add_shim(mut rt: js.Rt) {
-    let f: u64 = rt.run_script(jstools.shim.SOURCE, "shim.js")
-    if f == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t"); return }
-    rt.root(f)
-    let at: u64 = js.ref_of(f)
-    rt.method(at, "unit", 0, shim_unit)
-    rt.method(at, "make", 0, shim_make)
-    rt.method(at, "cut", 0, shim_cut)
-    rt.method(at, "imul", 0, shim_imul)
-    rt.method(at, "floor", 0, shim_floor)
-    rt.method(at, "compile", 0, shim_compile)
-    rt.method(at, "exec", 0, shim_exec)
-    rt.method(at, "install", 0, shim_install)
-    let helpers: Vec<u64> = []
-    for n in ["unit", "make", "cut", "imul", "floor", "compile", "exec", "install"] { helpers.push(rt.get_named(f, n)) }
-    if rt.call(f, js.UNDEF, helpers) == js.EXC { let e: u64 = rt.take_exc(); let t: str = rt.error_text(e); rt.log.push("shim: $t") }
-    rt.unroot_to(rt.root_mark() - 1)
-}
-fn shim_unit(mut rt: js.Rt, a: js.Args) -> u64 {
-    let s: u64 = rt.arg(a, 0)
-    let i: f64 = js.f64_of(rt.arg(a, 1))
-    if i < 0.0 || i >= rt.str_len(s).to_f64() { return js.num(std.f64.NAN) }
-    { let t: js.Text = rt.text(s); js.int(rt.unit(t, i.to_u64()).to_i32()) }
-}
-fn shim_make(mut rt: js.Rt, a: js.Args) -> u64 {
-    let u: Vec<u16> = []
-    for i in 0..a.n { let .Some(x) = rt.to_i32(rt.arg(a, i)) else { return js.EXC }; u.push(x.to_u32().to_u16()) }
-    rt.str_utf16(u)
-}
-fn shim_cut(mut rt: js.Rt, a: js.Args) -> u64 {
-    let s: u64 = rt.arg(a, 0)
-    let n: f64 = rt.str_len(s).to_f64()
-    let x: f64 = std.f64.clamp(js.f64_of(rt.arg(a, 1)), 0.0, n)
-    let y: f64 = std.f64.clamp(js.f64_of(rt.arg(a, 2)), x, n)
-    rt.substring(s, x.to_u64(), y.to_u64())
-}
-fn shim_imul(mut rt: js.Rt, a: js.Args) -> u64 {
-    let .Some(x) = rt.to_i32(rt.arg(a, 0)) else { return js.EXC }
-    let .Some(y) = rt.to_i32(rt.arg(a, 1)) else { return js.EXC }
-    js.int(x.wrapping_mul(y))
-}
-fn shim_floor(mut rt: js.Rt, a: js.Args) -> u64 { js.num(js.f64_of(rt.arg(a, 0)).floor()) }
 
 fn print(mut rt: js.Rt, a: js.Args) -> u64 {
     let line: str = ""
@@ -124,9 +96,7 @@ pub fn load_module(mut rt: js.Rt, from: str, spec: str, kind: str) -> u32 needs 
     if kind == "" { return rt.add_module(url, src) }
     let s: u64 = rt.str(src)
     if kind == "text" { return rt.add_value_module(url, s) }
-    let g: u64 = js.OBJ0 | rt.global
-    let j: u64 = rt.get_named(g, "JSON")
-    let v: u64 = if js.is_obj(j) { { let f: u64 = rt.get_named(j, "parse"); rt.call(f, j, [s]) } } else { rt.throw_type("unsupported: JSON modules") }
+    let v: u64 = rt.json_read(s)
     if v == js.EXC { return 0 }
     rt.add_value_module(url, v)
 }
@@ -155,26 +125,4 @@ pub fn settle(mut rt: js.Rt) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for b in bad { if b != "" { out.push(b.clone()) } }
     out
-}
-fn shim_compile(mut rt: js.Rt, a: js.Args) -> u64 {
-    let id: u32 = rt.regex_compile(rt.arg(a, 0), rt.arg(a, 1))
-    if id == js.NONE { js.EXC } else { js.uint(id.to_u64()) }
-}
-fn shim_exec(mut rt: js.Rt, a: js.Args) -> u64 {
-    let id: u32 = js.as_int(rt.arg(a, 0)).to_u32()
-    let from: u64 = js.f64_of(rt.arg(a, 2)).to_u64()
-    if !rt.regex_exec(id, rt.arg(a, 1), from, rt.arg(a, 3) == js.TRUE) { return if rt.exc != js.UNDEF { js.EXC } else { js.NULL } }
-    let out: Vec<u64> = []
-    for i in 0..rt.regexes[id].captures {
-        out.push(if rt.matcher.start(i) is .Some(x) { js.uint(x) } else { js.int(-1) })
-        out.push(if rt.matcher.end(i) is .Some(x) { js.uint(x) } else { js.int(-1) })
-    }
-    rt.new_array(out)
-}
-fn shim_install(mut rt: js.Rt, a: js.Args) -> u64 {
-    let c: u64 = rt.arg(a, 0)
-    rt.ctors[js.C_REGEXP] = js.ref_of(c).to_u32()
-    let p: u64 = rt.get_named(c, "prototype")
-    rt.protos[js.C_REGEXP] = js.ref_of(p).to_u32()
-    js.UNDEF
 }

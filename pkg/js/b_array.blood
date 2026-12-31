@@ -560,7 +560,7 @@ fn Rt.join_parts(mut rt: Rt, l: Like, sep: u64, locale: bool) -> u64 {
                 let f: u64 = rt.get(v, A_toLocaleString)
                 if f == EXC { return EXC }
                 if !rt.is_callable(f) { return rt.throw_not_callable(f) }
-                v = rt.call(f, v, [])
+                { let extra: [u64; 2] = rt.join_args; v = rt.call(f, v, extra) }
                 if v == EXC { return EXC }
             }
             v = rt.to_str(v)
@@ -582,7 +582,10 @@ fn array_join(mut rt: Rt, a: Args) -> u64 {
 fn array_to_locale_string(mut rt: Rt, a: Args) -> u64 {
     let .Some(l) = rt.like(a.this) else { return EXC }
     let sep: u64 = rt.char_str(44)
-    rt.join(l, sep, true)
+    rt.join_args = [rt.arg(a, 0), rt.arg(a, 1)]
+    let r: u64 = rt.join(l, sep, true)
+    if rt.joining.len() == 0 { rt.join_args = [UNDEF, UNDEF] }
+    r
 }
 fn array_to_string(mut rt: Rt, a: Args) -> u64 {
     let o: u64 = rt.to_object(a.this)

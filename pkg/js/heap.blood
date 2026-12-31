@@ -49,12 +49,12 @@ pub const K_ITER: u64 = 49     // [2] class (raw) [3] [4] [5] state: built-in it
 pub const K_MODNS: u64 = 50    // [2] module id (raw)
 pub const K_REGEXP: u64 = 51   // [2] program id (raw) [3] source [4] flags
 pub const K_DATE: u64 = 52     // [2] time value (a number)
-pub const K_BUFFER: u64 = 53   // [2] index into rt.buffers (raw)
+pub const K_BUFFER: u64 = 53   // [2] index into rt.buffers (raw) [3] greatest length when resizable, else UNDEF
 pub const K_TYPED: u64 = 54    // [2] buffer object [3] byte offset (raw) [4] length (raw; LEN_TRACK) [5] element type (raw)
 pub const K_DATAVIEW: u64 = 55 // as K_TYPED
 pub const K_HOST: u64 = 56     // [2] class:16 | payload:32 (raw) [3] a value the host attaches
 pub const K_GLOBAL: u64 = 57
-pub const K_OTHER: u64 = 58    // [2] [3] [4] free for built-ins
+pub const K_OTHER: u64 = 58    // [2] [3] [4] free for built-ins; [3] says whose: int 1, 2 iterators, 3 JSON.rawJSON, from 10 Intl
 
 // Object flags, shifted into place in word 0.
 pub const F_PROTO: u64 = 0x200_0000_0000        // is some object's prototype: changes bump the epoch
@@ -72,7 +72,7 @@ pub const F_CLASS: u64 = 0x8_0000_0000_0000     // class constructor: can't be c
 pub const F_WATCH: u64 = 0x20_0000_0000_0000
 
 /// Words before the inline property slots, by object kind.
-const BASES: [u8; 27] = [2, 3, 3, 6, 5, 5, 5, 3, 3, 5, 6, 3, 3, 3, 3, 3, 4, 6, 3, 5, 3, 3, 6, 6, 4, 2, 5]
+const BASES: [u8; 27] = [2, 3, 3, 6, 5, 5, 5, 3, 3, 5, 6, 3, 3, 3, 3, 3, 4, 6, 3, 5, 3, 4, 6, 6, 4, 2, 5]
 
 @inline(always)
 pub fn kind_base(kind: u64) -> u64 { BASES[kind - K_OBJECT].to_u64() }

@@ -68,6 +68,16 @@ pub fn canonical_zone(name: str) -> Option<str> {
     .None
 }
 
+/// The names of all zones, sorted, without aliases.
+pub fn zone_names() -> Vec<str> {
+    let out: Vec<str> = ["UTC"]
+    for line in ZONE_NAMES {
+        for entry in line.split("|")[4].split(",") { out.push(entry.split("~")[0].clone()) }
+    }
+    out.sort()
+    out
+}
+
 /// The file under a zoneinfo folder that holds a zone, or `.None` when it needs no file.
 /// Look here with the name [[canonical_zone]] gave: some of its names are old spellings.
 pub fn zone_file(name: str) -> Option<str> {

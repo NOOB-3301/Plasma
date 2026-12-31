@@ -145,3 +145,12 @@ pub fn join_parts(parts: Vec<Part>) -> str {
     for p in parts { out.push(p.text) }
     out
 }
+
+fn first_words(table: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in table.split(";") { out.push(e[0..e.find("|") ?? e.len()].clone()) }
+    out
+}
+/// What `Intl.supportedValuesOf` lists.
+pub fn currency_codes() -> Vec<str> { first_words(CURRENCIES[0]) }
+pub fn unit_names() -> Vec<str> { first_words(UNITS[0]) }

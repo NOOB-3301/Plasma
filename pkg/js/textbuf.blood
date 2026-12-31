@@ -1,0 +1,190 @@
+/// Helpers for built-ins that read and build strings.
+namespace js
+
+/// Text being built outside the heap: Latin-1 until a wider unit arrives. Safe to keep while scripts run.
+pub struct Buf {
+    b: Vec<u8> = []
+    w: Vec<u16> = []
+    wide: bool = false
+}
+
+pub fn Buf.len(o: Buf) -> u64 { if o.wide { o.w.len() } else { o.b.len() } }
+
+@inline(never)
+fn Buf.widen(mut o: Buf) {
+    if o.wide { return }
+    o.w = Vec.with_capacity(o.b.len() * 2 + 16)
+    for c in o.b { o.w.push(c.to_u16()) }
+    o.b = []
+    o.wide = true
+}
+
+@inline
+pub fn Buf.byte(mut o: Buf, c: u8) { if o.wide { o.w.push(c.to_u16()) } else { o.b.push(c) } }
+
+/// Appends Latin-1 bytes; ASCII text is that too.
+@inline
+pub fn Buf.bytes(mut o: Buf, s: [u8]) { if o.wide { for c in s { o.w.push(c.to_u16()) } } else { o.b.push_bytes(s) } }
+
+pub fn Buf.unit(mut o: Buf, u: u32) {
+    if u < 256 { o.byte(u.to_u8()); return }
+    o.widen()
+    o.w.push(u.to_u16())
+}
+
+/// Appends units `from..to` of a flat text.
+@overflow(wrap)
+pub fn Rt.buf_text(rt: Rt, mut o: Buf, t: Text, from: u64, to: u64) {
+    if !t.wide { o.bytes(rt.bytes.view_of()[t.off + from..t.off + to]); return }
+    o.widen()
+    for i in from..to { o.w.push(rt.unit(t, i).to_u16()) }
+}
+
+/// Appends a whole string value.
+pub fn Rt.buf_str(mut rt: Rt, mut o: Buf, v: u64) { let t: Text = rt.text(v); rt.buf_text(mut o, t, 0, t.len) }
+
+/// The string value of what was built, or EXC when it is too long.
+pub fn Rt.buf_done(mut rt: Rt, o: Buf) -> u64 {
+    if o.len() > MAX_STR { return rt.throw_range("Invalid string length") }
+    if o.wide { rt.str_utf16(o.w) } else { rt.str_latin1(o.b) }
+}
+
+/// Fills `rt.wide` with a wide text's units, for algorithms that take UTF-16. The last text stays there, so a
+/// loop over one string converts it once.
+fn Rt.load_wide(mut rt: Rt, t: Text) {
+    if rt.wide_at.off == t.off && rt.wide_at.len == t.len && rt.wide_gc == rt.gc.collections && rt.wide.len() == t.len { return }
+    rt.wide.clear()
+    rt.wide.reserve(t.len)
+    for i in 0..t.len { rt.wide.push(rt.unit(t, i).to_u16()) }
+    rt.wide_at = t
+    rt.wide_gc = rt.gc.collections
+}
+
+/// Puts a string where `subject` finds it.
+fn Rt.ready(mut rt: Rt, v: u64) -> Text {
+    let t: Text = rt.text(v)
+    if t.wide { rt.load_wide(t) }
+    t
+}
+
+/// A text that `ready` answered, as the pure algorithms take it.
+@inline
+fn Rt.subject(rt: Rt, t: Text) -> jslib.Subject {
+    if t.wide { .Utf16(rt.wide.view_of()) } else { .Latin1(rt.bytes.view_of()[t.off..t.off + t.len]) }
+}
+
+fn Rt.str_text(mut rt: Rt, x: jslib.text.Text) -> u64 {
+    match x {
+        .Latin1(b) => rt.str_latin1(b)
+        .Utf16(w) => rt.str_utf16(w)
+    }
+}
+
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Where `n` first is in `h` at or after `from`, or NOWHERE.
+@overflow(wrap)
+fn Rt.find_text(rt: Rt, h: Text, n: Text, from: u64) -> u64 {
+    if from > h.len || n.len > h.len - from { return NOWHERE }
+    if n.len == 0 { return from }
+    if !h.wide && !n.wide {
+        let b: [u8] = rt.bytes.view_of()
+        let end: u64 = h.off + h.len
+        let at: u64 = if n.len == 1 { std.bytes.find_byte(b, h.off + from, end, b[n.off]) } else { std.bytes.find(b, h.off + from, end, b[n.off..n.off + n.len]) }
+        return if at >= end { NOWHERE } else { at - h.off }
+    }
+    if !h.wide { for i in 0..n.len { if rt.unit(n, i) > 255 { return NOWHERE } } }
+    let first: u32 = rt.unit(n, 0)
+    for i in from..h.len - n.len + 1 {
+        if rt.unit(h, i) != first { continue }
+        if rt.same_at(h, n, i) { return i }
+    }
+    NOWHERE
+}
+
+/// Is `n` in `h` at `at`? It must fit.
+@overflow(wrap)
+fn Rt.same_at(rt: Rt, h: Text, n: Text, at: u64) -> bool {
+    for k in 0..n.len { if rt.unit(h, at + k) != rt.unit(n, k) { return false } }
+    true
+}
+
+/// The code point at unit `i`; a lone surrogate counts as itself.
+@inline
+fn Rt.code_point(rt: Rt, t: Text, i: u64) -> u32 {
+    let c: u32 = rt.unit(t, i)
+    if (c & 0xFC00) == 0xD800 && i + 1 < t.len {
+        let d: u32 = rt.unit(t, i + 1)
+        if (d & 0xFC00) == 0xDC00 { return 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00) }
+    }
+    c
+}
+
+/// `this` of a String method as a rooted string, or EXC.
+fn Rt.this_str(mut rt: Rt, a: Args, name: str) -> u64 {
+    if is_str(a.this) { return a.this }
+    if is_nullish(a.this) { return rt.throw_type("String.prototype.$name called on null or undefined") }
+    let s: u64 = rt.to_str(a.this)
+    if s != EXC { rt.root(s) }
+    s
+}
+
+/// Argument `i` as a rooted string, or EXC.
+fn Rt.arg_str(mut rt: Rt, a: Args, i: u32) -> u64 {
+    let v: u64 = rt.arg(a, i)
+    if is_str(v) { return v }
+    let s: u64 = rt.to_str(v)
+    if s != EXC { rt.root(s) }
+    s
+}
+
+/// Expands `$1`, `$&` and the like of a replacement text. `caps[0]` is the matched string, found at `pos` of `s`,
+/// the others are groups, UNDEF when they took no part; `names` is the groups object or UNDEF. False when it threw.
+fn Rt.expand(mut rt: Rt, mut o: Buf, template: u64, s: u64, pos: u64, caps: [u64], names: u64) -> bool {
+    let t: Text = rt.text(template)
+    let n: u64 = caps.len()
+    let i: u64 = 0
+    while i < t.len {
+        let c: u32 = rt.unit(t, i)
+        if c != 36 || i + 1 >= t.len { o.unit(c); i += 1; continue }
+        let d: u32 = rt.unit(t, i + 1)
+        let h: Text = rt.text(s)
+        if d == 36 { o.byte('$'); i += 2 }
+        else if d == 38 { rt.buf_str(mut o, caps[0]); i += 2 }
+        else if d == 96 { rt.buf_text(mut o, h, 0, pos); i += 2 }
+        else if d == 39 { rt.buf_text(mut o, h, std.num.min(pos + rt.str_len(caps[0]), h.len), h.len); i += 2 }
+        else if d >= 48 && d <= 57 {
+            let k: u64 = (d - 48).to_u64()
+            let used: u64 = 2
+            if i + 2 < t.len {
+                let e: u32 = rt.unit(t, i + 2)
+                if e >= 48 && e <= 57 { let two: u64 = k * 10 + (e - 48).to_u64(); if two >= 1 && two < n { k = two; used = 3 } }
+            }
+            if k >= 1 && k < n {
+                if caps[k] != UNDEF { rt.buf_str(mut o, caps[k]) }
+                i += used
+            } else { o.byte('$'); i += 1 }
+        }
+        else if d == 60 && names != UNDEF {
+            let end: u64 = i + 2
+            while end < t.len && rt.unit(t, end) != 62 { end += 1 }
+            if end >= t.len { o.byte('$'); i += 1; continue }
+            let name: u64 = rt.substring(template, i + 2, end)
+            let k: u32 = rt.key_of_str(name)
+            let v: u64 = rt.get(names, k)
+            if v == EXC { return false }
+            if v != UNDEF {
+                v = rt.to_str(v)
+                if v == EXC { return false }
+                rt.buf_str(mut o, v)
+            }
+            t = rt.text(template)
+            i = end + 1
+        }
+        else { o.byte('$'); i += 1 }
+    }
+    true
+}
+
+/// Has the replacement text nothing to expand?
+fn Rt.is_literal_text(mut rt: Rt, v: u64) -> bool { !rt.has_unit(v, 36) }

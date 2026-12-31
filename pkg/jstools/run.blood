@@ -3,11 +3,11 @@
 ///     blood run --release jstools.run.main -- [--time] [--gc] [-e CODE] file.js file.mjs ...
 namespace jstools.run
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.perf.now_ns()
     let rt: js.Rt = jstools.host.new_rt()
-    jstools.host.add_shim(mut rt)
     let t1 = std.perf.now_ns()
+    jstools.host.set_time(mut rt)
     let args = std.os.args()
     let timed: bool = false
     let failed: bool = false

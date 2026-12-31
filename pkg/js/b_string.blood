@@ -1,0 +1,546 @@
+/// String: the constructor and String.prototype.
+namespace js
+
+fn string_ctor(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    let s: u64 = if a.n == 0 { rt.empty_str } else { if is_sym(v) && a.nt == UNDEF { let t: str = rt.key_text(v.to_u32()); rt.str(t) } else { rt.to_str(v) } }
+    if s == EXC || a.nt == UNDEF { return s }
+    rt.root(s)
+    let p: u64 = rt.proto_from(a.nt, C_STRING)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_PRIM, p, 0)
+    rt.heap[o + 2] = s
+    rt.set_flag(o, F_EXOTIC)
+    OBJ0 | o
+}
+
+fn string_init(mut rt: Rt, c: u64, p: u64) {
+    rt.heap[p + 2] = rt.empty_str
+    rt.set_flag(p, F_EXOTIC)
+    rt.members(c, [
+        .{ name: "fromCharCode", f: string_from_char_code, len: 1 }, .{ name: "fromCodePoint", f: string_from_code_point, len: 1 },
+        .{ name: "raw", f: string_raw, len: 1 },
+    ])
+    rt.members(p, [
+        .{ name: "anchor", f: string_anchor, len: 1 }, .{ name: "at", f: string_at, len: 1 }, .{ name: "big", f: string_big },
+        .{ name: "blink", f: string_blink }, .{ name: "bold", f: string_bold }, .{ name: "charAt", f: string_char_at, len: 1 },
+        .{ name: "charCodeAt", f: string_char_code_at, len: 1 }, .{ name: "codePointAt", f: string_code_point_at, len: 1 },
+        .{ name: "concat", f: string_concat, len: 1 }, .{ name: "endsWith", f: string_ends_with, len: 1 },
+        .{ name: "fontcolor", f: string_fontcolor, len: 1 }, .{ name: "fontsize", f: string_fontsize, len: 1 }, .{ name: "fixed", f: string_fixed },
+        .{ name: "includes", f: string_includes, len: 1 }, .{ name: "indexOf", f: string_index_of, len: 1 }, .{ name: "italics", f: string_italics },
+        .{ name: "lastIndexOf", f: string_last_index_of, len: 1 }, .{ name: "link", f: string_link, len: 1 },
+        .{ name: "localeCompare", f: string_locale_compare, len: 1 }, .{ name: "match", f: string_match, len: 1 },
+        .{ name: "matchAll", f: string_match_all, len: 1 }, .{ name: "normalize", f: string_normalize },
+        .{ name: "padEnd", f: string_pad_end, len: 1 }, .{ name: "padStart", f: string_pad_start, len: 1 },
+        .{ name: "repeat", f: string_repeat, len: 1 }, .{ name: "replace", f: string_replace, len: 2 },
+        .{ name: "replaceAll", f: string_replace_all, len: 2 }, .{ name: "search", f: string_search, len: 1 },
+        .{ name: "slice", f: string_slice, len: 2 }, .{ name: "small", f: string_small }, .{ name: "split", f: string_split, len: 2 },
+        .{ name: "strike", f: string_strike }, .{ name: "sub", f: string_sub }, .{ name: "substr", f: string_substr, len: 2 },
+        .{ name: "substring", f: string_substring, len: 2 }, .{ name: "sup", f: string_sup }, .{ name: "startsWith", f: string_starts_with, len: 1 },
+        .{ name: "toString", f: string_to_string }, .{ name: "trim", f: string_trim }, .{ name: "trimStart", f: string_trim_start },
+        .{ name: "trimEnd", f: string_trim_end }, .{ name: "toLocaleLowerCase", f: string_lower }, .{ name: "toLocaleUpperCase", f: string_upper },
+        .{ name: "toLowerCase", f: string_lower }, .{ name: "toUpperCase", f: string_upper }, .{ name: "valueOf", f: string_value },
+        .{ name: "isWellFormed", f: string_is_well_formed }, .{ name: "toWellFormed", f: string_to_well_formed },
+        .{ name: "@@iterator", f: string_iterator },
+    ])
+    for (old, now) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let f: u64 = rt.get_named(OBJ0 | p, now)
+        let k: u32 = rt.atom(old)
+        rt.def(p, k, f, WC)
+    }
+}
+
+fn Rt.string_value_of(mut rt: Rt, a: Args, name: str) -> u64 {
+    if is_str(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_str(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("String.prototype.$name requires that 'this' be a String")
+}
+fn string_value(mut rt: Rt, a: Args) -> u64 { rt.string_value_of(a, "valueOf") }
+fn string_to_string(mut rt: Rt, a: Args) -> u64 { rt.string_value_of(a, "toString") }
+fn string_iterator(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "[Symbol.iterator]")
+    if s == EXC { EXC } else { rt.new_iter(IT_STRING, s, int(0), UNDEF) }
+}
+
+fn string_from_char_code(mut rt: Rt, a: Args) -> u64 {
+    if a.n == 1 && is_int(rt.arg(a, 0)) { return rt.char_str(as_int(rt.arg(a, 0)).to_u32() & 0xFFFF) }
+    let o: Buf = Buf {}
+    for i in 0..a.n { let .Some(x) = rt.to_i32(rt.arg(a, i)) else { return EXC }; o.unit(x.to_u32() & 0xFFFF) }
+    rt.buf_done(o)
+}
+fn string_from_code_point(mut rt: Rt, a: Args) -> u64 {
+    let o: Buf = Buf {}
+    for i in 0..a.n {
+        let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }
+        if x != x.trunc() || !(x >= 0.0 && x <= 1114111.0) { return rt.throw_range("Invalid code point ${rt.describe(rt.arg(a, i))}") }
+        let c: u32 = x.to_u32()
+        if c < 0x10000 { o.unit(c) } else { o.unit(0xD800 + ((c - 0x10000) >> 10)); o.unit(0xDC00 + ((c - 0x10000) & 0x3FF)) }
+    }
+    rt.buf_done(o)
+}
+fn string_raw(mut rt: Rt, a: Args) -> u64 {
+    let t: u64 = rt.to_object(rt.arg(a, 0))
+    if t == EXC { return EXC }
+    let raw: u64 = rt.get(t, A_raw)
+    if raw == EXC { return EXC }
+    raw = rt.to_object(raw)
+    if raw == EXC { return EXC }
+    rt.root(raw)
+    let .Some(n) = rt.length_of(raw) else { return EXC }
+    let o: Buf = Buf {}
+    for i in 0..n {
+        let v: u64 = rt.get_index(raw, i)
+        if v != EXC { v = rt.to_str(v) }
+        if v == EXC { return EXC }
+        rt.buf_str(mut o, v)
+        if i + 1 < n && i + 1 < a.n.to_u64() {
+            v = rt.to_str(rt.arg(a, i.to_u32() + 1))
+            if v == EXC { return EXC }
+            rt.buf_str(mut o, v)
+        }
+    }
+    rt.buf_done(o)
+}
+
+// ---- Characters
+
+/// The position argument as an index of `s`, NOWHERE when it is outside; `.None` when it threw.
+@inline
+fn Rt.char_index(mut rt: Rt, s: u64, v: u64) -> Option<u64> {
+    if is_int(v) { let i: u64 = v.to_u32().to_u64(); return .Some(if i < rt.str_len(s) { i } else { NOWHERE }) }
+    let x: f64 = rt.to_integer(v)?
+    .Some(if x >= 0.0 && x < rt.str_len(s).to_f64() { x.to_u64() } else { NOWHERE })
+}
+fn string_char_at(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "charAt")
+    if s == EXC { return EXC }
+    let .Some(i) = rt.char_index(s, rt.arg(a, 0)) else { return EXC }
+    if i == NOWHERE { return rt.empty_str }
+    let t: Text = rt.text(s)
+    rt.char_str(rt.unit(t, i))
+}
+fn string_char_code_at(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "charCodeAt")
+    if s == EXC { return EXC }
+    let .Some(i) = rt.char_index(s, rt.arg(a, 0)) else { return EXC }
+    if i == NOWHERE { return NAN }
+    let t: Text = rt.text(s)
+    INT0 | rt.unit(t, i).to_u64()
+}
+fn string_code_point_at(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "codePointAt")
+    if s == EXC { return EXC }
+    let .Some(i) = rt.char_index(s, rt.arg(a, 0)) else { return EXC }
+    if i == NOWHERE { return UNDEF }
+    let t: Text = rt.text(s)
+    INT0 | rt.code_point(t, i).to_u64()
+}
+fn string_at(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "at")
+    if s == EXC { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    let n: f64 = rt.str_len(s).to_f64()
+    if x < 0.0 { x += n }
+    if x < 0.0 || x >= n { return UNDEF }
+    let t: Text = rt.text(s)
+    rt.char_str(rt.unit(t, x.to_u64()))
+}
+
+// ---- Searching
+
+/// The start position argument, clamped to `0..len`.
+fn Rt.from_index(mut rt: Rt, v: u64, len: u64, dflt: u64) -> Option<u64> {
+    if v == UNDEF { return .Some(dflt) }
+    let x: f64 = rt.to_integer(v)?
+    .Some(if x <= 0.0 { 0 } else { if x >= len.to_f64() { len } else { x.to_u64() } })
+}
+fn string_index_of(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "indexOf")
+    if s == EXC { return EXC }
+    let x: u64 = rt.arg_str(a, 0)
+    if x == EXC { return EXC }
+    let .Some(from) = rt.from_index(rt.arg(a, 1), rt.str_len(s), 0) else { return EXC }
+    let n: Text = rt.text(x)
+    let h: Text = rt.text(s)
+    let i: u64 = rt.find_text(h, n, from)
+    if i == NOWHERE { int(-1) } else { uint(i) }
+}
+fn string_last_index_of(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "lastIndexOf")
+    if s == EXC { return EXC }
+    let x: u64 = rt.arg_str(a, 0)
+    if x == EXC { return EXC }
+    let .Some(p) = rt.to_f64(rt.arg(a, 1)) else { return EXC }
+    let n: Text = rt.text(x)
+    let h: Text = rt.text(s)
+    if n.len > h.len { return int(-1) }
+    let i: u64 = h.len - n.len
+    if p == p && p < i.to_f64() { i = if p <= 0.0 { 0 } else { p.to_u64() } }
+    while true {
+        if rt.same_at(h, n, i) { return uint(i) }
+        if i == 0 { break }
+        i -= 1
+    }
+    int(-1)
+}
+/// The search string of `includes`, `startsWith` and `endsWith`, which refuse regular expressions.
+fn Rt.plain_search(mut rt: Rt, a: Args, name: str) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if is_obj(v) {
+        let r: u64 = rt.is_regexp(v)
+        if r == EXC { return EXC }
+        if r == TRUE { return rt.throw_type("First argument to String.prototype.$name must not be a regular expression") }
+    }
+    rt.arg_str(a, 0)
+}
+fn string_includes(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "includes")
+    if s == EXC { return EXC }
+    let x: u64 = rt.plain_search(a, "includes")
+    if x == EXC { return EXC }
+    let .Some(from) = rt.from_index(rt.arg(a, 1), rt.str_len(s), 0) else { return EXC }
+    let n: Text = rt.text(x)
+    let h: Text = rt.text(s)
+    bool(rt.find_text(h, n, from) != NOWHERE)
+}
+fn string_starts_with(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "startsWith")
+    if s == EXC { return EXC }
+    let x: u64 = rt.plain_search(a, "startsWith")
+    if x == EXC { return EXC }
+    let .Some(from) = rt.from_index(rt.arg(a, 1), rt.str_len(s), 0) else { return EXC }
+    let n: Text = rt.text(x)
+    let h: Text = rt.text(s)
+    bool(n.len + from <= h.len && rt.same_at(h, n, from))
+}
+fn string_ends_with(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "endsWith")
+    if s == EXC { return EXC }
+    let x: u64 = rt.plain_search(a, "endsWith")
+    if x == EXC { return EXC }
+    let .Some(to) = rt.from_index(rt.arg(a, 1), rt.str_len(s), rt.str_len(s)) else { return EXC }
+    let n: Text = rt.text(x)
+    let h: Text = rt.text(s)
+    bool(n.len <= to && rt.same_at(h, n, to - n.len))
+}
+
+// ---- Parts
+
+fn string_slice(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "slice")
+    if s == EXC { return EXC }
+    let n: u64 = rt.str_len(s)
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 1), n, n) else { return EXC }
+    if from >= to { rt.empty_str } else { rt.substring(s, from, to) }
+}
+fn string_substring(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "substring")
+    if s == EXC { return EXC }
+    let n: u64 = rt.str_len(s)
+    let .Some(x) = rt.from_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let .Some(y) = rt.from_index(rt.arg(a, 1), n, n) else { return EXC }
+    if x < y { rt.substring(s, x, y) } else { rt.substring(s, y, x) }
+}
+fn string_substr(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "substr")
+    if s == EXC { return EXC }
+    let n: u64 = rt.str_len(s)
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let .Some(len) = rt.from_index(rt.arg(a, 1), n, n) else { return EXC }
+    let to: u64 = std.num.min(from + len, n)
+    if from >= to { rt.empty_str } else { rt.substring(s, from, to) }
+}
+fn string_concat(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "concat")
+    for i in 0..a.n {
+        if s == EXC { return EXC }
+        rt.root(s)
+        let x: u64 = rt.to_str(rt.arg(a, i))
+        if x == EXC { return EXC }
+        s = rt.concat(s, x)
+    }
+    s
+}
+fn string_repeat(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "repeat")
+    if s == EXC { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    if x < 0.0 || x.is_infinite() { return rt.throw_range("Invalid count value: ${rt.describe(rt.arg(a, 0))}") }
+    let len: u64 = rt.str_len(s)
+    if len == 0 || x == 0.0 { return rt.empty_str }
+    if x * len.to_f64() > MAX_STR.to_f64() { return rt.throw_range("Invalid string length") }
+    let n: u64 = x.to_u64()
+    if n == 1 { return s }
+    let o: Buf = Buf {}
+    let t: Text = rt.text(s)
+    if !t.wide { o.b = Vec.with_capacity(t.len * n) }
+    for i in 0..n { rt.buf_text(mut o, t, 0, t.len) }
+    rt.buf_done(o)
+}
+fn Rt.pad(mut rt: Rt, a: Args, name: str, start: bool) -> u64 {
+    let s: u64 = rt.this_str(a, name)
+    if s == EXC { return EXC }
+    let .Some(want) = rt.to_length(rt.arg(a, 0)) else { return EXC }
+    let len: u64 = rt.str_len(s)
+    if want <= len { return s }
+    let f: u64 = if rt.arg(a, 1) == UNDEF { rt.char_str(32) } else { rt.arg_str(a, 1) }
+    if f == EXC { return EXC }
+    let n: u64 = rt.str_len(f)
+    if n == 0 { return s }
+    if want > MAX_STR { return rt.throw_range("Invalid string length") }
+    let ft: Text = rt.text(f)
+    let st: Text = rt.text(s)
+    let o: Buf = Buf {}
+    if !start { rt.buf_text(mut o, st, 0, len) }
+    let left: u64 = want - len
+    while left > 0 { let k: u64 = std.num.min(left, n); rt.buf_text(mut o, ft, 0, k); left -= k }
+    if start { rt.buf_text(mut o, st, 0, len) }
+    rt.buf_done(o)
+}
+fn string_pad_start(mut rt: Rt, a: Args) -> u64 { rt.pad(a, "padStart", true) }
+fn string_pad_end(mut rt: Rt, a: Args) -> u64 { rt.pad(a, "padEnd", false) }
+
+fn Rt.trim(mut rt: Rt, a: Args, name: str, start: bool, end: bool) -> u64 {
+    let s: u64 = rt.this_str(a, name)
+    if s == EXC { return EXC }
+    let t: Text = rt.text(s)
+    let i: u64 = 0
+    let j: u64 = t.len
+    if start { while i < j && jslib.num.is_space(rt.unit(t, i)) { i += 1 } }
+    if end { while j > i && jslib.num.is_space(rt.unit(t, j - 1)) { j -= 1 } }
+    rt.substring(s, i, j)
+}
+fn string_trim(mut rt: Rt, a: Args) -> u64 { rt.trim(a, "trim", true, true) }
+fn string_trim_start(mut rt: Rt, a: Args) -> u64 { rt.trim(a, "trimStart", true, false) }
+fn string_trim_end(mut rt: Rt, a: Args) -> u64 { rt.trim(a, "trimEnd", false, true) }
+
+// ---- Case and Unicode
+
+fn string_lower(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "toLowerCase")
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    let r: Option<jslib.text.Text> = jslib.text.to_lower(rt.subject(t))
+    if r is .Some(x) { rt.str_text(x) } else { s }
+}
+fn string_upper(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "toUpperCase")
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    let r: Option<jslib.text.Text> = jslib.text.to_upper(rt.subject(t))
+    if r is .Some(x) { rt.str_text(x) } else { s }
+}
+fn string_normalize(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "normalize")
+    if s == EXC { return EXC }
+    let name: str = "NFC"
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_text(rt.arg(a, 0)) else { return EXC }; name = x }
+    let .Some(form) = jslib.text.Form.parse(name) else { return rt.throw_range("The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+    let t: Text = rt.ready(s)
+    let r: Option<jslib.text.Text> = jslib.text.normalize(rt.subject(t), form)
+    if r is .Some(x) { rt.str_text(x) } else { s }
+}
+fn string_is_well_formed(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "isWellFormed")
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    bool(!t.wide || jslib.text.is_well_formed(rt.wide))
+}
+fn string_to_well_formed(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.this_str(a, "toWellFormed")
+    if s == EXC { return EXC }
+    let t: Text = rt.ready(s)
+    if !t.wide || jslib.text.is_well_formed(rt.wide) { return s }
+    let w: Vec<u16> = jslib.text.to_well_formed(rt.wide)
+    rt.str_utf16(w)
+}
+
+// ---- Methods that take a pattern
+
+/// Calls `pattern[symbol](s, arg)` when the pattern is an object that has it. ABSENT when it hasn't.
+fn Rt.pattern_method(mut rt: Rt, a: Args, k: u32, with_arg: bool) -> u64 {
+    let p: u64 = rt.arg(a, 0)
+    if !is_obj(p) { return ABSENT }
+    let f: u64 = rt.get(p, k)
+    if f == EXC { return EXC }
+    if is_nullish(f) { return ABSENT }
+    if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    if with_arg { rt.call(f, p, [a.this, rt.arg(a, 1)]) } else { rt.call(f, p, [a.this]) }
+}
+fn Rt.no_this(mut rt: Rt, a: Args, name: str) -> bool {
+    if !is_nullish(a.this) { return false }
+    rt.throw_type("String.prototype.$name called on null or undefined")
+    true
+}
+
+fn string_split(mut rt: Rt, a: Args) -> u64 {
+    if rt.no_this(a, "split") { return EXC }
+    let r: u64 = rt.pattern_method(a, SYM_split, true)
+    if r != ABSENT { return r }
+    let s: u64 = rt.this_str(a, "split")
+    if s == EXC { return EXC }
+    let limit: u64 = 0xFFFF_FFFF
+    if rt.arg(a, 1) != UNDEF { let .Some(x) = rt.to_i32(rt.arg(a, 1)) else { return EXC }; limit = x.to_u32().to_u64() }
+    let d: u64 = rt.arg_str(a, 0)
+    if d == EXC { return EXC }
+    if limit == 0 { return rt.new_array([]) }
+    if rt.arg(a, 0) == UNDEF { return rt.new_array([s]) }
+    let len: u64 = rt.str_len(s)
+    let n: u64 = rt.str_len(d)
+    if n == 0 {
+        let m: u64 = std.num.min(len, limit)
+        let out: u64 = rt.array_with(m)
+        for i in 0..m { let t: Text = rt.text(s); let c: u64 = rt.char_str(rt.unit(t, i)); rt.array_push(out, c) }
+        return out
+    }
+    let out: u64 = rt.array_with(4)
+    let at: u64 = 0
+    while true {
+        let dt: Text = rt.text(d)
+        let t: Text = rt.text(s)
+        let i: u64 = rt.find_text(t, dt, at)
+        if i == NOWHERE { break }
+        let x: u64 = rt.substring(s, at, i)
+        rt.array_push(out, x)
+        if rt.array_len(ref_of(out)) >= limit { return out }
+        at = i + n
+    }
+    let x: u64 = rt.substring(s, at, len)
+    rt.array_push(out, x)
+    out
+}
+
+fn string_replace(mut rt: Rt, a: Args) -> u64 { rt.replace_text(a, "replace", false) }
+fn string_replace_all(mut rt: Rt, a: Args) -> u64 {
+    if rt.no_this(a, "replaceAll") { return EXC }
+    let p: u64 = rt.arg(a, 0)
+    if is_obj(p) {
+        let r: u64 = rt.is_regexp(p)
+        if r == EXC { return EXC }
+        if r == TRUE {
+            let f: u64 = rt.get(p, A_flags)
+            if f == EXC { return EXC }
+            if is_nullish(f) { return rt.throw_type("String.prototype.replaceAll called with a non-global RegExp argument") }
+            f = rt.to_str(f)
+            if f == EXC { return EXC }
+            if !rt.has_unit(f, 103) { return rt.throw_type("replaceAll must be called with a global RegExp") }
+        }
+    }
+    rt.replace_text(a, "replaceAll", true)
+}
+/// Does a string contain this ASCII character?
+fn Rt.has_unit(mut rt: Rt, s: u64, c: u32) -> bool {
+    let t: Text = rt.text(s)
+    for i in 0..t.len { if rt.unit(t, i) == c { return true } }
+    false
+}
+fn Rt.replace_text(mut rt: Rt, a: Args, name: str, all: bool) -> u64 {
+    if rt.no_this(a, name) { return EXC }
+    let r: u64 = rt.pattern_method(a, SYM_replace, true)
+    if r != ABSENT { return r }
+    let s: u64 = rt.this_str(a, name)
+    if s == EXC { return EXC }
+    let d: u64 = rt.arg_str(a, 0)
+    if d == EXC { return EXC }
+    let by: u64 = rt.arg(a, 1)
+    let calls: bool = rt.is_callable(by)
+    if !calls { by = rt.arg_str(a, 1); if by == EXC { return EXC } }
+    let dt: Text = rt.text(d)
+    let i: u64 = rt.find_text(rt.text(s), dt, 0)
+    if i == NOWHERE { return s }
+    let o: Buf = Buf {}
+    let from: u64 = 0
+    let len: u64 = rt.str_len(s)
+    while i != NOWHERE {
+        rt.buf_text(mut o, rt.text(s), from, i)
+        if calls {
+            let v: u64 = rt.call(by, UNDEF, [d, uint(i), s])
+            if v != EXC { v = rt.to_str(v) }
+            if v == EXC { return EXC }
+            rt.buf_str(mut o, v)
+        } else if !rt.expand(mut o, by, s, i, [d], UNDEF) { return EXC }
+        from = i + dt.len
+        if !all { break }
+        dt = rt.text(d)
+        i = rt.find_text(rt.text(s), dt, if dt.len == 0 { i + 1 } else { from })
+    }
+    rt.buf_text(mut o, rt.text(s), from, len)
+    rt.buf_done(o)
+}
+
+/// `new RegExp(pattern, flags)[symbol](s)`, what `match`, `matchAll` and `search` do with other patterns.
+fn Rt.by_new_regexp(mut rt: Rt, a: Args, name: str, k: u32, flags: str) -> u64 {
+    let s: u64 = rt.this_str(a, name)
+    if s == EXC { return EXC }
+    let c: u64 = OBJ0 | rt.ctor(C_REGEXP)
+    let f: u64 = if flags == "" { UNDEF } else { rt.str(flags) }
+    let re: u64 = rt.construct(c, [rt.arg(a, 0), f], c)
+    if re == EXC { return EXC }
+    rt.root(re)
+    let m: u64 = rt.get(re, k)
+    if m == EXC { return EXC }
+    rt.call(m, re, [s])
+}
+fn string_match(mut rt: Rt, a: Args) -> u64 {
+    if rt.no_this(a, "match") { return EXC }
+    let r: u64 = rt.pattern_method(a, SYM_match, false)
+    if r != ABSENT { r } else { rt.by_new_regexp(a, "match", SYM_match, "") }
+}
+fn string_match_all(mut rt: Rt, a: Args) -> u64 {
+    if rt.no_this(a, "matchAll") { return EXC }
+    let p: u64 = rt.arg(a, 0)
+    if is_obj(p) {
+        let r: u64 = rt.is_regexp(p)
+        if r == EXC { return EXC }
+        if r == TRUE {
+            let f: u64 = rt.get(p, A_flags)
+            if f == EXC { return EXC }
+            if is_nullish(f) { return rt.throw_type("String.prototype.matchAll called with a non-global RegExp argument") }
+            f = rt.to_str(f)
+            if f == EXC { return EXC }
+            if !rt.has_unit(f, 103) { return rt.throw_type("String.prototype.matchAll called with a non-global RegExp argument") }
+        }
+    }
+    let r: u64 = rt.pattern_method(a, SYM_matchAll, false)
+    if r != ABSENT { r } else { rt.by_new_regexp(a, "matchAll", SYM_matchAll, "g") }
+}
+fn string_search(mut rt: Rt, a: Args) -> u64 {
+    if rt.no_this(a, "search") { return EXC }
+    let r: u64 = rt.pattern_method(a, SYM_search, false)
+    if r != ABSENT { r } else { rt.by_new_regexp(a, "search", SYM_search, "") }
+}
+
+// ---- HTML methods
+
+fn Rt.html(mut rt: Rt, a: Args, name: str, tag: str, attr: str) -> u64 {
+    let s: u64 = rt.this_str(a, name)
+    if s == EXC { return EXC }
+    let o: Buf = Buf {}
+    o.bytes("<$tag")
+    if attr != "" {
+        let v: u64 = rt.arg_str(a, 0)
+        if v == EXC { return EXC }
+        o.bytes(" $attr=\"")
+        let t: Text = rt.text(v)
+        for i in 0..t.len { let c: u32 = rt.unit(t, i); if c == 34 { o.bytes("&quot;") } else { o.unit(c) } }
+        o.byte('"')
+    }
+    o.byte('>')
+    rt.buf_str(mut o, s)
+    o.bytes("</$tag>")
+    rt.buf_done(o)
+}
+fn string_anchor(mut rt: Rt, a: Args) -> u64 { rt.html(a, "anchor", "a", "name") }
+fn string_big(mut rt: Rt, a: Args) -> u64 { rt.html(a, "big", "big", "") }
+fn string_blink(mut rt: Rt, a: Args) -> u64 { rt.html(a, "blink", "blink", "") }
+fn string_bold(mut rt: Rt, a: Args) -> u64 { rt.html(a, "bold", "b", "") }
+fn string_fixed(mut rt: Rt, a: Args) -> u64 { rt.html(a, "fixed", "tt", "") }
+fn string_fontcolor(mut rt: Rt, a: Args) -> u64 { rt.html(a, "fontcolor", "font", "color") }
+fn string_fontsize(mut rt: Rt, a: Args) -> u64 { rt.html(a, "fontsize", "font", "size") }
+fn string_italics(mut rt: Rt, a: Args) -> u64 { rt.html(a, "italics", "i", "") }
+fn string_link(mut rt: Rt, a: Args) -> u64 { rt.html(a, "link", "a", "href") }
+fn string_small(mut rt: Rt, a: Args) -> u64 { rt.html(a, "small", "small", "") }
+fn string_strike(mut rt: Rt, a: Args) -> u64 { rt.html(a, "strike", "strike", "") }
+fn string_sub(mut rt: Rt, a: Args) -> u64 { rt.html(a, "sub", "sub", "") }
+fn string_sup(mut rt: Rt, a: Args) -> u64 { rt.html(a, "sup", "sup", "") }

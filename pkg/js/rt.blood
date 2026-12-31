@@ -210,6 +210,31 @@ pub struct Rt {
     pub regexes: Vec<jslib.regex.Regex> = []
     pub regex_ids: Map<str, u32> = Map.new() // by "flags/source"
     pub matcher: jslib.regex.Matcher = jslib.regex.Matcher.new()
+    regex_literals: Map<u64, u32> = Map.new() // by places of the source and flags constants
+    re_natives: Vec<u64> = []      // RegExp.prototype's keys | native numbers << 32, `exec` first
+    re_epoch: u64 = 0              // the class was found unchanged at this epoch
+    re_last: u32 = 0               // program and place of the last match, for RegExp.$1
+    re_last_at: u64 = 0
+    re_input: u32 = NONE           // held: its text
+    re_input_set: u32 = NONE       // held: what a script assigned to RegExp.input
+    re_iter: u32 = NONE
+    re_iter_proto: u32 = NONE
+    wide: Vec<u16> = []            // the text last converted, see `ready`
+    wide_at: Text = Text { off: 0, len: 0, wide: false }
+    wide_gc: u64 = 0
+    // Clock, random numbers and formats
+    /// Local time. The host sets it from the system's TZif file: `jslib.date.Zone.from_tzif`.
+    pub zone: jslib.date.Zone = jslib.date.Zone.utc()
+    /// More time zones for `Intl`, by name.
+    pub zones: Map<str, jslib.date.Zone> = Map.new()
+    /// Milliseconds since 1970 when `std.perf.now_ns` was 0; see `set_clock`.
+    pub clock_base: f64 = 0.0
+    /// While set, scripts see this time and it stands still.
+    pub clock_fixed: Option<f64> = .None
+    /// State of `Math.random`; 0 = take one from the clock on first use.
+    pub seed: u64 = 0
+    intl: IntlTables = IntlTables {}
+    join_args: [u64; 2] = [UNDEF, UNDEF] // what `toLocaleString` of an array passes on
     pub map_set: u32 = 0           // numbers of the original Map.prototype.set and Set.prototype.add
     pub set_add: u32 = 0
     pub eval_native: u32 = 0       // number of the original `eval`, which direct calls are recognized by

@@ -1,24 +1,207 @@
-/// BigInt values. Only the hooks the core calls exist so far; every operation reports itself as missing.
+/// BigInt: values, operators and the built-in class. A bigint is a K_BIG cell of raw limbs, lowest first; bit 40
+/// of its first word is the sign.
 namespace js
 
 const EXC_ORDER: i32 = 7
 const UNORDERED: i32 = 9
+const BIG_NEG: u64 = 0x100_0000_0000
 
-fn Rt.no_big(mut rt: Rt) -> u64 { rt.throw_type("unsupported: BigInt") }
-fn Rt.big_str(mut rt: Rt, v: u64, radix: u32) -> u64 { let _: (u64, u32) = (v, radix); rt.str("0") }
+fn Rt.big_cell(mut rt: Rt, negative: bool, limbs: [u64]) -> u64 {
+    let n: u64 = limbs.len()
+    while n > 0 && limbs[n - 1] == 0 { n -= 1 }
+    let i: u64 = rt.alloc(n + 1)
+    rt.heap[i] = n | (K_BIG << 32) | (if negative && n > 0 { BIG_NEG } else { 0 })
+    for k in 0..n { rt.heap[i + 1 + k] = limbs[k] }
+    BIG0 | i
+}
+fn Rt.big_value(mut rt: Rt, x: std.bigint.BigInt) -> u64 { let l: Vec<u64> = jslib.bigint.limbs(x); rt.big_cell(x.is_neg(), l) }
+fn Rt.big_neg(rt: Rt, v: u64) -> bool { (rt.heap[ref_of(v)] & BIG_NEG) != 0 }
+fn Rt.big_of(rt: Rt, v: u64) -> std.bigint.BigInt {
+    let i: u64 = ref_of(v)
+    let n: u64 = rt.heap[i] & 0xFFFF_FFFF
+    jslib.bigint.from_limbs((rt.heap[i] & BIG_NEG) != 0, rt.heap.view_of()[i + 1..i + 1 + n])
+}
+/// A bigint that fits 62 bits as an integer; `.None` for others.
+@overflow(wrap)
+fn Rt.big_small(rt: Rt, v: u64) -> Option<i64> {
+    let i: u64 = ref_of(v)
+    let w: u64 = rt.heap[i]
+    if (w & 0xFFFF_FFFF) == 0 { return .Some(0) }
+    if (w & 0xFFFF_FFFF) != 1 || rt.heap[i + 1] >> 62 != 0 { return .None }
+    let x: i64 = rt.heap[i + 1].to_i64()
+    .Some(if (w & BIG_NEG) != 0 { 0 - x } else { x })
+}
+@overflow(wrap)
+fn Rt.big_from_i64(mut rt: Rt, x: i64) -> u64 { rt.big_cell(x < 0, [if x < 0 { (0 - x).to_u64() } else { x.to_u64() }]) }
+fn Rt.big_from_u64(mut rt: Rt, x: u64) -> u64 { rt.big_cell(false, [x]) }
+fn Rt.big_f64(rt: Rt, v: u64) -> f64 { if rt.big_small(v) is .Some(x) { x.to_f64() } else { rt.big_of(v).to_f64() } }
+
+fn Rt.big_str(mut rt: Rt, v: u64, radix: u32) -> u64 {
+    if radix == 10 { if rt.big_small(v) is .Some(x) { let s: str = "$x"; return rt.str(s) } }
+    let s: str = rt.big_of(v).to_str_radix(radix)
+    rt.str(s)
+}
 /// Orders two bigints: negative, zero, positive.
-fn Rt.big_cmp(mut rt: Rt, a: u64, b: u64) -> i32 { let _: u64 = rt.top; if a == b { 0 } else { 1 } }
+fn Rt.big_cmp(rt: Rt, a: u64, b: u64) -> i32 {
+    let (i, j): (u64, u64) = (ref_of(a), ref_of(b))
+    let (v, w): (u64, u64) = (rt.heap[i], rt.heap[j])
+    let neg: bool = (v & BIG_NEG) != 0
+    if neg != ((w & BIG_NEG) != 0) { return if neg { -1 } else { 1 } }
+    let (n, m): (u64, u64) = (v & 0xFFFF_FFFF, w & 0xFFFF_FFFF)
+    let less: i32 = if neg { 1 } else { -1 }
+    if n != m { return if n < m { less } else { 0 - less } }
+    let k: u64 = n
+    while k > 0 { if rt.heap[i + k] != rt.heap[j + k] { return if rt.heap[i + k] < rt.heap[j + k] { less } else { 0 - less } }; k -= 1 }
+    0
+}
+/// The bigint a string spells, UNDEF when it doesn't.
+fn Rt.big_parse(mut rt: Rt, s: u64) -> u64 {
+    let t: Text = rt.ready(s)
+    let r: Option<std.bigint.BigInt> = if t.wide { jslib.bigint.from_utf16(rt.wide) } else { jslib.bigint.from_latin1(rt.latin1(t)) }
+    if r is .Some(x) { rt.big_value(x) } else { UNDEF }
+}
 /// `big == other` for a number, string or boolean.
-fn Rt.big_eq_other(mut rt: Rt, a: u64, b: u64) -> bool { let _: (u64, u64, u64) = (a, b, rt.top); false }
+fn Rt.big_eq_other(mut rt: Rt, a: u64, b: u64) -> bool { let c: i32 = rt.big_compare(a, b); c == 0 }
 /// Orders a bigint and any primitive; EXC_ORDER when that threw, UNORDERED for NaN.
-fn Rt.big_compare(mut rt: Rt, a: u64, b: u64) -> i32 { let _: (u64, u64, u64) = (a, b, rt.no_big()); EXC_ORDER }
+fn Rt.big_compare(mut rt: Rt, a: u64, b: u64) -> i32 {
+    if is_big(a) && is_big(b) { return rt.big_cmp(a, b) }
+    if !is_big(a) { let c: i32 = rt.big_compare(b, a); return if c == EXC_ORDER || c == UNORDERED { c } else { 0 - c } }
+    if is_str(b) { let x: u64 = rt.big_parse(b); return if x == UNDEF { UNORDERED } else { rt.big_cmp(a, x) } }
+    let n: u64 = rt.to_number(b)
+    if n == EXC { return EXC_ORDER }
+    match jslib.bigint.cmp_f64(rt.big_of(a), f64_of(n)) {
+        .None => UNORDERED
+        .Some(.Less) => -1
+        .Some(.Equal) => 0
+        .Some(.Greater) => 1
+    }
+}
+fn Rt.too_big(mut rt: Rt) -> u64 { rt.throw_range("Maximum BigInt size exceeded") }
+
 /// A binary operator on two bigints, `op` as in `arith`.
-fn Rt.big_op(mut rt: Rt, op: u32, a: u64, b: u64) -> u64 { let _: (u32, u64, u64) = (op, a, b); rt.no_big() }
+fn Rt.big_op(mut rt: Rt, op: u32, a: u64, b: u64) -> u64 {
+    if rt.big_small(a) is .Some(x) {
+        if rt.big_small(b) is .Some(y) {
+            let small: bool = x < 0x4000_0000 && x > -0x4000_0000 && y < 0x4000_0000 && y > -0x4000_0000
+            match op {
+                OP_ADD => return rt.big_from_i64(x + y)
+                OP_SUB => return rt.big_from_i64(x - y)
+                OP_MUL => { if small { return rt.big_from_i64(x * y) } }
+                OP_DIV => { if y != 0 { return rt.big_from_i64(x / y) } }
+                OP_MOD => { if y != 0 { return rt.big_from_i64(x % y) } }
+                OP_AND => return rt.big_from_i64(x & y)
+                OP_OR => return rt.big_from_i64(x | y)
+                OP_XOR => return rt.big_from_i64(x ^ y)
+                _ => {}
+            }
+        }
+    }
+    let x: std.bigint.BigInt = rt.big_of(a)
+    let y: std.bigint.BigInt = rt.big_of(b)
+    let big: bool = false
+    let r: std.bigint.BigInt = match op {
+        OP_ADD => x.add(y)
+        OP_SUB => x.sub(y)
+        OP_MUL => jslib.bigint.mul(x, y) catch { _ => { big = true; std.bigint.BigInt.zero() } }
+        OP_DIV => x.div(y) catch { _ => return rt.throw_range("Division by zero") }
+        OP_MOD => x.rem(y) catch { _ => return rt.throw_range("Division by zero") }
+        OP_POW => {
+            if y.is_neg() { return rt.throw_range("Exponent must be non-negative") }
+            jslib.bigint.pow(x, y) catch { _ => { big = true; std.bigint.BigInt.zero() } }
+        }
+        OP_SHL => jslib.bigint.shl(x, y) catch { _ => { big = true; std.bigint.BigInt.zero() } }
+        OP_SHR => jslib.bigint.shr(x, y) catch { _ => { big = true; std.bigint.BigInt.zero() } }
+        OP_AND => x.bit_and(y)
+        OP_OR => x.bit_or(y)
+        OP_XOR => x.bit_xor(y)
+        _ => return rt.throw_type("BigInts have no unsigned right shift, use >> instead")
+    }
+    if big || r.bit_len() > jslib.bigint.MAX_BITS { return rt.too_big() }
+    rt.big_value(r)
+}
 /// Neg, BitNot, Inc, Dec by syntax tree operator tag.
-fn Rt.big_unary(mut rt: Rt, op: u32, a: u64) -> u64 { let _: (u32, u64) = (op, a); rt.no_big() }
-fn Rt.big_hash(mut rt: Rt, a: u64) -> u64 { let _: u64 = rt.top; a & 0xFFFF_FFFF }
-fn Rt.big_from_i64(mut rt: Rt, x: i64) -> u64 { let _: i64 = x; rt.no_big() }
-fn Rt.big_from_u64(mut rt: Rt, x: u64) -> u64 { let _: u64 = x; rt.no_big() }
-fn Rt.big_to_bits(mut rt: Rt, v: u64) -> Option<u64> { let _: (u64, u64) = (v, rt.no_big()); .None }
-/// A bigint literal from its decimal digits.
-fn Rt.big_literal(mut rt: Rt, digits: str) -> u64 { let _: str = digits; rt.no_big() }
+fn Rt.big_unary(mut rt: Rt, op: u32, a: u64) -> u64 {
+    if op == B_NEG.to_u32() {
+        let l: Vec<u64> = jslib.bigint.limbs(rt.big_of(a))
+        return rt.big_cell(!rt.big_neg(a), l)
+    }
+    let x: std.bigint.BigInt = rt.big_of(a)
+    let r: std.bigint.BigInt = if op == B_BITNOT.to_u32() { x.bit_not() } else { if op == B_INC.to_u32() { x.add(std.bigint.BigInt.one()) } else { x.sub(std.bigint.BigInt.one()) } }
+    if r.bit_len() > jslib.bigint.MAX_BITS { return rt.too_big() }
+    rt.big_value(r)
+}
+@overflow(wrap)
+fn Rt.big_hash(rt: Rt, a: u64) -> u64 {
+    let i: u64 = ref_of(a)
+    let h: u64 = rt.heap[i] >> 40
+    for k in 0..rt.heap[i] & 0xFFFF_FFFF { h = (h ^ rt.heap[i + 1 + k]) * 0x9E37_79B9_7F4A_7C15; h = h ^ (h >> 32) }
+    h & 0xFFFF_FFFF
+}
+/// The low 64 bits of ToBigInt(v), in two's complement; `.None` when it threw.
+@overflow(wrap)
+fn Rt.big_to_bits(mut rt: Rt, v: u64) -> Option<u64> {
+    let b: u64 = rt.to_bigint(v)
+    if b == EXC { return .None }
+    let i: u64 = ref_of(b)
+    if (rt.heap[i] & 0xFFFF_FFFF) == 0 { return .Some(0) }
+    .Some(if (rt.heap[i] & BIG_NEG) != 0 { 0 - rt.heap[i + 1] } else { rt.heap[i + 1] })
+}
+/// A bigint literal from its digits, with a radix prefix or none.
+fn Rt.big_literal(mut rt: Rt, digits: str) -> u64 { let x: std.bigint.BigInt = jslib.bigint.from_literal(digits); rt.big_value(x) }
+
+/// ToBigInt, or EXC.
+pub fn Rt.to_bigint(mut rt: Rt, v: u64) -> u64 {
+    let p: u64 = rt.to_primitive(v, HINT_NUMBER)
+    if p == EXC || is_big(p) { return p }
+    if is_bool(p) { return rt.big_from_u64(if p == TRUE { 1 } else { 0 }) }
+    if is_str(p) {
+        let x: u64 = rt.big_parse(p)
+        return if x == UNDEF { rt.throw_syntax("Cannot convert ${rt.to_utf8(p)} to a BigInt") } else { x }
+    }
+    rt.throw_type("Cannot convert ${if is_sym(p) { rt.key_text(p.to_u32()) } else { rt.describe(p) }} to a BigInt")
+}
+fn bigint_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt != UNDEF { return rt.throw_type("BigInt is not a constructor") }
+    let p: u64 = rt.to_primitive(rt.arg(a, 0), HINT_NUMBER)
+    if p == EXC || !is_num(p) { return if p == EXC { EXC } else { rt.to_bigint(p) } }
+    let .Some(x) = jslib.bigint.from_f64(f64_of(p)) else { return rt.throw_range("The number ${rt.describe(p)} cannot be converted to a BigInt because it is not an integer") }
+    rt.big_value(x)
+}
+fn bigint_init(mut rt: Rt, c: u64, p: u64) {
+    rt.members(c, [.{ name: "asUintN", f: bigint_as_uint, len: 2 }, .{ name: "asIntN", f: bigint_as_int, len: 2 }])
+    rt.members(p, [.{ name: "toLocaleString", f: bigint_to_locale }, .{ name: "toString", f: bigint_to_string }, .{ name: "valueOf", f: bigint_value }])
+    rt.tag(p, "BigInt")
+}
+fn Rt.this_big(mut rt: Rt, a: Args, name: str) -> u64 {
+    if is_big(a.this) { return a.this }
+    if rt.is_kind(a.this, K_PRIM) && is_big(rt.heap[ref_of(a.this) + 2]) { return rt.heap[ref_of(a.this) + 2] }
+    rt.throw_type("BigInt.prototype.$name requires that 'this' be a BigInt")
+}
+fn bigint_value(mut rt: Rt, a: Args) -> u64 { rt.this_big(a, "valueOf") }
+fn bigint_to_string(mut rt: Rt, a: Args) -> u64 {
+    let v: u64 = rt.this_big(a, "toString")
+    if v == EXC { return EXC }
+    let r: f64 = 10.0
+    if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }; r = x }
+    if r < 2.0 || r > 36.0 { return rt.throw_range("toString() radix must be between 2 and 36") }
+    rt.big_str(v, r.to_u32())
+}
+/// ToIndex. `.None` when it threw.
+pub fn Rt.to_index(mut rt: Rt, v: u64, what: str) -> Option<u64> {
+    if v == UNDEF { return .Some(0) }
+    let x: f64 = rt.to_integer(v)?
+    if x < 0.0 || x > 9007199254740991.0 { rt.throw_range(what); return .None }
+    .Some(x.to_u64())
+}
+fn Rt.big_wrap(mut rt: Rt, a: Args, signed: bool) -> u64 {
+    let .Some(bits) = rt.to_index(rt.arg(a, 0), "Invalid value: not (convertible to) a safe integer") else { return EXC }
+    let v: u64 = rt.to_bigint(rt.arg(a, 1))
+    if v == EXC { return EXC }
+    let x: std.bigint.BigInt = rt.big_of(v)
+    let big: bool = false
+    let r: std.bigint.BigInt = if signed { jslib.bigint.as_int_n(bits, x) catch { _ => { big = true; std.bigint.BigInt.zero() } } }
+        else { jslib.bigint.as_uint_n(bits, x) catch { _ => { big = true; std.bigint.BigInt.zero() } } }
+    if big { rt.too_big() } else { rt.big_value(r) }
+}
+fn bigint_as_uint(mut rt: Rt, a: Args) -> u64 { rt.big_wrap(a, false) }
+fn bigint_as_int(mut rt: Rt, a: Args) -> u64 { rt.big_wrap(a, true) }

@@ -1,0 +1,495 @@
+/// Typed arrays: %TypedArray% and its twelve classes.
+namespace js
+
+const TYPE_NAMES: [str; 12] = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Float16Array"]
+
+fn is_big_type(t: u64) -> bool { t == T_I64 || t == T_U64 }
+
+fn Rt.typed_cell(mut rt: Rt, proto: u64, t: u64, buf: u64, off: u64, n: u64) -> u64 {
+    let o: u64 = rt.new_kind(K_TYPED, proto, 0)
+    rt.heap[o + 2] = buf
+    rt.heap[o + 3] = off
+    rt.heap[o + 4] = n
+    rt.heap[o + 5] = t
+    rt.set_flag(o, F_EXOTIC)
+    OBJ0 | o
+}
+/// A typed array of `n` zeros over a buffer of its own, or EXC.
+fn Rt.typed_zeros(mut rt: Rt, proto: u64, t: u64, n: u64) -> u64 {
+    if n > MAX_BUFFER { return rt.throw_range("Invalid typed array length: $n") }
+    let i: u32 = rt.fresh_bytes(n * elem_bytes(t))
+    if i == NONE { return EXC }
+    let p: u64 = rt.proto(C_ARRAYBUFFER)
+    let b: u64 = rt.new_kind(K_BUFFER, p, 0)
+    rt.heap[b + 2] = i.to_u64()
+    rt.typed_cell(proto, t, OBJ0 | b, 0, n)
+}
+/// A typed array of type `t` (`T_U8`, ..) over an ArrayBuffer, for the host. `n` counts elements.
+pub fn Rt.new_typed(mut rt: Rt, t: u64, buf: u64, off: u64, n: u64) -> u64 { let p: u64 = rt.proto(C_INT8ARRAY + t.to_u32()); rt.typed_cell(p, t, buf, off, n) }
+
+fn typed_abstract(mut rt: Rt, a: Args) -> u64 { let _: Args = a; rt.throw_type("Abstract class TypedArray not directly constructable") }
+
+fn typed_ctor(mut rt: Rt, a: Args) -> u64 {
+    let t: u64 = 0
+    while t < 11 && rt.ctors[C_INT8ARRAY + t.to_u32()] != a.callee { t += 1 }
+    if a.nt == UNDEF { return rt.throw_type("Constructor ${TYPE_NAMES[t]} requires 'new'") }
+    let v: u64 = rt.arg(a, 0)
+    if !is_obj(v) {
+        let .Some(n) = rt.to_index(v, "Invalid typed array length: ${rt.describe(v)}") else { return EXC }
+        let p: u64 = rt.proto_from(a.nt, C_INT8ARRAY + t.to_u32())
+        return if p == 0 { EXC } else { rt.typed_zeros(p, t, n) }
+    }
+    let p: u64 = rt.proto_from(a.nt, C_INT8ARRAY + t.to_u32())
+    if p == 0 { return EXC }
+    rt.root(OBJ0 | p)
+    let s: u64 = ref_of(v)
+    if rt.kind(s) == K_BUFFER {
+        let .Some((off, n)) = rt.view_range(v, rt.arg(a, 1), rt.arg(a, 2), elem_bytes(t), TYPE_NAMES[t]) else { return EXC }
+        return rt.typed_cell(p, t, v, off, n)
+    }
+    if rt.kind(s) == K_TYPED {
+        if rt.typed_out_of_bounds(s) { return rt.throw_detached("Construct") }
+        let n: u64 = rt.typed_len(s)
+        if is_big_type(t) != is_big_type(rt.heap[s + 5]) { return rt.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+        let r: u64 = rt.typed_zeros(p, t, n)
+        if r == EXC { return EXC }
+        rt.copy_elems(s, 0, ref_of(r), 0, n)
+        return r
+    }
+    let m: u64 = rt.get(v, SYM_iterator)
+    if m == EXC { return EXC }
+    if !is_nullish(m) {
+        if !rt.is_callable(m) { return rt.throw_type("${rt.describe(m)} is not a function") }
+        let .Some(list) = rt.list_from(v) else { return EXC }
+        for x in list { rt.root(x) }
+        let r: u64 = rt.typed_zeros(p, t, list.len())
+        if r == EXC { return EXC }
+        rt.root(r)
+        for i in 0..list.len() { if rt.typed_set(ref_of(r), i, list[i]) == EXC { return EXC } }
+        return r
+    }
+    let .Some(n) = rt.length_of(v) else { return EXC }
+    let r: u64 = rt.typed_zeros(p, t, n)
+    if r == EXC { return EXC }
+    rt.root(r)
+    for i in 0..n { let x: u64 = rt.get_index(v, i); if x == EXC || rt.typed_set(ref_of(r), i, x) == EXC { return EXC } }
+    r
+}
+
+/// Copies `n` elements, converting between number types. Both ends must be in range.
+fn Rt.copy_elems(mut rt: Rt, s: u64, from: u64, d: u64, at: u64, n: u64) {
+    let (t, u): (u64, u64) = (rt.heap[s + 5], rt.heap[d + 5])
+    let (a, b): (u64, u64) = (rt.view_buffer(s), rt.view_buffer(d))
+    let (x, y): (u64, u64) = (rt.heap[s + 3] + from * elem_bytes(t), rt.heap[d + 3] + at * elem_bytes(u))
+    let raw: bool = t == u || is_big_type(t) || elem_bytes(t) == 1 && elem_bytes(u) == 1 && u != T_U8C
+    if raw { rt.move_bytes(a, x, b, y, n * elem_bytes(t)); return }
+    // Within one buffer the source may be overwritten: take it first.
+    let vals: Vec<u64> = []
+    if a == b { for i in 0..n { let v: u64 = rt.read_elem(a, x + i * elem_bytes(t), t); vals.push(v) } }
+    for i in 0..n {
+        let v: u64 = if a == b { vals[i] } else { rt.read_elem(a, x + i * elem_bytes(t), t) }
+        rt.write_bits(b, y + i * elem_bytes(u), rt.elem_bits(v, u) ?? 0, elem_bytes(u))
+    }
+}
+
+fn typed_init(mut rt: Rt, c: u64, p: u64) {
+    rt.members(c, [.{ name: "from", f: typed_from, len: 1 }, .{ name: "of", f: typed_of }, .{ name: "@@species", f: return_this, kind: GETTER }])
+    rt.members(p, [
+        .{ name: "buffer", f: { rt, a => rt.typed_info(a, 0) }, kind: GETTER }, .{ name: "byteLength", f: { rt, a => rt.typed_info(a, 1) }, kind: GETTER },
+        .{ name: "byteOffset", f: { rt, a => rt.typed_info(a, 2) }, kind: GETTER }, .{ name: "length", f: { rt, a => rt.typed_info(a, 3) }, kind: GETTER },
+        .{ name: "at", f: typed_at, len: 1 }, .{ name: "copyWithin", f: typed_copy_within, len: 2 },
+        .{ name: "entries", f: { rt, a => rt.typed_iter(a, "entries", IT_ARRAY_ENTRIES) } }, .{ name: "keys", f: { rt, a => rt.typed_iter(a, "keys", IT_ARRAY_KEYS) } },
+        .{ name: "values", f: { rt, a => rt.typed_iter(a, "values", IT_ARRAY_VALUES) } },
+        .{ name: "every", f: { rt, a => rt.typed_scan(a, "every", 0) }, len: 1 }, .{ name: "some", f: { rt, a => rt.typed_scan(a, "some", 1) }, len: 1 },
+        .{ name: "forEach", f: { rt, a => rt.typed_scan(a, "forEach", 2) }, len: 1 }, .{ name: "find", f: { rt, a => rt.typed_scan(a, "find", 3) }, len: 1 },
+        .{ name: "findIndex", f: { rt, a => rt.typed_scan(a, "findIndex", 4) }, len: 1 }, .{ name: "findLast", f: { rt, a => rt.typed_scan(a, "findLast", 5) }, len: 1 },
+        .{ name: "findLastIndex", f: { rt, a => rt.typed_scan(a, "findLastIndex", 6) }, len: 1 }, .{ name: "filter", f: { rt, a => rt.typed_scan(a, "filter", 7) }, len: 1 },
+        .{ name: "map", f: typed_map, len: 1 }, .{ name: "fill", f: typed_fill, len: 1 },
+        .{ name: "reduce", f: { rt, a => rt.typed_reduce(a, "reduce", false) }, len: 1 }, .{ name: "reduceRight", f: { rt, a => rt.typed_reduce(a, "reduceRight", true) }, len: 1 },
+        .{ name: "includes", f: { rt, a => rt.typed_find(a, "includes", 0) }, len: 1 }, .{ name: "indexOf", f: { rt, a => rt.typed_find(a, "indexOf", 1) }, len: 1 },
+        .{ name: "lastIndexOf", f: typed_last_index_of, len: 1 }, .{ name: "join", f: { rt, a => rt.typed_join(a, "join", false) }, len: 1 },
+        .{ name: "toLocaleString", f: { rt, a => rt.typed_join(a, "toLocaleString", true) } },
+        .{ name: "reverse", f: typed_reverse }, .{ name: "toReversed", f: typed_to_reversed }, .{ name: "set", f: typed_set_method, len: 1 },
+        .{ name: "slice", f: typed_slice, len: 2 }, .{ name: "subarray", f: typed_subarray, len: 2 }, .{ name: "sort", f: typed_sort, len: 1 },
+        .{ name: "toSorted", f: typed_to_sorted, len: 1 }, .{ name: "with", f: typed_with, len: 2 },
+        .{ name: "@@toStringTag", f: { rt, a => if rt.is_kind(a.this, K_TYPED) { rt.str(TYPE_NAMES[rt.heap[ref_of(a.this) + 5]]) } else { UNDEF } }, kind: GETTER },
+    ])
+    let v: u64 = rt.get(OBJ0 | p, A_values)
+    rt.def(p, SYM_iterator, v, WC)
+    let s: u64 = rt.get(OBJ0 | rt.proto(C_ARRAY), A_toString)
+    rt.def(p, A_toString, s, WC)
+}
+fn typed_class_init(mut rt: Rt, c: u64, p: u64) {
+    let t: u64 = 0
+    while t < 11 && rt.ctors[C_INT8ARRAY + t.to_u32()].to_u64() != c { t += 1 }
+    let k: u32 = rt.atom("BYTES_PER_ELEMENT")
+    rt.def(c, k, uint(elem_bytes(t)), 0)
+    rt.def(p, k, uint(elem_bytes(t)), 0)
+}
+
+fn Rt.typed_info(mut rt: Rt, a: Args, what: u32) -> u64 {
+    if !rt.is_kind(a.this, K_TYPED) { return rt.throw_type("Receiver should be a typed array") }
+    let o: u64 = ref_of(a.this)
+    match what {
+        0 => rt.heap[o + 2]
+        1 => uint(rt.typed_len(o) * elem_bytes(rt.heap[o + 5]))
+        2 => if rt.typed_out_of_bounds(o) { int(0) } else { uint(rt.heap[o + 3]) }
+        _ => uint(rt.typed_len(o))
+    }
+}
+
+/// ValidateTypedArray: object index and length; `.None` after throwing.
+fn Rt.typed_ok(mut rt: Rt, v: u64, name: str) -> Option<(u64, u64)> {
+    if !rt.is_kind(v, K_TYPED) { rt.throw_type("this is not a typed array."); return .None }
+    let o: u64 = ref_of(v)
+    if rt.typed_out_of_bounds(o) { rt.throw_detached("%TypedArray%.prototype.$name"); return .None }
+    .Some((o, rt.typed_len(o)))
+}
+/// TypedArrayCreateFromCtor: checks what the constructor made. `n` is the length asked for, NOWHERE for none.
+fn Rt.typed_from_ctor(mut rt: Rt, c: u64, args: [u64], n: u64) -> u64 {
+    let r: u64 = rt.construct(c, args, c)
+    if r == EXC { return EXC }
+    let .Some((_, m)) = rt.typed_ok(r, "constructor") else { return EXC }
+    if n != NOWHERE && m < n { return rt.throw_type("Derived TypedArray constructor created an array which was too small") }
+    rt.root(r)
+    r
+}
+/// TypedArraySpeciesCreate for `o`.
+fn Rt.typed_species(mut rt: Rt, o: u64, args: [u64], n: u64) -> u64 {
+    let t: u64 = rt.heap[o + 5]
+    let c: u64 = rt.species_ctor(OBJ0 | o, C_INT8ARRAY + t.to_u32())
+    if c == EXC { return EXC }
+    let r: u64 = rt.typed_from_ctor(c, args, n)
+    if r != EXC && is_big_type(rt.heap[ref_of(r) + 5]) != is_big_type(t) { return rt.throw_type("Content type mismatch between source and species typed arrays") }
+    r
+}
+/// A new typed array of `o`'s own type.
+fn Rt.typed_same(mut rt: Rt, o: u64, n: u64) -> u64 {
+    let t: u64 = rt.heap[o + 5]
+    let p: u64 = rt.proto(C_INT8ARRAY + t.to_u32())
+    let r: u64 = rt.typed_zeros(p, t, n)
+    if r != EXC { rt.root(r) }
+    r
+}
+
+fn typed_of(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_constructor(a.this) { return rt.throw_type("${rt.describe(a.this)} is not a constructor") }
+    let r: u64 = rt.typed_from_ctor(a.this, [uint(a.n.to_u64())], a.n.to_u64())
+    if r == EXC { return EXC }
+    for i in 0..a.n { if rt.typed_set(ref_of(r), i.to_u64(), rt.arg(a, i)) == EXC { return EXC } }
+    r
+}
+fn typed_from(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_constructor(a.this) { return rt.throw_type("${rt.describe(a.this)} is not a constructor") }
+    let f: u64 = rt.arg(a, 1)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_not_callable(f) }
+    let src: u64 = rt.arg(a, 0)
+    let m: u64 = rt.get(src, SYM_iterator)
+    if m == EXC { return EXC }
+    let list: Vec<u64> = []
+    let listed: bool = !is_nullish(m)
+    let n: u64 = 0
+    if listed {
+        if !rt.is_callable(m) { return rt.throw_type("${rt.describe(m)} is not a function") }
+        let .Some(l) = rt.list_from(src) else { return EXC }
+        list = l
+        for x in list { rt.root(x) }
+        n = list.len()
+    } else {
+        src = rt.to_object(src)
+        if src == EXC { return EXC }
+        rt.root(src)
+        let .Some(l) = rt.length_of(src) else { return EXC }
+        n = l
+    }
+    let r: u64 = rt.typed_from_ctor(a.this, [uint(n)], n)
+    if r == EXC { return EXC }
+    for i in 0..n {
+        let v: u64 = if listed { list[i] } else { rt.get_index(src, i) }
+        if v == EXC { return EXC }
+        if f != UNDEF { v = rt.call(f, rt.arg(a, 2), [v, uint(i)]); if v == EXC { return EXC } }
+        if rt.typed_set(ref_of(r), i, v) == EXC { return EXC }
+    }
+    r
+}
+
+fn Rt.typed_iter(mut rt: Rt, a: Args, name: str, class: u64) -> u64 { if rt.typed_ok(a.this, name) is .Some(_) { rt.new_iter(class, a.this, int(0), UNDEF) } else { EXC } }
+fn typed_at(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "at") else { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    if x < 0.0 { x += n.to_f64() }
+    if x < 0.0 || x >= n.to_f64() { UNDEF } else { rt.typed_get(o, x.to_u64()) }
+}
+fn typed_copy_within(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "copyWithin") else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), n, 0) else { return EXC }
+    let .Some(end) = rt.rel_index(rt.arg(a, 2), n, n) else { return EXC }
+    if end <= from || to >= n { return a.this }
+    let count: u64 = std.num.min(end - from, n - to)
+    let .Some((_, m)) = rt.typed_ok(a.this, "copyWithin") else { return EXC }
+    if from >= m || to >= m { return a.this }
+    rt.copy_elems(o, from, o, to, std.num.min(count, m - std.num.max(from, to)))
+    a.this
+}
+
+/// The methods that call back for each element: every, some, forEach, find, findIndex, findLast, findLastIndex, filter.
+fn Rt.typed_scan(mut rt: Rt, a: Args, name: str, mode: u32) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, name) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let last: bool = mode == 5 || mode == 6
+    let kept: Vec<u64> = []
+    for k in 0..n {
+        let i: u64 = if last { n - 1 - k } else { k }
+        let v: u64 = rt.typed_get(o, i)
+        let r: u64 = rt.call3(rt.arg(a, 0), rt.arg(a, 1), v, uint(i), a.this)
+        if r == EXC { return EXC }
+        if mode == 2 { continue }
+        let yes: bool = rt.truthy(r)
+        match mode {
+            0 => { if !yes { return FALSE } }
+            1 => { if yes { return TRUE } }
+            7 => { if yes { rt.root(v); kept.push(v) } }
+            _ => { if yes { return if mode == 3 || mode == 5 { v } else { uint(i) } } }
+        }
+    }
+    match mode {
+        0 => TRUE
+        1 => FALSE
+        4 | 6 => int(-1)
+        7 => {
+            let r: u64 = rt.typed_species(o, [uint(kept.len())], kept.len())
+            if r == EXC { return EXC }
+            for i in 0..kept.len() { if rt.typed_set(ref_of(r), i, kept[i]) == EXC { return EXC } }
+            r
+        }
+        _ => UNDEF
+    }
+}
+fn typed_map(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "map") else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let r: u64 = rt.typed_species(o, [uint(n)], n)
+    if r == EXC { return EXC }
+    for i in 0..n {
+        let v: u64 = rt.typed_get(o, i)
+        v = rt.call3(rt.arg(a, 0), rt.arg(a, 1), v, uint(i), a.this)
+        if v == EXC || rt.typed_set(ref_of(r), i, v) == EXC { return EXC }
+    }
+    r
+}
+fn Rt.typed_reduce(mut rt: Rt, a: Args, name: str, right: bool) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, name) else { return EXC }
+    if !rt.callback(a) { return EXC }
+    let k: u64 = 0
+    let acc: u64 = rt.arg(a, 1)
+    if a.n < 2 {
+        if n == 0 { return rt.throw_type("Reduce of empty array with no initial value") }
+        acc = rt.typed_get(o, if right { n - 1 } else { 0 })
+        k = 1
+    }
+    while k < n {
+        let i: u64 = if right { n - 1 - k } else { k }
+        let v: u64 = rt.typed_get(o, i)
+        acc = rt.call(rt.arg(a, 0), UNDEF, [acc, v, uint(i), a.this])
+        if acc == EXC { return EXC }
+        k += 1
+    }
+    acc
+}
+fn typed_fill(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "fill") else { return EXC }
+    let t: u64 = rt.heap[o + 5]
+    let .Some(w) = rt.elem_bits(rt.arg(a, 0), t) else { return EXC }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), n, 0) else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 2), n, n) else { return EXC }
+    let .Some((_, m)) = rt.typed_ok(a.this, "fill") else { return EXC }
+    let (b, off, size): (u64, u64, u64) = (rt.view_buffer(o), rt.heap[o + 3], elem_bytes(t))
+    for i in from..std.num.max(from, std.num.min(to, m)) { rt.write_bits(b, off + i * size, w, size) }
+    a.this
+}
+fn Rt.typed_find(mut rt: Rt, a: Args, name: str, mode: u32) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, name) else { return EXC }
+    let miss: u64 = if mode == 0 { FALSE } else { int(-1) }
+    if n == 0 { return miss }
+    let .Some(from) = rt.rel_index(rt.arg(a, 1), n, 0) else { return EXC }
+    let x: u64 = rt.arg(a, 0)
+    for i in from..n {
+        if mode == 1 && i >= rt.typed_len(o) { break }
+        let v: u64 = rt.typed_get(o, i)
+        if if mode == 0 { rt.same_value_zero(v, x) } else { rt.strict_eq(v, x) } { return if mode == 0 { TRUE } else { uint(i) } }
+    }
+    miss
+}
+fn typed_last_index_of(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "lastIndexOf") else { return EXC }
+    if n == 0 { return int(-1) }
+    let x: f64 = n.to_f64() - 1.0
+    if a.n > 1 { let .Some(y) = rt.to_integer(rt.arg(a, 1)) else { return EXC }; x = if y < 0.0 { y + n.to_f64() } else { std.f64.min(y, x) } }
+    if x < 0.0 { return int(-1) }
+    let i: u64 = std.num.min(x.to_u64() + 1, rt.typed_len(o))
+    while i > 0 { i -= 1; let v: u64 = rt.typed_get(o, i); if rt.strict_eq(v, rt.arg(a, 0)) { return uint(i) } }
+    int(-1)
+}
+fn Rt.typed_join(mut rt: Rt, a: Args, name: str, locale: bool) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, name) else { return EXC }
+    let sep: u64 = if locale || rt.arg(a, 0) == UNDEF { rt.char_str(44) } else { rt.arg_str(a, 0) }
+    if sep == EXC { return EXC }
+    let out: Buf = Buf {}
+    for i in 0..n {
+        if i > 0 { rt.buf_str(mut out, sep) }
+        let v: u64 = rt.typed_get(o, i)
+        if v == UNDEF { continue }
+        if locale {
+            let f: u64 = rt.get(v, A_toLocaleString)
+            if f == EXC { return EXC }
+            if !rt.is_callable(f) { return rt.throw_not_callable(f) }
+            v = rt.call(f, v, [rt.arg(a, 0), rt.arg(a, 1)])
+            if v != EXC { v = rt.to_str(v) }
+            if v == EXC { return EXC }
+        } else { v = rt.prim_str(v) }
+        rt.buf_str(mut out, v)
+    }
+    rt.buf_done(out)
+}
+/// Every element's raw bits.
+fn Rt.typed_bits(rt: Rt, o: u64, n: u64) -> Vec<u64> {
+    let (b, off, size): (u64, u64, u64) = (rt.view_buffer(o), rt.heap[o + 3], elem_bytes(rt.heap[o + 5]))
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(rt.load_le(b, off + i * size, size)) }
+    out
+}
+fn Rt.put_bits(mut rt: Rt, o: u64, w: Vec<u64>) {
+    let (b, off, size): (u64, u64, u64) = (rt.view_buffer(o), rt.heap[o + 3], elem_bytes(rt.heap[o + 5]))
+    for i in 0..std.num.min(w.len(), rt.typed_len(o)) { rt.write_bits(b, off + i * size, w[i], size) }
+}
+fn typed_reverse(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "reverse") else { return EXC }
+    let w: Vec<u64> = rt.typed_bits(o, n)
+    w.reverse()
+    rt.put_bits(o, w)
+    a.this
+}
+fn typed_to_reversed(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "toReversed") else { return EXC }
+    let w: Vec<u64> = rt.typed_bits(o, n)
+    w.reverse()
+    let r: u64 = rt.typed_same(o, n)
+    if r != EXC { rt.put_bits(ref_of(r), w) }
+    r
+}
+fn typed_set_method(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_kind(a.this, K_TYPED) { return rt.throw_type("this is not a typed array.") }
+    let o: u64 = ref_of(a.this)
+    let .Some(x) = rt.to_integer(rt.arg(a, 1)) else { return EXC }
+    if x < 0.0 { return rt.throw_range("offset is out of bounds") }
+    if rt.typed_out_of_bounds(o) { return rt.throw_detached("%TypedArray%.prototype.set") }
+    let n: u64 = rt.typed_len(o)
+    let v: u64 = rt.arg(a, 0)
+    if rt.is_kind(v, K_TYPED) {
+        let s: u64 = ref_of(v)
+        if rt.typed_out_of_bounds(s) { return rt.throw_detached("%TypedArray%.prototype.set") }
+        if is_big_type(rt.heap[s + 5]) != is_big_type(rt.heap[o + 5]) { return rt.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+        let m: u64 = rt.typed_len(s)
+        if m.to_f64() + x > n.to_f64() { return rt.throw_range("offset is out of bounds") }
+        rt.copy_elems(s, 0, o, x.to_u64(), m)
+        return UNDEF
+    }
+    let s: u64 = rt.to_object(v)
+    if s == EXC { return EXC }
+    rt.root(s)
+    let .Some(m) = rt.length_of(s) else { return EXC }
+    if m.to_f64() + x > n.to_f64() { return rt.throw_range("offset is out of bounds") }
+    for i in 0..m { let e: u64 = rt.get_index(s, i); if e == EXC || rt.typed_set(o, x.to_u64() + i, e) == EXC { return EXC } }
+    UNDEF
+}
+fn typed_slice(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "slice") else { return EXC }
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 1), n, n) else { return EXC }
+    let count: u64 = if to > from { to - from } else { 0 }
+    let r: u64 = rt.typed_species(o, [uint(count)], count)
+    if r == EXC || count == 0 { return r }
+    let .Some((_, m)) = rt.typed_ok(a.this, "slice") else { return EXC }
+    let end: u64 = std.num.min(to, m)
+    if from >= end { return r }
+    let d: u64 = ref_of(r)
+    if rt.heap[d + 5] == rt.heap[o + 5] && rt.view_buffer(d) == rt.view_buffer(o) {
+        // Byte by byte, as the specification has it, when both share a buffer.
+        let (b, x, y): (u64, u64, u64) = (rt.view_buffer(o), rt.heap[o + 3] + from * elem_bytes(rt.heap[o + 5]), rt.heap[d + 3])
+        for i in 0..std.num.min(end - from, rt.typed_len(d)) * elem_bytes(rt.heap[o + 5]) { rt.buffers[b][y + i] = rt.buffers[b][x + i] }
+    } else { rt.copy_elems(o, from, d, 0, std.num.min(end - from, rt.typed_len(d))) }
+    r
+}
+fn typed_subarray(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_kind(a.this, K_TYPED) { return rt.throw_type("this is not a typed array.") }
+    let o: u64 = ref_of(a.this)
+    let n: u64 = rt.typed_len(o)
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), n, 0) else { return EXC }
+    let track: bool = rt.heap[o + 4] == LEN_TRACK && rt.arg(a, 1) == UNDEF
+    let .Some(to) = rt.rel_index(rt.arg(a, 1), n, n) else { return EXC }
+    let at: u64 = uint(rt.heap[o + 3] + from * elem_bytes(rt.heap[o + 5]))
+    let buf: u64 = rt.heap[o + 2]
+    if track { return rt.typed_species(o, [buf, at], NOWHERE) }
+    rt.typed_species(o, [buf, at, uint(if to > from { to - from } else { 0 })], NOWHERE)
+}
+fn typed_with(mut rt: Rt, a: Args) -> u64 {
+    let .Some((o, n)) = rt.typed_ok(a.this, "with") else { return EXC }
+    let .Some(x) = rt.to_integer(rt.arg(a, 0)) else { return EXC }
+    if x < 0.0 { x += n.to_f64() }
+    let v: u64 = rt.arg(a, 1)
+    v = if is_big_type(rt.heap[o + 5]) { rt.to_bigint(v) } else { rt.to_number(v) }
+    if v == EXC { return EXC }
+    rt.root(v)
+    if x < 0.0 || x >= rt.typed_len(o).to_f64() { return rt.throw_range("Invalid typed array index") }
+    let r: u64 = rt.typed_same(o, n)
+    if r == EXC { return EXC }
+    // What a script's conversion cut off reads as undefined.
+    let m: u64 = std.num.min(n, rt.typed_len(o))
+    rt.put_bits(ref_of(r), rt.typed_bits(o, m))
+    for i in m..n { if i != x.to_u64() && rt.typed_set(ref_of(r), i, UNDEF) == EXC { return EXC } }
+    if rt.typed_set(ref_of(r), x.to_u64(), v) == EXC { EXC } else { r }
+}
+
+/// Sorted raw bits of `o`; `.None` when the comparison function threw.
+fn Rt.typed_sorted(mut rt: Rt, o: u64, n: u64, f: u64) -> Option<Vec<u64>> {
+    let t: u64 = rt.heap[o + 5]
+    let w: Vec<u64> = rt.typed_bits(o, n)
+    if f == UNDEF {
+        // Bits that order as the numbers do: signed types flip the sign bit, floats all bits when negative.
+        let size: u64 = elem_bytes(t) * 8
+        let top: u64 = 1 << (size - 1)
+        let float: bool = t == T_F32 || t == T_F64 || t == T_F16
+        let signed: bool = t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64
+        let all: u64 = if size == 64 { std.u64.MAX } else { (1 << size) - 1 }
+        let inf: u64 = if t == T_F32 { 0x7F80_0000 } else { if t == T_F16 { 0x7C00 } else { 0x7FF0_0000_0000_0000 } }
+        if signed || float { for i in 0..n { let x: u64 = w[i]; if float && (x & ~top & all) > inf { x = inf | 1 }; w[i] = if float && (x & top) != 0 { ~x & all } else { x ^ top } } }
+        w.sort_u64()
+        if signed || float { for i in 0..n { let x: u64 = w[i]; w[i] = if float && (x & top) == 0 { ~x & all } else { x ^ top } } }
+        return .Some(w)
+    }
+    let mark: u64 = rt.root_mark()
+    for x in w { let v: u64 = rt.elem_value(x, t); rt.root(v) }
+    if !rt.sort_roots(mark, n, f) { return .None }
+    for i in 0..n { w[i] = rt.elem_bits(rt.roots[mark + i], t) ?? 0 }
+    rt.unroot_to(mark)
+    .Some(w)
+}
+fn typed_sort(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_type("The comparison function must be either a function or undefined") }
+    let .Some((o, n)) = rt.typed_ok(a.this, "sort") else { return EXC }
+    let .Some(w) = rt.typed_sorted(o, n, f) else { return EXC }
+    rt.put_bits(o, w)
+    a.this
+}
+fn typed_to_sorted(mut rt: Rt, a: Args) -> u64 {
+    let f: u64 = rt.arg(a, 0)
+    if f != UNDEF && !rt.is_callable(f) { return rt.throw_type("The comparison function must be either a function or undefined") }
+    let .Some((o, n)) = rt.typed_ok(a.this, "toSorted") else { return EXC }
+    let r: u64 = rt.typed_same(o, n)
+    if r == EXC { return EXC }
+    let .Some(w) = rt.typed_sorted(o, n, f) else { return EXC }
+    rt.put_bits(ref_of(r), w)
+    r
+}

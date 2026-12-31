@@ -361,7 +361,7 @@ fn f16_value(w: u32) -> f64 {
     let e: u32 = (w >> 10) & 31
     let m: f64 = (w & 1023).to_f64()
     let x: f64 = if e == 0 { m / 16777216.0 } else { if e == 31 { if m == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else { (1.0 + m / 1024.0) * std.f64.exp2(e.to_f64() - 15.0) } }
-    if (w >> 15) != 0 { 0.0 - x } else { x }
+    if (w >> 15) != 0 { -x } else { x }
 }
 
 /// The raw bits a value converts to for element type `t`; `.None` when conversion threw.

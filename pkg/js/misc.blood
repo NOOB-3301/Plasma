@@ -486,9 +486,3 @@ fn Rt.add_class_field(mut rt: Rt, f: u64, key: u64, v: u64, kind: u64) {
     rt.heap[c + 2 + n] = v
     rt.heap[c + 3 + n] = kind
 }
-
-/// A regular expression literal. Implemented with the RegExp built-in.
-fn Rt.new_regexp(mut rt: Rt, source: u64, flags: u64) -> u64 {
-    let c: u64 = rt.ctor(C_REGEXP)
-    rt.construct(OBJ0 | c, [source, flags], OBJ0 | c)
-}

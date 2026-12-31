@@ -1,4 +1,7 @@
-/// Compiled regular expressions, kept by number. The RegExp class builds on these.
+/// RegExp: compiled programs, the class, and what String's pattern methods call.
+///
+/// A regular expression that nobody changed (`plain_re`) matches without making result objects or looking
+/// anything up. Everything else follows the specification step by step.
 namespace js
 
 /// Compiles a pattern, or finds the program compiled before. NONE when it threw a SyntaxError.
@@ -29,12 +32,757 @@ pub fn Rt.regex_compile(mut rt: Rt, source: u64, flags: u64) -> u32 {
     }
 }
 
-/// Matches at or after unit `from`. The groups are then in `rt.matcher`. False also when it threw.
-pub fn Rt.regex_exec(mut rt: Rt, id: u32, s: u64, from: u64, sticky: bool) -> bool {
+/// Matches at or after unit `from`: 1 found, with the groups in `rt.matcher`; 0 not found; -1 threw.
+pub fn Rt.regex_exec(mut rt: Rt, id: u32, s: u64, from: u64, sticky: bool) -> i32 {
+    let t: Text = rt.ready(s)
+    let r: jslib.regex.Outcome = if t.wide { rt.regexes[id].exec(.Utf16(rt.wide), from, sticky, mut rt.matcher) }
+        else { rt.regexes[id].exec(.Latin1(rt.bytes[t.off..t.off + t.len]), from, sticky, mut rt.matcher) }
+    match r {
+        .Found => 1
+        .NotFound => 0
+        .TooLong => { rt.throw_new(C_ERROR, "Regular expression backtracks too much"); -1 }
+    }
+}
+
+/// A regular expression literal.
+fn Rt.new_regexp(mut rt: Rt, source: u64, flags: u64) -> u64 {
+    // Constants never move or go, so their places name the literal.
+    let key: u64 = ref_of(source) << 32 | ref_of(flags)
+    let id: u32 = NONE
+    if rt.regex_literals.get_view(key) is .Some(i) { id = i } else {
+        id = rt.regex_compile(source, flags)
+        if id == NONE { return EXC }
+        rt.regex_literals.insert(key, id)
+    }
+    let p: u64 = rt.proto(C_REGEXP)
+    let o: u64 = rt.regexp_cell(p)
+    rt.heap[o + 2] = id.to_u64()
+    rt.heap[o + 3] = source
+    rt.heap[o + 4] = flags
+    OBJ0 | o
+}
+fn Rt.regexp_cell(mut rt: Rt, proto: u64) -> u64 {
+    let o: u64 = rt.new_kind(K_REGEXP, proto, 1)
+    rt.heap[o + 2] = 0
+    rt.heap[o + 3] = rt.empty_str
+    rt.heap[o + 4] = rt.empty_str
+    rt.def(o, A_lastIndex, int(0), W)
+    o
+}
+/// RegExpInitialize: the object, or EXC.
+fn Rt.regexp_fill(mut rt: Rt, o: u64, pattern: u64, flags: u64) -> u64 {
+    rt.root(OBJ0 | o)
+    let p: u64 = if pattern == UNDEF { rt.empty_str } else { rt.to_str(pattern) }
+    if p == EXC { return EXC }
+    rt.root(p)
+    let f: u64 = if flags == UNDEF { rt.empty_str } else { rt.to_str(flags) }
+    if f == EXC { return EXC }
+    let id: u32 = rt.regex_compile(p, f)
+    if id == NONE { return EXC }
+    rt.heap[o + 2] = id.to_u64()
+    rt.heap[o + 3] = p
+    rt.heap[o + 4] = f
+    if rt.set(OBJ0 | o, A_lastIndex, int(0), true) == EXC { EXC } else { OBJ0 | o }
+}
+
+/// IsRegExp: TRUE, FALSE or EXC.
+fn Rt.is_regexp(mut rt: Rt, v: u64) -> u64 {
+    if !is_obj(v) { return FALSE }
+    if rt.plain_re(v) { return TRUE }
+    let m: u64 = rt.get(v, SYM_match)
+    if m == EXC { return EXC }
+    if m != UNDEF { return bool(rt.truthy(m)) }
+    bool(rt.is_kind(v, K_REGEXP))
+}
+
+fn regexp_ctor(mut rt: Rt, a: Args) -> u64 {
+    let p: u64 = rt.arg(a, 0)
+    let f: u64 = rt.arg(a, 1)
+    let like: u64 = rt.is_regexp(p)
+    if like == EXC { return EXC }
+    let nt: u64 = a.nt
+    if nt == UNDEF {
+        nt = OBJ0 | a.callee.to_u64()
+        if like == TRUE && f == UNDEF {
+            let c: u64 = rt.get(p, A_constructor)
+            if c == EXC { return EXC }
+            if c == nt { return p }
+        }
+    }
+    if rt.is_kind(p, K_REGEXP) {
+        if f == UNDEF { f = rt.heap[ref_of(p) + 4] }
+        p = rt.heap[ref_of(p) + 3]
+    } else if like == TRUE {
+        let src: u64 = rt.get(p, A_source)
+        if src == EXC { return EXC }
+        rt.root(src)
+        if f == UNDEF { f = rt.get(p, A_flags); if f == EXC { return EXC }; rt.root(f) }
+        p = src
+    }
+    let proto: u64 = rt.proto_from(nt, C_REGEXP)
+    if proto == 0 { return EXC }
+    let o: u64 = rt.regexp_cell(proto)
+    rt.regexp_fill(o, p, f)
+}
+
+fn regexp_init(mut rt: Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "exec", f: regexp_exec, len: 1 },
+        .{ name: "dotAll", f: { rt, a => rt.re_flag(a, "dotAll", { f => f.dot_all }) }, kind: GETTER },
+        .{ name: "flags", f: regexp_flags, kind: GETTER },
+        .{ name: "global", f: { rt, a => rt.re_flag(a, "global", { f => f.global }) }, kind: GETTER },
+        .{ name: "hasIndices", f: { rt, a => rt.re_flag(a, "hasIndices", { f => f.has_indices }) }, kind: GETTER },
+        .{ name: "ignoreCase", f: { rt, a => rt.re_flag(a, "ignoreCase", { f => f.ignore_case }) }, kind: GETTER },
+        .{ name: "multiline", f: { rt, a => rt.re_flag(a, "multiline", { f => f.multiline }) }, kind: GETTER },
+        .{ name: "source", f: regexp_source, kind: GETTER },
+        .{ name: "sticky", f: { rt, a => rt.re_flag(a, "sticky", { f => f.sticky }) }, kind: GETTER },
+        .{ name: "unicode", f: { rt, a => rt.re_flag(a, "unicode", { f => f.unicode }) }, kind: GETTER },
+        .{ name: "compile", f: regexp_compile, len: 2 }, .{ name: "toString", f: regexp_to_string }, .{ name: "test", f: regexp_test, len: 1 },
+        .{ name: "@@match", f: regexp_match, len: 1 }, .{ name: "@@matchAll", f: regexp_match_all, len: 1 },
+        .{ name: "@@replace", f: regexp_replace, len: 2 }, .{ name: "@@search", f: regexp_search, len: 1 },
+        .{ name: "@@split", f: regexp_split, len: 2 },
+        .{ name: "unicodeSets", f: { rt, a => rt.re_flag(a, "unicodeSets", { f => f.unicode_sets }) }, kind: GETTER },
+    ])
+    rt.members(c, [
+        .{ name: "@@species", f: return_this, kind: GETTER }, .{ name: "escape", f: regexp_escape, len: 1 },
+        .{ name: "input", f: { rt, a => rt.re_legacy(a, 10) }, kind: GETTER }, .{ name: "input", f: regexp_set_input, kind: SETTER },
+        .{ name: "$$_", f: { rt, a => rt.re_legacy(a, 10) }, kind: GETTER }, .{ name: "$$_", f: regexp_set_input, kind: SETTER },
+        .{ name: "lastMatch", f: { rt, a => rt.re_legacy(a, 0) }, kind: GETTER }, .{ name: "$$&", f: { rt, a => rt.re_legacy(a, 0) }, kind: GETTER },
+        .{ name: "lastParen", f: { rt, a => rt.re_legacy(a, 11) }, kind: GETTER }, .{ name: "$$+", f: { rt, a => rt.re_legacy(a, 11) }, kind: GETTER },
+        .{ name: "leftContext", f: { rt, a => rt.re_legacy(a, 12) }, kind: GETTER }, .{ name: "$$`", f: { rt, a => rt.re_legacy(a, 12) }, kind: GETTER },
+        .{ name: "rightContext", f: { rt, a => rt.re_legacy(a, 13) }, kind: GETTER }, .{ name: "$$'", f: { rt, a => rt.re_legacy(a, 13) }, kind: GETTER },
+        .{ name: "$$1", f: { rt, a => rt.re_legacy(a, 1) }, kind: GETTER }, .{ name: "$$2", f: { rt, a => rt.re_legacy(a, 2) }, kind: GETTER },
+        .{ name: "$$3", f: { rt, a => rt.re_legacy(a, 3) }, kind: GETTER }, .{ name: "$$4", f: { rt, a => rt.re_legacy(a, 4) }, kind: GETTER },
+        .{ name: "$$5", f: { rt, a => rt.re_legacy(a, 5) }, kind: GETTER }, .{ name: "$$6", f: { rt, a => rt.re_legacy(a, 6) }, kind: GETTER },
+        .{ name: "$$7", f: { rt, a => rt.re_legacy(a, 7) }, kind: GETTER }, .{ name: "$$8", f: { rt, a => rt.re_legacy(a, 8) }, kind: GETTER },
+        .{ name: "$$9", f: { rt, a => rt.re_legacy(a, 9) }, kind: GETTER },
+    ])
+    let list: Vec<u64> = []
+    let s: u32 = rt.shape_of(p)
+    for i in 0..rt.shapes[s].count {
+        let k: u32 = rt.entry(s, i).to_u32()
+        if k != A_constructor { list.push(k.to_u64() | (rt.native_in(p, i) << 32)) }
+    }
+    rt.re_natives = list
+}
+
+/// The native number behind slot `i`, a method or a getter; 0 when it holds something else.
+fn Rt.native_in(rt: Rt, o: u64, i: u32) -> u64 {
+    let v: u64 = rt.heap[rt.slot_at(o, i)]
+    if v >= CELL0 { v = rt.heap[ref_of(v) + 1] }
+    if (v & ~LAZY_MASK) == (LAZY0 | LAZY_FN) { return v & LAZY_MASK }
+    if rt.is_kind(v, K_NATIVE) { rt.heap[ref_of(v) + 2] } else { 0 }
+}
+
+/// Is the class as it was made, so that no script can notice what a match reads?
+@inline
+fn Rt.plain_class(mut rt: Rt) -> bool { rt.re_epoch == rt.epoch || rt.check_regexp() }
+@inline(never)
+fn Rt.check_regexp(mut rt: Rt) -> bool {
+    let p: u64 = rt.proto(C_REGEXP)
+    let c: u64 = rt.ctor(C_REGEXP)
+    rt.set_flag(p, F_WATCH)
+    rt.set_flag(c, F_WATCH)
+    for e in rt.re_natives {
+        let i: u32 = rt.find(rt.shape_of(p), e.to_u32())
+        if i == NONE || rt.native_in(p, i) != e >> 32 { return false }
+    }
+    let i: u32 = rt.find(rt.shape_of(p), A_constructor)
+    if i == NONE || rt.heap[rt.slot_at(p, i)] != (OBJ0 | c) { return false }
+    let j: u32 = rt.find(rt.shape_of(c), SYM_species)
+    if j == NONE { return false }
+    let n: u64 = rt.native_in(c, j)
+    if n == 0 || rt.natives[n].name != SYM_species { return false }
+    rt.re_epoch = rt.epoch
+    true
+}
+/// Is `v` a regular expression without own properties or changes, whose `lastIndex` is a writable integer?
+fn Rt.plain_re(mut rt: Rt, v: u64) -> bool {
+    if !rt.is_kind(v, K_REGEXP) { return false }
+    let o: u64 = ref_of(v)
+    let s: Shape = rt.shapes[rt.shape_of(o)]
+    if s.count != 1 || s.proto != rt.protos[C_REGEXP] || (rt.attrs_at(rt.shape_of(o), 0) & W) == 0 { return false }
+    is_int(rt.heap[rt.slot_at(o, 0)]) && as_int(rt.heap[rt.slot_at(o, 0)]) >= 0 && rt.plain_class()
+}
+
+/// Sets `lastIndex`, throwing when it is read-only.
+fn Rt.set_last(mut rt: Rt, o: u64, x: u64) -> bool {
+    if (rt.attrs_at(rt.shape_of(o), 0) & W) != 0 && rt.entry(rt.shape_of(o), 0).to_u32() == A_lastIndex { let at: u64 = rt.slot_at(o, 0); rt.heap[at] = uint(x); return true }
+    rt.set(OBJ0 | o, A_lastIndex, uint(x), true) != EXC
+}
+
+/// The matching half of RegExpBuiltinExec, with `lastIndex`: 1 found, 0 not, -1 threw.
+fn Rt.re_step(mut rt: Rt, o: u64, s: u64) -> i32 {
+    let lv: u64 = rt.get(OBJ0 | o, A_lastIndex)
+    if lv == EXC { return -1 }
+    let .Some(last) = rt.to_length(lv) else { return -1 }
+    let id: u32 = rt.heap[o + 2].to_u32()
+    let f: jslib.regex.Flags = rt.regexes[id].flags
+    let moves: bool = f.global || f.sticky
+    if !moves { last = 0 }
+    let r: i32 = if last > rt.str_len(s) { 0 } else { rt.regex_exec(id, s, last, f.sticky) }
+    if r == 0 && moves && !rt.set_last(o, 0) { return -1 }
+    if r == 1 {
+        if moves && !rt.set_last(o, rt.matcher.end(0) ?? 0) { return -1 }
+        rt.note_match(id, s, rt.matcher.start(0) ?? 0)
+    }
+    r
+}
+/// Remembers the last match for `RegExp.$1` and friends, which match again to read the groups.
+@inline
+fn Rt.note_match(mut rt: Rt, id: u32, s: u64, at: u64) {
+    if rt.re_input == NONE { rt.re_input = rt.persist(s) } else { rt.held[rt.re_input] = s }
+    rt.re_last = id
+    rt.re_last_at = at
+}
+
+/// Group `i` of the match in `rt.matcher`: a string or UNDEF.
+fn Rt.group_text(mut rt: Rt, s: u64, i: u32) -> u64 {
+    let .Some(x) = rt.matcher.start(i) else { return UNDEF }
+    let .Some(y) = rt.matcher.end(i) else { return UNDEF }
+    rt.substring(s, x, y)
+}
+/// The `groups` object over `vals`, the groups' values; UNDEF when the pattern names none.
+fn Rt.groups_of(mut rt: Rt, id: u32, vals: [u64]) -> u64 {
+    if rt.regexes[id].names.len() == 0 { return UNDEF }
+    let o: u64 = rt.new_kind(K_OBJECT, 0, rt.regexes[id].names.len())
+    for n in 0..rt.regexes[id].names.len() {
+        let name: u64 = rt.str_utf16(rt.regexes[id].names[n].name.clone())
+        let v: u64 = UNDEF
+        for g in rt.regexes[id].names[n].groups { if vals[g] != UNDEF { v = vals[g] } }
+        rt.def(o, rt.key_of_str(name), v, WEC)
+    }
+    OBJ0 | o
+}
+fn Rt.group_values(mut rt: Rt, id: u32, s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rt.regexes[id].captures { out.push(rt.group_text(s, i)) }
+    out
+}
+/// The array `exec` answers, from the match in `rt.matcher`.
+fn Rt.match_array(mut rt: Rt, id: u32, s: u64) -> u64 {
+    let vals: Vec<u64> = rt.group_values(id, s)
+    let r: u64 = rt.new_array(vals)
+    let o: u64 = ref_of(r)
+    rt.def(o, A_index, uint(rt.matcher.start(0) ?? 0), WEC)
+    rt.def(o, A_input, s, WEC)
+    let g: u64 = rt.groups_of(id, vals)
+    rt.def(o, A_groups, g, WEC)
+    if rt.regexes[id].flags.has_indices {
+        let pairs: Vec<u64> = []
+        for i in 0..rt.regexes[id].captures {
+            pairs.push(if rt.matcher.start(i) is .Some(x) { let y: u64 = rt.matcher.end(i) ?? x; rt.new_array([uint(x), uint(y)]) } else { UNDEF })
+        }
+        let ind: u64 = rt.new_array(pairs)
+        let named: u64 = rt.groups_of(id, pairs)
+        rt.def(ref_of(ind), A_groups, named, WEC)
+        rt.put_named(r, "indices", ind)
+    }
+    r
+}
+/// RegExpBuiltinExec: an array, NULL or EXC.
+fn Rt.re_builtin(mut rt: Rt, o: u64, s: u64) -> u64 {
+    match rt.re_step(o, s) {
+        1 => { let id: u32 = rt.heap[o + 2].to_u32(); rt.match_array(id, s) }
+        0 => NULL
+        _ => EXC
+    }
+}
+/// RegExpExec: calls the object's `exec`. An object, NULL or EXC.
+fn Rt.re_exec(mut rt: Rt, rx: u64, s: u64) -> u64 {
+    let f: u64 = rt.get(rx, A_exec)
+    if f == EXC { return EXC }
+    if rt.is_callable(f) && !(rt.is_kind(rx, K_REGEXP) && rt.is_kind(f, K_NATIVE) && rt.heap[ref_of(f) + 2] == rt.re_natives[0] >> 32) {
+        let r: u64 = rt.call(f, rx, [s])
+        if r == EXC || r == NULL || is_obj(r) { return r }
+        return rt.throw_type("object null is not a function")
+    }
+    if !rt.is_kind(rx, K_REGEXP) { return rt.throw_type("Receiver is not a RegExp") }
+    rt.re_builtin(ref_of(rx), s)
+}
+
+fn Rt.re_this(mut rt: Rt, a: Args, name: str) -> bool {
+    if is_obj(a.this) { return true }
+    rt.throw_type("RegExp.prototype.$name called on incompatible receiver ${rt.describe(a.this)}")
+    false
+}
+fn regexp_exec(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_kind(a.this, K_REGEXP) { return rt.throw_type("Method RegExp.prototype.exec called on incompatible receiver ${rt.describe(a.this)}") }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { EXC } else { rt.re_builtin(ref_of(a.this), s) }
+}
+fn regexp_test(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "test") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    if rt.plain_re(a.this) { let r: i32 = rt.re_step(ref_of(a.this), s); return if r < 0 { EXC } else { bool(r == 1) } }
+    let m: u64 = rt.re_exec(a.this, s)
+    if m == EXC { EXC } else { bool(m != NULL) }
+}
+fn regexp_to_string(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "toString") { return EXC }
+    let s: u64 = rt.get(a.this, A_source)
+    if s != EXC { s = rt.to_str(s) }
+    if s == EXC { return EXC }
+    rt.root(s)
+    let f: u64 = rt.get(a.this, A_flags)
+    if f != EXC { f = rt.to_str(f) }
+    if f == EXC { return EXC }
+    let o: Buf = Buf {}
+    o.byte('/')
+    rt.buf_str(mut o, s)
+    o.byte('/')
+    rt.buf_str(mut o, f)
+    rt.buf_done(o)
+}
+fn regexp_compile(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_kind(a.this, K_REGEXP) { return rt.throw_type("Method RegExp.prototype.compile called on incompatible receiver ${rt.describe(a.this)}") }
+    let p: u64 = rt.arg(a, 0)
+    let f: u64 = rt.arg(a, 1)
+    if rt.is_kind(p, K_REGEXP) {
+        if f != UNDEF { return rt.throw_type("Invalid regular expression flags") }
+        f = rt.heap[ref_of(p) + 4]
+        p = rt.heap[ref_of(p) + 3]
+    }
+    rt.regexp_fill(ref_of(a.this), p, f)
+}
+fn Rt.re_flag(mut rt: Rt, a: Args, name: str, f: (jslib.regex.Flags) -> bool) -> u64 {
+    if rt.is_kind(a.this, K_REGEXP) { return bool(f(rt.regexes[rt.heap[ref_of(a.this) + 2]].flags)) }
+    if a.this == (OBJ0 | rt.proto(C_REGEXP)) { return UNDEF }
+    rt.throw_type("RegExp.prototype.$name getter called on non-RegExp object")
+}
+fn regexp_flags(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("RegExp.prototype.flags getter called on non-object ${rt.describe(a.this)}") }
+    let s: str = ""
+    if rt.plain_re(a.this) {
+        let f: jslib.regex.Flags = rt.regexes[rt.heap[ref_of(a.this) + 2]].flags
+        for (on, c) in [(f.has_indices, "d"), (f.global, "g"), (f.ignore_case, "i"), (f.multiline, "m"), (f.dot_all, "s"), (f.unicode, "u"), (f.unicode_sets, "v"), (f.sticky, "y")] { if on { s.push(c) } }
+        return rt.str(s)
+    }
+    for (k, c) in [(A_hasIndices, "d"), (A_global, "g"), (A_ignoreCase, "i"), (A_multiline, "m"), (A_dotAll, "s"), (A_unicode, "u"), (A_unicodeSets, "v"), (A_sticky, "y")] {
+        let v: u64 = rt.get(a.this, k)
+        if v == EXC { return EXC }
+        if rt.truthy(v) { s.push(c) }
+    }
+    rt.str(s)
+}
+fn regexp_source(mut rt: Rt, a: Args) -> u64 {
+    if !rt.is_kind(a.this, K_REGEXP) {
+        return if a.this == (OBJ0 | rt.proto(C_REGEXP)) { rt.str("(?:)") } else { rt.throw_type("RegExp.prototype.source getter called on non-RegExp object") }
+    }
+    let s: u64 = rt.heap[ref_of(a.this) + 3]
     let t: Text = rt.text(s)
-    let r: jslib.regex.Outcome = .NotFound
-    if t.wide { let u: Vec<u16> = rt.units(t); r = rt.regexes[id].exec(.Utf16(u), from, sticky, mut rt.matcher) }
-    else { r = rt.regexes[id].exec(.Latin1(rt.bytes[t.off..t.off + t.len]), from, sticky, mut rt.matcher) }
-    if r is .TooLong { rt.throw_new(C_ERROR, "Regular expression backtracks too much"); return false }
-    r is .Found
+    if t.len == 0 { return rt.str("(?:)") }
+    let o: Buf = Buf {}
+    let in_class: bool = false
+    let i: u64 = 0
+    while i < t.len {
+        let c: u32 = rt.unit(t, i)
+        i += 1
+        if c == 92 && i < t.len {
+            let d: u32 = rt.unit(t, i)
+            i += 1
+            // An escaped line end is written as the escape alone.
+            if d != 10 && d != 13 && d != 0x2028 && d != 0x2029 { o.unit(c); o.unit(d); continue }
+            c = d
+        }
+        if c == 91 { in_class = true } else if c == 93 { in_class = false }
+        if c == 47 && !in_class { o.bytes("\\/") } else if c == 10 { o.bytes("\\n") } else if c == 13 { o.bytes("\\r") }
+        else if c == 0x2028 { o.bytes("\\u2028") } else if c == 0x2029 { o.bytes("\\u2029") } else { o.unit(c) }
+    }
+    if o.len() == t.len { s } else { rt.buf_done(o) }
+}
+
+// ---- Replacing, splitting, searching
+
+/// The index after `i`: past a whole code point under a unicode flag.
+fn Rt.advance(mut rt: Rt, s: u64, i: u64, unicode: bool) -> u64 {
+    let t: Text = rt.text(s)
+    if unicode && i < t.len && rt.code_point(t, i) >= 0x10000 { i + 2 } else { i + 1 }
+}
+/// Adds one to `lastIndex` after an empty match. False when it threw.
+fn Rt.skip_empty(mut rt: Rt, rx: u64, s: u64, unicode: bool) -> bool {
+    let v: u64 = rt.get(rx, A_lastIndex)
+    if v == EXC { return false }
+    let .Some(i) = rt.to_length(v) else { return false }
+    let n: u64 = if i > MAX_STR { i + 1 } else { rt.advance(s, i, unicode) }
+    rt.set(rx, A_lastIndex, uint(n), true) != EXC
+}
+/// `get flags` as a rooted string, or EXC.
+fn Rt.flags_str(mut rt: Rt, rx: u64) -> u64 {
+    let f: u64 = rt.get(rx, A_flags)
+    if f == EXC { return EXC }
+    f = rt.to_str(f)
+    if f != EXC { rt.root(f) }
+    f
+}
+
+/// Where a plain expression matches, all places or the first, as pairs of positions for every group: NOWHERE for one that took
+/// no part. Leaves `lastIndex` as the specification does. `.None` when it threw.
+fn Rt.plain_matches(mut rt: Rt, o: u64, s: u64) -> Option<Vec<u64>> {
+    let id: u32 = rt.heap[o + 2].to_u32()
+    let f: jslib.regex.Flags = rt.regexes[id].flags
+    let n: u32 = rt.regexes[id].captures
+    let len: u64 = rt.str_len(s)
+    let at: u64 = if f.sticky && !f.global { as_int(rt.heap[rt.slot_at(o, 0)]).to_u64() } else { 0 }
+    let out: Vec<u64> = []
+    while at <= len {
+        let r: i32 = rt.regex_exec(id, s, at, f.sticky)
+        if r < 0 { return .None }
+        if r == 0 { break }
+        for i in 0..n { out.push(rt.matcher.start(i) ?? NOWHERE); out.push(rt.matcher.end(i) ?? NOWHERE) }
+        let from: u64 = rt.matcher.start(0) ?? 0
+        let to: u64 = rt.matcher.end(0) ?? 0
+        rt.note_match(id, s, from)
+        if !f.global { let _ok: bool = !f.sticky || rt.set_last(o, to); return .Some(out) }
+        at = if from == to { rt.advance(s, to, f.unicode || f.unicode_sets) } else { to }
+    }
+    if f.global || f.sticky { let _ok: bool = rt.set_last(o, 0) }
+    .Some(out)
+}
+
+fn regexp_replace(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "@@replace") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let by: u64 = rt.arg(a, 1)
+    let calls: bool = rt.is_callable(by)
+    if !calls { by = rt.arg_str(a, 1); if by == EXC { return EXC } }
+    let len: u64 = rt.str_len(s)
+    let o: Buf = Buf {}
+    let done: u64 = 0
+    if rt.plain_re(a.this) {
+        let id: u32 = rt.heap[ref_of(a.this) + 2].to_u32()
+        let .Some(at) = rt.plain_matches(ref_of(a.this), s) else { return EXC }
+        if at.len() == 0 { return s }
+        let step: u64 = rt.regexes[id].captures.to_u64() * 2
+        let literal: bool = !calls && rt.is_literal_text(by)
+        let i: u64 = 0
+        while i < at.len() {
+            rt.buf_text(mut o, rt.text(s), done, at[i])
+            done = at[i + 1]
+            if literal { rt.buf_str(mut o, by); i += step; continue }
+            let vals: Vec<u64> = []
+            for g in 0..step / 2 { vals.push(if at[i + g * 2] == NOWHERE { UNDEF } else { rt.substring(s, at[i + g * 2], at[i + g * 2 + 1]) }) }
+            let named: u64 = rt.groups_of(id, vals)
+            if calls {
+                vals.push(uint(at[i]))
+                vals.push(s)
+                if named != UNDEF { vals.push(named) }
+                let v: u64 = rt.call(by, UNDEF, vals)
+                if v != EXC { v = rt.to_str(v) }
+                if v == EXC { return EXC }
+                rt.buf_str(mut o, v)
+            } else {
+                let mark: u64 = rt.root_mark()
+                for v in vals { rt.root(v) }
+                rt.root(named)
+                if !rt.expand(mut o, by, s, at[i], vals, named) { return EXC }
+                rt.unroot_to(mark)
+            }
+            i += step
+        }
+        rt.buf_text(mut o, rt.text(s), done, len)
+        return rt.buf_done(o)
+    }
+    let rx: u64 = a.this
+    let f: u64 = rt.flags_str(rx)
+    if f == EXC { return EXC }
+    let global: bool = rt.has_unit(f, 103)
+    let unicode: bool = rt.has_unit(f, 117) || rt.has_unit(f, 118)
+    if global && rt.set(rx, A_lastIndex, int(0), true) == EXC { return EXC }
+    let mark: u64 = rt.root_mark()
+    while true {
+        let m: u64 = rt.re_exec(rx, s)
+        if m == EXC { return EXC }
+        if m == NULL { break }
+        rt.root(m)
+        if !global { break }
+        let t: u64 = rt.get(m, index_key(0))
+        if t != EXC { t = rt.to_str(t) }
+        if t == EXC { return EXC }
+        if rt.str_len(t) == 0 && !rt.skip_empty(rx, s, unicode) { return EXC }
+    }
+    let end: u64 = rt.root_mark()
+    for r in mark..end {
+        rt.unroot_to(end)
+        let m: u64 = rt.roots[r]
+        let .Some(n) = rt.length_of(m) else { return EXC }
+        let t: u64 = rt.get(m, index_key(0))
+        if t != EXC { t = rt.to_str(t) }
+        if t == EXC { return EXC }
+        rt.root(t)
+        let pv: u64 = rt.get(m, A_index)
+        if pv == EXC { return EXC }
+        let .Some(px) = rt.to_integer(pv) else { return EXC }
+        let pos: u64 = if px <= 0.0 { 0 } else { if px > len.to_f64() { len } else { px.to_u64() } }
+        let vals: Vec<u64> = [t]
+        for i in 1..std.num.max(n, 1) {
+            let v: u64 = rt.get_index(m, i)
+            if v != EXC && v != UNDEF { v = rt.to_str(v) }
+            if v == EXC { return EXC }
+            rt.root(v)
+            vals.push(v)
+        }
+        let named: u64 = rt.get(m, A_groups)
+        if named == EXC { return EXC }
+        let piece: Buf = Buf {}
+        if calls {
+            vals.push(uint(pos))
+            vals.push(s)
+            if named != UNDEF { vals.push(named) }
+            let v: u64 = rt.call(by, UNDEF, vals)
+            if v != EXC { v = rt.to_str(v) }
+            if v == EXC { return EXC }
+            rt.buf_str(mut piece, v)
+        } else {
+            if named != UNDEF { named = rt.to_object(named); if named == EXC { return EXC }; rt.root(named) }
+            if !rt.expand(mut piece, by, s, pos, vals, named) { return EXC }
+        }
+        if pos >= done {
+            rt.buf_text(mut o, rt.text(s), done, pos)
+            if piece.wide { for u in piece.w { o.unit(u.to_u32()) } } else { o.bytes(piece.b) }
+            done = pos + rt.str_len(t)
+        }
+    }
+    if done < len { rt.buf_text(mut o, rt.text(s), done, len) }
+    rt.buf_done(o)
+}
+
+fn regexp_match(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "@@match") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let rx: u64 = a.this
+    if rt.plain_re(rx) {
+        let id: u32 = rt.heap[ref_of(rx) + 2].to_u32()
+        if !rt.regexes[id].flags.global { return rt.re_builtin(ref_of(rx), s) }
+        let .Some(at) = rt.plain_matches(ref_of(rx), s) else { return EXC }
+        if at.len() == 0 { return NULL }
+        let step: u64 = rt.regexes[id].captures.to_u64() * 2
+        let out: u64 = rt.array_with(at.len() / step)
+        let i: u64 = 0
+        while i < at.len() { let v: u64 = rt.substring(s, at[i], at[i + 1]); rt.array_push(out, v); i += step }
+        return out
+    }
+    let f: u64 = rt.flags_str(rx)
+    if f == EXC { return EXC }
+    if !rt.has_unit(f, 103) { return rt.re_exec(rx, s) }
+    let unicode: bool = rt.has_unit(f, 117) || rt.has_unit(f, 118)
+    if rt.set(rx, A_lastIndex, int(0), true) == EXC { return EXC }
+    let out: u64 = rt.array_with(4)
+    rt.root(out)
+    while true {
+        let m: u64 = rt.re_exec(rx, s)
+        if m == EXC { return EXC }
+        if m == NULL { return if rt.array_len(ref_of(out)) == 0 { NULL } else { out } }
+        let t: u64 = rt.get(m, index_key(0))
+        if t != EXC { t = rt.to_str(t) }
+        if t == EXC { return EXC }
+        rt.array_push(out, t)
+        if rt.str_len(t) == 0 && !rt.skip_empty(rx, s, unicode) { return EXC }
+    }
+    out
+}
+
+fn regexp_search(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "@@search") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let rx: u64 = a.this
+    let before: u64 = rt.get(rx, A_lastIndex)
+    if before == EXC { return EXC }
+    rt.root(before)
+    if !rt.same_value(before, int(0)) && rt.set(rx, A_lastIndex, int(0), true) == EXC { return EXC }
+    let m: u64 = rt.re_exec(rx, s)
+    if m == EXC { return EXC }
+    rt.root(m)
+    let after: u64 = rt.get(rx, A_lastIndex)
+    if after == EXC { return EXC }
+    if !rt.same_value(after, before) && rt.set(rx, A_lastIndex, before, true) == EXC { return EXC }
+    if m == NULL { int(-1) } else { rt.get(m, A_index) }
+}
+
+fn regexp_split(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "@@split") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let rx: u64 = a.this
+    let lim: u64 = rt.arg(a, 1)
+    let size: u64 = rt.str_len(s)
+    let limit: u64 = 0xFFFF_FFFF
+    if rt.plain_re(rx) && (lim == UNDEF || is_int(lim)) {
+        if lim != UNDEF { limit = as_int(lim).to_u32().to_u64() }
+        let out: u64 = rt.array_with(4)
+        if limit == 0 { return out }
+        let id: u32 = rt.heap[ref_of(rx) + 2].to_u32()
+        let unicode: bool = rt.regexes[id].flags.unicode || rt.regexes[id].flags.unicode_sets
+        let p: u64 = 0
+        let q: u64 = 0
+        if size == 0 { let r: i32 = rt.regex_exec(id, s, 0, true); if r < 0 { return EXC }; if r == 0 { rt.array_push(out, s) }; return out }
+        while q < size {
+            let r: i32 = rt.regex_exec(id, s, q, false)
+            if r < 0 { return EXC }
+            if r == 0 { break }
+            let i: u64 = rt.matcher.start(0) ?? 0
+            let e: u64 = rt.matcher.end(0) ?? 0
+            if i >= size { break }
+            if e == p { q = rt.advance(s, std.num.max(i, q), unicode); continue }
+            rt.note_match(id, s, i)
+            let v: u64 = rt.substring(s, p, i)
+            rt.array_push(out, v)
+            if rt.array_len(ref_of(out)) == limit { return out }
+            for g in 1..rt.regexes[id].captures {
+                v = rt.group_text(s, g)
+                rt.array_push(out, v)
+                if rt.array_len(ref_of(out)) == limit { return out }
+            }
+            p = e
+            q = if e == i { rt.advance(s, e, unicode) } else { e }
+        }
+        let v: u64 = rt.substring(s, p, size)
+        rt.array_push(out, v)
+        return out
+    }
+    let c: u64 = rt.species_ctor(rx, C_REGEXP)
+    if c == EXC { return EXC }
+    rt.root(c)
+    let f: u64 = rt.flags_str(rx)
+    if f == EXC { return EXC }
+    let unicode: bool = rt.has_unit(f, 117) || rt.has_unit(f, 118)
+    if !rt.has_unit(f, 121) { let y: u64 = rt.char_str(121); f = rt.concat(f, y); rt.root(f) }
+    let sp: u64 = rt.construct(c, [rx, f], c)
+    if sp == EXC { return EXC }
+    rt.root(sp)
+    if lim != UNDEF { let .Some(x) = rt.to_i32(lim) else { return EXC }; limit = x.to_u32().to_u64() }
+    let out: u64 = rt.array_with(4)
+    rt.root(out)
+    if limit == 0 { return out }
+    if size == 0 { let m: u64 = rt.re_exec(sp, s); if m == EXC { return EXC }; if m == NULL { rt.array_push(out, s) }; return out }
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < size {
+        if rt.set(sp, A_lastIndex, uint(q), true) == EXC { return EXC }
+        let m: u64 = rt.re_exec(sp, s)
+        if m == EXC { return EXC }
+        if m == NULL { q = rt.advance(s, q, unicode); continue }
+        let mark: u64 = rt.root_mark()
+        rt.root(m)
+        let ev: u64 = rt.get(sp, A_lastIndex)
+        if ev == EXC { return EXC }
+        let .Some(e0) = rt.to_length(ev) else { return EXC }
+        let e: u64 = std.num.min(e0, size)
+        if e == p { q = rt.advance(s, q, unicode); rt.unroot_to(mark); continue }
+        let v: u64 = rt.substring(s, p, q)
+        rt.array_push(out, v)
+        if rt.array_len(ref_of(out)) == limit { return out }
+        p = e
+        let .Some(n) = rt.length_of(m) else { return EXC }
+        for i in 1..std.num.max(n, 1) {
+            v = rt.get_index(m, i)
+            if v == EXC { return EXC }
+            rt.array_push(out, v)
+            if rt.array_len(ref_of(out)) == limit { return out }
+        }
+        q = p
+        rt.unroot_to(mark)
+    }
+    let v: u64 = rt.substring(s, p, size)
+    rt.array_push(out, v)
+    out
+}
+
+fn regexp_match_all(mut rt: Rt, a: Args) -> u64 {
+    if !rt.re_this(a, "@@matchAll") { return EXC }
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let rx: u64 = a.this
+    let c: u64 = rt.species_ctor(rx, C_REGEXP)
+    if c == EXC { return EXC }
+    rt.root(c)
+    let f: u64 = rt.flags_str(rx)
+    if f == EXC { return EXC }
+    let m: u64 = rt.construct(c, [rx, f], c)
+    if m == EXC { return EXC }
+    rt.root(m)
+    let v: u64 = rt.get(rx, A_lastIndex)
+    if v == EXC { return EXC }
+    let .Some(last) = rt.to_length(v) else { return EXC }
+    if rt.set(m, A_lastIndex, uint(last), true) == EXC { return EXC }
+    if rt.re_iter == NONE {
+        rt.re_iter = rt.add_iterator(regexp_iter_step)
+        let p: u64 = rt.host_iter_proto("RegExp String Iterator")
+        rt.re_iter_proto = rt.persist(p)
+    }
+    let state: u64 = rt.new_array([m, s, bool(rt.has_unit(f, 103)), bool(rt.has_unit(f, 117) || rt.has_unit(f, 118))])
+    rt.host_iter(rt.re_iter, ref_of(rt.held[rt.re_iter_proto]), state)
+}
+/// [3] is the matcher, the string, `global` and `unicode`; [4] turns 1 at the end.
+fn regexp_iter_step(mut rt: Rt, it: u64) -> u64 {
+    if rt.heap[it + 4] != int(0) { return ABSENT }
+    let st: u64 = ref_of(rt.heap[it + 3])
+    let rx: u64 = rt.elem_raw(st, 0)
+    let s: u64 = rt.elem_raw(st, 1)
+    rt.heap[it + 4] = int(1)
+    let m: u64 = rt.re_exec(rx, s)
+    if m == EXC || m == NULL { return if m == EXC { EXC } else { ABSENT } }
+    if rt.elem_raw(st, 2) != TRUE { return m }
+    rt.root(m)
+    let t: u64 = rt.get(m, index_key(0))
+    if t != EXC { t = rt.to_str(t) }
+    if t == EXC { return EXC }
+    if rt.str_len(t) == 0 && !rt.skip_empty(rx, s, rt.elem_raw(st, 3) == TRUE) { return EXC }
+    rt.heap[it + 4] = int(0)
+    m
+}
+
+// ---- Statics
+
+fn regexp_escape(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.arg(a, 0)
+    if !is_str(s) { return rt.throw_type("Regular expression escape requires a string argument") }
+    let t: Text = rt.text(s)
+    let o: Buf = Buf {}
+    let i: u64 = 0
+    while i < t.len {
+        let c: u32 = rt.code_point(t, i)
+        let at: u64 = i
+        i += if c >= 0x10000 { 2 } else { 1 }
+        if c >= 0x10000 { o.unit(rt.unit(t, at)); o.unit(rt.unit(t, at + 1)); continue }
+        let alnum: bool = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        if alnum && at > 0 || c == 95 { o.unit(c); continue }
+        if !alnum && c < 128 && std.bytes.find_byte_opt(b"^$\\.*+?()[]{}|/", c.to_u8()) is .Some(_) { o.byte('\\'); o.unit(c); continue }
+        if c >= 9 && c <= 13 { o.byte('\\'); o.byte(b"tnvfr"[c - 9]); continue }
+        let odd: bool = c < 128 && std.bytes.find_byte_opt(b",-=<>#&!%:;@~'`\"", c.to_u8()) is .Some(_)
+        if alnum || odd || jslib.num.is_space(c) || (c & 0xF800) == 0xD800 {
+            let digits: u32 = if c < 256 { 2 } else { 4 }
+            o.bytes(if c < 256 { "\\x" } else { "\\u" })
+            for k in 0..digits { o.byte(HEX[(c >> ((digits - 1 - k) * 4)) & 15]) }
+        } else { o.unit(c) }
+    }
+    rt.buf_done(o)
+}
+
+/// `RegExp.$1` and friends: 0 to 9 groups, 10 input, 11 last group, 12 before, 13 after.
+fn Rt.re_legacy(mut rt: Rt, a: Args, what: u32) -> u64 {
+    if a.this != (OBJ0 | rt.ctor(C_REGEXP)) { return rt.throw_type("RegExp legacy accessor called on incompatible receiver") }
+    if what == 10 && rt.re_input_set != NONE { return rt.held[rt.re_input_set] }
+    if rt.re_input == NONE { return rt.empty_str }
+    let s: u64 = rt.held[rt.re_input]
+    if what == 10 { return s }
+    if rt.regex_exec(rt.re_last, s, rt.re_last_at, true) != 1 { return rt.empty_str }
+    let n: u32 = rt.regexes[rt.re_last].captures
+    if what == 12 { return rt.substring(s, 0, rt.matcher.start(0) ?? 0) }
+    if what == 13 { return rt.substring(s, rt.matcher.end(0) ?? 0, rt.str_len(s)) }
+    let i: u32 = if what == 11 { n - 1 } else { what }
+    if what == 11 && n == 1 || i >= n { return rt.empty_str }
+    let v: u64 = rt.group_text(s, i)
+    if v == UNDEF { rt.empty_str } else { v }
+}
+fn regexp_set_input(mut rt: Rt, a: Args) -> u64 {
+    if a.this != (OBJ0 | rt.ctor(C_REGEXP)) { return rt.throw_type("RegExp legacy accessor called on incompatible receiver") }
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == EXC { return EXC }
+    if rt.re_input_set == NONE { rt.re_input_set = rt.persist(s) } else { rt.held[rt.re_input_set] = s }
+    UNDEF
 }

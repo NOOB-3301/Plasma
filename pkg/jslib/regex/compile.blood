@@ -633,6 +633,20 @@ pub fn Flags.parse(s: jslib.Subject) -> Option<Flags> {
     if f.unicode && f.unicode_sets { .None } else { .Some(f) }
 }
 
+/// Finds the errors of a pattern without compiling it.
+pub fn check_pattern(pattern: [u8], flags: Flags) fails { SyntaxError } {
+    let p = if std.bytes.find_non_ascii(pattern, 0, pattern.len()) == pattern.len() {
+        let v = Vec.with_capacity<u16>(pattern.len())
+        for x in pattern { v.push(x.to_u16()) }
+        v
+    } else { jslib.units_of(std.text.from_utf8_lossy(pattern)) }
+    let parser = Parser {
+        p, unicode: flags.unicode || flags.unicode_sets, sets_mode: flags.unicode_sets, fold: false, lines: flags.multiline, dot_all: flags.dot_all,
+        nodes: [], kids: [], sets: [], names: [], name_paths: [], path: [], pending: [],
+    }
+    let _root = parser.parse()?
+}
+
 /// Compiles a pattern. Callers cache the result: it costs far more than most matches.
 pub fn compile(pattern: jslib.Subject, flags: Flags) -> Regex fails { SyntaxError } {
     let p: Vec<u16> = match pattern {

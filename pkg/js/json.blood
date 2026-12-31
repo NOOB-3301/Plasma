@@ -1,0 +1,693 @@
+/// JSON. `parse` reads straight from the string's text and guesses that objects at the same place have the same
+/// names; `stringify` reads plain objects by shape.
+namespace js
+
+fn make_json(mut rt: Rt, a: Args) -> u64 {
+    let _: Args = a
+    let j: u64 = rt.new_object()
+    rt.members(ref_of(j), [
+        .{ name: "parse", f: json_parse, len: 2 }, .{ name: "stringify", f: json_stringify, len: 3 },
+        .{ name: "rawJSON", f: json_raw, len: 1 }, .{ name: "isRawJSON", f: json_is_raw, len: 1 },
+    ])
+    rt.tag(ref_of(j), "JSON")
+    j
+}
+
+// ---- Parsing. No script runs and nothing is collected until the reviver.
+
+const JSON_DEPTH: u64 = 6000
+const HINTS: u64 = 64
+
+struct JsonIn {
+    t: Text
+    i: u64 = 0
+    depth: u64 = 0
+    hints: Vec<u32>           // by the key an object sits under: the shape the last one had
+    vals: Vec<u64> = []       // members of the open objects and arrays
+    keys: Vec<u32> = []
+    message: str = ""         // set by the first error
+    /// With a reviver: a K_VALUES-like tree of arrays `[value, source or UNDEF, children..]`.
+    snaps: bool = false
+    snap: u64 = UNDEF
+}
+
+@inline(always)
+@overflow(wrap)
+fn Rt.json_at(rt: Rt, p: JsonIn, i: u64) -> u32 {
+    if i >= p.t.len { return 0 }
+    if !p.t.wide { return rt.bytes[p.t.off + i].to_u32() }
+    rt.unit(p.t, i)
+}
+@inline
+@overflow(wrap)
+fn Rt.json_space(rt: Rt, mut p: JsonIn) -> u32 {
+    while true {
+        let c: u32 = rt.json_at(p, p.i)
+        if c > 32 || c != 32 && c != 10 && c != 13 && c != 9 { return c }
+        p.i += 1
+    }
+    0
+}
+
+fn Rt.json_place(rt: Rt, p: JsonIn, at: u64) -> str {
+    let (line, col): (u64, u64) = (1, 1)
+    for i in 0..at { let c: u32 = rt.json_at(p, i); if c == 10 || c == 13 && rt.json_at(p, i + 1) != 10 { line += 1; col = 1 } else { col += 1 } }
+    "in JSON at position $at (line $line column $col)"
+}
+/// Notes an error at the current place. Always EXC.
+fn Rt.json_fail(mut rt: Rt, mut p: JsonIn, what: str) -> u64 {
+    if p.message != "" { return EXC }
+    p.message = "$what ${rt.json_place(p, p.i)}"
+    EXC
+}
+fn Rt.json_token(mut rt: Rt, mut p: JsonIn) -> u64 {
+    if p.message != "" { return EXC }
+    if p.i >= p.t.len { p.message = "Unexpected end of JSON input"; return EXC }
+    let from: u64 = if p.t.len > 20 && p.i > 10 { p.i - 10 } else { 0 }
+    let to: u64 = if p.t.len > 20 { std.num.min(p.i + 10, p.t.len) } else { p.t.len }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unit: u64 = if p.t.wide { 2 } else { 1 }
+    rt.push_text(mut b, Text { off: p.t.off + from * unit, len: to - from, wide: p.t.wide })
+    let around: str = std.Vec.into_str_lossy(std.bytes.Bytes.into_vec(move b))
+    let c: std.bytes.Bytes = std.bytes.Bytes.new()
+    rt.push_text(mut c, Text { off: p.t.off + p.i * unit, len: 1, wide: p.t.wide })
+    let ch: str = std.Vec.into_str_lossy(std.bytes.Bytes.into_vec(move c))
+    p.message = "Unexpected token '$ch', ${if from > 0 { "..." } else { "" }}\"$around\"${if to < p.t.len { "..." } else { "" }} is not valid JSON"
+    EXC
+}
+
+/// A string from units `from..to` of the text, copied.
+fn Rt.json_text(mut rt: Rt, p: JsonIn, from: u64, to: u64) -> u64 {
+    let n: u64 = to - from
+    if n == 0 { return rt.empty_str }
+    if n == 1 { return rt.char_str(rt.unit(p.t, from)) }
+    let unit: u64 = if p.t.wide { 2 } else { 1 }
+    let wide: bool = false
+    if p.t.wide { for i in from..to { if rt.unit(p.t, i) > 255 { wide = true; break } } }
+    let off: u64 = rt.bytes.len()
+    if p.t.wide && !wide {
+        for i in from..to { rt.bytes.push(rt.unit(p.t, i).to_u8()) }
+        rt.grow_bytes(0)
+        return rt.str_cell(n, 0, off)
+    }
+    rt.grow_bytes(n * unit)
+    rt.copy_text(Text { off: p.t.off + from * unit, len: n, wide }, off, wide)
+    rt.str_cell(n, if wide { S_WIDE } else { 0 }, off)
+}
+
+/// The string whose opening quote is at `p.i`, or EXC.
+@overflow(wrap)
+fn Rt.json_string(mut rt: Rt, mut p: JsonIn) -> u64 {
+    let from: u64 = p.i + 1
+    let i: u64 = from
+    let c: u32 = 0
+    if p.t.wide {
+        while i < p.t.len { c = rt.unit(p.t, i); if c == 34 || c == 92 || c < 32 { break }; i += 1 }
+    } else {
+        let end: u64 = p.t.off + p.t.len
+        let k: u64 = p.t.off + i
+        while k < end { let b: u8 = rt.bytes[k]; if b == '"' || b == '\\' || b < ' ' { break }; k += 1 }
+        i = k - p.t.off
+        c = rt.json_at(p, i)
+    }
+    p.i = i
+    if i >= p.t.len { return rt.json_fail(mut p, "Unterminated string") }
+    if c == 34 { p.i = i + 1; return rt.json_text(p, from, i) }
+    if c != 92 { return rt.json_fail(mut p, "Bad control character in string literal") }
+    let o: Buf = Buf {}
+    rt.buf_text(mut o, p.t, from, i)
+    while true {
+        if p.i >= p.t.len { return rt.json_fail(mut p, "Unterminated string") }
+        c = rt.json_at(p, p.i)
+        if c == 34 { p.i += 1; break }
+        if c < 32 { return rt.json_fail(mut p, "Bad control character in string literal") }
+        if c != 92 {
+            let run: u64 = p.i
+            while p.i < p.t.len { let d: u32 = rt.json_at(p, p.i); if d == 34 || d == 92 || d < 32 { break }; p.i += 1 }
+            rt.buf_text(mut o, p.t, run, p.i)
+            continue
+        }
+        p.i += 1
+        if p.i >= p.t.len { return rt.json_fail(mut p, "Unterminated string") }
+        c = rt.json_at(p, p.i)
+        match c {
+            34 | 47 | 92 => o.unit(c)
+            98 => o.byte(8)
+            102 => o.byte(12)
+            110 => o.byte(10)
+            114 => o.byte(13)
+            116 => o.byte(9)
+            117 => {
+                let u: u32 = 0
+                for k in 0..4 {
+                    p.i += 1
+                    let d: u32 = rt.json_at(p, p.i)
+                    let h: u32 = if d >= 48 && d <= 57 { d - 48 } else { if (d | 32) >= 97 && (d | 32) <= 102 { (d | 32) - 87 } else { 99 } }
+                    if h == 99 { return if p.i >= p.t.len { rt.json_fail(mut p, "Unterminated string") } else { rt.json_fail(mut p, "Bad Unicode escape") } }
+                    u = u * 16 + h
+                }
+                o.unit(u)
+            }
+            _ => return rt.json_fail(mut p, "Bad escaped character")
+        }
+        p.i += 1
+    }
+    rt.buf_done(o)
+}
+
+const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+@overflow(wrap)
+fn Rt.json_number(mut rt: Rt, mut p: JsonIn) -> u64 {
+    let from: u64 = p.i
+    let neg: bool = rt.json_at(p, p.i) == 45
+    if neg { p.i += 1 }
+    let c: u32 = rt.json_at(p, p.i)
+    if c < 48 || c > 57 { return rt.json_fail(mut p, "No number after minus sign") }
+    let m: u64 = 0
+    let start: u64 = p.i
+    while c >= 48 && c <= 57 { m = m * 10 + (c - 48).to_u64(); p.i += 1; c = rt.json_at(p, p.i); if m == 0 { break } }
+    let digits: u64 = p.i - start
+    if m == 0 && c >= 48 && c <= 57 { return rt.json_fail(mut p, "Unexpected number") }
+    if c != 46 && (c | 32) != 101 && digits <= 15 { return if neg { num(-(m.to_f64())) } else { uint(m) } }
+    let frac: u64 = 0
+    if c == 46 {
+        p.i += 1
+        start = p.i
+        c = rt.json_at(p, p.i)
+        while c >= 48 && c <= 57 { m = m * 10 + (c - 48).to_u64(); p.i += 1; c = rt.json_at(p, p.i) }
+        frac = p.i - start
+        if frac == 0 { return rt.json_fail(mut p, "Unterminated fractional number") }
+        if (c | 32) != 101 && digits + frac <= 15 { let x: f64 = m.to_f64() / TENS[frac]; return num(if neg { -x } else { x }) }
+    }
+    if (c | 32) == 101 {
+        p.i += 1
+        c = rt.json_at(p, p.i)
+        if c == 43 || c == 45 { p.i += 1; c = rt.json_at(p, p.i) }
+        if c < 48 || c > 57 { return rt.json_fail(mut p, "Exponent part is missing a number") }
+        while c >= 48 && c <= 57 { p.i += 1; c = rt.json_at(p, p.i) }
+    }
+    if !p.t.wide { return num(jslib.num.from_latin1(rt.bytes.view_of()[p.t.off + from..p.t.off + p.i])) }
+    let b: Vec<u8> = []
+    for i in from..p.i { b.push(rt.unit(p.t, i).to_u8()) }
+    num(jslib.num.from_latin1(b))
+}
+
+/// Reads a name. `guess` is the atom it probably is, or 0. KEY_EXC on errors.
+@overflow(wrap)
+fn Rt.json_key(mut rt: Rt, mut p: JsonIn, guess: u32) -> u32 {
+    if guess != 0 && !p.t.wide {
+        let g: Text = rt.flat_text(rt.atoms[guess].s.to_u64())
+        let at: u64 = p.t.off + p.i + 1
+        if !g.wide && p.i + 1 + g.len < p.t.len && rt.bytes[at + g.len] == '"' {
+            let same: bool = true
+            for k in 0..g.len { if rt.bytes[at + k] != rt.bytes[g.off + k] { same = false; break } }
+            if same { p.i += g.len + 2; return guess }
+        }
+    }
+    let s: u64 = rt.json_string(mut p)
+    if s == EXC { KEY_EXC } else { rt.key_of_str(s) }
+}
+
+/// One value, or EXC with `p.message` set. `under` is the key it sits under.
+fn Rt.json_value(mut rt: Rt, mut p: JsonIn, under: u32) -> u64 {
+    let c: u32 = rt.json_space(mut p)
+    if c == 34 { if !p.snaps { return rt.json_string(mut p) }; let from: u64 = p.i; let v: u64 = rt.json_string(mut p); return rt.json_snap(mut p, v, from) }
+    if c == 123 { return rt.json_object(mut p, under) }
+    if c == 91 { return rt.json_array(mut p, under) }
+    let from: u64 = p.i
+    let v: u64 = EXC
+    if c == 45 || c >= 48 && c <= 57 { v = rt.json_number(mut p) }
+    else {
+        let (word, w): (str, u64) = match c { 116 => ("true", TRUE), 102 => ("false", FALSE), 110 => ("null", NULL), _ => ("", EXC) }
+        if word == "" { return rt.json_token(mut p) }
+        for i in 0..word.len() { if rt.json_at(p, p.i) != word.byte(i).to_u32() { return rt.json_token(mut p) }; p.i += 1 }
+        v = w
+    }
+    if p.snaps { rt.json_snap(mut p, v, from) } else { v }
+}
+fn Rt.json_snap(mut rt: Rt, mut p: JsonIn, v: u64, from: u64) -> u64 {
+    if v == EXC { return EXC }
+    let src: u64 = rt.json_text(p, from, p.i)
+    p.snap = rt.new_array([v, src])
+    v
+}
+
+@overflow(wrap)
+fn Rt.json_object(mut rt: Rt, mut p: JsonIn, under: u32) -> u64 {
+    p.depth += 1
+    if p.depth > JSON_DEPTH { p.message = "depth"; return EXC }
+    p.i += 1
+    let base: u64 = p.vals.len()
+    let kbase: u64 = p.keys.len()
+    let slot: u64 = (under.to_u64() * 7 + p.depth) & (HINTS - 1)
+    let hint: u32 = p.hints[slot]
+    let expect: u32 = if hint == 0 { 0 } else { rt.shapes[hint].count }
+    let same: bool = hint != 0
+    let n: u32 = 0
+    let snaps: u64 = if p.snaps { rt.new_array([UNDEF, UNDEF]) } else { UNDEF }
+    let c: u32 = rt.json_space(mut p)
+    if c == 125 { p.i += 1 } else {
+        if c != 34 { return rt.json_fail(mut p, "Expected property name or '}'") }
+        while true {
+            let guess: u32 = if same && n < expect { rt.entry(hint, n).to_u32() } else { 0 }
+            let k: u32 = rt.json_key(mut p, guess)
+            if k == KEY_EXC { return EXC }
+            if k != guess { same = false }
+            c = rt.json_space(mut p)
+            if c != 58 { return rt.json_fail(mut p, "Expected ':' after property name") }
+            p.i += 1
+            let v: u64 = rt.json_value(mut p, k)
+            if v == EXC { return EXC }
+            p.vals.push(v)
+            p.keys.push(k)
+            if p.snaps { let ks: u64 = rt.key_value(k); rt.array_push(snaps, ks); let sn: u64 = p.snap; rt.array_push(snaps, sn) }
+            n += 1
+            c = rt.json_space(mut p)
+            if c == 125 { p.i += 1; break }
+            if c != 44 { return rt.json_fail(mut p, "Expected ',' or '}' after property value") }
+            p.i += 1
+            c = rt.json_space(mut p)
+            if c != 34 { return rt.json_fail(mut p, "Expected double-quoted property name") }
+        }
+    }
+    p.depth -= 1
+    let o: u64 = 0
+    if same && n == expect {
+        let room: u64 = rt.shapes[hint].ninline.to_u64()
+        o = rt.alloc(room + 2)
+        rt.heap[o] = hint.to_u64() | (K_OBJECT << 32)
+        rt.heap[o + 1] = 0
+        for i in 0..n.to_u64() { rt.heap[o + 2 + i] = p.vals[base + i] }
+    } else {
+        o = ref_of(rt.object_with(std.num.max(n.to_u64(), 1)))
+        for i in 0..n.to_u64() { rt.def(o, p.keys[kbase + i], p.vals[base + i], WEC) }
+        let s: u32 = rt.shape_of(o)
+        let sh: Shape = rt.shapes[s]
+        if n > 0 && sh.count == n && n <= sh.ninline && (sh.flags & SH_DICT) == 0 { p.hints[slot] = s }
+    }
+    p.vals.truncate(base)
+    p.keys.truncate(kbase)
+    if p.snaps { let e: u64 = rt.elems(ref_of(snaps)); rt.heap[e + 1] = OBJ0 | o; p.snap = snaps }
+    OBJ0 | o
+}
+
+fn Rt.json_array(mut rt: Rt, mut p: JsonIn, under: u32) -> u64 {
+    p.depth += 1
+    if p.depth > JSON_DEPTH { p.message = "depth"; return EXC }
+    p.i += 1
+    let base: u64 = p.vals.len()
+    let snaps: u64 = if p.snaps { rt.new_array([UNDEF, UNDEF]) } else { UNDEF }
+    if rt.json_space(mut p) == 93 { p.i += 1 } else {
+        while true {
+            let v: u64 = rt.json_value(mut p, under)
+            if v == EXC { return EXC }
+            p.vals.push(v)
+            if p.snaps { let i: u64 = p.vals.len() - base - 1; rt.array_push(snaps, uint(i)); let sn: u64 = p.snap; rt.array_push(snaps, sn) }
+            let c: u32 = rt.json_space(mut p)
+            if c == 93 { p.i += 1; break }
+            if c != 44 { return rt.json_fail(mut p, "Expected ',' or ']' after array element") }
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    let r: u64 = rt.new_array(p.vals.view_of()[base..])
+    p.vals.truncate(base)
+    if p.snaps { let e: u64 = rt.elems(ref_of(snaps)); rt.heap[e + 1] = r; p.snap = snaps }
+    r
+}
+
+/// Parses a string value as JSON. EXC after throwing a SyntaxError.
+pub fn Rt.json_read(mut rt: Rt, s: u64) -> u64 { let (v, _): (u64, u64) = rt.json_run(s, false); v }
+
+fn Rt.json_run(mut rt: Rt, s: u64, snaps: bool) -> (u64, u64) {
+    let p: JsonIn = JsonIn { t: rt.text(s), hints: Vec.filled(HINTS, 0), snaps }
+    let v: u64 = rt.json_value(mut p, 0)
+    if v != EXC {
+        let _c: u32 = rt.json_space(mut p)
+        if p.i < p.t.len { v = rt.json_fail(mut p, "Unexpected non-whitespace character after") ; p.message = p.message.replace(" in JSON at", " JSON at") }
+    }
+    if v == EXC {
+        if p.message == "depth" { rt.throw_range("Maximum call stack size exceeded") } else { rt.throw_syntax(p.message) }
+    }
+    (v, p.snap)
+}
+
+fn json_parse(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    if rt.str_is(s, "undefined") || rt.str_is(s, "[object Object]") || rt.str_is(s, "NaN") || rt.str_is(s, "Infinity") { return rt.throw_syntax("\"${rt.to_utf8(s)}\" is not valid JSON") }
+    let f: u64 = rt.arg(a, 1)
+    if !rt.is_callable(f) { return rt.json_read(s) }
+    let (v, snap): (u64, u64) = rt.json_run(s, true)
+    if v == EXC { return EXC }
+    rt.root(snap)
+    let h: u64 = rt.new_object()
+    rt.root(h)
+    let k: u32 = rt.key_of_str(rt.empty_str)
+    rt.put(h, k, v)
+    rt.revive(h, k, f, snap)
+}
+
+/// InternalizeJSONProperty. `snap` is what parsing found here, or UNDEF once a script replaced it.
+fn Rt.revive(mut rt: Rt, holder: u64, k: u32, f: u64, snap: u64) -> u64 {
+    let mark: u64 = rt.root_mark()
+    let v: u64 = rt.get(holder, k)
+    if v == EXC { return EXC }
+    if rt.roots.len() > 100_000 { return rt.throw_range("Maximum call stack size exceeded") }
+    rt.root(v)
+    let ctx: u64 = rt.new_object()
+    rt.root(ctx)
+    let known: bool = snap != UNDEF && rt.same_value(rt.elem_raw(ref_of(snap), 0), v)
+    if known && !is_obj(v) { let src: u64 = rt.elem_raw(ref_of(snap), 1); rt.put(ctx, A_source, src) }
+    if is_obj(v) {
+        let arr: u64 = rt.is_array(v)
+        if arr == EXC { return EXC }
+        let ks: Vec<u32> = []
+        if arr == TRUE { let .Some(n) = rt.length_of(v) else { return EXC }; for i in 0..n { ks.push(rt.index_name(i)) } }
+        else {
+            let .Some(all) = rt.own_keys(ref_of(v)) else { return EXC }
+            for x in all { if rt.is_symbol_key(x) { continue }; let d: Desc = rt.get_own(ref_of(v), x); if d.exc { return EXC }; if d.has != 0 && (d.attrs & E) != 0 { ks.push(x) } }
+        }
+        for i in 0..ks.len() {
+            let kid: u64 = UNDEF
+            if known {
+                // Children sit in order as key, tree; a repeated name's last one counts.
+                let sn: u64 = ref_of(snap)
+                let at: u64 = 2 + i * 2
+                if at + 1 < rt.array_len(sn) && rt.key_of_prim(rt.elem_raw(sn, at)) == ks[i] && arr == TRUE { kid = rt.elem_raw(sn, at + 1) }
+                else { let j: u64 = 2; while j + 1 < rt.array_len(sn) { if rt.key_of_prim(rt.elem_raw(sn, j)) == ks[i] { kid = rt.elem_raw(sn, j + 1) }; j += 2 } }
+            }
+            let x: u64 = rt.revive(v, ks[i], f, kid)
+            if x == EXC { return EXC }
+            if x == UNDEF { if rt.delete(ref_of(v), ks[i]) == EXC { return EXC } }
+            else if rt.define_own(ref_of(v), ks[i], data_desc(x, WEC)) == EXC { return EXC }
+        }
+    }
+    let name: u64 = rt.key_value(k)
+    let r: u64 = rt.call(f, holder, [name, v, ctx])
+    rt.unroot_to(mark)
+    r
+}
+
+// ---- Writing
+
+struct JsonOut {
+    o: Buf = Buf {}
+    replacer: u64 = UNDEF
+    listed: bool = false
+    list: Vec<u32> = []
+    gap: Buf = Buf {}
+    open: Vec<u64> = []       // objects being written
+    path: Vec<u32> = []       // the key each sits under
+    clean_shape: u32 = 0      // objects of this shape have no toJSON
+    clean_epoch: u64 = 0
+    bare_epoch: u64 = 0       // Object.prototype and Array.prototype had none at this epoch
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// Writes a quoted string.
+@overflow(wrap)
+fn Rt.json_quote(mut rt: Rt, mut o: Buf, v: u64) {
+    let t: Text = rt.text(v)
+    o.byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len {
+        if !t.wide {
+            let k: u64 = t.off + i
+            let end: u64 = t.off + t.len
+            while k < end { let b: u8 = rt.bytes[k]; if b < ' ' || b == '"' || b == '\\' { break }; k += 1 }
+            i = k - t.off
+            if i == t.len { break }
+        }
+        let c: u32 = rt.unit(t, i)
+        let lone: bool = false
+        if (c & 0xF800) == 0xD800 {
+            if c < 0xDC00 && i + 1 < t.len && (rt.unit(t, i + 1) & 0xFC00) == 0xDC00 { i += 2; continue }
+            lone = true
+        }
+        if c >= 32 && c != 34 && c != 92 && !lone { i += 1; continue }
+        rt.buf_text(mut o, t, from, i)
+        match c {
+            34 => o.bytes("\\\"")
+            92 => o.bytes("\\\\")
+            8 => o.bytes("\\b")
+            9 => o.bytes("\\t")
+            10 => o.bytes("\\n")
+            12 => o.bytes("\\f")
+            13 => o.bytes("\\r")
+            _ => { o.bytes("\\u"); for s in [12u32, 8, 4, 0] { o.byte(HEX[(c >> s) & 15]) } }
+        }
+        i += 1
+        from = i
+    }
+    if from < t.len { rt.buf_text(mut o, t, from, t.len) }
+    o.byte('"')
+}
+@overflow(wrap)
+fn Buf.number(mut o: Buf, v: u64) {
+    if !is_int(v) {
+        let x: f64 = f64_of(v)
+        if !x.is_finite() { o.bytes("null"); return }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+        jslib.num.push(mut b, x)
+        o.bytes(b)
+        return
+    }
+    let i: i64 = as_int(v).to_i64()
+    if i < 0 { o.byte('-'); i = 0 - i }
+    let d: [u8; 12] = [0; 12]
+    let n: u64 = 12
+    let u: u64 = i.to_u64()
+    while true { n -= 1; d[n] = (48 + u % 10).to_u8(); u = u / 10; if u == 0 { break } }
+    o.bytes(d[n..])
+}
+fn JsonOut.line(mut j: JsonOut) {
+    if j.gap.len() == 0 { return }
+    j.o.byte('\n')
+    for i in 0..j.open.len() { if j.gap.wide { for u in j.gap.w { j.o.unit(u.to_u32()) } } else { j.o.bytes(j.gap.b) } }
+}
+
+fn json_raw(mut rt: Rt, a: Args) -> u64 {
+    let s: u64 = rt.arg_str(a, 0)
+    if s == EXC { return EXC }
+    let t: Text = rt.text(s)
+    if t.len == 0 { return rt.throw_syntax("Invalid value for JSON.rawJSON") }
+    for c in [rt.unit(t, 0), rt.unit(t, t.len - 1)] { if c == 9 || c == 10 || c == 13 || c == 32 { return rt.throw_syntax("Invalid value for JSON.rawJSON") } }
+    if rt.unit(t, 0) == 123 || rt.unit(t, 0) == 91 {
+        let c: str = if rt.unit(t, 0) == 123 { "{" } else { "[" }
+        return rt.throw_syntax("Unexpected token '$c', \"${rt.to_utf8(s)}\" is not valid JSON")
+    }
+    if rt.json_read(s) == EXC { return EXC }
+    let o: u64 = rt.new_kind(K_OTHER, 0, 1)
+    rt.heap[o + 3] = int(3)
+    rt.put_named(OBJ0 | o, "rawJSON", s)
+    rt.freeze_raw(o, 3)
+    OBJ0 | o
+}
+fn Rt.is_raw_json(rt: Rt, v: u64) -> bool { rt.is_kind(v, K_OTHER) && rt.heap[ref_of(v) + 3] == int(3) }
+fn json_is_raw(mut rt: Rt, a: Args) -> u64 { bool(rt.is_raw_json(rt.arg(a, 0))) }
+
+fn json_stringify(mut rt: Rt, a: Args) -> u64 {
+    let j: JsonOut = JsonOut {}
+    let by: u64 = rt.arg(a, 1)
+    if rt.is_callable(by) { j.replacer = by } else if is_obj(by) {
+        let arr: u64 = rt.is_array(by)
+        if arr == EXC { return EXC }
+        if arr == TRUE {
+            j.listed = true
+            let .Some(n) = rt.length_of(by) else { return EXC }
+            for i in 0..n {
+                let v: u64 = rt.get_index(by, i)
+                if v == EXC { return EXC }
+                if is_num(v) || is_str(v) || rt.is_kind(v, K_PRIM) && (is_num(rt.heap[ref_of(v) + 2]) || is_str(rt.heap[ref_of(v) + 2])) {
+                    v = rt.to_str(v)
+                    if v == EXC { return EXC }
+                    rt.root(v)
+                    let k: u32 = rt.key_of_str(v)
+                    if !j.list.contains(k) { j.list.push(k) }
+                }
+            }
+        }
+    }
+    let sp: u64 = rt.arg(a, 2)
+    if rt.is_kind(sp, K_PRIM) {
+        let x: u64 = rt.heap[ref_of(sp) + 2]
+        if is_num(x) { sp = rt.to_number(sp) } else if is_str(x) { sp = rt.to_str(sp) }
+        if sp == EXC { return EXC }
+    }
+    if is_num(sp) { let .Some(n) = rt.to_integer(sp) else { return EXC }; let i: f64 = 0.0; while i < n && i < 10.0 { j.gap.byte(' '); i += 1.0 } }
+    else if is_str(sp) { let t: Text = rt.text(sp); rt.buf_text(mut j.gap, t, 0, std.num.min(t.len, 10)) }
+    match rt.json_write(mut j, UNDEF, rt.key_of_str(rt.empty_str), rt.arg(a, 0)) {
+        1 => rt.buf_done(j.o)
+        0 => UNDEF
+        _ => EXC
+    }
+}
+
+/// Has the object no `toJSON` anywhere? False when unsure.
+fn Rt.no_to_json(mut rt: Rt, mut j: JsonOut, o: u64) -> bool {
+    let s: u32 = rt.shape_of(o)
+    if rt.has_flag(o, F_EXOTIC) { return false }
+    if s == j.clean_shape && j.clean_epoch == rt.epoch { return true }
+    if rt.find(s, A_toJSON) != NONE { return false }
+    let op: u64 = ref_of(rt.intrinsics[I_OBJECT_PROTO])
+    let ap: u64 = rt.proto(C_ARRAY)
+    if j.bare_epoch != rt.epoch {
+        if rt.find(rt.shape_of(op), A_toJSON) != NONE || rt.find(rt.shape_of(ap), A_toJSON) != NONE || rt.proto_of(ap) != op || rt.proto_of(op) != 0 { return false }
+        j.bare_epoch = rt.epoch
+    }
+    let p: u64 = rt.proto_of(o)
+    if p != op && p != ap && p != 0 { return false }
+    if (rt.shapes[s].flags & SH_DICT) == 0 { j.clean_shape = s; j.clean_epoch = rt.epoch }
+    true
+}
+
+/// SerializeJSONProperty for value `v0` under key `k` of `holder` (UNDEF: the wrapper object of the first
+/// value, made when a replacer wants it). 1 written, 0 left out, -1 threw.
+fn Rt.json_write(mut rt: Rt, mut j: JsonOut, holder0: u64, k: u32, v0: u64) -> i32 {
+    let holder: u64 = holder0
+    let v: u64 = v0
+    let mark: u64 = rt.root_mark()
+    if is_obj(v) && !rt.no_to_json(mut j, ref_of(v)) || is_big(v) {
+        rt.root(v)
+        let f: u64 = rt.get(v, A_toJSON)
+        if f == EXC { return -1 }
+        if rt.is_callable(f) { let name: u64 = rt.key_value(k); v = rt.call(f, v, [name]); if v == EXC { return -1 } }
+    }
+    if j.replacer != UNDEF {
+        rt.root(v)
+        if holder == UNDEF { holder = rt.new_object(); rt.put(holder, k, v); rt.root(holder) }
+        let name: u64 = rt.key_value(k)
+        v = rt.call(j.replacer, holder, [name, v])
+        if v == EXC { return -1 }
+    }
+    if is_obj(v) {
+        rt.root(v)
+        let o: u64 = ref_of(v)
+        if rt.kind(o) == K_PRIM {
+            let x: u64 = rt.heap[o + 2]
+            v = if is_num(x) { rt.to_number(v) } else { if is_str(x) { rt.to_str(v) } else { if is_sym(x) { v } else { x } } }
+            if v == EXC { return -1 }
+        } else if rt.is_raw_json(v) { let s: u64 = rt.get_named(v, "rawJSON"); rt.buf_str(mut j.o, s); rt.unroot_to(mark); return 1 }
+    }
+    let r: i32 = 1
+    if is_str(v) { rt.json_quote(mut j.o, v) }
+    else if is_num(v) { j.o.number(v) }
+    else if is_obj(v) { r = if rt.is_callable(v) { 0 } else { rt.json_nest(mut j, k, v) } }
+    else if v == NULL { j.o.bytes("null") }
+    else if v == TRUE { j.o.bytes("true") }
+    else if v == FALSE { j.o.bytes("false") }
+    else if is_big(v) { rt.throw_type("Do not know how to serialize a BigInt"); r = -1 }
+    else { r = 0 }
+    rt.unroot_to(mark)
+    if j.o.len() > MAX_STR { rt.throw_range("Invalid string length"); r = -1 }
+    r
+}
+
+/// Writes `"name":` and the value, or nothing. False when it threw.
+fn Rt.json_member(mut rt: Rt, mut j: JsonOut, v: u64, k: u32, x: u64, mut first: bool) -> bool {
+    if x == EXC { return false }
+    if x == UNDEF && j.replacer == UNDEF { return true }
+    let (b, w): (u64, u64) = (j.o.b.len(), j.o.w.len())
+    let was: u64 = j.o.len()
+    if !first { j.o.byte(',') }
+    j.line()
+    let name: u64 = rt.key_str(k)
+    rt.json_quote(mut j.o, name)
+    j.o.byte(':')
+    if j.gap.len() > 0 { j.o.byte(' ') }
+    let r: i32 = rt.json_write(mut j, v, k, x)
+    if r < 0 { return false }
+    if r == 0 { if j.o.wide { j.o.w.truncate(was) } else { j.o.b.truncate(was) } } else { first = false }
+    let _: (u64, u64) = (b, w)
+    true
+}
+
+fn Rt.json_nest(mut rt: Rt, mut j: JsonOut, k: u32, v: u64) -> i32 {
+    let o: u64 = ref_of(v)
+    for i in 0..j.open.len() { if j.open[i] == v { rt.throw_circular(j, i, k); return -1 } }
+    if j.open.len() > 4000 { rt.throw_range("Maximum call stack size exceeded"); return -1 }
+    let arr: u64 = if rt.kind(o) == K_ARRAY { TRUE } else { rt.is_array(v) }
+    if arr == EXC { return -1 }
+    j.open.push(v)
+    j.path.push(k)
+    let first: bool = true
+    if arr == TRUE {
+        let .Some(n) = rt.length_of(v) else { return -1 }
+        j.o.byte('[')
+        for i in 0..n {
+            if i > 0 { j.o.byte(',') }
+            j.line()
+            let x: u64 = rt.get_index(v, i)
+            if x == EXC { return -1 }
+            let key: u32 = rt.index_name(i)
+            let r: i32 = rt.json_write(mut j, v, key, x)
+            if r < 0 { return -1 }
+            if r == 0 { j.o.bytes("null") }
+        }
+        j.open.truncate(j.open.len() - 1)
+        if n > 0 { j.line() }
+        j.o.byte(']')
+    } else {
+        j.o.byte('{')
+        let s: u32 = rt.shape_of(o)
+        let plain: bool = !j.listed && !rt.has_flag(o, F_EXOTIC | F_LAZYFN) && rt.kind(o) != K_PROXY && rt.elems(o) == 0
+        let ks: Vec<u64> = []
+        if plain {
+            for i in 0..rt.shapes[s].count {
+                let e: u64 = rt.entry(s, i)
+                let key: u32 = e.to_u32()
+                if key == 0 || (e >> 32) & E.to_u64() == 0 { continue }
+                let f: u32 = rt.atoms[key].flags
+                if (f & A_BIGINDEX) != 0 { plain = false; break }
+                if (f & A_SYMBOL) == 0 { ks.push(key.to_u64() | (i.to_u64() << 32)) }
+            }
+        }
+        if plain {
+            for e in ks {
+                let key: u32 = e.to_u32()
+                let x: u64 = ABSENT
+                if rt.shape_of(o) == s { x = rt.heap[rt.slot_at(o, (e >> 32).to_u32())] }
+                if x >= ABSENT { x = rt.get(v, key) }
+                if !rt.json_member(mut j, v, key, x, mut first) { return -1 }
+            }
+        } else {
+            if j.listed { for key in j.list { ks.push(key.to_u64()) } } else {
+                let .Some(all) = rt.own_keys(o) else { return -1 }
+                for key in all {
+                    if rt.is_symbol_key(key) { continue }
+                    let d: Desc = rt.get_own(o, key)
+                    if d.exc { return -1 }
+                    if d.has != 0 && (d.attrs & E) != 0 { ks.push(key.to_u64()) }
+                }
+            }
+            for e in ks { let x: u64 = rt.get(v, e.to_u32()); if !rt.json_member(mut j, v, e.to_u32(), x, mut first) { return -1 } }
+        }
+        j.open.truncate(j.open.len() - 1)
+        if !first { j.line() }
+        j.o.byte('}')
+    }
+    j.path.truncate(j.path.len() - 1)
+    1
+}
+
+fn Rt.throw_circular(mut rt: Rt, j: JsonOut, at: u64, last: u32) {
+    let name: str = rt.maker_name(j.open[at])
+    let text: str = "Converting circular structure to JSON\n    --> starting at object with constructor $name"
+    let n: u64 = j.open.len()
+    let head: u64 = std.num.min(n, at + 3)
+    let i: u64 = at + 1
+    while i < n {
+        if i == head && n > head + 1 { text.push("\n    |     ..."); i = n - 1 }
+        let (step, who): (str, str) = (rt.key_step(j.path[i]), rt.maker_name(j.open[i]))
+        text.push("\n    |     $step -> object with constructor $who")
+        i += 1
+    }
+    let step: str = rt.key_step(last)
+    let _: u64 = rt.throw_type("$text\n    --- $step closes the circle")
+}
+fn Rt.key_step(mut rt: Rt, k: u32) -> str { if is_index(k) { "index ${index_of(k)}" } else { "property '${rt.key_text(k)}'" } }
+fn Rt.maker_name(mut rt: Rt, v: u64) -> str { let n: u64 = rt.class_name_of(ref_of(v)); if is_str(n) { "'${rt.to_utf8(n)}'" } else { "'Object'" } }

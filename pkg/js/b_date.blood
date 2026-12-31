@@ -1,0 +1,176 @@
+/// Date. A K_DATE object keeps its time as a number value.
+namespace js
+
+/// Sets what `Date.now()` says: milliseconds since 1970. It goes on from there.
+pub fn Rt.set_clock(mut rt: Rt, ms: f64) { rt.clock_base = ms - std.perf.now_ns().to_f64() / 1e6 }
+
+pub fn Rt.now_ms(rt: Rt) -> f64 {
+    if rt.clock_fixed is .Some(t) { return t }
+    (rt.clock_base + std.perf.now_ns().to_f64() / 1e6).floor()
+}
+
+/// A Date object for a time.
+pub fn Rt.new_date(mut rt: Rt, t: f64) -> u64 {
+    let p: u64 = rt.proto(C_DATE)
+    let o: u64 = rt.new_kind(K_DATE, p, 0)
+    rt.heap[o + 2] = num(jslib.date.time_clip(t))
+    OBJ0 | o
+}
+
+/// Arguments `0..n` as year, month, day, hours, minutes, seconds, ms with the usual defaults. `.None` when one threw.
+fn Rt.date_args(mut rt: Rt, a: Args) -> Option<f64> {
+    let f: [f64; 7] = [std.f64.NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u32..7 { if i < a.n { f[i] = rt.to_f64(rt.arg(a, i))? } }
+    .Some(jslib.date.make_date(jslib.date.make_day(jslib.date.full_year(f[0]), f[1], f[2]), jslib.date.make_time(f[3], f[4], f[5], f[6])))
+}
+
+fn date_ctor(mut rt: Rt, a: Args) -> u64 {
+    if a.nt == UNDEF { let s: str = jslib.date.to_string(rt.now_ms(), rt.zone); return rt.str(s) }
+    let t: f64 = 0.0
+    if a.n == 0 { t = rt.now_ms() }
+    else if a.n == 1 {
+        let v: u64 = rt.arg(a, 0)
+        if rt.is_kind(v, K_DATE) { t = f64_of(rt.heap[ref_of(v) + 2]) } else {
+            v = rt.to_primitive(v, HINT_DEFAULT)
+            if v == EXC { return EXC }
+            if is_str(v) { t = rt.parse_date(v) } else { let .Some(x) = rt.to_f64(v) else { return EXC }; t = jslib.date.time_clip(x) }
+        }
+    } else { let .Some(x) = rt.date_args(a) else { return EXC }; t = jslib.date.time_clip(rt.zone.to_utc(x)) }
+    let p: u64 = rt.proto_from(a.nt, C_DATE)
+    if p == 0 { return EXC }
+    let o: u64 = rt.new_kind(K_DATE, p, 0)
+    rt.heap[o + 2] = num(t)
+    OBJ0 | o
+}
+fn Rt.parse_date(mut rt: Rt, s: u64) -> f64 { let t: Text = rt.ready(s); jslib.date.parse(rt.subject(t), rt.zone) }
+fn date_now(mut rt: Rt, a: Args) -> u64 { let _: Args = a; num(rt.now_ms()) }
+fn date_parse(mut rt: Rt, a: Args) -> u64 { let s: u64 = rt.to_str(rt.arg(a, 0)); if s == EXC { EXC } else { num(rt.parse_date(s)) } }
+fn date_utc(mut rt: Rt, a: Args) -> u64 { let .Some(x) = rt.date_args(a) else { return EXC }; num(jslib.date.time_clip(x)) }
+
+fn date_init(mut rt: Rt, c: u64, p: u64) {
+    rt.members(c, [.{ name: "now", f: date_now }, .{ name: "parse", f: date_parse, len: 1 }, .{ name: "UTC", f: date_utc, len: 7 }])
+    rt.members(p, [
+        .{ name: "toString", f: { rt, a => rt.date_text(a, 0) } }, .{ name: "toDateString", f: { rt, a => rt.date_text(a, 1) } },
+        .{ name: "toTimeString", f: { rt, a => rt.date_text(a, 2) } }, .{ name: "toISOString", f: { rt, a => rt.date_text(a, 3) } },
+        .{ name: "toUTCString", f: { rt, a => rt.date_text(a, 4) } },
+        .{ name: "getDate", f: { rt, a => rt.date_get(a, 2, false) } }, .{ name: "setDate", f: { rt, a => rt.date_set(a, 2, 1, false) }, len: 1 },
+        .{ name: "getDay", f: { rt, a => rt.date_get(a, 7, false) } },
+        .{ name: "getFullYear", f: { rt, a => rt.date_get(a, 0, false) } }, .{ name: "setFullYear", f: { rt, a => rt.date_set(a, 0, 3, false) }, len: 3 },
+        .{ name: "getHours", f: { rt, a => rt.date_get(a, 3, false) } }, .{ name: "setHours", f: { rt, a => rt.date_set(a, 3, 4, false) }, len: 4 },
+        .{ name: "getMilliseconds", f: { rt, a => rt.date_get(a, 6, false) } }, .{ name: "setMilliseconds", f: { rt, a => rt.date_set(a, 6, 1, false) }, len: 1 },
+        .{ name: "getMinutes", f: { rt, a => rt.date_get(a, 4, false) } }, .{ name: "setMinutes", f: { rt, a => rt.date_set(a, 4, 3, false) }, len: 3 },
+        .{ name: "getMonth", f: { rt, a => rt.date_get(a, 1, false) } }, .{ name: "setMonth", f: { rt, a => rt.date_set(a, 1, 2, false) }, len: 2 },
+        .{ name: "getSeconds", f: { rt, a => rt.date_get(a, 5, false) } }, .{ name: "setSeconds", f: { rt, a => rt.date_set(a, 5, 2, false) }, len: 2 },
+        .{ name: "getTime", f: { rt, a => rt.date_get(a, 8, true) } }, .{ name: "setTime", f: date_set_time, len: 1 },
+        .{ name: "getTimezoneOffset", f: { rt, a => rt.date_get(a, 9, false) } },
+        .{ name: "getYear", f: { rt, a => rt.date_get(a, 10, false) } }, .{ name: "setYear", f: date_set_year, len: 1 },
+        .{ name: "getUTCDate", f: { rt, a => rt.date_get(a, 2, true) } }, .{ name: "setUTCDate", f: { rt, a => rt.date_set(a, 2, 1, true) }, len: 1 },
+        .{ name: "getUTCDay", f: { rt, a => rt.date_get(a, 7, true) } },
+        .{ name: "getUTCFullYear", f: { rt, a => rt.date_get(a, 0, true) } }, .{ name: "setUTCFullYear", f: { rt, a => rt.date_set(a, 0, 3, true) }, len: 3 },
+        .{ name: "getUTCHours", f: { rt, a => rt.date_get(a, 3, true) } }, .{ name: "setUTCHours", f: { rt, a => rt.date_set(a, 3, 4, true) }, len: 4 },
+        .{ name: "getUTCMilliseconds", f: { rt, a => rt.date_get(a, 6, true) } }, .{ name: "setUTCMilliseconds", f: { rt, a => rt.date_set(a, 6, 1, true) }, len: 1 },
+        .{ name: "getUTCMinutes", f: { rt, a => rt.date_get(a, 4, true) } }, .{ name: "setUTCMinutes", f: { rt, a => rt.date_set(a, 4, 3, true) }, len: 3 },
+        .{ name: "getUTCMonth", f: { rt, a => rt.date_get(a, 1, true) } }, .{ name: "setUTCMonth", f: { rt, a => rt.date_set(a, 1, 2, true) }, len: 2 },
+        .{ name: "getUTCSeconds", f: { rt, a => rt.date_get(a, 5, true) } }, .{ name: "setUTCSeconds", f: { rt, a => rt.date_set(a, 5, 2, true) }, len: 2 },
+        .{ name: "valueOf", f: { rt, a => rt.date_get(a, 8, true) } }, .{ name: "toJSON", f: date_to_json, len: 1 },
+        .{ name: "toLocaleString", f: { rt, a => rt.date_locale(a, .All) } }, .{ name: "toLocaleDateString", f: { rt, a => rt.date_locale(a, .Date) } },
+        .{ name: "toLocaleTimeString", f: { rt, a => rt.date_locale(a, .Time) } },
+    ])
+    let g: u64 = rt.get_named(OBJ0 | p, "toUTCString")
+    let k: u32 = rt.atom("toGMTString")
+    rt.def(p, k, g, WC)
+    rt.natives.push(NativeInfo { f: date_to_primitive, name: SYM_toPrimitive, len: 1 })
+    rt.def(p, SYM_toPrimitive, LAZY0 | LAZY_FN | (rt.natives.len() - 1), C)
+}
+
+/// The time in `this`; `.None` after throwing.
+fn Rt.this_time(mut rt: Rt, a: Args) -> Option<f64> {
+    if rt.is_kind(a.this, K_DATE) { return .Some(f64_of(rt.heap[ref_of(a.this) + 2])) }
+    rt.throw_type("this is not a Date object.")
+    .None
+}
+fn date_fields(t: f64) -> [f64; 8] {
+    let f: jslib.date.Fields = jslib.date.fields(t)
+    [f.year.to_f64(), f.month.to_f64(), f.day.to_f64(), f.hour.to_f64(), f.minute.to_f64(), f.second.to_f64(), f.ms.to_f64(), f.weekday.to_f64()]
+}
+/// One field: 0 to 7 as in `date_fields`, 8 the time, 9 the zone's offset, 10 the short year.
+fn Rt.date_get(mut rt: Rt, a: Args, what: u64, utc: bool) -> u64 {
+    let .Some(t) = rt.this_time(a) else { return EXC }
+    if t != t { return NAN }
+    if what == 8 { return num(t) }
+    let l: f64 = if utc { t } else { rt.zone.to_local(t) }
+    if what == 9 { return num(((t - l) / 60000.0).trunc() + 0.0) }
+    let f: [f64; 8] = date_fields(l)
+    num(if what == 10 { f[0] - 1900.0 } else { f[what] })
+}
+fn Rt.keep_time(mut rt: Rt, a: Args, t: f64) -> u64 { let v: u64 = num(t); rt.heap[ref_of(a.this) + 2] = v; v }
+
+/// Sets up to `most` fields from field `first` on.
+fn Rt.date_set(mut rt: Rt, a: Args, first: u64, most: u32, utc: bool) -> u64 {
+    let .Some(t) = rt.this_time(a) else { return EXC }
+    let given: [f64; 4] = [std.f64.NAN; 4]
+    let n: u32 = std.num.min(std.num.max(a.n, 1), most)
+    for i in 0..n { let .Some(x) = rt.to_f64(rt.arg(a, i)) else { return EXC }; given[i] = x }
+    if t != t { if first != 0 { return NAN }; t = 0.0 } else if !utc { t = rt.zone.to_local(t) }
+    let f: [f64; 8] = date_fields(t)
+    for i in 0..n.to_u64() { f[first + i] = given[i] }
+    let x: f64 = jslib.date.make_date(jslib.date.make_day(f[0], f[1], f[2]), jslib.date.make_time(f[3], f[4], f[5], f[6]))
+    rt.keep_time(a, jslib.date.time_clip(if utc { x } else { rt.zone.to_utc(x) }))
+}
+fn date_set_time(mut rt: Rt, a: Args) -> u64 {
+    let .Some(_) = rt.this_time(a) else { return EXC }
+    let .Some(x) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    rt.keep_time(a, jslib.date.time_clip(x))
+}
+fn date_set_year(mut rt: Rt, a: Args) -> u64 {
+    let .Some(t) = rt.this_time(a) else { return EXC }
+    let .Some(y) = rt.to_f64(rt.arg(a, 0)) else { return EXC }
+    if y != y { return rt.keep_time(a, y) }
+    let f: [f64; 8] = date_fields(if t != t { 0.0 } else { rt.zone.to_local(t) })
+    let x: f64 = jslib.date.make_date(jslib.date.make_day(jslib.date.full_year(y), f[1], f[2]), jslib.date.make_time(f[3], f[4], f[5], f[6]))
+    rt.keep_time(a, jslib.date.time_clip(rt.zone.to_utc(x)))
+}
+fn Rt.date_text(mut rt: Rt, a: Args, how: u32) -> u64 {
+    let .Some(t) = rt.this_time(a) else { return EXC }
+    if t != t { return if how == 3 { rt.throw_range("Invalid time value") } else { rt.str("Invalid Date") } }
+    let s: str = match how {
+        0 => jslib.date.to_string(t, rt.zone)
+        1 => jslib.date.to_date_string(t, rt.zone)
+        2 => jslib.date.to_time_string(t, rt.zone)
+        3 => jslib.date.to_iso(t)
+        _ => jslib.date.to_utc_string(t)
+    }
+    rt.str(s)
+}
+fn date_to_json(mut rt: Rt, a: Args) -> u64 {
+    let o: u64 = rt.to_object(a.this)
+    if o == EXC { return EXC }
+    rt.root(o)
+    let v: u64 = rt.to_primitive(o, HINT_NUMBER)
+    if v == EXC { return EXC }
+    if is_num(v) && !f64_of(v).is_finite() { return NULL }
+    let f: u64 = rt.get_named(o, "toISOString")
+    if f == EXC { return EXC }
+    if !rt.is_callable(f) { return rt.throw_type("toISOString is not a function") }
+    rt.call(f, o, [])
+}
+fn date_to_primitive(mut rt: Rt, a: Args) -> u64 {
+    if !is_obj(a.this) { return rt.throw_type("Date.prototype[Symbol.toPrimitive] called on incompatible receiver ${rt.describe(a.this)}") }
+    let h: u64 = rt.arg(a, 0)
+    let number: bool = rt.str_is(h, "number")
+    if !number && !rt.str_is(h, "string") && !rt.str_is(h, "default") { return rt.throw_type("Invalid hint: ${rt.describe(h)}") }
+    for i in 0u32..2 {
+        let f: u64 = rt.get(a.this, if number == (i == 0) { A_valueOf } else { A_toString })
+        if f == EXC { return EXC }
+        if rt.is_callable(f) { let r: u64 = rt.call(f, a.this, []); if r == EXC || !is_obj(r) { return r } }
+    }
+    rt.throw_type("Cannot convert object to primitive value")
+}
+fn Rt.date_locale(mut rt: Rt, a: Args, want: jslib.intl.Want) -> u64 {
+    let .Some(t) = rt.this_time(a) else { return EXC }
+    let id: u32 = rt.date_format(rt.arg(a, 0), rt.arg(a, 1), want)
+    if id == NONE { return EXC }
+    if t != t { return rt.str("Invalid Date") }
+    let s: str = rt.intl.dates[id].format(t)
+    rt.str(s)
+}
