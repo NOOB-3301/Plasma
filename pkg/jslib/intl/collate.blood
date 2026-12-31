@@ -1,0 +1,271 @@
+namespace jslib.intl
+
+/// How strings sort: `"base"` looks at letters only, `"accent"` at accents too, `"case"` at case
+/// but not accents, `"variant"` at everything.
+pub struct CollatorOptions {
+    pub sensitivity: Option<str> = .None
+    pub ignore_punctuation: Option<bool> = .None
+    pub numeric: Option<bool> = .None
+    /// `"upper"`, `"lower"` or `"false"`.
+    pub case_first: Option<str> = .None
+    /// `"sort"` or `"search"`.
+    pub usage: Option<str> = .None
+}
+
+/// A checked `Intl.Collator`. Building one fills its weight table, so keep it: `localeCompare`
+/// without options should share one too.
+pub struct Collator {
+    pub locale: Locale
+    pub usage: str
+    pub sensitivity: str
+    pub ignore_punctuation: bool
+    pub numeric: bool
+    pub case_first: str
+    /// For characters under 0x250, 0x2000 to 0x206f and 0x20a0 to 0x20c0: the sorting weight in the
+    /// top 16 bits (0 is ignored), then 8 of accent, then 8 of case.
+    priv weights: Vec<u32>
+    priv marks: Vec<u8>
+    /// Weights under this are spaces and punctuation.
+    priv first_symbol: u32
+    priv first_currency: u32
+    priv first_digit: u32
+}
+
+const SLOTS: u64 = 0x250 + 0x70 + 0x21
+/// Table weights are scaled by this, which leaves room for whole code points in between.
+const STEP: u32 = 22
+/// Characters with no place in the table sort after all that have one.
+const OTHER: u32 = 0xffc00000
+
+fn slot(c: u32) -> u64 {
+    if c < 0x250 { return c.to_u64() }
+    if c >= 0x2000 && c < 0x2070 { return (c - 0x2000 + 0x250).to_u64() }
+    if c >= 0x20a0 && c < 0x20c1 { return (c - 0x20a0 + 0x2c0).to_u64() }
+    std.u64.MAX
+}
+
+pub fn Collator.new(move locale: Locale, o: CollatorOptions) -> Collator fails { BadOption } {
+    let weights = Vec.filled<u32>(SLOTS, 0)
+    let primary: u32 = 1
+    let form: u32 = 0
+    let accent: u32 = 0
+    let first_digit: u32 = 0
+    let first_symbol: u32 = 0
+    let first_currency: u32 = 0
+    for w in COLLATION {
+        if w == 0 {
+            primary += 1
+            form = 0
+            accent = 0
+            continue
+        }
+        let c = (w & 0x3fff).to_u32()
+        let level = w >> 14
+        if level == 1 {
+            form += 1
+        } else if level == 2 {
+            // Pairs like `ø Ø` share an accent and differ in case.
+            let lower: u32 = std.text.lower_char(std.text.Char(c))
+            if lower == c || accent == 0 { accent += 1 }
+            form = if lower == c { 0 } else { 1 }
+        }
+        if c == '0' { first_digit = primary }
+        if c == '`' { first_symbol = primary }
+        if c == 0xa4 { first_currency = primary }
+        weights[slot(c)] = primary << 16 | accent << 8 | form
+    }
+    let marks = Vec.filled<u8>(0x70, 0)
+    let rank: u8 = 0
+    for m in MARK_ORDER {
+        rank += 1
+        marks[(m - 0x300).to_u64()] = rank
+    }
+    Collator {
+        locale, weights, marks, first_digit, first_symbol, first_currency,
+        usage: one_of(o.usage ?? "sort", ["sort", "search"], "Collator", "usage")?,
+        sensitivity: one_of(o.sensitivity ?? "variant", ["base", "accent", "case", "variant"], "Collator", "sensitivity")?,
+        ignore_punctuation: o.ignore_punctuation ?? false, numeric: o.numeric ?? false,
+        case_first: one_of(o.case_first ?? "false", ["upper", "lower", "false"], "Collator", "caseFirst")?,
+    }
+}
+
+/// One sortable unit of a string.
+@derive(Copy)
+struct Weight {
+    primary: u32
+    /// 1 for a plain letter, more for accents; an accent of its own has no primary weight.
+    accent: u32
+    form: u32
+}
+
+pub fn Collator.compare(c: Collator, a: jslib.Subject, b: jslib.Subject) -> Ordering {
+    if a is .Latin1(x) && !c.numeric && !c.ignore_punctuation && c.case_first != "upper" {
+        if b is .Latin1(y) { if c.quick(x, y) is .Some(r) { return r } }
+    }
+    let x = c.weigh(a)
+    let y = c.weigh(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        while i < x.len() && x[i].primary == 0 { i += 1 }
+        while j < y.len() && y[j].primary == 0 { j += 1 }
+        if i == x.len() || j == y.len() { break }
+        if x[i].primary != y[j].primary { return x[i].primary.cmp(y[j].primary) }
+        i += 1
+        j += 1
+    }
+    if i < x.len() { return .Greater }
+    if j < y.len() { return .Less }
+    if c.sensitivity == "accent" || c.sensitivity == "variant" {
+        for k in 0..std.num.min(x.len(), y.len()) { if x[k].accent != y[k].accent { return x[k].accent.cmp(y[k].accent) } }
+        if x.len() != y.len() { return x.len().cmp(y.len()) }
+    }
+    if c.sensitivity == "base" || c.sensitivity == "accent" { return .Equal }
+    i = 0
+    j = 0
+    loop {
+        while i < x.len() && x[i].primary == 0 { i += 1 }
+        while j < y.len() && y[j].primary == 0 { j += 1 }
+        if i == x.len() || j == y.len() { return .Equal }
+        if x[i].form != y[j].form { return x[i].form.cmp(y[j].form) }
+        i += 1
+        j += 1
+    }
+}
+
+/// Compares ASCII text without building weights; `.None` when there is anything else in it.
+fn Collator.quick(c: Collator, x: [u8], y: [u8]) -> Option<Ordering> {
+    let case: Ordering = .Equal
+    let i: u64 = 0
+    let j: u64 = 0
+    let w: [u32] = c.weights.view_of()
+    loop {
+        while i < x.len() && x[i] < 128 && w[x[i].to_u64()] == 0 { i += 1 }
+        while j < y.len() && y[j] < 128 && w[y[j].to_u64()] == 0 { j += 1 }
+        if i == x.len() || j == y.len() { break }
+        if x[i] > 127 || y[j] > 127 { return .None }
+        let p = w[x[i].to_u64()]
+        let q = w[y[j].to_u64()]
+        if p != q {
+            if p >> 16 != q >> 16 {
+                // An accent further on can't undo this, but could follow in either text.
+                return .Some((p >> 16).cmp(q >> 16))
+            }
+            if case == .Equal { case = p.cmp(q) }
+        }
+        i += 1
+        j += 1
+    }
+    for k in i..x.len() { if x[k] > 127 { return .None } }
+    for k in j..y.len() { if y[k] > 127 { return .None } }
+    if i < x.len() { return .Some(.Greater) }
+    if j < y.len() { return .Some(.Less) }
+    .Some(if c.sensitivity == "base" || c.sensitivity == "accent" { .Equal } else { case })
+}
+
+fn Collator.weigh(c: Collator, s: jslib.Subject) -> Vec<Weight> {
+    let points: Vec<u32> = []
+    match s {
+        .Latin1(b) => for x in b { spell_out(mut points, x.to_u32()) },
+        .Utf16(w) => {
+            let i: u64 = 0
+            while i < w.len() {
+                let p = jslib.code_point_at(w, i)
+                i += if p >= 0x10000 { 2 } else { 1 }
+                spell_out(mut points, p)
+            }
+        },
+    }
+    let out = Vec.with_capacity<Weight>(points.len())
+    let i: u64 = 0
+    while i < points.len() {
+        let p = points[i]
+        if c.numeric && p >= '0' && p <= '9' {
+            // A number weighs its length and then its digits, without leading zeros.
+            while i + 1 < points.len() && points[i] == '0' && points[i + 1] >= '0' && points[i + 1] <= '9' { i += 1 }
+            let end = i
+            while end < points.len() && points[end] >= '0' && points[end] <= '9' { end += 1 }
+            out.push(Weight { primary: c.first_digit << STEP | (end - i).to_u32() + 1, accent: 1, form: 0 })
+            while i < end {
+                out.push(Weight { primary: points[i] + 1, accent: 1, form: 0 })
+                i += 1
+            }
+            continue
+        }
+        i += 1
+        if p >= 0x300 && p < 0x370 {
+            let rank = c.marks[(p - 0x300).to_u64()]
+            if rank > 0 { out.push(Weight { primary: 0, accent: rank.to_u32() + 1, form: 0 }) }
+            continue
+        }
+        let k = slot(p)
+        if k != std.u64.MAX {
+            let w = c.weights[k]
+            if w == 0 || (c.ignore_punctuation && w >> 16 < c.first_symbol) { continue }
+            let form = w & 255
+            if c.case_first == "upper" && form < 2 { form = 1 - form }
+            out.push(Weight { primary: (w >> 16) << STEP, accent: if w >> 8 & 255 > 0 { 200 + (w >> 8 & 255) } else { 1 }, form })
+            continue
+        }
+        if is_picture(p) {
+            // Emoji and other signs come after punctuation and before currency signs and digits.
+            out.push(Weight { primary: ((c.first_currency - 1) << STEP) + 0x1000 + p, accent: 1, form: 0 })
+            continue
+        }
+        let lower: u32 = if p >= 0xd800 && p < 0xe000 { p } else { std.text.lower_char(std.text.Char(p)) }
+        let upper: u32 = if lower == p { 0 } else { 1 }
+        out.push(Weight { primary: OTHER + lower, accent: 1, form: if c.case_first == "upper" { 1 - upper } else { upper } })
+    }
+    out
+}
+
+fn is_picture(c: u32) -> bool { (c >= 0x2100 && c < 0x2c00) || (c >= 0x3000 && c < 0x3040) || (c >= 0x1f000 && c < 0x1fb00) }
+
+/// Appends a character as the letters and accents it stands for.
+fn spell_out(mut out: Vec<u32>, c: u32) {
+    if c < 0xc0 {
+        if c >= 0xbc && c <= 0xbe {
+            // Fractions read as their digits around a slash.
+            out.push(if c == 0xbe { '3' } else { '1' })
+            out.push(0x2044)
+            out.push(if c == 0xbd { '2' } else { '4' })
+        } else {
+            out.push(c)
+        }
+        return
+    }
+    if c == 0x2025 || c == 0x2026 {
+        for _ in 0x2024..=c { out.push('.') }
+        return
+    }
+    let pair: (u32, u32) = match c {
+        0xe6 => ('a', 'e'),
+        0xc6 => ('A', 'E'),
+        0x153 => ('o', 'e'),
+        0x152 => ('O', 'E'),
+        0xdf => ('s', 's'),
+        0x133 => ('i', 'j'),
+        0x132 => ('I', 'J'),
+        _ => (0, 0),
+    }
+    if pair.0 != 0 {
+        // A light accent keeps `æ` after `ae` when nothing else differs.
+        out.push(pair.0)
+        out.push(0x335)
+        out.push(pair.1)
+        return
+    }
+    if c >= 0xd800 && c < 0xe000 {
+        out.push(c)
+        return
+    }
+    match std.text.decompose(std.text.Char(c)) {
+        .None => out.push(c),
+        .Some(.Single(a)) => spell_out(mut out, a),
+        .Some(.Pair(a, b)) => {
+            spell_out(mut out, a)
+            let mark: u32 = b
+            out.push(mark)
+        },
+    }
+}

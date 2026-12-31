@@ -4,7 +4,8 @@ namespace jslib.intl
 const DASH: str = "\u{2009}\u{2013}\u{2009}"
 
 pub fn DateTimeFormat.format_range(f: DateTimeFormat, from: f64, to: f64) -> str {
-    join_parts(f.format_range_to_parts(from, to)).replace("\u{202f}", " ")
+    // Unlike `format`, this keeps the narrow space before AM and PM.
+    join_parts(f.format_range_to_parts(from, to))
 }
 
 /// Formats a pair of valid times, writing what they share once. Each part's source says whether it

@@ -47,3 +47,53 @@ const RELATIVE: [str; 3] = [
     "second-short|# sec ago|# sec ago|in # sec|in # sec||now|;second-narrow|# sec ago|# sec ago|in # sec|in # sec||now|;minute-short|# min ago|# min ago|in # min|in # min||this minute|;minute-narrow|# min ago|# min ago|in # min|in # min||this minute|;hour-short|# hr ago|# hr ago|in # hr|in # hr||this hour|;hour-narrow|# hr ago|# hr ago|in # hr|in # hr||this hour|;day-narrow|# day ago|# days ago|in # day|in # days|yesterday|today|tomorrow;week-short|# wk ago|# wk ago|in # wk|in # wk|last wk|this wk|next wk;week-narrow|# wk ago|# wk ago|in # wk|in # wk|last wk|this wk|next wk;month-short|# mo ago|# mo ago|in # mo|in # mo|last mo|this mo|next mo;month-narrow|# mo ago|# mo ago|in # mo|in # mo|last mo|this mo|next mo;quarter-short|# qtr ago|# qtr ago|in # qtr|in # qtr|last qtr.|this qtr.|next qtr.;quarter-narrow|# qtr ago|# qtr ago|in # qtr|in # qtr|last qtr.|this qtr.|next qtr.;year-short|# yr ago|# yr ago|in # yr|in # yr|last yr|this yr|next yr;year-narrow|# yr ago|# yr ago|in # yr|in # yr|last yr|this yr|next yr",
     "second-short|# sec ago|# sec ago|in # sec|in # sec||now|;second-narrow|# sec ago|# sec ago|in # sec|in # sec||now|;minute-short|# min ago|# min ago|in # min|in # min||this minute|;minute-narrow|# min ago|# min ago|in # min|in # min||this minute|;hour-short|# hr ago|# hr ago|in # hr|in # hr||this hour|;hour-narrow|# hr ago|# hr ago|in # hr|in # hr||this hour|;day-narrow|# day ago|# days ago|in # day|in # days|yesterday|today|tomorrow;week-short|# wk ago|# wk ago|in # wk|in # wk|last wk|this wk|next wk;week-narrow|# wk ago|# wk ago|in # wk|in # wk|last wk|this wk|next wk;month-short|# mo ago|# mo ago|in # mo|in # mo|last mo|this mo|next mo;month-narrow|# mo ago|# mo ago|in # mo|in # mo|last mo|this mo|next mo;quarter-short|# qtr ago|# qtr ago|in # qtr|in # qtr|last qtr.|this qtr.|next qtr.;quarter-narrow|# qtr ago|# qtr ago|in # qtr|in # qtr|last qtr.|this qtr.|next qtr.;year-short|# yr ago|# yr ago|in # yr|in # yr|last yr|this yr|next yr;year-narrow|# yr ago|# yr ago|in # yr|in # yr|last yr|this yr|next yr",
 ]
+
+/// Characters in sorting order; 0 separates those that differ in more than accent and case. The top two bits:
+/// 1 differs from the first of its group in case or form, 2 in accent.
+const COLLATION: [u16; 683] = [
+    9, 0, 10, 0, 11, 0, 12, 0, 13, 0, 133, 0, 8232, 0, 8233, 0, 32, 24578, 24579, 24580,
+    24581, 24582, 24584, 24585, 24586, 24671, 16544, 24583, 24623, 0, 8254, 0, 95, 0, 8215, 0, 45, 0, 8208, 24593,
+    0, 8210, 0, 8211, 0, 8212, 0, 8213, 0, 8275, 0, 44, 0, 59, 0, 8271, 0, 58, 0, 33,
+    0, 8252, 0, 8265, 0, 161, 0, 63, 0, 8264, 0, 8263, 0, 191, 0, 8253, 0, 46, 24612, 0,
+    8229, 0, 8230, 0, 183, 0, 8277, 0, 8278, 0, 8280, 0, 8281, 0, 8282, 0, 8283, 0, 8284, 0,
+    8285, 0, 8286, 0, 39, 40984, 40985, 40986, 40987, 0, 8249, 0, 8250, 0, 34, 40988, 40989, 40990, 40991, 0,
+    171, 0, 187, 0, 40, 0, 41, 0, 91, 0, 93, 0, 123, 0, 125, 0, 8261, 0, 8262, 0,
+    8214, 0, 167, 0, 182, 0, 8267, 0, 64, 0, 42, 0, 8270, 0, 8273, 0, 47, 0, 92, 0,
+    38, 0, 8266, 0, 35, 0, 37, 0, 8240, 0, 8241, 0, 8224, 0, 8225, 0, 8226, 0, 8227, 0,
+    8231, 0, 8259, 0, 8268, 0, 8269, 0, 8242, 0, 8243, 0, 8244, 0, 8279, 0, 8245, 0, 8246, 0,
+    8247, 0, 8248, 0, 8251, 0, 8255, 0, 8276, 0, 8256, 0, 8272, 0, 8257, 0, 8258, 0, 96, 0,
+    180, 0, 94, 0, 175, 0, 168, 0, 184, 0, 176, 0, 169, 0, 174, 0, 43, 0, 177, 0,
+    247, 0, 215, 0, 60, 0, 61, 0, 62, 0, 172, 0, 124, 0, 166, 0, 126, 0, 8274, 0,
+    8260, 0, 164, 0, 162, 0, 36, 0, 163, 0, 165, 0, 8352, 0, 8353, 0, 8354, 0, 8355, 0,
+    8356, 0, 8357, 0, 8358, 0, 8361, 0, 8362, 0, 8363, 0, 8364, 0, 8365, 0, 8366, 0, 8367, 0,
+    8368, 0, 8369, 0, 8370, 0, 8371, 0, 8372, 0, 8373, 0, 8374, 0, 8375, 0, 8376, 0, 8377, 0,
+    8378, 0, 8379, 0, 8380, 0, 8381, 0, 8382, 0, 8383, 0, 8384, 0, 48, 0, 49, 16569, 0, 189,
+    0, 188, 0, 50, 16562, 0, 51, 16563, 0, 190, 0, 52, 0, 53, 0, 54, 0, 55, 0, 56,
+    0, 57, 0, 97, 16449, 16554, 0, 230, 16582, 0, 570, 0, 98, 16450, 0, 384, 16963, 0, 385, 0,
+    387, 16770, 0, 99, 16451, 0, 572, 16955, 0, 392, 16775, 0, 100, 16452, 33041, 33040, 33008, 32976, 0, 568,
+    0, 499, 16882, 16881, 33222, 33221, 33220, 0, 393, 0, 394, 0, 396, 16779, 0, 545, 0, 101, 16453, 0,
+    583, 16966, 0, 477, 16782, 0, 399, 0, 400, 0, 102, 16454, 0, 402, 16785, 0, 103, 16455, 0, 485,
+    16868, 0, 403, 0, 404, 0, 419, 16802, 0, 104, 16456, 33063, 33062, 0, 405, 16886, 0, 105, 16457, 0,
+    307, 16690, 0, 305, 0, 407, 0, 406, 0, 106, 16458, 0, 567, 0, 585, 16968, 0, 107, 16459, 0,
+    409, 16792, 0, 108, 16460, 33090, 33089, 33088, 33087, 0, 457, 16840, 16839, 0, 410, 16957, 0, 564, 0, 411,
+    0, 109, 16461, 0, 110, 16462, 0, 460, 16843, 16842, 0, 413, 0, 414, 16928, 0, 565, 0, 331, 16714,
+    0, 111, 16463, 16570, 33016, 32984, 0, 339, 16722, 0, 390, 0, 415, 0, 547, 16930, 0, 112, 16464, 0,
+    8359, 0, 421, 16804, 0, 113, 16465, 0, 569, 0, 587, 16970, 0, 312, 0, 114, 16466, 0, 8360, 0,
+    422, 0, 589, 16972, 0, 115, 16467, 33151, 0, 223, 0, 575, 0, 425, 0, 426, 0, 116, 16468, 0,
+    446, 0, 359, 16742, 0, 574, 0, 427, 0, 429, 16812, 0, 430, 0, 566, 0, 117, 16469, 0, 580,
+    0, 412, 0, 433, 0, 118, 16470, 0, 434, 0, 581, 0, 119, 16471, 0, 120, 16472, 0, 121, 16473,
+    0, 591, 16974, 0, 436, 16819, 0, 541, 16924, 0, 122, 16474, 0, 397, 0, 438, 16821, 0, 549, 16932,
+    0, 576, 0, 439, 0, 441, 16824, 0, 442, 0, 254, 16606, 0, 447, 16887, 0, 443, 0, 424, 16807,
+    0, 445, 16828, 0, 389, 16772, 0, 578, 16961, 0, 329, 0, 448, 0, 449, 0, 450, 0, 451, 0,
+    181, 0, 8293,
+]
+
+/// Combining accents from lightest to heaviest.
+const MARK_ORDER: [u16; 107] = [
+    818, 787, 788, 769, 768, 774, 770, 780, 778, 834, 776, 779, 771, 775, 824, 807, 808, 772, 781, 782,
+    786, 789, 794, 829, 830, 831, 838, 842, 843, 844, 848, 849, 850, 855, 859, 861, 862, 790, 791, 792,
+    793, 796, 797, 798, 799, 800, 809, 810, 811, 812, 815, 819, 826, 827, 828, 839, 840, 841, 845, 846,
+    851, 852, 853, 854, 857, 858, 860, 863, 866, 822, 823, 821, 773, 777, 783, 784, 785, 795, 801, 802,
+    803, 804, 805, 806, 813, 814, 816, 817, 820, 825, 837, 856, 864, 865, 867, 872, 873, 868, 874, 869,
+    875, 870, 876, 877, 871, 878, 879,
+]

@@ -77,6 +77,30 @@ perLocale('RELATIVE', 'For each unit and style: `past one|past other|future one|
     return [f.format(-1, u), f.format(-2, u), f.format(1, u), f.format(2, u)].map(x => x.replace(/\d/, '#')).concat([-1, 0, 1].map(v => { const x = a.format(v, u); return /\d/.test(x) ? '' : x; })).join('|');
   });
 
+// Collation. Every sortable character of the Latin and punctuation blocks, grouped by primary weight.
+{
+  const strict = new Intl.Collator('en'), base = new Intl.Collator('en', { sensitivity: 'base' }), accent = new Intl.Collator('en', { sensitivity: 'accent' });
+  const chars = [];
+  for (const [a, b] of [[1, 0x250], [0x2000, 0x2070], [0x20a0, 0x20c1]]) for (let i = a; i < b; i++) chars.push(String.fromCharCode(i));
+  const whole = chars.filter(c => c.normalize('NFD') === c && strict.compare(c, '') !== 0).sort(strict.compare);
+  const words = [];
+  let first = '';
+  for (const c of whole) {
+    const same = first && base.compare(first, c) === 0;
+    if (!same) { if (first) words.push(0); first = c; }
+    words.push(c.charCodeAt(0) | (same ? accent.compare(first, c) ? 2 : 1 : 0) << 14);
+  }
+  const numbers = (name, doc, l) => {
+    text += `/// ${doc}\nconst ${name}: [u16; ${l.length}] = [\n`;
+    for (let i = 0; i < l.length; i += 20) text += '    ' + l.slice(i, i + 20).join(', ') + ',\n';
+    text += ']\n\n';
+  };
+  numbers('COLLATION', 'Characters in sorting order; 0 separates those that differ in more than accent and case. The top two bits:\n/// 1 differs from the first of its group in case or form, 2 in accent.', words);
+  const marks = [];
+  for (let i = 0x300; i < 0x370; i++) { const c = String.fromCharCode(i); if (c.normalize('NFD') === c && strict.compare('a' + c, 'a') !== 0) marks.push(c); }
+  numbers('MARK_ORDER', 'Combining accents from lightest to heaviest.', marks.sort((x, y) => strict.compare('a' + x, 'a' + y)).map(c => c.charCodeAt(0)));
+}
+
 const out = path.join(__dirname, '../pkg/jslib/intl');
 fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, 'tables.blood'), text.trimEnd() + '\n');

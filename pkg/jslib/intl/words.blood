@@ -1,0 +1,120 @@
+namespace jslib.intl
+
+/// `Intl.PluralRules`: `one` or `other`, and for ordinals also `two` and `few` (1st, 2nd, 3rd, 4th).
+pub struct PluralRules {
+    pub ordinal: bool
+    /// Decides which digits show, as `1.0` is `other` where `1` is `one`.
+    pub digits: NumberFormat
+}
+
+/// `kind` is `"cardinal"` or `"ordinal"`; only the digit options of `o` count.
+pub fn PluralRules.new(move locale: Locale, kind: str, o: NumberOptions) -> PluralRules fails { BadOption } {
+    let k = one_of(kind, ["cardinal", "ordinal"], "PluralRules", "type")?
+    PluralRules { ordinal: k == "ordinal", digits: NumberFormat.new(move locale, o)? }
+}
+
+pub fn PluralRules.select(p: PluralRules, x: f64) -> str {
+    let q = Quantity.of(.Number(x))
+    if q.special != 0 { return "other" }
+    p.digits.round(mut q.d, q.negative)
+    let d = p.digits.lay_out(q.d)
+    if !p.ordinal { return if d.fraction.is_empty() && is_one(d.whole) { "one" } else { "other" } }
+    if q.d.digits.len().to_i64() > q.d.point { return "other" }
+    let n = d.whole.len()
+    if n > 1 && d.whole.byte(n - 2) == '1' { return "other" }
+    match d.whole.byte(n - 1) {
+        '1' => "one",
+        '2' => "two",
+        '3' => "few",
+        _ => "other",
+    }
+}
+
+/// What `resolvedOptions().pluralCategories` lists.
+pub fn PluralRules.categories(p: PluralRules) -> Vec<str> { if p.ordinal { ["few", "one", "two", "other"] } else { ["one", "other"] } }
+
+/// `Intl.RelativeTimeFormat`.
+pub struct RelativeTimeFormat {
+    pub locale: Locale
+    pub style: str
+    pub numeric: str
+    priv digits: NumberFormat
+}
+
+pub fn RelativeTimeFormat.new(move locale: Locale, style: Option<str>, numeric: Option<str>) -> RelativeTimeFormat fails { BadOption } {
+    let service = "RelativeTimeFormat"
+    let s = one_of(style ?? "long", ["long", "short", "narrow"], service, "style")?
+    let n = one_of(numeric ?? "always", ["always", "auto"], service, "numeric")?
+    let digits = NumberFormat.new(Locale { tag: locale.tag.clone(), area: locale.area }, NumberOptions {})?
+    RelativeTimeFormat { locale, style: s, numeric: n, digits }
+}
+
+/// The unit without a plural `s`; fails with the RangeError for one that isn't known.
+fn relative_unit(unit: str, method: str) -> str fails { BadOption } {
+    let one = if unit.ends_with("s") { unit[..unit.len() - 1].clone() } else { unit.clone() }
+    match one {
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year" => one,
+        _ => fail BadOption { message: "Invalid unit argument for Intl.RelativeTimeFormat.prototype.$method() '$unit'" },
+    }
+}
+
+pub fn RelativeTimeFormat.format(f: RelativeTimeFormat, value: f64, unit: str) -> str fails { BadOption } {
+    join_parts(f.build(value, unit, "format")?)
+}
+
+/// Number parts carry the unit in `source`: a script sees it as the part's `unit`.
+pub fn RelativeTimeFormat.format_to_parts(f: RelativeTimeFormat, value: f64, unit: str) -> Vec<Part> fails { BadOption } {
+    f.build(value, unit, "formatToParts")?
+}
+
+fn RelativeTimeFormat.build(f: RelativeTimeFormat, value: f64, unit: str, method: str) -> Vec<Part> fails { BadOption } {
+    if !value.is_finite() {
+        fail BadOption { message: "Value need to be finite number for Intl.RelativeTimeFormat.prototype.$method()" }
+    }
+    let u = relative_unit(unit, method)?
+    let text = lookup(RELATIVE, f.locale.area, "$u-${f.style}") ?? []
+    let out: Vec<Part> = []
+    if f.numeric == "auto" && (value == 0.0 || value.abs() == 1.0) {
+        let word = text[(value.to_i64() + 5).to_u64()].clone()
+        if word.len() > 0 {
+            push(mut out, "literal", word)
+            return out
+        }
+    }
+    let past = value < 0.0 || (value == 0.0 && 1.0 / value < 0.0)
+    let number = f.digits.format_to_parts(.Number(value.abs()))
+    let one = number.len() == 1 && number[0].text == "1"
+    let pattern = text[if past { if one { 0 } else { 1 } } else if one { 2 } else { 3 }].clone()
+    let at = pattern.find("#") ?? 0
+    if at > 0 { push(mut out, "literal", pattern[..at].clone()) }
+    for p in mut number { p.source = u.clone() }
+    out.append_move(number)
+    if at + 1 < pattern.len() { push(mut out, "literal", pattern[at + 1..].clone()) }
+    out
+}
+
+/// `Intl.ListFormat`. `kind` is what scripts call `type`.
+pub struct ListFormat {
+    pub locale: Locale
+    pub kind: str
+    pub style: str
+}
+
+pub fn ListFormat.new(move locale: Locale, kind: Option<str>, style: Option<str>) -> ListFormat fails { BadOption } {
+    let k = one_of(kind ?? "conjunction", ["conjunction", "disjunction", "unit"], "ListFormat", "type")?
+    let s = one_of(style ?? "long", ["long", "short", "narrow"], "ListFormat", "style")?
+    ListFormat { locale, kind: k, style: s }
+}
+
+/// What to put before item `i` of `n`. Items belong to the script and may hold lone surrogates, so
+/// this gives only the glue.
+pub fn ListFormat.before(f: ListFormat, i: u64, n: u64) -> str {
+    if i == 0 { return "" }
+    let area = f.locale.area
+    if f.kind == "unit" { return if f.style == "narrow" { " " } else { ", " } }
+    let word = if f.kind == "disjunction" { "or" } else if f.style == "short" && area == .Us { "&" } else { "and" }
+    let bare = f.kind == "conjunction" && f.style == "narrow"
+    if i + 1 < n { return ", " }
+    if bare && (area != .In || n == 2) { return ", " }
+    if n > 2 && (area == .Us || bare) { ", $word " } else { " $word " }
+}

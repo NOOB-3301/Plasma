@@ -1,0 +1,231 @@
+namespace jslib.intl
+
+priv fn num(tag: str, o: NumberOptions, v: f64) -> str {
+    let f = NumberFormat.new(Locale.pick([tag.clone()]), o) catch { BadOption { message, .. } => return "error: $message" }
+    f.format(.Number(v))
+}
+
+priv fn date(tag: str, o: DateOptions, t: f64) -> str {
+    let f = DateTimeFormat.new(Locale.pick([tag.clone()]), jslib.date.Zone.utc(), o, .Any) catch { BadOption { message, .. } => return "error: $message" }
+    f.format(t)
+}
+
+priv fn span(tag: str, o: DateOptions, t: f64, u: f64) -> str {
+    let f = DateTimeFormat.new(Locale.pick([tag.clone()]), jslib.date.Zone.utc(), o, .Any) catch { BadOption { message, .. } => return "error: $message" }
+    f.format_range(t, u)
+}
+
+test "numbers read as in a browser" {
+    assert num("en-US", NumberOptions {  }, 1234567.891) == "1,234,567.891"
+    assert num("en-IN", NumberOptions {  }, 1234567.891) == "12,34,567.891"
+    assert num("en-GB", NumberOptions {  }, -0.0) == "-0"
+    assert num("en-US", NumberOptions {  }, 1.0005) == "1.001"
+    assert num("en-US", NumberOptions { max_fraction: .Some(2.0) }, 1.005) == "1.01"
+    assert num("en-US", NumberOptions {  }, std.f64.NAN) == "NaN"
+    assert num("en-US", NumberOptions {  }, std.f64.NEG_INFINITY) == "-\u{221e}"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("USD") }, -1234.5) == "-$$1,234.50"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("usd"), currency_sign: .Some("accounting") }, -1234.5) == "($$1,234.50)"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("EUR") }, 5.0) == "\u{20ac}5.00"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("JPY") }, 1234.5) == "\u{a5}1,235"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("INR") }, 10000000.0) == "\u{20b9}10,000,000.00"
+    assert num("en-IN", NumberOptions { style: .Some("currency"), currency: .Some("INR") }, 10000000.0) == "\u{20b9}1,00,00,000.00"
+    assert num("en-GB", NumberOptions { style: .Some("currency"), currency: .Some("USD") }, 1.0) == "US$$1.00"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("CHF") }, 12.0) == "CHF\u{a0}12.00"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("USD"), currency_display: .Some("name") }, 1.0) == "1.00 US dollars"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("USD"), currency_display: .Some("name"), max_fraction: .Some(0.0) }, 1.0) == "1 US dollar"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("CAD"), currency_display: .Some("narrowSymbol") }, 1.0) == "$$1.00"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("GBP"), currency_display: .Some("code") }, 1.0) == "GBP\u{a0}1.00"
+    assert num("en-US", NumberOptions { style: .Some("currency"), currency: .Some("USD"), max_fraction: .Some(0.0) }, 1234.5) == "$$1,235"
+    assert num("en-US", NumberOptions { style: .Some("percent") }, 0.256) == "26%"
+    assert num("en-US", NumberOptions { style: .Some("percent"), min_fraction: .Some(1.0) }, 0.256) == "25.6%"
+    assert num("en-US", NumberOptions { style: .Some("unit"), unit: .Some("kilometer-per-hour") }, 50.0) == "50 km/h"
+    assert num("en-US", NumberOptions { style: .Some("unit"), unit: .Some("liter"), unit_display: .Some("long") }, 16.0) == "16 liters"
+    assert num("en-US", NumberOptions { style: .Some("unit"), unit: .Some("mile"), unit_display: .Some("long") }, 1.0) == "1 mile"
+    assert num("en-US", NumberOptions { style: .Some("unit"), unit: .Some("byte"), unit_display: .Some("narrow") }, 3.0) == "3B"
+    assert num("en-GB", NumberOptions { style: .Some("unit"), unit: .Some("celsius") }, -3.5) == "-3.5\u{b0}C"
+    assert num("en-US", NumberOptions { notation: .Some("compact") }, 1234.0) == "1.2K"
+    assert num("en-US", NumberOptions { notation: .Some("compact") }, 999999.0) == "1M"
+    assert num("en-US", NumberOptions { notation: .Some("compact"), compact_display: .Some("long") }, 1500000000.0) == "1.5 billion"
+    assert num("en-GB", NumberOptions { notation: .Some("compact") }, 1500000.0) == "1.5m"
+    assert num("en-IN", NumberOptions { notation: .Some("compact") }, 150000.0) == "1.5L"
+    assert num("en-IN", NumberOptions { notation: .Some("compact"), compact_display: .Some("long") }, 25000000.0) == "2.5\u{202f}crore"
+    assert num("en-US", NumberOptions { notation: .Some("compact"), style: .Some("currency"), currency: .Some("USD") }, 1234567.0) == "$$1.2M"
+    assert num("en-US", NumberOptions { notation: .Some("scientific") }, 123456.0) == "1.235E5"
+    assert num("en-US", NumberOptions { notation: .Some("engineering") }, -0.000123) == "-123E-6"
+    assert num("en-US", NumberOptions { min_fraction: .Some(2.0) }, 3.0) == "3.00"
+    assert num("en-US", NumberOptions { max_significant: .Some(3.0) }, 123456.0) == "123,000"
+    assert num("en-US", NumberOptions { min_significant: .Some(5.0) }, 1.5) == "1.5000"
+    assert num("en-US", NumberOptions { min_integer: .Some(3.0) }, 5.0) == "005"
+    assert num("en-US", NumberOptions { sign_display: .Some("exceptZero") }, 0.0) == "0"
+    assert num("en-US", NumberOptions { sign_display: .Some("always") }, 5.0) == "+5"
+    assert num("en-US", NumberOptions { use_grouping: .Some("false") }, 12345.0) == "12345"
+    assert num("en-US", NumberOptions { use_grouping: .Some("min2") }, 1234.0) == "1234"
+    assert num("en-US", NumberOptions { rounding_mode: .Some("halfEven"), max_fraction: .Some(0.0) }, 2.5) == "2"
+    assert num("en-US", NumberOptions { rounding_mode: .Some("floor"), max_fraction: .Some(0.0) }, -2.1) == "-3"
+}
+
+test "bad number options" {
+    assert num("en", NumberOptions { style: .Some("x") }, 0.0) == "error: Value x out of range for Intl.NumberFormat options property style"
+    assert num("en", NumberOptions { style: .Some("currency") }, 0.0) == "error: Currency code is required with currency style."
+    assert num("en", NumberOptions { style: .Some("currency"), currency: .Some("US") }, 0.0) == "error: Invalid currency code : US"
+    assert num("en", NumberOptions { style: .Some("unit"), unit: .Some("smoot") }, 0.0) == "error: Invalid unit argument for Intl.NumberFormat() 'smoot'"
+    assert num("en", NumberOptions { max_fraction: .Some(101.0) }, 0.0) == "error: maximumFractionDigits value is out of range."
+    assert num("en", NumberOptions { min_fraction: .Some(5.0), max_fraction: .Some(2.0) }, 0.0) == "error: maximumFractionDigits value is out of range."
+}
+
+test "dates read as in a browser" {
+    assert date("en-US", DateOptions {  }, 1578150309070.0) == "1/4/2020"
+    assert date("en-GB", DateOptions {  }, 1578150309070.0) == "04/01/2020"
+    assert date("en-IN", DateOptions {  }, 1578150309070.0) == "4/1/2020"
+    assert date("en-US", DateOptions { date_style: .Some("full") }, 1578150309070.0) == "Saturday, January 4, 2020"
+    assert date("en-GB", DateOptions { date_style: .Some("full") }, 1578150309070.0) == "Saturday, 4 January 2020"
+    assert date("en-IN", DateOptions { date_style: .Some("full") }, 1578150309070.0) == "Saturday, 4 January 2020"
+    assert date("en-US", DateOptions { date_style: .Some("long"), time_style: .Some("short") }, 1578150309070.0) == "January 4, 2020 at 3:05 PM"
+    assert date("en-GB", DateOptions { date_style: .Some("long"), time_style: .Some("short") }, 1578150309070.0) == "4 January 2020 at 15:05"
+    assert date("en-IN", DateOptions { date_style: .Some("long"), time_style: .Some("short") }, 1578150309070.0) == "4 January 2020 at 3:05 pm"
+    assert date("en-US", DateOptions { date_style: .Some("medium") }, 1578150309070.0) == "Jan 4, 2020"
+    assert date("en-GB", DateOptions { date_style: .Some("medium") }, 1578150309070.0) == "4 Jan 2020"
+    assert date("en-IN", DateOptions { date_style: .Some("medium") }, 1578150309070.0) == "4 Jan 2020"
+    assert date("en-US", DateOptions { date_style: .Some("short"), time_style: .Some("medium") }, 1578150309070.0) == "1/4/20, 3:05:09 PM"
+    assert date("en-GB", DateOptions { date_style: .Some("short"), time_style: .Some("medium") }, 1578150309070.0) == "04/01/2020, 15:05:09"
+    assert date("en-IN", DateOptions { date_style: .Some("short"), time_style: .Some("medium") }, 1578150309070.0) == "04/01/20, 3:05:09 pm"
+    assert date("en-US", DateOptions { time_style: .Some("full") }, 1578150309070.0) == "3:05:09 PM Coordinated Universal Time"
+    assert date("en-GB", DateOptions { time_style: .Some("full") }, 1578150309070.0) == "15:05:09 Coordinated Universal Time"
+    assert date("en-IN", DateOptions { time_style: .Some("full") }, 1578150309070.0) == "3:05:09 pm Coordinated Universal Time"
+    assert date("en-US", DateOptions { year: .Some("numeric"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "Jan 4, 2020"
+    assert date("en-GB", DateOptions { year: .Some("numeric"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "4 Jan 2020"
+    assert date("en-IN", DateOptions { year: .Some("numeric"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "4 Jan 2020"
+    assert date("en-US", DateOptions { year: .Some("numeric"), month: .Some("long") }, 1578150309070.0) == "January 2020"
+    assert date("en-GB", DateOptions { year: .Some("numeric"), month: .Some("long") }, 1578150309070.0) == "January 2020"
+    assert date("en-IN", DateOptions { year: .Some("numeric"), month: .Some("long") }, 1578150309070.0) == "January 2020"
+    assert date("en-US", DateOptions { month: .Some("long"), day: .Some("numeric"), hour: .Some("numeric"), minute: .Some("2-digit") }, 1578150309070.0) == "January 4 at 3:05 PM"
+    assert date("en-GB", DateOptions { month: .Some("long"), day: .Some("numeric"), hour: .Some("numeric"), minute: .Some("2-digit") }, 1578150309070.0) == "4 January at 15:05"
+    assert date("en-IN", DateOptions { month: .Some("long"), day: .Some("numeric"), hour: .Some("numeric"), minute: .Some("2-digit") }, 1578150309070.0) == "4 January at 3:05 pm"
+    assert date("en-US", DateOptions { weekday: .Some("long") }, 1578150309070.0) == "Saturday"
+    assert date("en-GB", DateOptions { weekday: .Some("long") }, 1578150309070.0) == "Saturday"
+    assert date("en-IN", DateOptions { weekday: .Some("long") }, 1578150309070.0) == "Saturday"
+    assert date("en-US", DateOptions { weekday: .Some("short"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "Sat, Jan 4"
+    assert date("en-GB", DateOptions { weekday: .Some("short"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "Sat 4 Jan"
+    assert date("en-IN", DateOptions { weekday: .Some("short"), month: .Some("short"), day: .Some("numeric") }, 1578150309070.0) == "Sat, 4 Jan"
+    assert date("en-US", DateOptions { year: .Some("numeric"), month: .Some("2-digit"), day: .Some("2-digit") }, 1578150309070.0) == "01/04/2020"
+    assert date("en-GB", DateOptions { year: .Some("numeric"), month: .Some("2-digit"), day: .Some("2-digit") }, 1578150309070.0) == "04/01/2020"
+    assert date("en-IN", DateOptions { year: .Some("numeric"), month: .Some("2-digit"), day: .Some("2-digit") }, 1578150309070.0) == "04/01/2020"
+    assert date("en-US", DateOptions { hour: .Some("numeric") }, 1578150309070.0) == "3 PM"
+    assert date("en-GB", DateOptions { hour: .Some("numeric") }, 1578150309070.0) == "15"
+    assert date("en-IN", DateOptions { hour: .Some("numeric") }, 1578150309070.0) == "3 pm"
+    assert date("en-US", DateOptions { hour: .Some("2-digit"), minute: .Some("2-digit"), hour12: .Some(false) }, 1578150309070.0) == "15:05"
+    assert date("en-GB", DateOptions { hour: .Some("2-digit"), minute: .Some("2-digit"), hour12: .Some(false) }, 1578150309070.0) == "15:05"
+    assert date("en-IN", DateOptions { hour: .Some("2-digit"), minute: .Some("2-digit"), hour12: .Some(false) }, 1578150309070.0) == "15:05"
+    assert date("en-US", DateOptions { hour: .Some("numeric"), minute: .Some("numeric"), second: .Some("numeric"), time_zone_name: .Some("short") }, 1578150309070.0) == "3:05:09 PM UTC"
+    assert date("en-GB", DateOptions { hour: .Some("numeric"), minute: .Some("numeric"), second: .Some("numeric"), time_zone_name: .Some("short") }, 1578150309070.0) == "15:05:09 UTC"
+    assert date("en-IN", DateOptions { hour: .Some("numeric"), minute: .Some("numeric"), second: .Some("numeric"), time_zone_name: .Some("short") }, 1578150309070.0) == "3:05:09 pm UTC"
+    assert date("en-US", DateOptions { minute: .Some("numeric"), second: .Some("numeric"), fractional_digits: .Some(3.0) }, 1578150309070.0) == "05:09.070"
+    assert date("en-GB", DateOptions { minute: .Some("numeric"), second: .Some("numeric"), fractional_digits: .Some(3.0) }, 1578150309070.0) == "05:09.070"
+    assert date("en-IN", DateOptions { minute: .Some("numeric"), second: .Some("numeric"), fractional_digits: .Some(3.0) }, 1578150309070.0) == "05:09.070"
+    assert date("en-US", DateOptions { hour: .Some("numeric"), day_period: .Some("short"), hour12: .Some(true) }, 1578150309070.0) == "3 in the afternoon"
+    assert date("en-GB", DateOptions { hour: .Some("numeric"), day_period: .Some("short"), hour12: .Some(true) }, 1578150309070.0) == "3 in the afternoon"
+    assert date("en-IN", DateOptions { hour: .Some("numeric"), day_period: .Some("short"), hour12: .Some(true) }, 1578150309070.0) == "3 in the afternoon"
+    assert date("en-US", DateOptions { year: .Some("numeric"), era: .Some("short") }, 1578150309070.0) == "2020 AD"
+    assert date("en-GB", DateOptions { year: .Some("numeric"), era: .Some("short") }, 1578150309070.0) == "2020 AD"
+    assert date("en-IN", DateOptions { year: .Some("numeric"), era: .Some("short") }, 1578150309070.0) == "2020 AD"
+    assert date("en-US", DateOptions { month: .Some("narrow") }, 1578150309070.0) == "J"
+    assert date("en-GB", DateOptions { month: .Some("narrow") }, 1578150309070.0) == "J"
+    assert date("en-IN", DateOptions { month: .Some("narrow") }, 1578150309070.0) == "J"
+    assert date("en-US", DateOptions { hour: .Some("numeric"), hour_cycle: .Some("h11") }, 1578150309070.0) == "3 PM"
+    assert date("en-GB", DateOptions { hour: .Some("numeric"), hour_cycle: .Some("h11") }, 1578150309070.0) == "3 pm"
+    assert date("en-IN", DateOptions { hour: .Some("numeric"), hour_cycle: .Some("h11") }, 1578150309070.0) == "3 pm"
+}
+
+test "date ranges write shared fields once" {
+    assert span("en-US", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1578323109070.0) == "Jan 4\u{2009}\u{2013}\u{2009}6, 2020"
+    assert span("en-GB", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1578323109070.0) == "4\u{2009}\u{2013}\u{2009}6 Jan 2020"
+    assert span("en-US", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1583334309070.0) == "Jan 4\u{2009}\u{2013}\u{2009}Mar 4, 2020"
+    assert span("en-GB", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1583334309070.0) == "4 Jan\u{2009}\u{2013}\u{2009}4 Mar 2020"
+    assert span("en-US", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1612710309070.0) == "Jan 4, 2020\u{2009}\u{2013}\u{2009}Feb 7, 2021"
+    assert span("en-GB", DateOptions { date_style: .Some("medium") }, 1578150309070.0, 1612710309070.0) == "4 Jan 2020\u{2009}\u{2013}\u{2009}7 Feb 2021"
+    assert span("en-US", DateOptions {  }, 1578150309070.0, 1578236709070.0) == "1/4/2020\u{2009}\u{2013}\u{2009}1/5/2020"
+    assert span("en-GB", DateOptions {  }, 1578150309070.0, 1578236709070.0) == "04/01/2020\u{2009}\u{2013}\u{2009}05/01/2020"
+    assert span("en-US", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578150309070.0, 1578153909070.0) == "3:05\u{2009}\u{2013}\u{2009}4:05\u{202f}PM"
+    assert span("en-GB", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578150309070.0, 1578153909070.0) == "15:05\u{2013}16:05"
+    assert span("en-US", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578128709070.0, 1578150309070.0) == "9:05\u{202f}AM\u{2009}\u{2013}\u{2009}3:05\u{202f}PM"
+    assert span("en-GB", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578128709070.0, 1578150309070.0) == "09:05\u{2013}15:05"
+    assert span("en-US", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578150309070.0, 1578236709070.0) == "1/4/2020, 3:05\u{202f}PM\u{2009}\u{2013}\u{2009}1/5/2020, 3:05\u{202f}PM"
+    assert span("en-GB", DateOptions { hour: .Some("numeric"), minute: .Some("numeric") }, 1578150309070.0, 1578236709070.0) == "04/01/2020, 15:05\u{2009}\u{2013}\u{2009}05/01/2020, 15:05"
+    assert span("en-US", DateOptions { month: .Some("short"), day: .Some("numeric"), hour: .Some("numeric") }, 1578150309070.0, 1578153909070.0) == "Jan 4, 3\u{2009}\u{2013}\u{2009}4\u{202f}PM"
+    assert span("en-GB", DateOptions { month: .Some("short"), day: .Some("numeric"), hour: .Some("numeric") }, 1578150309070.0, 1578153909070.0) == "4 Jan, 15\u{2013}16"
+    assert span("en-US", DateOptions { date_style: .Some("long") }, 1578150309070.0, 1578150309070.0) == "January 4, 2020"
+    assert span("en-GB", DateOptions { date_style: .Some("long") }, 1578150309070.0, 1578150309070.0) == "4 January 2020"
+    assert span("en-US", DateOptions { year: .Some("numeric"), month: .Some("long") }, 1578150309070.0, 1583334309070.0) == "January\u{2009}\u{2013}\u{2009}March 2020"
+    assert span("en-GB", DateOptions { year: .Some("numeric"), month: .Some("long") }, 1578150309070.0, 1583334309070.0) == "January\u{2009}\u{2013}\u{2009}March 2020"
+}
+
+priv fn wanted(want: Want, o: DateOptions) -> str {
+    let f = DateTimeFormat.new(Locale.pick([]), jslib.date.Zone.utc(), o, want) catch { BadOption { message, .. } => return "error: $message" }
+    f.format(1578150309070.0)
+}
+
+test "defaults depend on the method" {
+    assert wanted(.All, DateOptions {}) == "1/4/2020, 3:05:09 PM" && wanted(.Date, DateOptions {}) == "1/4/2020" && wanted(.Time, DateOptions {}) == "3:05:09 PM"
+    assert wanted(.Date, DateOptions { hour: .Some("numeric") }) == "1/4/2020, 3 PM" && wanted(.All, DateOptions { hour: .Some("numeric") }) == "3 PM"
+    assert wanted(.Date, DateOptions { time_style: .Some("short") }) == "error: Invalid option : timeStyle"
+    assert wanted(.Any, DateOptions { date_style: .Some("short"), year: .Some("numeric") }).starts_with("error")
+}
+
+test "parts" {
+    let f = NumberFormat.new(Locale.pick(["en-US"]), NumberOptions { style: .Some("currency"), currency: .Some("USD") })?
+    let text: str = ""
+    for p in f.format_to_parts(.Number(-1234.5)) { text.push("${p.kind}=${p.text} ") }
+    assert text == "minusSign=- currency=$$ integer=1 group=, integer=234 decimal=. fraction=50 "
+    assert f.format(.Text("12345678901234567890")) == "$$12,345,678,901,234,567,890.00"
+    let d = DateTimeFormat.new(Locale.pick(["en-US"]), jslib.date.Zone.utc(), DateOptions { time_style: .Some("short") }, .Any)?
+    text = ""
+    for p in d.format_to_parts(1578150309070.0) { text.push("${p.kind}=${p.text} ") }
+    // Browsers keep the narrow space here and only here.
+    assert text == "hour=3 literal=: minute=05 literal=\u{202f} dayPeriod=PM "
+}
+
+test "locales" {
+    assert Locale.pick(["fr-FR", "en-GB"]).tag == "en-GB" && Locale.pick(["de"]).tag == "en-US" && Locale.pick(["en-AU"]).tag == "en"
+    assert canonical_tag("EN-us") == .Some("en-US") && canonical_tag("zh-hant-tw") == .Some("zh-Hant-TW") && canonical_tag("en_US") is .None
+    assert canonical_tag("en-US-u-hc-h23") == .Some("en-US-u-hc-h23") && canonical_tag("") is .None && canonical_tag("i") is .None
+    assert unicode_keyword("en-US-u-hc-h23-nu-latn", "hc") == .Some("h23") && unicode_keyword("en-US", "hc") is .None
+}
+
+test "plurals, relative time and lists" {
+    let c = PluralRules.new(Locale.pick([]), "cardinal", NumberOptions {})?
+    let r = PluralRules.new(Locale.pick([]), "ordinal", NumberOptions {})?
+    assert c.select(1.0) == "one" && c.select(0.0) == "other" && c.select(1.5) == "other" && c.select(-1.0) == "one"
+    assert r.select(21.0) == "one" && r.select(12.0) == "other" && r.select(2.0) == "two" && r.select(103.0) == "few"
+    let auto = RelativeTimeFormat.new(Locale.pick([]), .None, .Some("auto"))?
+    assert auto.format(-1.0, "day")? == "yesterday" && auto.format(2.0, "days")? == "in 2 days" && auto.format(-1000.0, "week")? == "1,000 weeks ago"
+    assert auto.format(1.0, "hour")? == "in 1 hour" && (try auto.format(1.0, "eon")) is .Err(_) && (try auto.format(std.f64.NAN, "day")) is .Err(_)
+    let short = RelativeTimeFormat.new(Locale.pick([]), .Some("narrow"), .None)?
+    assert short.format(-3.0, "month")? == "3mo ago"
+    let us = ListFormat.new(Locale.pick([]), .None, .None)?
+    let gb = ListFormat.new(Locale.pick(["en-GB"]), .Some("disjunction"), .None)?
+    assert us.before(2, 3) == ", and " && us.before(1, 2) == " and " && gb.before(2, 3) == " or " && gb.before(1, 3) == ", " && us.before(0, 1) == ""
+}
+
+priv fn order(o: CollatorOptions, a: str, b: str) -> Ordering fails { BadOption } {
+    Collator.new(Locale.pick([]), o)?.compare(.Utf16(jslib.units_of(a)), .Utf16(jslib.units_of(b)))
+}
+
+test "collation" {
+    let plain = CollatorOptions {}
+    assert order(plain, "a", "B")? == .Less && order(plain, "a", "A")? == .Less && order(plain, "Ab", "aa")? == .Greater && order(plain, "", "a")? == .Less
+    assert order(plain, "r\u{e9}sum\u{e9}", "resume")? == .Greater && order(plain, "r\u{e9}sum\u{e9}", "resumf")? == .Less && order(plain, "e\u{301}", "\u{e9}")? == .Equal
+    assert order(plain, "item 10", "item 2")? == .Less && order(plain, "_a", "1")? == .Less && order(plain, "z", "\u{3b1}")? == .Less
+    assert order(CollatorOptions { numeric: .Some(true) }, "item 10", "item 2")? == .Greater
+    let base = CollatorOptions { sensitivity: .Some("base") }
+    assert order(base, "\u{c9}", "e")? == .Equal && order(CollatorOptions { sensitivity: .Some("accent") }, "\u{c9}", "e")? == .Greater
+    assert order(CollatorOptions { sensitivity: .Some("accent") }, "E", "e")? == .Equal && order(CollatorOptions { sensitivity: .Some("case") }, "\u{e9}", "e")? == .Equal
+    assert order(CollatorOptions { case_first: .Some("upper") }, "a", "A")? == .Greater && order(plain, "stra\u{df}e", "strasse")? == .Greater
+    assert order(CollatorOptions { ignore_punctuation: .Some(true) }, "co-op", "coop")? == .Equal
+}
+
+test "segments" {
+    assert graphemes(.Utf16(jslib.units_of("e\u{301}\u{1f1ee}\u{1f1f3}\r\na"))).ends == [2, 6, 8, 9]
+    let w = words(.Latin1("It can't be 3.14, ok"))
+    assert w.ends == [2, 3, 8, 9, 11, 12, 16, 17, 18, 20] && w.word_like == [true, false, true, false, true, false, true, false, false, true]
+    assert sentences(.Latin1("Hi there. How are you? I know e.g. this.")).ends == [10, 23, 40]
+}
