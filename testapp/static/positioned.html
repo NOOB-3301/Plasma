@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Positioned overlays</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.stage { position: relative; height: 260px; overflow: hidden; }
+.badge { position: absolute; top: 8px; right: 8px; background: #b3261e; color: #fff; padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+.center { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 240px; background: #fff; z-index: 2; box-shadow: 0 4px 16px rgba(0, 0, 0, .2); }
+.stretch { position: absolute; inset: auto 12px 12px 12px; background: #fff; }
+.under { position: absolute; left: 20px; top: 40px; z-index: 1; }
+.shade { position: absolute; inset: 0; background: rgba(20, 30, 60, .3); z-index: 1; }
+.nudge { position: relative; top: 6px; left: 12px; }
+.fixed { position: fixed; right: 16px; bottom: 16px; }
+.through { pointer-events: none; }
+.gone { display: none; } .ghost { visibility: hidden; } .clear { opacity: 0; }
+.menu { position: relative; display: inline-block; }
+.menu ul { position: absolute; top: 100%; left: 0; margin: 4px 0 0; padding: 4px; list-style: none; background: #fff; border: 1px solid var(--line); white-space: nowrap; z-index: 5; }
+</style>
+</head>
+<body>
+<main>
+<h1>Positioned overlays</h1>
+<div class="stage box">
+<button type="button" class="under" id="covered">Covered button</button>
+<span class="badge">3 new</span>
+<div class="shade"></div>
+<div class="center box" role="dialog" aria-labelledby="dt"><h2 id="dt" style="margin-top:0">Centred</h2><p>Over the shade.</p><button type="button">Close</button></div>
+<div class="stretch box">Pinned to three sides.</div>
+</div>
+<p>Normal text <span class="nudge box">nudged</span> and more text after it.</p>
+<p><button type="button">Shown</button> <button type="button" class="ghost">Invisible</button> <button type="button" class="gone">Not there</button> <button type="button" class="clear">Transparent</button></p>
+<div style="position:relative"><button type="button">Under a click-through layer</button><div class="through" style="position:absolute;inset:0;background:rgba(36,86,196,.1)"></div></div>
+<div class="menu" style="margin-top:16px"><button type="button" aria-haspopup="true" aria-expanded="true">Menu</button><ul role="menu"><li role="menuitem" tabindex="-1">Rename</li><li role="menuitem" tabindex="-1">Move to another folder</li></ul></div>
+<a class="fixed box" href="#help">Help</a>
+</main>
+</body>
+</html>

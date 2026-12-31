@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The harbour at low tide</title>
+<link rel="stylesheet" href="base.css">
+<style>
+article { font: 18px/1.6 "Liberation Serif", serif; }
+article p { margin: 0 0 1em; }
+article p + p { text-indent: 1.5em; }
+article p:first-of-type::first-letter { font-size: 200%; }
+blockquote { margin: 24px 0; padding-left: 20px; border-left: 4px solid var(--accent); font-style: italic; }
+figure { margin: 24px 0; text-align: center; }
+figcaption { font: 14px/1.4 "Liberation Sans", sans-serif; color: var(--muted); }
+sup, sub { font-size: 75%; line-height: 0; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 32px 0; }
+footer { text-align: right; }
+pre { background: var(--soft); padding: 12px; overflow: auto; }
+</style>
+</head>
+<body>
+<header class="box" style="border-radius:0;border-width:0 0 1px">
+  <nav aria-label="Site"><a href="index.html">All pages</a> / <a href="article.html" aria-current="page">Article</a></nav>
+</header>
+<main>
+<article>
+<h1>The harbour at low tide</h1>
+<p>Twice a day the water leaves the harbour and the <em>boats</em> settle on their sides, <strong>patient as cattle</strong>. The mud shows ropes, a bicycle, and the <a href="#notes">old slipway<sup>1</sup></a> that the maps forgot.</p>
+<p>The harbour master writes the time of each low water in a blue book. His handwriting leans a little more every winter; <code>06:41</code>, <code>19:07</code>, and so on, column after column, until the year is full and he buys another book from the shop on the quay.</p>
+<blockquote cite="log.html"><p>You learn the place by what the water hides, and then you learn it again by what the water shows.</p></blockquote>
+<h2>What stays behind</h2>
+<p>Water is H<sub>2</sub>O and salt, but it is also <mark>a schedule</mark>. <abbr title="Lowest astronomical tide">LAT</abbr> is the mark below which it seldom falls. On <time datetime="2026-03-21">21 March</time> it did, by <del>ten</del> <ins>twelve</ins> centimetres.</p>
+<figure>
+  <svg width="320" height="120" viewBox="0 0 320 120" role="img" aria-label="Two tides in one day"><rect width="320" height="120" fill="#f3f6fb"/><path d="M0 60 C40 0 80 0 120 60 S200 120 240 60 S300 10 320 40" fill="none" stroke="#2456c4" stroke-width="3"/></svg>
+  <figcaption>Two tides in one day, drawn from the blue book.</figcaption>
+</figure>
+<pre><code>low   06:41   0.4 m
+high  12:58   5.1 m
+low   19:07   0.6 m</code></pre>
+<hr>
+<h3 id="notes">Notes</h3>
+<ol><li>Built in 1871, last used in 1964.</li><li value="4">Numbered four on purpose.</li></ol>
+</article>
+<footer><small>Written for a test. No harbour was measured.</small></footer>
+</main>
+</body>
+</html>

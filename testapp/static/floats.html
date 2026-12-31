@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floats</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.pic { width: 140px; height: 100px; background: #cfdcf5; }
+.left { float: left; margin: 4px 16px 8px 0; }
+.right { float: right; margin: 4px 0 8px 16px; }
+.clear { clear: both; }
+.bfc { overflow: hidden; }
+.cf::after { content: ""; display: table; clear: both; }
+.col { float: left; width: 33.33%; padding-right: 12px; }
+.collapse > div { margin: 20px 0; background: var(--soft); }
+</style>
+</head>
+<body>
+<main>
+<h1>Floats and margins</h1>
+<div class="pic left" role="img" aria-label="Blue square"></div>
+<p>Text runs down the right side of the picture for as long as the picture lasts, and then it goes back to the full width of the column, which is how newspapers did it long before anyone had a screen. A second sentence makes sure that there are enough lines to get past the bottom edge of the box, and a third one, a little longer than the others, makes sure of it on every font. The fourth sentence is here only to be safe.</p>
+<div class="pic right" role="img" aria-label="Second blue square"></div>
+<p>This paragraph has its picture on the right.</p>
+<p class="clear">This one starts below both pictures.</p>
+<div class="box cf"><div class="pic left"></div>The border goes round the float.</div>
+<div style="margin-top:12px"><div class="pic left" style="height:60px"></div><div class="bfc box">A new formatting context sits beside the float and does not wrap under it, however much text there is in it, so its left edge stays straight all the way down the page.</div></div>
+<h2 class="clear">Columns</h2>
+<div class="cf"><div class="col">One column of text that wraps.</div><div class="col">Another column of text that wraps too.</div><div class="col">The last.</div></div>
+<h2>Collapsing margins</h2>
+<div class="collapse"><div>20 above, 20 below</div><div>only 20 between</div><div style="margin-top:40px">40 wins over 20</div><div style="margin-top:-10px">negative pulls up</div></div>
+</main>
+</body>
+</html>

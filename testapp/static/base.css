@@ -1,0 +1,13 @@
+/* Shared by the static pages. Fonts are named so that every browser measures with the same files. */
+:root { --ink: #1c2330; --muted: #5b6475; --line: #d5dae3; --accent: #2456c4; --soft: #f3f6fb; --gap: 16px; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #fff; font: 16px/1.5 "Liberation Sans", Arial, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 24px var(--gap); }
+h1, h2, h3 { line-height: 1.2; }
+h1 { font-size: 32px; margin: 0 0 12px; }
+h2 { font-size: 22px; margin: 28px 0 8px; }
+a { color: var(--accent); }
+code, pre { font-family: "Liberation Mono", monospace; font-size: 14px; }
+.muted { color: var(--muted); }
+.box { border: 1px solid var(--line); border-radius: 6px; padding: 12px; background: var(--soft); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

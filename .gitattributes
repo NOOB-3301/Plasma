@@ -1,1 +1,2 @@
 * text=auto eol=lf
+bench/js/react-bench.js -diff linguist-generated

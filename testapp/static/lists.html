@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nested lists</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.inline { list-style: none; padding: 0; display: flex; gap: 12px; }
+.inside { list-style: square inside; padding-left: 0; }
+.counter { counter-reset: step; list-style: none; padding: 0; }
+.counter li { counter-increment: step; }
+.counter li::before { content: "Step " counter(step) ": "; font-weight: bold; }
+dt { font-weight: bold; } dd { margin: 0 0 8px 24px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Nested lists</h1>
+<nav aria-label="Sections"><ul class="inline"><li><a href="#a">First</a></li><li><a href="#b">Second</a></li><li><a href="#c">Third</a></li></ul></nav>
+<ul id="a"><li>Fruit<ul><li>Apple<ul><li>Bramley</li><li>Cox</li></ul></li><li>Pear</li></ul></li><li>Vegetables<ol><li>Leek</li><li>Onion<ol type="a"><li>red</li><li>white</li></ol></li></ol></li><li>Bread</li></ul>
+<h2 id="b">Counting</h2>
+<ol start="9"><li>Nine</li><li>Ten</li><li>Eleven, which is long enough that it has to wrap on to a second line so that the hanging indent of the marker can be seen and measured</li></ol>
+<ol reversed type="I"><li>Last</li><li>Middle</li><li>First</li></ol>
+<ul class="inside"><li>Marker inside</li><li>Also inside</li></ul>
+<ol class="counter"><li>Cut the wood</li><li>Sand the edges</li><li>Glue and wait</li></ol>
+<h2 id="c">Definitions</h2>
+<dl><dt>Ebb</dt><dd>The tide going out.</dd><dt>Flood</dt><dt>Flow</dt><dd>The tide coming in.</dd></dl>
+</main>
+</body>
+</html>

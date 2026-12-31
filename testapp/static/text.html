@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Long text and wrapping</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.narrow { width: 220px; margin-bottom: 12px; }
+.ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.any { overflow-wrap: anywhere; } .all { word-break: break-all; } .keep { word-break: keep-all; }
+.pre { white-space: pre; } .prewrap { white-space: pre-wrap; } .preline { white-space: pre-line; }
+.just { text-align: justify; } .up { text-transform: uppercase; letter-spacing: 2px; } .cap { text-transform: capitalize; word-spacing: 6px; }
+.grid { display: grid; grid-template-columns: repeat(3, 240px); gap: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Long text and wrapping</h1>
+<div class="grid">
+<div class="narrow box">Ordinary words wrap at spaces, and at hyphens in words like state-of-the-art.</div>
+<div class="narrow box ell">This line is cut with an ellipsis at the end</div>
+<div class="narrow box clamp">Clamped to two lines, whatever else there is to say about it after the second line has been filled with words.</div>
+<div class="narrow box">Averyveryveryveryverylongwordthatoverflowsitsbox</div>
+<div class="narrow box any">Averyveryveryveryverylongwordthatbreaksanywhere</div>
+<div class="narrow box all">Break all words wherever the line happens to end</div>
+<div class="narrow box pre">pre  keeps
+  spaces and lines</div>
+<div class="narrow box prewrap">pre-wrap  keeps   spaces but wraps long lines too</div>
+<div class="narrow box preline">pre-line   joins   spaces
+but keeps lines</div>
+<div class="narrow box just">Justified text stretches the spaces so that both edges of the block are straight except on the last line.</div>
+<div class="narrow box up">Upper case text</div>
+<div class="narrow box cap">capital first letters</div>
+<div class="narrow box">soft&shy;hyphen&shy;ated and zero<wbr>width<wbr>breaks and&nbsp;no&nbsp;break&nbsp;spaces</div>
+<div class="narrow box">Ünïcödé façade, naïve, Straße, Ελληνικά, Русский, “quotes”, €5, 10 °C, ½ — dash…</div>
+<div class="narrow box">日本語の文章は空白がなくても折り返します。中文也一样。</div>
+</div>
+<p style="font-size:13px;line-height:1">Line height one.</p>
+<p style="line-height:32px">Line height 32 pixels with <span style="font-size:24px">bigger</span> and <small>smaller</small> parts, <span style="vertical-align:super">raised</span>, <span style="vertical-align:middle">middled</span> and <span style="vertical-align:-4px">lowered</span>.</p>
+<p>Inline <span class="box">box with padding that is long enough to break across two lines when the paragraph runs out of room at its right edge, as this one will</span> then text.</p>
+<p style="text-align:center">Centred <br> on two lines</p>
+<p style="text-align:right;text-decoration:underline">Right and underlined</p>
+</main>
+</body>
+</html>

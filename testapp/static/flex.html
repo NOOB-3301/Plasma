@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flex gallery</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.bar { display: flex; align-items: center; gap: 12px; padding: 8px; }
+.bar .grow { flex: 1; }
+.cards { display: flex; flex-wrap: wrap; gap: 12px; }
+.card { flex: 1 1 200px; display: flex; flex-direction: column; min-width: 0; }
+.card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: baseline; }
+.thumb { height: 60px; background: linear-gradient(90deg, #2456c4, #7aa2f7); border-radius: 4px; }
+.demo { display: flex; height: 90px; margin: 8px 0; border: 1px dashed var(--line); }
+.demo > * { padding: 4px 8px; background: var(--soft); border: 1px solid var(--line); }
+.rev { flex-direction: row-reverse; justify-content: space-around; align-items: flex-end; }
+.even { justify-content: space-evenly; align-items: center; }
+.shrink > * { flex: 0 1 400px; }
+.auto > :last-child { margin-left: auto; align-self: stretch; }
+.order > :first-child { order: 2; }
+</style>
+</head>
+<body>
+<main>
+<h1>Flex gallery</h1>
+<div class="bar box"><strong>Shop</strong><span class="grow muted">Grows to fill</span><a href="#x">Help</a><button type="button">Sign out</button></div>
+<h2>Cards</h2>
+<div class="cards">
+<article class="card box"><div class="thumb"></div><h3>Oak desk</h3><p>A desk with two drawers.</p><div class="foot"><span>$17.00</span><a href="#item1" aria-label="Buy Oak desk">Buy</a></div></article>
+<article class="card box"><div class="thumb"></div><h3>Pine shelf</h3><p>Three boards, six brackets, and a small bag of screws for the wall.</p><div class="foot"><span>$34.00</span><a href="#item2" aria-label="Buy Pine shelf">Buy</a></div></article>
+<article class="card box"><div class="thumb"></div><h3>Lamp</h3><p>Bright.</p><div class="foot"><span>$51.00</span><a href="#item3" aria-label="Buy Lamp">Buy</a></div></article>
+<article class="card box"><div class="thumb"></div><h3>Rug</h3><p>Woven wool, two metres by three.</p><div class="foot"><span>$68.00</span><a href="#item4" aria-label="Buy Rug">Buy</a></div></article>
+<article class="card box"><div class="thumb"></div><h3>Chair</h3><p>It folds.</p><div class="foot"><span>$85.00</span><a href="#item5" aria-label="Buy Chair">Buy</a></div></article>
+</div>
+<h2>Alignment</h2>
+<div class="demo rev"><span>one</span><span>two</span><span style="font-size:28px">three</span></div>
+<div class="demo even"><span>one</span><span>two<br>lines</span><span>three</span></div>
+<div class="demo shrink"><span>shrinks from 400</span><span>shrinks too</span><span style="flex-shrink:0">stays at 400 wide</span></div>
+<div class="demo auto"><span>left</span><span>middle</span><span>pushed right</span></div>
+<div class="demo order"><span>first in source</span><span>second in source</span></div>
+<div class="demo" style="align-items:baseline;flex-wrap:wrap;height:auto"><span style="font-size:30px">Big</span><span>small</span><span style="flex-basis:100%">whole row</span></div>
+</main>
+</body>
+</html>

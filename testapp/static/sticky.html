@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sticky header</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.top { position: sticky; top: 0; background: #fff; border-bottom: 1px solid var(--line); z-index: 3; }
+.top .in { max-width: 860px; margin: 0 auto; padding: 12px 16px; display: flex; gap: 16px; align-items: center; }
+.sec { position: sticky; top: 49px; background: var(--soft); margin: 0; padding: 6px 8px; font-size: 16px; }
+.pane { height: 160px; overflow-y: scroll; border: 1px solid var(--line); }
+.pane .sec { top: 0; }
+.wide { overflow-x: auto; white-space: nowrap; border: 1px solid var(--line); }
+.wide span { display: inline-block; width: 200px; padding: 8px; border-right: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<header class="top"><div class="in"><strong>Sticky</strong><a href="#s1">One</a><a href="#s4">Four</a></div></header>
+<main>
+<h1>Sticky header and scrolling</h1>
+<div class="pane" tabindex="0" role="region" aria-label="Scrolling list">
+<h2 class="sec">A</h2>
+<p style="margin:0;padding:4px 8px">A item 1</p>
+<p style="margin:0;padding:4px 8px">A item 2</p>
+<p style="margin:0;padding:4px 8px">A item 3</p>
+<p style="margin:0;padding:4px 8px">A item 4</p>
+<h2 class="sec">B</h2>
+<p style="margin:0;padding:4px 8px">B item 1</p>
+<p style="margin:0;padding:4px 8px">B item 2</p>
+<p style="margin:0;padding:4px 8px">B item 3</p>
+<p style="margin:0;padding:4px 8px">B item 4</p>
+<h2 class="sec">C</h2>
+<p style="margin:0;padding:4px 8px">C item 1</p>
+<p style="margin:0;padding:4px 8px">C item 2</p>
+<p style="margin:0;padding:4px 8px">C item 3</p>
+<p style="margin:0;padding:4px 8px">C item 4</p>
+</div><h2>Sideways</h2><div class="wide">
+<span>Cell 1</span><span>Cell 2</span><span>Cell 3</span><span>Cell 4</span><span>Cell 5</span><span>Cell 6</span></div>
+<section><h2 class="sec" id="s1" style="margin-top:16px">Section 1</h2><div style="height:300px;padding:8px">Section 1 is three hundred pixels tall.</div></section>
+<section><h2 class="sec" id="s2" style="margin-top:16px">Section 2</h2><div style="height:300px;padding:8px">Section 2 is three hundred pixels tall.</div></section>
+<section><h2 class="sec" id="s3" style="margin-top:16px">Section 3</h2><div style="height:300px;padding:8px">Section 3 is three hundred pixels tall.</div></section>
+<section><h2 class="sec" id="s4" style="margin-top:16px">Section 4</h2><div style="height:300px;padding:8px">Section 4 is three hundred pixels tall.</div></section>
+<p id="end"><a href="#s1">Back to section 1</a></p></main>
+</body>
+</html>

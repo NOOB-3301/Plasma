@@ -1,0 +1,16 @@
+{
+  "name": "plasma-bench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "node static-server.mjs",
+    "dump": "node oracle/dump-all.mjs",
+    "bench": "node run.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.6"
+  }
+}

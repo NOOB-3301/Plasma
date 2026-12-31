@@ -1,0 +1,62 @@
+== react-bench.js
+check first 30 rows    701def77
+check first 1000 rows  0e3a2b9b
+check update 1000 rows 2d9f8afa after 20 rounds, title "1000 orders"
+== micro/arrays.js
+check index loop 199999000000
+check map filter reduce 5399729991
+check sort numbers 20736:1051200000:2147470080
+check sort is stable true
+check splice and slice 649071
+check queue 225030000
+check holes and spread 3,7,4,6
+check typed arrays 100088
+== micro/async.js
+check await loop 4999950000
+check async calls 1250025000
+check then chain 1249975000
+check all 899970000
+check order 12345
+check rejections 40000fulfilled,rejected
+check async generator 199990000
+== micro/calls.js
+check fib(27) 196418
+check defaults and rest 1857663824
+check spread and apply 975000
+check bind and call -1864462912
+check arguments object 1000000
+check exceptions 216294
+== micro/classes.js
+check construct 675000
+check virtual calls 6200000
+check private and chain 1squaretruefalse
+check generators 19999900000
+check iterator protocol 90000
+== micro/closures.js
+check counter 5250011
+check loop capture 396010000
+check callbacks -1617306684
+check state cells 60001,32
+== micro/maps.js
+check number keys 5000050000
+check string keys 277800
+check object keys 374925000
+check set algebra 13334:20000
+check order after delete bcadnz
+== micro/properties.js
+check same shape 1001284
+check four shapes 2000000
+check build objects 499999
+check spread and destructure {"b":2,"c":3,"a":100001}
+check computed keys 237500000
+check getters and chain 2400000
+check entries 450000
+== micro/strings.js
+check append 300000jkl
+check char codes 2103838056
+check split and join 389995
+check replace 270182
+check match 77000
+check templates 2063890
+check unicode 19|18|NAÏVE 日本語 😀 STRASSE|20|10|%C3%A9%F0%9F%98%80
+check JSON 4689781

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.shell { display: grid; grid-template-columns: 200px 1fr; min-height: 100vh; }
+.side { background: #1c2330; color: #fff; padding: 16px; } .side a { color: #cfdcf5; display: block; padding: 6px 8px; border-radius: 4px; text-decoration: none; } .side a[aria-current] { background: #33405c; color: #fff; }
+.main { padding: 20px 24px; min-width: 0; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; } .stats b { display: block; font-size: 24px; }
+table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; } td, th { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #e3f3e6; color: #1b5e20; font-size: 12px; } .pill.bad { background: #fde7e5; color: #8c1d18; }
+@media (max-width: 700px) { .shell { grid-template-columns: 1fr; } .stats { grid-template-columns: 1fr 1fr; } }
+@media (min-width: 1200px) { .main { padding: 24px 40px; } }
+@media print { .side { display: none; } }
+</style>
+</head>
+<body>
+<div class="shell">
+<nav class="side" aria-label="Main"><h2 style="margin-top:0">Shop</h2><a href="#orders" aria-current="page">Orders</a><a href="#products">Products</a><a href="#settings">Settings</a></nav>
+<main class="main" style="max-width:none;margin:0"><h1>Orders</h1>
+<div class="stats"><div class="box">Today<b>$1,204</b></div><div class="box">Orders<b>38</b></div><div class="box">Refunds<b>2</b></div><div class="box">Visitors<b>5,120</b></div></div>
+<table><thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Total</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>
+<tr><td><a href="#1001">#1001</a></td><td>Ada Lovelace</td><td><span class="pill">Paid</span></td><td>$37.07</td><td><button type="button" aria-label="Actions for order 1001">...</button></td></tr>
+<tr><td><a href="#1002">#1002</a></td><td>Grace Hopper</td><td><span class="pill">Paid</span></td><td>$74.14</td><td><button type="button" aria-label="Actions for order 1002">...</button></td></tr>
+<tr><td><a href="#1003">#1003</a></td><td>Alan Turing</td><td><span class="pill">Paid</span></td><td>$111.21</td><td><button type="button" aria-label="Actions for order 1003">...</button></td></tr>
+<tr><td><a href="#1004">#1004</a></td><td>Edsger Dijkstra</td><td><span class="pill bad">Refunded</span></td><td>$148.28</td><td><button type="button" aria-label="Actions for order 1004">...</button></td></tr>
+<tr><td><a href="#1005">#1005</a></td><td>Barbara Liskov</td><td><span class="pill">Paid</span></td><td>$185.35</td><td><button type="button" aria-label="Actions for order 1005">...</button></td></tr>
+<tr><td><a href="#1006">#1006</a></td><td>Donald Knuth</td><td><span class="pill">Paid</span></td><td>$222.42</td><td><button type="button" aria-label="Actions for order 1006">...</button></td></tr>
+<tr><td><a href="#1007">#1007</a></td><td>Radia Perlman</td><td><span class="pill">Paid</span></td><td>$259.49</td><td><button type="button" aria-label="Actions for order 1007">...</button></td></tr>
+<tr><td><a href="#1008">#1008</a></td><td>Tony Hoare</td><td><span class="pill bad">Refunded</span></td><td>$296.56</td><td><button type="button" aria-label="Actions for order 1008">...</button></td></tr>
+<tr><td><a href="#1009">#1009</a></td><td>Frances Allen</td><td><span class="pill">Paid</span></td><td>$333.63</td><td><button type="button" aria-label="Actions for order 1009">...</button></td></tr>
+<tr><td><a href="#1010">#1010</a></td><td>John Backus</td><td><span class="pill">Paid</span></td><td>$370.70</td><td><button type="button" aria-label="Actions for order 1010">...</button></td></tr>
+</tbody></table></main></div>
+</body>
+</html>

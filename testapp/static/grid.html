@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grid gallery</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.tile { aspect-ratio: 4 / 3; display: grid; place-items: center; }
+.areas { display: grid; grid-template: "head head" auto "side body" 1fr "foot foot" 40px / 160px 1fr; gap: 8px; height: 260px; margin-top: 16px; }
+.areas > header { grid-area: head; } .areas > aside { grid-area: side; } .areas > section { grid-area: body; } .areas > footer { grid-area: foot; padding: 6px 12px; }
+.spans { display: grid; grid-template-columns: repeat(6, 1fr); grid-auto-rows: minmax(40px, auto); gap: 6px; }
+.w2 { grid-column: span 2; } .w3 { grid-column: 2 / 5; } .h2 { grid-row: span 2; } .last { grid-column: -2 / -1; }
+.mixed { display: grid; grid-template-columns: max-content minmax(0, 1fr) fit-content(120px); gap: 4px 16px; }
+.just { display: grid; grid-template-columns: 80px 80px; justify-content: space-between; align-content: center; height: 100px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Grid gallery</h1>
+<div class="gallery">
+<div class="tile box">Tile 1</div>
+<div class="tile box">Tile 2</div>
+<div class="tile box">Tile 3</div>
+<div class="tile box">Tile 4</div>
+<div class="tile box">Tile 5</div>
+<div class="tile box">Tile 6</div>
+<div class="tile box">Tile 7</div>
+</div>
+<div class="areas"><header class="box">Header</header><aside class="box">Side</aside><section class="box">Body text that may wrap</section><footer class="box">Footer</footer></div>
+<h2>Spans</h2>
+<div class="spans"><div class="box w2">span 2</div><div class="box h2">two rows</div><div class="box">a</div><div class="box w3">columns 2 to 4</div><div class="box last">last</div><div class="box">b</div><div class="box w2">c</div></div>
+<h2>Mixed tracks</h2>
+<div class="mixed"><b>Name</b><span>Ada Lovelace, who has a long description that needs all of the room in the middle track and then some more of it</span><i>fit content text here</i><b>Occupation</b><span>Analyst</span><i>ok</i></div>
+<div class="just"><div class="box">left</div><div class="box">right</div></div>
+</main>
+</body>
+</html>
