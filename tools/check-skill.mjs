@@ -33,9 +33,9 @@ try {
     ran++;
     if (r.status !== want) bad.push(`${line}\n    exit ${r.status}, not ${want}: ${(r.stdout + r.stderr).trim().split("\n").slice(0, 4).join("\n    ")}`);
   }
-  // The names in the config must exist, once the package is built.
-  const pkg = join(root, "npm/plasma-e2e/dist/index.js");
-  if (existsSync(pkg) && typeof (await import(pkg)).plasma !== "function") bad.push("plasma-e2e exports no plasma()");
+  // The name in the config must exist, once the package is built. It can't be loaded outside a project that has e2e.
+  const types = join(root, "npm/plasma-e2e/dist/index.d.ts");
+  if (existsSync(types) && !/\bplasma\b/.test(readFileSync(types, "utf8"))) bad.push("plasma-e2e exports no plasma()");
 } finally { sh("plasma close"); await stop(); rmSync(dir, { recursive: true, force: true }); }
 for (const b of bad) console.log(`FAILED ${b}`);
 console.log(`${ran} commands ran, about ${tokens} tokens, ${bad.length} problems`);
