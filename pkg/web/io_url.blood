@@ -34,7 +34,7 @@ priv fn url_slots(mut rt: js.Rt, p: u64, u: std.url.Url) -> u64 {
 }
 priv fn url_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_URL)
-    if p == 0 || !rt.need_args(a, 1, "URL") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, "URL") { return js.EXC }
     let .Some(u) = parse_args(mut rt, rt.arg(a, 0), rt.arg(a, 1), "URL") else { return js.EXC }
     url_slots(mut rt, p, u)
 }

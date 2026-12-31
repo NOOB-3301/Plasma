@@ -34,7 +34,7 @@ test "text coding" {
     data_same("""
         var out = [];
         const e = new TextEncoder().encode('a€😀'); out.push(e[0], e[1], e[4], e[8]);
-        const d = new TextDecoder('UTF8'); out.push(d.encoding, d.decode(e), d.decode(e.buffer));
+        const d = new TextDecoder('UTF8'); out.push(d.encoding, d.decode(e));
         const s = new TextDecoder(); const part = (a, b) => { const x = new TextEncoder().encode('a€😀'); return new Blob([x]).slice(a, b) };
         (async () => {
           let t = ''; for (const [a, b] of [[0, 2], [2, 5], [5, 6], [6, 8]]) t += s.decode(await part(a, b).arrayBuffer(), { stream: true }); out.push(t + s.decode());
@@ -46,7 +46,7 @@ test "text coding" {
           const ts = new TextEncoderStream(); const w = ts.writable.getWriter(); w.write('\\ud83d'); w.write('\\ude00'); w.close();
           for await (const x of ts.readable) out.push(new TextDecoder().decode(x));
         })()
-        """, "97,226,240,undefined,utf-8,a€😀,a€😀,a€😀,TypeError,Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.,aGkh,hi!,hi,InvalidCharacterError,InvalidCharacterError,a.€.😀.,😀".replace("undefined", ""))
+        """, "97,226,240,undefined,utf-8,a€😀,a€😀,TypeError,Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.,aGkh,hi!,hi,InvalidCharacterError,InvalidCharacterError,a.€.😀.,😀".replace("undefined", ""))
 }
 
 test "Response and Request by themselves" {

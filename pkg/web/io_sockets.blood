@@ -20,7 +20,7 @@ priv fn origin_of(url: str) -> str { match net.url_parse(url) { .Some(u) => "${u
 
 priv fn socket_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_WEBSOCKET)
-    if p == 0 || !rt.need_args(a, 1, "WebSocket") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, "WebSocket") { return js.EXC }
     rt.root(js.OBJ0 | p)
     let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
     let .Some(full) = rt.page.resolve(t) else { return throw_dom(mut rt, "SyntaxError", "Failed to construct 'WebSocket': The URL '$t' is invalid.") }
@@ -179,7 +179,7 @@ const ES_NEXT_ID: u64 = 12       // the id field of the event being read
 
 priv fn events_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_EVENTSOURCE)
-    if p == 0 || !rt.need_args(a, 1, "EventSource") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, "EventSource") { return js.EXC }
     rt.root(js.OBJ0 | p)
     let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
     let .Some(url) = rt.page.resolve(t) else { return throw_dom(mut rt, "SyntaxError", "Failed to construct 'EventSource': Cannot open an EventSource to '$t'. The URL is invalid.") }
@@ -315,7 +315,7 @@ pub fn events_init(mut rt: js.Rt, c: u64, p: u64) {
 
 priv fn channel_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_CHANNEL)
-    if p == 0 || !rt.need_args(a, 1, "BroadcastChannel") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, "BroadcastChannel") { return js.EXC }
     let n: u64 = rt.to_str(rt.arg(a, 0))
     if n == js.EXC { return n }
     let v: u64 = io_new_from(mut rt, p, TAG_CHANNEL, [n, js.int(0)])

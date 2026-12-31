@@ -48,7 +48,7 @@ test "fetch: send, answer, stream" {
               out.push(r.status, r.url, r.ok, r.type, r.headers.get('X-T')); out.push((await r.json()).a, r.bodyUsed) }); 0
             """)
         let c: (u32, str) = next_command(mut rt)
-        expect_same(c.1, "Fetch POST https://app.test/api?q=1#f Cors Include X-A=1 Content-Type=text/plain;charset=UTF-8 hé")
+        expect_same(c.1, "Fetch POST https://app.test/api?q=1#f Mode.Cors Credentials.Include X-A=1 Content-Type=text/plain;charset=UTF-8 hé")
         assert busy_requests(rt.page) == 1
         on_net(mut rt, c.0, head(200, "https://app.test/api?q=1#f", [("x-t", "u")]))
         on_net(mut rt, c.0, data("{\"a\""))
@@ -102,7 +102,7 @@ test "XMLHttpRequest" {
             x.open('post', '/x'); x.responseType = 'json'; x.setRequestHeader('A', '1'); x.setRequestHeader('a', '2'); x.send('body'); 0
             """)
         let c: (u32, str) = next_command(mut rt)
-        expect_same(c.1, "Fetch POST https://app.test/x Cors SameOrigin A=1, 2 Content-Type=text/plain;charset=UTF-8 body")
+        expect_same(c.1, "Fetch POST https://app.test/x Mode.Cors Credentials.SameOrigin A=1, 2 Content-Type=text/plain;charset=UTF-8 body")
         on_net(mut rt, c.0, head(200, "https://app.test/x", [("Content-Length", "7"), ("B", "c")]))
         on_net(mut rt, c.0, data("{\"a\":5}"))
         on_net(mut rt, c.0, .Done(9))
@@ -115,7 +115,7 @@ test "XMLHttpRequest" {
         let e: (u32, str) = next_command(mut rt)
         assert next_command(mut rt) == (e.0, "Abort")
         expect_same(io_ev(mut rt, "0"), "s1,loadstart0,s4,timeout0,loadend0,0,s1,loadstart0,s4,abort0,loadend0,0")
-        expect_same(io_ev(mut rt, "out = undefined; x.open('GET', '/', false)"), "NotSupportedError: unsupported: synchronous XMLHttpRequest")
+        expect_same(io_ev(mut rt, "out = undefined; try { x.open('GET', '/', false) } catch (e) { e.name + ': ' + e.message }"), "NotSupportedError: unsupported: synchronous XMLHttpRequest")
         assert rt.page.missing.contains("synchronous XMLHttpRequest")
         assert rt.page.io.pending.len() == 0
     }
@@ -124,7 +124,7 @@ test "XMLHttpRequest" {
 test "WebSocket" {
     for gc in [false, true] {
         let rt: js.Rt = net_rt(gc)
-        let _a: str = io_ev(mut rt, "var out = []; var w = new WebSocket('/ws', ['a', 'b']); try { w.send('x') } catch (e) { out.push(e.name) } w.onopen = () => { out.push('open ' + w.protocol); w.send('hi'); w.send(new Blob(['raw'])) }; w.onmessage = (e) => out.push(e.data, e.origin); w.onerror = () => out.push('error'); w.onclose = (e) => out.push(e.code, e.reason, e.wasClean); w.binaryType = 'arraybuffer'; 0")
+        let _a: str = io_ev(mut rt, "var out = []; var w = new WebSocket('/ws', ['a', 'b']); try { w.send('x') } catch (e) { out.push(e.name) } w.onopen = () => { out.push('open ' + w.protocol); w.send('hi'); w.send(new Blob(['raw'])) }; w.onmessage = (e) => out.push(typeof e.data == 'string' ? e.data : e.data.constructor.name, e.origin); w.onerror = () => out.push('error'); w.onclose = (e) => out.push(e.code, e.reason, e.wasClean); w.binaryType = 'arraybuffer'; 0")
         let c: (u32, str) = next_command(mut rt)
         expect_same(c.1, "WsOpen wss://app.test/ws a+b")
         on_net(mut rt, c.0, .WsOpen { id: 9, protocol: "a" })
@@ -134,8 +134,8 @@ test "WebSocket" {
         let _b: str = io_ev(mut rt, "w.close(3001, 'bye'); 0")
         assert next_command(mut rt).1 == "WsClose 3001 bye"
         on_net(mut rt, c.0, .WsClose { id: 9, code: 3001, reason: "bye", clean: true })
-        expect_same(io_ev(mut rt, "out.push(w.readyState, w.url); out"), "InvalidStateError,open a,yo,wss://app.test,[object ArrayBuffer],wss://app.test,3001,bye,true,3,wss://app.test/ws")
-        expect_same(io_ev(mut rt, "out = undefined; new WebSocket('ftp://x/')"), "SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.")
+        expect_same(io_ev(mut rt, "out.push(w.readyState, w.url); out"), "InvalidStateError,open a,yo,wss://app.test,ArrayBuffer,wss://app.test,3001,bye,true,3,wss://app.test/ws")
+        expect_same(io_ev(mut rt, "out = undefined; try { new WebSocket('ftp://x/') } catch (e) { e.name + ': ' + e.message }"), "SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.")
         assert busy_requests(rt.page) == 0
     }
 }
@@ -145,7 +145,7 @@ test "EventSource reads, reconnects and closes" {
         let rt: js.Rt = net_rt(gc)
         let _a: str = io_ev(mut rt, "var out = []; var s = new EventSource('/e'); s.onopen = () => out.push('open'); s.onmessage = (e) => out.push(e.data, e.lastEventId); s.addEventListener('tick', (e) => out.push('tick ' + e.data)); s.onerror = () => out.push('err' + s.readyState); 0")
         let c: (u32, str) = next_command(mut rt)
-        expect_same(c.1, "Fetch GET https://app.test/e Cors SameOrigin Accept=text/event-stream")
+        expect_same(c.1, "Fetch GET https://app.test/e Mode.Cors Credentials.SameOrigin Accept=text/event-stream")
         on_net(mut rt, c.0, head(200, "https://app.test/e", [("content-type", "text/event-stream; charset=utf-8")]))
         on_net(mut rt, c.0, data(": hi\nid: 4\nda"))
         on_net(mut rt, c.0, data("ta: a\r\ndata:b\r"))

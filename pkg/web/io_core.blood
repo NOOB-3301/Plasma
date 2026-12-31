@@ -102,6 +102,13 @@ pub fn len_of(rt: js.Rt, list: u64) -> u64 { rt.array_len(js.ref_of(list)) }
 
 pub fn ctor_of(mut rt: js.Rt, a: js.Args, c: u32) -> u64 { let k: u32 = rt.page.io.class0 + c; rt.ctor_proto(a, k) }
 
+/// `need_args` for a constructor.
+pub fn ctor_args(mut rt: js.Rt, a: js.Args, n: u32, who: str) -> bool {
+    if a.n >= n { return true }
+    rt.throw_type("Failed to construct '$who': $n argument${if n == 1 { "" } else { "s" }} required, but only ${a.n} present.")
+    false
+}
+
 /// Is the receiver one of ours? Throws when not.
 pub fn is_this(mut rt: js.Rt, a: js.Args, tag: u32) -> bool {
     if rt.host_tag(a.this) == tag { return true }

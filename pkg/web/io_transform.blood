@@ -221,7 +221,7 @@ pub fn tc_init(mut rt: js.Rt, c: u64, p: u64) {
 
 priv fn strategy_ctor(mut rt: js.Rt, a: js.Args, c: u32, who: str) -> u64 {
     let p: u64 = ctor_of(mut rt, a, c)
-    if p == 0 || !rt.need_args(a, 1, who) { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, who) { return js.EXC }
     let h: u64 = rt.option(rt.arg(a, 0), "highWaterMark")
     if h == js.EXC { return h }
     if h == js.UNDEF { return rt.throw_type("Failed to construct '$who': Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.") }

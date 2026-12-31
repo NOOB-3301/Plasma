@@ -91,7 +91,7 @@ priv fn blob_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
 }
 priv fn file_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_FILE)
-    if p == 0 || !rt.need_args(a, 2, "File") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 2, "File") { return js.EXC }
     let .Some(data) = join_parts(mut rt, rt.arg(a, 0), "File") else { return js.EXC }
     let name: u64 = to_usv(mut rt, rt.arg(a, 1))
     if name == js.EXC { return name }

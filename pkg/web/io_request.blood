@@ -128,7 +128,7 @@ pub fn request_build(mut rt: js.Rt, p: u64, input: u64, init: u64, what: str) ->
 }
 priv fn request_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = ctor_of(mut rt, a, IO_REQUEST)
-    if p == 0 || !rt.need_args(a, 1, "Request") { return js.EXC }
+    if p == 0 || !ctor_args(mut rt, a, 1, "Request") { return js.EXC }
     request_build(mut rt, p, rt.arg(a, 0), rt.arg(a, 1), "construct 'Request'")
 }
 priv fn rq(mut rt: js.Rt, a: js.Args, i: u64) -> u64 { if !is_this(mut rt, a, TAG_REQUEST) { js.EXC } else { io_get(rt, a.this, i) } }
