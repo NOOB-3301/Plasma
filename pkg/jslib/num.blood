@@ -1,0 +1,551 @@
+/// JavaScript's number text rules: `Number::toString`, the `toFixed` family, and every way text
+/// becomes a number. Text comes in as Latin-1 bytes or UTF-16 units and goes out as ASCII.
+namespace jslib.num
+
+const DIGITS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// Significant decimal digits and where the point goes: the value is `0.d1d2d3... * 10^point`.
+struct Decimal {
+    digits: std.bytes.Bytes
+    point: i64
+}
+
+/// `String(x)`.
+pub fn to_str(x: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push(mut out, x)
+    ascii(move out)
+}
+
+/// Appends `String(x)` to `out`.
+pub fn push(mut out: std.bytes.Bytes, x: f64) {
+    if x != x { out.push_str("NaN"); return }
+    let i = x.to_i64()
+    if i.to_f64() == x && i < 9007199254740992 && i > -9007199254740992 {
+        out.push_i64(i)
+        return
+    }
+    if x.is_infinite() {
+        out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" })
+        return
+    }
+    let d = shortest(x)
+    if x < 0.0 { out.push_byte('-') }
+    push_decimal(mut out, d)
+}
+
+priv fn ascii(move b: std.bytes.Bytes) -> str { b.into_str_lossy() }
+
+/// The fewest digits that read back as `|x|`. `x` is finite and not zero.
+fn shortest(x: f64) -> Decimal {
+    let s: str = ""
+    s.push_f64_shortest(x.abs())
+    let digits = std.bytes.Bytes.with_capacity(24)
+    let b: [u8] = s
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' {
+            let neg = b[i + 1] == '-'
+            i += 1
+            if neg || b[i] == '+' { i += 1 }
+            while i < b.len() {
+                exp = exp * 10 + (b[i] - '0').to_i64()
+                i += 1
+            }
+            if neg { exp = 0 - exp }
+            break
+        } else {
+            if digits.len() > 0 || c != '0' {
+                digits.push_byte(c)
+                if !seen_point { point += 1 }
+            } else if seen_point {
+                point -= 1
+            }
+        }
+        i += 1
+    }
+    trim_zeros(mut digits)
+    Decimal { digits, point: point + exp }
+}
+
+fn trim_zeros(mut digits: std.bytes.Bytes) {
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    digits.truncate(n)
+}
+
+fn push_zeros(mut out: std.bytes.Bytes, n: i64) {
+    let i: i64 = 0
+    while i < n {
+        out.push_byte('0')
+        i += 1
+    }
+}
+
+fn push_exponent(mut out: std.bytes.Bytes, e: i64) {
+    out.push_byte('e')
+    if e >= 0 { out.push_byte('+') }
+    out.push_i64(e)
+}
+
+fn push_decimal(mut out: std.bytes.Bytes, d: Decimal) {
+    let k = d.digits.len().to_i64()
+    let n = d.point
+    let ds: [u8] = d.digits.view_of()
+    if k <= n && n <= 21 {
+        out.push_bytes(ds)
+        push_zeros(mut out, n - k)
+    } else if 0 < n && n <= 21 {
+        out.push_bytes(ds[0..n.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(ds[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        push_zeros(mut out, 0 - n)
+        out.push_bytes(ds)
+    } else {
+        out.push_byte(ds[0])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_bytes(ds[1..])
+        }
+        push_exponent(mut out, n - 1)
+    }
+}
+
+/// Every digit of the exact value of `|x|` (at most 767 of them). `x` is finite and not zero.
+fn exact(x: f64) -> Decimal {
+    let bits = x.abs().to_bits()
+    let raw = (bits >> 52).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    let m: u64 = if raw == 0 { frac } else { frac | 0x0010_0000_0000_0000 }
+    let e: i64 = if raw == 0 { -1074 } else { raw - 1075 }
+    // m * 2^e, or (m * 5^-e) / 10^-e when the exponent is negative.
+    let n = std.bigint.BigInt.from_u64(m)
+    let shift: i64 = 0
+    if e >= 0 {
+        n = n.shl(e.to_u64())
+    } else {
+        n = n.mul(std.bigint.BigInt.from_u64(5).pow((0 - e).to_u32()))
+        shift = e
+    }
+    let text = n.to_str()
+    let digits = std.bytes.Bytes.with_capacity(text.len())
+    digits.push_str(text)
+    let point = text.len().to_i64() + shift
+    trim_zeros(mut digits)
+    Decimal { digits, point }
+}
+
+/// Keeps the first `keep` digits, rounding half up. Pads nothing; `keep` may be zero or negative.
+fn round_to(mut d: Decimal, keep: i64) {
+    if keep >= d.digits.len().to_i64() { return }
+    if keep < 0 {
+        d.digits.clear()
+        return
+    }
+    let k = keep.to_u64()
+    let up = d.digits.byte(k) >= '5'
+    d.digits.truncate(k)
+    if !up { return }
+    let i = k
+    while i > 0 {
+        let c = d.digits.byte(i - 1)
+        if c < '9' {
+            d.digits.set(i - 1, c + 1)
+            d.digits.truncate(i)
+            return
+        }
+        i -= 1
+    }
+    d.digits.clear()
+    d.digits.push_byte('1')
+    d.point += 1
+}
+
+/// `x.toFixed(digits)`. The caller has checked `digits` is 0 to 100.
+pub fn to_fixed(x: f64, digits: u64) -> str {
+    if x != x || x.abs() >= 1e21 { return to_str(x) }
+    let out = std.bytes.Bytes.with_capacity(24)
+    if x == 0.0 {
+        out.push_byte('0')
+        if digits > 0 {
+            out.push_byte('.')
+            push_zeros(mut out, digits.to_i64())
+        }
+        return ascii(move out)
+    }
+    if digits <= 18 {
+        let s = std.text.fmt_f64_fixed(x, digits)
+        return s
+    }
+    let d = exact(x)
+    let keep = d.point + digits.to_i64()
+    round_to(mut d, keep)
+    if x < 0.0 { out.push_byte('-') }
+    push_fixed(mut out, d, digits)
+    ascii(move out)
+}
+
+/// Writes `d` with exactly `frac` digits after the point. `d` has been rounded to fit.
+fn push_fixed(mut out: std.bytes.Bytes, d: Decimal, frac: u64) {
+    let ds: [u8] = d.digits.view_of()
+    let len = ds.len().to_i64()
+    if len == 0 || d.point <= 0 {
+        out.push_byte('0')
+    } else {
+        for i in 0..d.point.to_u64() { out.push_byte(if i < ds.len() { ds[i] } else { '0' }) }
+    }
+    if frac == 0 { return }
+    out.push_byte('.')
+    for i in 0..frac {
+        let at = d.point + i.to_i64()
+        out.push_byte(if len > 0 && at >= 0 && at < len { ds[at.to_u64()] } else { '0' })
+    }
+}
+
+/// The digits of `|x|` rounded to `n` significant ones, padded with zeros.
+fn significant(x: f64, n: u64) -> Decimal {
+    let d = exact(x)
+    round_to(mut d, n.to_i64())
+    while d.digits.len() < n { d.digits.push_byte('0') }
+    d
+}
+
+/// `x.toExponential(digits)`; `.None` is a missing argument, meaning as many digits as needed.
+/// The caller has checked the range 0 to 100.
+pub fn to_exponential(x: f64, digits: Option<u64>) -> str {
+    if x != x || x.is_infinite() { return to_str(x) }
+    let out = std.bytes.Bytes.with_capacity(32)
+    if x < 0.0 { out.push_byte('-') }
+    let d = Decimal { digits: std.bytes.Bytes.new(), point: 1 }
+    if x == 0.0 {
+        d.digits.push_byte('0')
+        if digits is .Some(n) { push_zeros(mut d.digits, n.to_i64()) }
+    } else if digits is .Some(n) {
+        d = significant(x, n + 1)
+    } else {
+        d = shortest(x)
+    }
+    push_sci(mut out, d)
+    ascii(move out)
+}
+
+fn push_sci(mut out: std.bytes.Bytes, d: Decimal) {
+    let ds: [u8] = d.digits.view_of()
+    out.push_byte(ds[0])
+    if ds.len() > 1 {
+        out.push_byte('.')
+        out.push_bytes(ds[1..])
+    }
+    push_exponent(mut out, d.point - 1)
+}
+
+/// `x.toPrecision(precision)`. The caller has checked the range 1 to 100.
+pub fn to_precision(x: f64, precision: u64) -> str {
+    if x != x || x.is_infinite() { return to_str(x) }
+    let p = precision.to_i64()
+    let out = std.bytes.Bytes.with_capacity(32)
+    if x < 0.0 { out.push_byte('-') }
+    let d = Decimal { digits: std.bytes.Bytes.new(), point: 1 }
+    if x == 0.0 { push_zeros(mut d.digits, p) } else { d = significant(x, precision) }
+    let e = d.point - 1
+    if e < -6 || e >= p {
+        push_sci(mut out, d)
+    } else {
+        push_fixed(mut out, d, (p - 1 - e).to_u64())
+    }
+    ascii(move out)
+}
+
+/// `x.toString(radix)`, radix 2 to 36. The fraction gets the fewest digits that tell `x` from its
+/// neighbours, which is what browsers print; the specification leaves the choice open. Past 2^64 the last digit
+/// can differ from a browser's in radixes that are not powers of two.
+pub fn to_radix(x: f64, radix: u32) -> str {
+    if radix == 10 || x != x || x.is_infinite() || x == 0.0 { return to_str(x) }
+    let r = radix.to_f64()
+    let v = x.abs()
+    let whole = v.floor()
+    let frac = v - whole
+    let out = std.bytes.Bytes.with_capacity(32)
+    let tail = std.bytes.Bytes.with_capacity(32)
+    // Half the gap to the next double: digits stop once the rest is smaller than this.
+    let gap = 0.5 * (std.f64.from_bits(v.to_bits() + 1) - v)
+    if gap.is_infinite() { gap = 0.5 * (v - std.f64.from_bits(v.to_bits() - 1)) }
+    let tiny = std.f64.from_bits(1)
+    if gap < tiny { gap = tiny }
+    let whole_gap = gap
+    if frac >= gap {
+        loop {
+            frac *= r
+            gap *= r
+            let d = frac.to_u32()
+            tail.push_byte(DIGITS[d.to_u64()])
+            frac -= d.to_f64()
+            if frac > 0.5 || (frac == 0.5 && (d & 1) == 1) {
+                if frac + gap > 1.0 {
+                    // Round up, carrying over digits that were already the largest.
+                    loop {
+                        let n = tail.len()
+                        if n == 0 {
+                            whole += 1.0
+                            break
+                        }
+                        let last = digit_of(tail.byte(n - 1)) + 1
+                        tail.truncate(n - 1)
+                        if last < radix {
+                            tail.push_byte(DIGITS[last.to_u64()])
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if frac < gap { break }
+        }
+    }
+    let head = std.bytes.Bytes.with_capacity(32)
+    // Digits worth less than the gap print as zero.
+    let small = whole_gap
+    while small >= r {
+        small /= r
+        whole /= r
+        head.push_byte('0')
+    }
+    loop {
+        // The divisions above may have left a fraction: it belongs to `rest`.
+        let below = whole.floor()
+        let rest = (below.to_u64() % radix.to_u64()).to_f64() + (whole - below)
+        head.push_byte(DIGITS[rest.to_u64()])
+        whole = (whole - rest) / r
+        if whole <= 0.0 { break }
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let i = head.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(head.byte(i))
+    }
+    if tail.len() > 0 {
+        out.push_byte('.')
+        out.push_bytes(tail.view_of())
+    }
+    ascii(move out)
+}
+
+fn digit_of(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() + 10 }
+    else { 99 }
+}
+
+/// Whether a UTF-16 unit is JavaScript white space or a line terminator (what `trim` removes).
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) }
+    c == 0xa0 || c == 0xfeff || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028
+        || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// The range left after trimming white space at both ends.
+fn trim8(s: [u8]) -> (u64, u64) {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_space(s[a].to_u32()) { a += 1 }
+    while b > a && is_space(s[b - 1].to_u32()) { b -= 1 }
+    (a, b)
+}
+
+/// Trimmed text as bytes; anything past ASCII becomes `?`, which no number holds.
+fn narrow(s: [u16]) -> Vec<u8> {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_space(s[a].to_u32()) { a += 1 }
+    while b > a && is_space(s[b - 1].to_u32()) { b -= 1 }
+    let out = Vec.with_capacity<u8>(b - a)
+    for i in a..b { out.push(if s[i] < 128 { s[i].to_u8() } else { '?' }) }
+    out
+}
+
+/// `Number(text)` for Latin-1 text.
+pub fn from_latin1(s: [u8]) -> f64 {
+    let (a, b) = trim8(s)
+    let n = b - a
+    if n == 0 { return 0.0 }
+    // Short whole numbers, by far the most common.
+    if n <= 15 {
+        let v: u64 = 0
+        let i = a
+        while i < b && s[i] >= '0' && s[i] <= '9' {
+            v = v * 10 + (s[i] - '0').to_u64()
+            i += 1
+        }
+        if i == b { return v.to_f64() }
+    }
+    if n > 2 && s[a] == '0' {
+        let radix = prefix_radix(s[a + 1])
+        if radix != 0 {
+            return if digits_end(s, a + 2, b, radix) == b { radix_value(s[a + 2..b], radix) } else { std.f64.NAN }
+        }
+    }
+    let end = decimal_end(s, a, b)
+    if end != b { return std.f64.NAN }
+    decimal_value(s[a..b])
+}
+
+/// `Number(text)` for UTF-16 text.
+pub fn from_utf16(s: [u16]) -> f64 { from_latin1(narrow(s)) }
+
+fn prefix_radix(c: u8) -> u32 {
+    match c {
+        'x' | 'X' => 16,
+        'o' | 'O' => 8,
+        'b' | 'B' => 2,
+        _ => 0,
+    }
+}
+
+fn digits_end(s: [u8], from: u64, to: u64, radix: u32) -> u64 {
+    let i = from
+    while i < to && digit_of(s[i]) < radix { i += 1 }
+    i
+}
+
+const INFINITY: [u8; 8] = b"Infinity"
+
+/// End of the longest signed decimal number at `from`, or `from` when there is none.
+fn decimal_end(s: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    if i < to && (s[i] == '+' || s[i] == '-') { i += 1 }
+    if to - i >= 8 && s[i..i + 8].eq(INFINITY) { return i + 8 }
+    let start = i
+    i = digits_end(s, i, to, 10)
+    let count = i - start
+    if i < to && s[i] == '.' {
+        let e = digits_end(s, i + 1, to, 10)
+        count += e - i - 1
+        if count > 0 { i = e }
+    }
+    if count == 0 { return from }
+    if i < to && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        if j < to && (s[j] == '+' || s[j] == '-') { j += 1 }
+        let e = digits_end(s, j, to, 10)
+        if e > j { i = e }
+    }
+    i
+}
+
+/// The value of text that `decimal_end` accepted whole.
+fn decimal_value(s: [u8]) -> f64 {
+    let neg = s[0] == '-'
+    let i: u64 = if neg || s[0] == '+' { 1 } else { 0 }
+    let v: f64 = if s[i] == 'I' { std.f64.INFINITY } else { parse_digits(s[i..]) }
+    if neg { -v } else { v }
+}
+
+/// Reads `12`, `1.`, `.5`, `1.5e3`: the reader in `std` wants a digit on both sides of the point.
+fn parse_digits(s: [u8]) -> f64 {
+    let dot: u64 = 0
+    while dot < s.len() && s[dot] != '.' { dot += 1 }
+    let n = s.len()
+    let bad = dot < n && (dot == 0 || dot + 1 == n || digit_of(s[dot + 1]) > 9)
+    let zeros = n > 1 && s[0] == '0' && s[1] != '.'
+    if !bad && !zeros { return std.num.parse_f64_bytes(s) ?? std.f64.NAN }
+    let from: u64 = 0
+    while from + 1 < n && s[from] == '0' && digit_of(s[from + 1]) <= 9 { from += 1 }
+    let b = std.bytes.Bytes.with_capacity(n + 2)
+    if dot < n {
+        if dot == 0 { b.push_byte('0') } else { b.push_bytes(s[from..dot]) }
+        b.push_byte('.')
+        if dot + 1 == n || digit_of(s[dot + 1]) > 9 { b.push_byte('0') }
+        b.push_bytes(s[dot + 1..])
+    } else {
+        b.push_bytes(s[from..])
+    }
+    std.num.parse_f64_bytes(b.view_of()) ?? std.f64.NAN
+}
+
+/// The double nearest to a run of digits in `radix`. `_` separators are skipped; the caller has
+/// checked every other byte is a digit.
+pub fn radix_value(s: [u8], radix: u32) -> f64 {
+    let v: u64 = 0
+    let r = radix.to_u64()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '_' {
+            // One more digit always fits under 2^58 * 36.
+            if v >= 0x0400_0000_0000_0000 { return radix_value_big(s, radix) }
+            v = v * r + digit_of(s[i]).to_u64()
+        }
+        i += 1
+    }
+    v.to_f64()
+}
+
+fn radix_value_big(s: [u8], radix: u32) -> f64 {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { if c != '_' { b.push_byte(c) } }
+    if radix == 10 { return std.num.parse_f64_bytes(b.view_of()) ?? std.f64.NAN }
+    let from: u64 = 0
+    while from < b.len() && b.byte(from) == '0' { from += 1 }
+    // Every radix here gives at least one bit a digit, so this is already past the largest double.
+    if b.len() - from > 1100 { return std.f64.INFINITY }
+    let n = std.bigint.BigInt.parse_radix(ascii(move b), radix) catch { std.Malformed { .. } => return std.f64.NAN }
+    n.to_f64()
+}
+
+/// The value of a numeric literal token the lexer accepted, without any `n` suffix: decimal, `0x`,
+/// `0o`, `0b`, with `_` separators, and the old octal `017` (but `089` is decimal).
+pub fn from_literal(s: [u8]) -> f64 {
+    if s.len() > 1 && s[0] == '0' {
+        let radix = prefix_radix(s[1])
+        if radix != 0 { return radix_value(s[2..], radix) }
+        if digits_end(s, 1, s.len(), 8) == s.len() { return radix_value(s[1..], 8) }
+    }
+    let i: u64 = 0
+    while i < s.len() && s[i] != '_' { i += 1 }
+    if i == s.len() { return parse_digits(s) }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { if c != '_' { b.push_byte(c) } }
+    parse_digits(b.view_of())
+}
+
+/// `parseFloat(text)` for Latin-1 text.
+pub fn parse_float_latin1(s: [u8]) -> f64 {
+    let a: u64 = 0
+    while a < s.len() && is_space(s[a].to_u32()) { a += 1 }
+    let end = decimal_end(s, a, s.len())
+    if end == a { std.f64.NAN } else { decimal_value(s[a..end]) }
+}
+
+/// `parseFloat(text)` for UTF-16 text.
+pub fn parse_float_utf16(s: [u16]) -> f64 { parse_float_latin1(narrow(s)) }
+
+/// `parseInt(text, radix)` for Latin-1 text; `radix` is the argument after `ToInt32`, 0 if missing.
+pub fn parse_int_latin1(s: [u8], radix: i32) -> f64 {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && is_space(s[i].to_u32()) { i += 1 }
+    let neg = i < n && s[i] == '-'
+    if i < n && (neg || s[i] == '+') { i += 1 }
+    if radix != 0 && (radix < 2 || radix > 36) { return std.f64.NAN }
+    let r: u32 = if radix == 0 { 10 } else { radix.to_u32() }
+    if (radix == 0 || radix == 16) && i + 1 < n && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') {
+        i += 2
+        r = 16
+    }
+    let end = digits_end(s, i, n, r)
+    if end == i { return std.f64.NAN }
+    let v = radix_value(s[i..end], r)
+    if neg { -v } else { v }
+}
+
+/// `parseInt(text, radix)` for UTF-16 text.
+pub fn parse_int_utf16(s: [u16], radix: i32) -> f64 { parse_int_latin1(narrow(s), radix) }
