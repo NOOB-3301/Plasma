@@ -76,7 +76,15 @@ test("tabs, downloads, scripts, viewport", async ({ screen, context }) => {
   expect(file.suggestedFilename).toBe("report.txt");
   await context.setViewport({ width: 500, height: 400 });
   expect(await screen.evaluate(() => innerWidth)).toBe(500);
-  expect(await screen.screenshot({ fullPage: true })).toBeTruthy();
+  // The picture must hold the whole page: 500 wide, and as tall as the document, which is taller than the view.
+  await screen.evaluate(() => { const tall = document.createElement("div"); tall.id = "tall"; tall.style.height = "900px"; document.body.append(tall); });
+  const height = await screen.evaluate(() => document.documentElement.scrollHeight);
+  const taken: any = await screen.screenshot({ fullPage: true });
+  const png = Buffer.from(taken.arrayBuffer ? await taken.arrayBuffer() : taken.body ?? taken.data ?? taken);
+  expect(png.subarray(1, 4).toString("latin1")).toBe("PNG");
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([500, height]);
+  expect(height).toBeGreaterThan(900);
+  await screen.evaluate(() => document.getElementById("tall")!.remove());
   await screen.locator("#box").hover();
   await expect(screen.locator("#box")).toHaveText("over");
   await screen.locator("#box").click({ modifiers: ["Shift"] });
