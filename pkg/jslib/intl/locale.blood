@@ -1,0 +1,147 @@
+/// The `Intl` formats, in English: American, British and Indian. Options arrive as the strings and
+/// numbers a script passed; building a formatter checks them and fills in the defaults.
+namespace jslib.intl
+
+/// One piece of `formatToParts` output. `source` is set only for ranges.
+pub struct Part {
+    pub kind: str
+    pub text: str
+    pub source: str = ""
+}
+
+/// A bad option. `type_error` tells a TypeError from the usual RangeError.
+pub struct BadOption {
+    pub message: str
+    pub type_error: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Region {
+    Us
+    Gb
+    In
+}
+
+/// The language a formatter settled on.
+pub struct Locale {
+    /// What `resolvedOptions().locale` says.
+    pub tag: str
+    pub area: Region
+}
+
+/// Picks the first locale of the list that is English; any other language is not supported here and
+/// falls back to `en-US`, as a browser does for a language it lacks.
+pub fn Locale.pick(requested: Vec<str>) -> Locale {
+    for r in requested {
+        let base = canonical_tag(r) ?? ""
+        let cut = base.find("-u-") ?? base.len()
+        let tag = base[..cut].clone()
+        match tag {
+            "en" | "en-US" => return Locale { tag, area: .Us },
+            "en-GB" => return Locale { tag, area: .Gb },
+            "en-IN" => return Locale { tag, area: .In },
+            _ => if tag.starts_with("en-") { return Locale { tag: "en", area: .Us } },
+        }
+    }
+    Locale { tag: "en-US", area: .Us }
+}
+
+/// The value of a `-u-` keyword such as `hc` in `en-US-u-hc-h23`.
+pub fn unicode_keyword(tag: str, key: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tag)
+    let at = low.find("-u-") catch { NotFound => return .None }
+    let rest = low[at + 3..].clone()
+    let parts = rest.split("-")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == key {
+            let v: str = ""
+            i += 1
+            while i < parts.len() && parts[i].len() > 2 {
+                if v.len() > 0 { v.push("-") }
+                v.push(parts[i])
+                i += 1
+            }
+            return .Some(v)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Puts a language tag in its usual case (`EN-us` to `en-US`); `.None` when it is malformed, which
+/// throws `RangeError: Incorrect locale information provided`.
+pub fn canonical_tag(tag: str) -> Option<str> {
+    let parts = tag.split("-")
+    let out: str = ""
+    let extension = false
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let n = p.len()
+        if n == 0 || n > 8 { return .None }
+        let letters = true
+        let digits = true
+        for c in std.bytes.of_str(p) {
+            if !std.text.is_ascii_alnum(c) { return .None }
+            if std.text.is_ascii_digit(c) { letters = false } else { digits = false }
+        }
+        if i == 0 {
+            if !letters || n == 1 || n == 4 { return .None }
+            out.push(std.text.ascii_lower_str(p))
+            continue
+        }
+        out.push("-")
+        if n == 1 {
+            if i + 1 == parts.len() { return .None }
+            extension = true
+        }
+        if extension {
+            out.push(std.text.ascii_lower_str(p))
+        } else if n == 2 && letters {
+            out.push(std.text.ascii_upper_str(p))
+        } else if n == 4 && letters {
+            out.push(std.text.ascii_upper_str(p[0..1].clone()))
+            out.push(std.text.ascii_lower_str(p[1..].clone()))
+        } else if (n == 3 && (digits || i <= 3)) || n >= 5 || (n == 4 && std.text.is_ascii_digit(p.byte(0))) {
+            out.push(std.text.ascii_lower_str(p))
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Checks an option against its allowed values, with the message browsers give.
+fn one_of(value: str, allowed: [str], service: str, name: str) -> str fails { BadOption } {
+    for a in allowed { if a == value { return a.clone() } }
+    fail BadOption { message: "Value $value out of range for Intl.$service options property $name" }
+}
+
+fn region_index(r: Region) -> u64 {
+    match r {
+        .Us => 0,
+        .Gb => 1,
+        .In => 2,
+    }
+}
+
+/// The entry for `key` in a per-locale table, without the key.
+fn lookup(table: [str], r: Region, key: str) -> Option<Vec<str>> {
+    let k = region_index(r)
+    loop {
+        for entry in table[k].split(";") {
+            if entry.len() > key.len() && entry.byte(key.len()) == '|' && entry.starts_with(key) {
+                let rest = entry[key.len() + 1..].clone()
+                return .Some(rest.split("|"))
+            }
+        }
+        if k == 0 { return .None }
+        k = 0
+    }
+}
+
+pub fn join_parts(parts: Vec<Part>) -> str {
+    let out: str = ""
+    for p in parts { out.push(p.text) }
+    out
+}

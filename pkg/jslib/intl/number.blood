@@ -1,0 +1,500 @@
+namespace jslib.intl
+
+/// Options of `Intl.NumberFormat` as a script gave them; a missing one is `.None`.
+pub struct NumberOptions {
+    pub style: Option<str> = .None
+    pub currency: Option<str> = .None
+    pub currency_display: Option<str> = .None
+    pub currency_sign: Option<str> = .None
+    pub unit: Option<str> = .None
+    pub unit_display: Option<str> = .None
+    pub notation: Option<str> = .None
+    pub compact_display: Option<str> = .None
+    pub sign_display: Option<str> = .None
+    /// `"auto"`, `"always"`, `"min2"` or `"false"`; a script's `true` is `"always"`.
+    pub use_grouping: Option<str> = .None
+    pub rounding_mode: Option<str> = .None
+    pub trailing_zero_display: Option<str> = .None
+    pub min_integer: Option<f64> = .None
+    pub min_fraction: Option<f64> = .None
+    pub max_fraction: Option<f64> = .None
+    pub min_significant: Option<f64> = .None
+    pub max_significant: Option<f64> = .None
+}
+
+/// A checked `Intl.NumberFormat`. The public fields are what `resolvedOptions` reports.
+pub struct NumberFormat {
+    pub locale: Locale
+    pub style: str
+    pub currency: str
+    pub currency_display: str
+    pub currency_sign: str
+    pub unit: str
+    pub unit_display: str
+    pub notation: str
+    pub compact_display: str
+    pub sign_display: str
+    pub use_grouping: str
+    pub rounding_mode: str
+    pub trailing_zero_display: str
+    pub min_integer: u64
+    /// Fraction limits; meaningless when `max_significant` is set.
+    pub min_fraction: u64
+    pub max_fraction: u64
+    /// 0 when significant digits are not in use.
+    pub min_significant: u64
+    pub max_significant: u64
+    /// Compact notation left to itself: whole numbers, or two digits when that says more.
+    priv rough: bool
+    priv symbol: str
+    priv names: (str, str)
+    priv unit_text: (str, str)
+}
+
+/// A number to format: a double, or the exact decimal digits of a BigInt or numeric string.
+pub enum Value {
+    Number(f64)
+    Text(str)
+}
+
+fn digits_option(v: Option<f64>, lo: u64, hi: u64, name: str, service: str) -> Option<u64> fails { BadOption } {
+    let .Some(x) = v else { return .None }
+    if x != x || x < lo.to_f64() || x > hi.to_f64() { fail BadOption { message: "$name value is out of range." } }
+    .Some(x.floor().to_u64())
+}
+
+pub fn NumberFormat.new(move locale: Locale, o: NumberOptions) -> NumberFormat fails { BadOption } {
+    let service = "NumberFormat"
+    let style = one_of(o.style ?? "decimal", ["decimal", "percent", "currency", "unit"], service, "style")?
+    let currency: str = ""
+    if o.currency is .Some(c) {
+        if c.len() != 3 || !std.text.is_ascii_alpha(c.byte(0)) || !std.text.is_ascii_alpha(c.byte(1)) || !std.text.is_ascii_alpha(c.byte(2)) {
+            fail BadOption { message: "Invalid currency code : $c" }
+        }
+        currency = std.text.ascii_upper_str(c)
+    } else if style == "currency" {
+        fail BadOption { message: "Currency code is required with currency style.", type_error: true }
+    }
+    let currency_display = one_of(o.currency_display ?? "symbol", ["code", "symbol", "narrowSymbol", "name"], service, "currencyDisplay")?
+    let currency_sign = one_of(o.currency_sign ?? "standard", ["standard", "accounting"], service, "currencySign")?
+    let unit_display = one_of(o.unit_display ?? "short", ["short", "narrow", "long"], service, "unitDisplay")?
+    let unit_text: (str, str) = ("", "")
+    let unit = match o.unit {
+        .Some(u) => u.clone(),
+        .None => "",
+    }
+    if o.unit is .Some(u) {
+        let .Some(t) = unit_suffix(locale.area, u, unit_display) else { fail BadOption { message: "Invalid unit argument for Intl.NumberFormat() '$u'" } }
+        unit_text = t
+    } else if style == "unit" {
+        fail BadOption { message: "Unit is required with unit style.", type_error: true }
+    }
+    let notation = one_of(o.notation ?? "standard", ["standard", "scientific", "engineering", "compact"], service, "notation")?
+    let compact = notation == "compact"
+    let fields = if style == "currency" { lookup(CURRENCIES, locale.area, currency) ?? ["2", "", "", currency.clone(), currency.clone()] } else { [] }
+    let cash: u64 = if style == "currency" { (fields[0].byte(0) - '0').to_u64() } else { 0 }
+    let default_max: u64 = if style == "currency" { cash } else if style == "percent" { 0 } else { 3 }
+    let min_integer = digits_option(o.min_integer, 1, 21, "minimumIntegerDigits", service)? ?? 1
+    let lo = digits_option(o.min_fraction, 0, 100, "minimumFractionDigits", service)?
+    let hi = digits_option(o.max_fraction, 0, 100, "maximumFractionDigits", service)?
+    let min_significant: u64 = 0
+    let max_significant: u64 = 0
+    let min_fraction = cash
+    let max_fraction = default_max
+    let rough = false
+    if o.min_significant is .Some(_) || o.max_significant is .Some(_) {
+        min_significant = digits_option(o.min_significant, 1, 21, "minimumSignificantDigits", service)? ?? 1
+        max_significant = digits_option(o.max_significant, min_significant, 21, "maximumSignificantDigits", service)? ?? 21
+    } else if lo is .Some(_) || hi is .Some(_) {
+        let h = hi ?? (if default_max > (lo ?? 0) { default_max } else { lo ?? 0 })
+        let l = lo ?? (if cash < h { cash } else { h })
+        if l > h { fail BadOption { message: "maximumFractionDigits value is out of range." } }
+        min_fraction = l
+        max_fraction = h
+    } else {
+        rough = compact
+        if rough {
+            min_fraction = 0
+            max_fraction = 0
+        }
+    }
+    let compact_display = one_of(o.compact_display ?? "short", ["short", "long"], service, "compactDisplay")?
+    let use_grouping = one_of(o.use_grouping ?? (if compact { "min2" } else { "auto" }), ["auto", "always", "min2", "false"], service, "useGrouping")?
+    let sign_display = one_of(o.sign_display ?? "auto", ["auto", "never", "always", "exceptZero", "negative"], service, "signDisplay")?
+    let modes: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+    let rounding_mode = one_of(o.rounding_mode ?? "halfExpand", modes, service, "roundingMode")?
+    let zeros = one_of(o.trailing_zero_display ?? "auto", ["auto", "stripIfInteger"], service, "trailingZeroDisplay")?
+    let symbol: str = ""
+    let names: (str, str) = ("", "")
+    if style == "currency" {
+        let full = if fields[1].len() > 0 { fields[1].clone() } else { currency.clone() }
+        symbol = match currency_display {
+            "code" => currency.clone(),
+            "narrowSymbol" => if fields[2].len() > 0 { fields[2].clone() } else { full },
+            _ => full,
+        }
+        names = (fields[3].clone(), if fields[4].len() > 0 { fields[4].clone() } else { "${fields[3]}s" })
+    }
+    NumberFormat {
+        locale, style, currency, currency_display, currency_sign, unit, unit_display, notation, compact_display, sign_display, use_grouping,
+        rounding_mode, trailing_zero_display: zeros, min_integer, min_fraction, max_fraction, min_significant, max_significant, rough, symbol,
+        names, unit_text,
+    }
+}
+
+/// What follows the number for a unit: for one, and for any other count.
+fn unit_suffix(r: Region, unit: str, display: str) -> Option<(str, str)> {
+    let k: u64 = match display {
+        "short" => 0,
+        "long" => 3,
+        _ => 6,
+    }
+    if lookup(UNITS, r, unit) is .Some(f) { return .Some((f[k].clone(), f[k + 1].clone())) }
+    let at = unit.find("-per-") catch { NotFound => return .None }
+    let .Some(a) = lookup(UNITS, r, unit[..at]) else { return .None }
+    let .Some(b) = lookup(UNITS, r, unit[at + 5..]) else { return .None }
+    for odd in ODD_UNITS {
+        if odd.starts_with("$unit|") {
+            let f = odd.split("|")
+            let i = 1 + region_index(r) * 6 + k / 3 * 2
+            if f[i].len() > 0 { return .Some((f[i].clone(), f[i + 1].clone())) }
+        }
+    }
+    .Some(("${a[k]}${b[k + 2]}", "${a[k + 1]}${b[k + 2]}"))
+}
+
+/// The number a formatter is working on.
+struct Quantity {
+    negative: bool
+    /// 0 finite, 1 infinite, 2 not a number.
+    special: u8
+    d: jslib.num.Decimal
+}
+
+fn Quantity.of(v: Value) -> Quantity {
+    let none = jslib.num.Decimal { digits: std.bytes.Bytes.new(), point: 0 }
+    match v {
+        .Number(x) => {
+            if x != x { return Quantity { negative: false, special: 2, d: none } }
+            let negative = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)
+            if x.is_infinite() { return Quantity { negative, special: 1, d: none } }
+            Quantity { negative, special: 0, d: if x == 0.0 { none } else { jslib.num.shortest(x) } }
+        },
+        .Text(s) => {
+            let negative = s.starts_with("-")
+            let digits = std.bytes.Bytes.new()
+            let point: i64 = 0
+            let seen = false
+            for c in std.bytes.of_str(s) {
+                if c == '.' {
+                    seen = true
+                } else if c >= '0' && c <= '9' {
+                    if digits.len() > 0 || c != '0' {
+                        digits.push_byte(c)
+                        if !seen { point += 1 }
+                    } else if seen {
+                        point -= 1
+                    }
+                }
+            }
+            if digits.len() > 0 { jslib.num.trim_zeros(mut digits) }
+            Quantity { negative, special: 0, d: jslib.num.Decimal { digits, point } }
+        },
+    }
+}
+
+/// Keeps `keep` digits under any of the rounding modes.
+fn round_by(mut d: jslib.num.Decimal, keep: i64, mode: str, negative: bool) {
+    let n = d.digits.len().to_i64()
+    if keep >= n { return }
+    // Compare what is dropped with a half.
+    let half = if keep < 0 || d.digits.byte(keep.to_u64()) < '5' {
+        std.Ordering.Less
+    } else if d.digits.byte(keep.to_u64()) == '5' && keep + 1 == n {
+        std.Ordering.Equal
+    } else {
+        std.Ordering.Greater
+    }
+    let odd = keep > 0 && (d.digits.byte((keep - 1).to_u64()) & 1) == 1
+    let up = match mode {
+        "ceil" => !negative,
+        "floor" => negative,
+        "expand" => true,
+        "trunc" => false,
+        "halfCeil" => half == .Greater || (half == .Equal && !negative),
+        "halfFloor" => half == .Greater || (half == .Equal && negative),
+        "halfTrunc" => half == .Greater,
+        "halfEven" => half == .Greater || (half == .Equal && odd),
+        _ => half != .Less,
+    }
+    let k = if keep < 0 { 0 } else { keep.to_u64() }
+    if !up {
+        d.digits.truncate(k)
+        if k > 0 { jslib.num.trim_zeros(mut d.digits) }
+        return
+    }
+    if keep < 0 {
+        // Rounds up to one unit of the last place kept.
+        d.point = d.point - keep
+        d.digits.truncate(0)
+        d.digits.push_byte('1')
+        d.point += 1
+        return
+    }
+    d.digits.truncate(k)
+    let i = k
+    while i > 0 {
+        let c = d.digits.byte(i - 1)
+        if c < '9' {
+            d.digits.set(i - 1, c + 1)
+            d.digits.truncate(i)
+            return
+        }
+        i -= 1
+    }
+    d.digits.truncate(0)
+    d.digits.push_byte('1')
+    d.point += 1
+}
+
+/// Digits ready to print, as whole and fraction parts.
+struct Digits {
+    whole: str
+    fraction: str
+    zero: bool
+}
+
+fn NumberFormat.round(f: NumberFormat, mut d: jslib.num.Decimal, negative: bool) {
+    if d.digits.len() == 0 { return }
+    let keep = if f.max_significant > 0 {
+        f.max_significant.to_i64()
+    } else if f.rough {
+        if d.point > 2 { d.point } else { 2 }
+    } else {
+        d.point + f.max_fraction.to_i64()
+    }
+    round_by(mut d, keep, f.rounding_mode, negative)
+}
+
+fn NumberFormat.lay_out(f: NumberFormat, d: jslib.num.Decimal) -> Digits {
+    let n = d.digits.len().to_i64()
+    let zero = n == 0
+    let point = if zero { 1 } else { d.point }
+    let whole: str = ""
+    let fraction: str = ""
+    let i: i64 = 0
+    while i < point {
+        if i < n { whole.push_scalar(d.digits.byte(i.to_u64()).to_u32()) } else { whole.push("0") }
+        i += 1
+    }
+    if whole.is_empty() { whole = "0" }
+    while whole.len() < f.min_integer { whole = "0$whole" }
+    let places = if f.max_significant > 0 {
+        // Significant digits count from the first that isn't zero.
+        let want = f.min_significant.to_i64() - point
+        if want > n - point { want } else { n - point }
+    } else {
+        let want = if f.rough { 0 } else { f.min_fraction.to_i64() }
+        if n - point > want { n - point } else { want }
+    }
+    if zero && f.max_significant > 0 { places = f.min_significant.to_i64() - 1 }
+    i = point
+    while i < point + places {
+        let c: u32 = if !zero && i >= 0 && i < n { d.digits.byte(i.to_u64()).to_u32() } else { '0' }
+        fraction.push_scalar(c)
+        i += 1
+    }
+    if f.trailing_zero_display == "stripIfInteger" {
+        let all_zero = true
+        for c in std.bytes.of_str(fraction) { if c != '0' { all_zero = false } }
+        if all_zero { fraction = "" }
+    }
+    Digits { whole, fraction, zero }
+}
+
+/// Power of ten taken out, and the word for it, for a number of `size` whole digits.
+fn compact_step(r: Region, size: i64, long: bool) -> (i64, str) {
+    if size < 4 { return (0, "") }
+    if r == .In && size > 5 {
+        return match (size - 6) {
+            0 | 1 => (5, if long { "\u{202f}lakh" } else { "L" }),
+            2 | 3 | 4 => (7, if long { "\u{202f}crore" } else { "Cr" }),
+            5 | 6 if !long => (10, "KCr"),
+            5 | 6 => (7, "\u{202f}crore"),
+            _ => (12, if long { "\u{202f}lakh\u{202f}crore" } else { "LCr" }),
+        }
+    }
+    let k = (size - 1) / 3
+    if k > 4 { k = 4 }
+    let word = match k {
+        1 => if long { " thousand" } else if r == .Gb { "k" } else { "K" },
+        2 => if long { " million" } else if r == .Gb { "m" } else { "M" },
+        3 => if long { " billion" } else if r == .Gb { "bn" } else { "B" },
+        _ => if long { " trillion" } else if r == .Gb { "tn" } else { "T" },
+    }
+    (k * 3, word)
+}
+
+fn floor_three(e: i64) -> i64 {
+    let m = e % 3
+    e - if m < 0 { m + 3 } else { m }
+}
+
+pub fn NumberFormat.format(f: NumberFormat, v: Value) -> str { join_parts(f.format_to_parts(v)) }
+
+pub fn NumberFormat.format_to_parts(f: NumberFormat, v: Value) -> Vec<Part> {
+    let q = Quantity.of(v)
+    let exponent: i64 = 0
+    let word: str = ""
+    if f.style == "percent" && q.d.digits.len() > 0 { q.d.point += 2 }
+    if q.special == 0 {
+        let long = f.is_long()
+        // The step depends on the rounded size and rounding on the step: 999,999 is 1M.
+        let step = f.step(q.d)
+        let trial = jslib.num.Decimal { digits: std.bytes.Bytes.from_vec(q.d.digits.view_of().to_vec()), point: q.d.point - step }
+        f.round(mut trial, q.negative)
+        if f.notation != "standard" && trial.digits.len() > 0 {
+            let whole = jslib.num.Decimal { digits: std.bytes.Bytes.from_vec(b"1"), point: trial.point + step }
+            let again = f.step(whole)
+            if again != step {
+                step = again
+                trial = jslib.num.Decimal { digits: std.bytes.Bytes.from_vec(q.d.digits.view_of().to_vec()), point: q.d.point - step }
+                f.round(mut trial, q.negative)
+            }
+        }
+        if f.notation == "compact" { word = compact_step(f.locale.area, trial.point + step, long).1 } else { exponent = step }
+        if trial.digits.len() == 0 && f.notation == "compact" { word = "" }
+        q.d = trial
+    }
+    let digits = f.lay_out(q.d)
+    let zero = q.special == 0 && digits.zero
+    let sign: str = match f.sign_display {
+        "never" => "",
+        "always" => if q.negative { "-" } else { "+" },
+        "exceptZero" => if zero || q.special == 2 { "" } else if q.negative { "-" } else { "+" },
+        "negative" => if q.negative && !zero { "-" } else { "" },
+        _ => if q.negative { "-" } else { "" },
+    }
+    let out: Vec<Part> = []
+    let one = q.special == 0 && is_one(digits.whole) && digits.fraction.is_empty() && exponent == 0 && word.is_empty()
+    let money = f.style == "currency" && f.currency_display != "name"
+    let wrap = money && f.currency_sign == "accounting" && sign == "-" && word.is_empty()
+    if wrap {
+        push(mut out, "literal", "(")
+    } else if sign == "-" {
+        push(mut out, "minusSign", "-")
+    } else if sign == "+" {
+        push(mut out, "plusSign", "+")
+    }
+    if money {
+        push(mut out, "currency", f.symbol)
+        if q.special == 0 && needs_space(f.symbol) { push(mut out, "literal", "\u{a0}") }
+    }
+    if q.special == 2 {
+        push(mut out, "nan", "NaN")
+    } else if q.special == 1 {
+        push(mut out, "infinity", "\u{221e}")
+    } else {
+        f.push_groups(mut out, digits.whole)
+        if digits.fraction.len() > 0 {
+            push(mut out, "decimal", ".")
+            push(mut out, "fraction", digits.fraction)
+        }
+    }
+    if q.special == 0 && (f.notation == "scientific" || f.notation == "engineering") {
+        push(mut out, "exponentSeparator", "E")
+        if exponent < 0 { push(mut out, "exponentMinusSign", "-") }
+        push(mut out, "exponentInteger", "${if exponent < 0 { 0 - exponent } else { exponent }}")
+    }
+    if word.len() > 0 { push_after(mut out, "compact", word) }
+    if f.style == "percent" { push(mut out, if f.notation == "compact" { "unit" } else { "percentSign" }, "%") }
+    if f.style == "currency" && !money {
+        push(mut out, "literal", " ")
+        push(mut out, "currency", if one { f.names.0 } else { f.names.1 })
+    }
+    if f.style == "unit" { push_after(mut out, "unit", if one { f.unit_text.0 } else { f.unit_text.1 }) }
+    if wrap { push(mut out, "literal", ")") }
+    out
+}
+
+/// Whether compact notation spells its words out. Next to a currency sign it never does.
+fn NumberFormat.is_long(f: NumberFormat) -> bool {
+    f.compact_display == "long" && !(f.style == "currency" && f.currency_display != "name")
+}
+
+/// `1` with zeros in front.
+fn is_one(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(n - 1) != '1' { return false }
+    for i in 0..n - 1 { if s.byte(i) != '0' { return false } }
+    true
+}
+
+/// Power of ten the notation takes out of a number.
+fn NumberFormat.step(f: NumberFormat, d: jslib.num.Decimal) -> i64 {
+    if d.digits.len() == 0 { return 0 }
+    match f.notation {
+        "scientific" => d.point - 1,
+        "engineering" => floor_three(d.point - 1),
+        "compact" => compact_step(f.locale.area, d.point, f.is_long()).0,
+        _ => 0,
+    }
+}
+
+fn push(mut out: Vec<Part>, kind: str, text: str) { out.push(Part { kind: kind.clone(), text: text.clone() }) }
+
+/// Adds a suffix, its leading space as a literal of its own.
+fn push_after(mut out: Vec<Part>, kind: str, text: str) {
+    if text.starts_with(" ") {
+        push(mut out, "literal", " ")
+        push(mut out, kind, text[1..].clone())
+    } else if text.starts_with("\u{202f}") {
+        push(mut out, "literal", "\u{202f}")
+        push(mut out, kind, text[3..].clone())
+    } else {
+        push(mut out, kind, text)
+    }
+}
+
+/// `CHF 1` but `$1`: a symbol ending in anything but a currency sign stands apart.
+fn needs_space(symbol: str) -> bool {
+    if symbol.is_empty() { return false }
+    let last: u32 = 0
+    for c in jslib.units_of(symbol) { last = c.to_u32() }
+    if last < 128 { return std.text.is_ascii_alnum(last.to_u8()) || last == '.' }
+    // Letters like the last of `z\u{142}`, but not signs like the euro's.
+    last >= 0xc0 && last < 0x250
+}
+
+fn NumberFormat.push_groups(f: NumberFormat, mut out: Vec<Part>, whole: str) {
+    let n = whole.len()
+    let least: u64 = match f.use_grouping {
+        "false" => std.u64.MAX,
+        "min2" => 5,
+        "auto" if f.notation == "compact" => 5,
+        _ => 4,
+    }
+    if n < least {
+        push(mut out, "integer", whole)
+        return
+    }
+    // Every separator stands a multiple of three from the end, or in India three and then twos.
+    let indian = f.locale.area == .In && !(f.style == "currency" && f.currency_sign == "accounting" && f.currency_display != "name" && f.sign_display != "never")
+    let cuts: Vec<u64> = []
+    let at = n - 3
+    loop {
+        cuts.push(at)
+        let size: u64 = if indian { 2 } else { 3 }
+        if at <= size { break }
+        at -= size
+    }
+    let from: u64 = 0
+    while cuts.try_pop() is .Some(cut) {
+        if cut > from {
+            push(mut out, "integer", whole[from..cut].clone())
+            push(mut out, "group", ",")
+        }
+        from = cut
+    }
+    push(mut out, "integer", whole[from..].clone())
+}
