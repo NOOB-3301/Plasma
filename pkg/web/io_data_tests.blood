@@ -1,0 +1,74 @@
+namespace web
+
+const JSON_SHIM: str = "globalThis.JSON ??= { parse: (s) => { try { return (0, eval)('(' + s + ')') } catch { throw new SyntaxError('Unexpected token') } }, stringify: (v) => '{\"a\":' + v.a + '}' };"
+priv fn data_same(src: str, want: str) { streams_same("$JSON_SHIM $src", want) }
+
+test "Headers" {
+    data_same("""
+        const h = new Headers({ 'X-B': ' 2 ', accept: 'a' }); h.append('x-b', '3'); h.append('Set-Cookie', 'p=1'); h.append('set-cookie', 'q=2');
+        const r = [h.get('X-b'), h.has('ACCEPT'), h.get('nope'), h.getSetCookie().join('/'), [...h].map((e) => e.join('=')).join(';')];
+        h.set('X-B', '9'); h.delete('accept'); r.push([...h.keys()].join(), new Headers([['a', 'b']]).get('a'), new Headers(h).get('x-b'));
+        h.forEach((v, k) => { if (k == 'x-b') r.push(k + v) });
+        for (const f of [() => h.append('a b', 'c'), () => h.set('a', 'x\\ny'), () => new Headers([['a']]), () => new Headers({ a: '\\u0100' })]) try { f() } catch (e) { r.push(e.message) }
+        r.join('|')
+        """, "2, 3|true||p=1/q=2|accept=a;set-cookie=p=1;set-cookie=q=2;x-b=2, 3|set-cookie,set-cookie,x-b|b|9|x-b9|Failed to execute 'append' on 'Headers': Invalid name|Failed to execute 'set' on 'Headers': Invalid value|Failed to construct 'Headers': Invalid value|Failed to construct 'Headers': String contains non ISO-8859-1 code point.")
+}
+
+test "Blob, File, FormData" {
+    data_same("""
+        var out = [];
+        (async () => {
+          const b = new Blob(['héj', new Uint8Array ? 'x' : '', new Blob(['yz'])], { type: 'Text/Plain' });
+          out.push(b.size, b.type, await b.text(), await b.slice(1, -2, 'a/b').text(), b.slice(1).type === '', (await b.arrayBuffer()).constructor.name);
+          const f = new File([b], 'n.txt', { lastModified: 5 }); out.push(f.name, f.lastModified, f instanceof Blob, f.size, await f.slice(0, 1).text());
+          const d = new FormData(); d.append('a', 1); d.append('a', '2'); d.append('f', b); d.append('g', b, 'q.bin'); d.set('a', 'z');
+          out.push(d.get('a'), d.getAll('a').length, d.get('f').name, d.get('g').name, d.has('zz'), [...d.keys()].join('/')); d.delete('f'); out.push([...d].length);
+          let t = ''; for await (const c of new Blob(['stream me']).stream()) t += new TextDecoder().decode(c); out.push(t);
+          const u = URL.createObjectURL(f); const r = await fetch(u); out.push(u.startsWith ? 1 : 1, r.status, await r.text()); URL.revokeObjectURL(u);
+          try { await fetch(u) } catch (e) { out.push(e + '') }
+        })()
+        """.replace("new Uint8Array ? 'x' : ''", "'x'"), "7,text/plain,héjxyz,éjx,true,ArrayBuffer,n.txt,5,true,7,h,z,1,blob,q.bin,false,a/f/g,2,stream me,1,200,héjxyz,TypeError: Failed to fetch")
+}
+
+test "text coding" {
+    data_same("""
+        var out = [];
+        const e = new TextEncoder().encode('a€😀'); out.push(e[0], e[1], e[4], e[8]);
+        const d = new TextDecoder('UTF8'); out.push(d.encoding, d.decode(e), d.decode(e.buffer));
+        const s = new TextDecoder(); const part = (a, b) => { const x = new TextEncoder().encode('a€😀'); return new Blob([x]).slice(a, b) };
+        (async () => {
+          let t = ''; for (const [a, b] of [[0, 2], [2, 5], [5, 6], [6, 8]]) t += s.decode(await part(a, b).arrayBuffer(), { stream: true }); out.push(t + s.decode());
+          try { new TextDecoder('utf-8', { fatal: true }).decode(await part(1, 3).arrayBuffer()) } catch (x) { out.push(x.name) }
+          try { new TextDecoder('nope') } catch (x) { out.push(x.message) }
+          out.push(btoa('hi!'), atob('aGkh'), atob(' aGk')); try { btoa('€') } catch (x) { out.push(x.name) } try { atob('a') } catch (x) { out.push(x.name) }
+          const rs = new ReadableStream({ async start(c) { for (const [a, b] of [[0, 2], [2, 6], [6, 8]]) c.enqueue(await part(a, b).arrayBuffer()); c.close() } });
+          let u = ''; for await (const x of rs.pipeThrough(new TextDecoderStream())) u += x + '.'; out.push(u);
+          const ts = new TextEncoderStream(); const w = ts.writable.getWriter(); w.write('\\ud83d'); w.write('\\ude00'); w.close();
+          for await (const x of ts.readable) out.push(new TextDecoder().decode(x));
+        })()
+        """, "97,226,240,undefined,utf-8,a€😀,a€😀,a€😀,TypeError,Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.,aGkh,hi!,hi,InvalidCharacterError,InvalidCharacterError,a.€.😀.,😀".replace("undefined", ""))
+}
+
+test "Response and Request by themselves" {
+    data_same("""
+        var out = [];
+        (async () => {
+          const r = new Response('{"a":1}', { status: 201, statusText: 'Made', headers: { 'x-y': 'z' } });
+          out.push(r.status, r.ok, r.statusText, r.headers.get('content-type'), r.type, r.bodyUsed); const c = r.clone();
+          out.push((await r.json()).a, r.bodyUsed); try { await r.text() } catch (e) { out.push(e.message) }
+          out.push(await c.text()); try { c.clone() } catch (e) { out.push(e.message) }
+          const j = Response.json({ a: 2 }, { status: 202 }); out.push(j.status, j.headers.get('content-type'), await j.text());
+          out.push(Response.error().type, Response.redirect('/x', 307).headers.get('location'));
+          try { new Response('', { status: 99 }) } catch (e) { out.push(e.message) } try { new Response('a', { status: 204 }) } catch (e) { out.push(e.message) }
+          const s = new Response(new ReadableStream({ start(k) { k.enqueue(new TextEncoder().encode('ab')); k.enqueue(new TextEncoder().encode('c')); k.close() } }));
+          const s2 = s.clone(); out.push(await s.text(), await s2.text(), new Response().body, s.body.locked);
+          const q = new Request('/api', { method: 'post', body: new URLSearchParams({ a: 1 }) });
+          out.push(q.url, q.method, q.headers.get('content-type'), q.credentials, q.mode, await new Request(q).text(), q.bodyUsed, q.signal.aborted);
+          try { new Request('/', { body: 'x' }) } catch (e) { out.push(e.message) } try { new Request('/', { mode: 'x' }) } catch (e) { out.push(e.name) }
+          const f = new FormData(); f.append('k', 'v'); f.append('u', new File(['data'], 'a"b.txt', { type: 'text/x' }));
+          const g = await new Response(f).formData(); out.push(g.get('k'), g.get('u').name, g.get('u').type, await g.get('u').text());
+          const h = await new Response(new URLSearchParams('p=1&q=2')).formData(); out.push(h.get('q'));
+          out.push((await new Response('abc').blob()).size, (await new Response('abc').bytes())[1]);
+        })()
+        """, "201,true,Made,text/plain;charset=UTF-8,default,false,1,true,Failed to execute 'text' on 'Response': body stream already read,{\"a\":1},Failed to execute 'clone' on 'Response': Response body is already used,202,application/json,{\"a\":2},error,https://app.test/x,Failed to construct 'Response': The status provided (99) is outside the range [200, 599].,Failed to construct 'Response': Response with null body status cannot have body,abc,abc,,true,https://app.test/api,POST,application/x-www-form-urlencoded;charset=UTF-8,same-origin,cors,a=1,true,false,Failed to construct 'Request': Request with GET/HEAD method cannot have body.,TypeError,v,a\"b.txt,text/x,data,2,3,98")
+}

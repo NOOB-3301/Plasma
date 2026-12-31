@@ -1,0 +1,49 @@
+/// The one list of the data and network classes, in the order of the `IO_*` offsets.
+namespace web
+
+priv fn k(name: str, len: u32, ctor: fn(mut js.Rt, js.Args) -> u64, init: fn(mut js.Rt, u64, u64) -> ()) -> js.Class { js.Class.new(name, len, ctor, init) }
+priv fn target(move c: js.Class) -> js.Class { js.Class { parent: W_EVENT_TARGET, ..c } }
+priv fn no_new(name: str, init: fn(mut js.Rt, u64, u64) -> ()) -> js.Class { js.Class.new(name, 0, js.illegal_constructor, init) }
+
+priv fn io_classes(mut rt: js.Rt) {
+    let first: u32 = rt.classes.len().to_u32()
+    rt.page.io.class0 = first
+    let all: Vec<js.Class> = [
+        url_class(), params_class(), 
+        k("Headers", 0, headers_ctor, headers_init), k("FormData", 0, formdata_ctor, formdata_init),
+        k("Blob", 0, blob_ctor, blob_init),
+        js.Class { parent: first + IO_BLOB, ..k("File", 2, file_ctor, file_init) },
+        no_new("FileList", filelist_init),
+        target(k("FileReader", 0, reader_ctor, reader_init)),
+        k("TextEncoder", 0, encoder_ctor, encoder_init), k("TextDecoder", 0, decoder_ctor, decoder_init),
+        k("TextEncoderStream", 0, encoder_stream_ctor, encoder_stream_init), k("TextDecoderStream", 0, decoder_stream_ctor, decoder_stream_init),
+        k("Request", 1, request_ctor, request_init), k("Response", 0, response_ctor, response_init),
+        k("AbortController", 0, controller_ctor, controller_init),
+        target(no_new("AbortSignal", signal_init)),
+        target(no_new("XMLHttpRequestEventTarget", xhr_base_init)),
+        js.Class { parent: first + IO_XHR_BASE, ..no_new("XMLHttpRequestUpload", xhr_upload_init) },
+        js.Class { parent: first + IO_XHR_BASE, ..k("XMLHttpRequest", 0, xhr_ctor, xhr_init) },
+        target(k("WebSocket", 1, socket_ctor, socket_init)), target(k("EventSource", 1, events_ctor, events_init)),
+        target(k("BroadcastChannel", 1, channel_ctor, channel_init)),
+        k("ReadableStream", 0, rs_ctor, rs_init),
+        k("ReadableStreamDefaultReader", 1, rd_ctor, rd_init),
+        no_new("ReadableStreamDefaultController", rc_init),
+        no_new("ReadableByteStreamController", rc_byte_init),
+        js.Class { hidden: true, ..no_new("ReadableStreamAsyncIterator", rs_iter_init) },
+        k("WritableStream", 0, ws_ctor, ws_init),
+        k("WritableStreamDefaultWriter", 1, wr_ctor, wr_init),
+        no_new("WritableStreamDefaultController", wc_init),
+        k("TransformStream", 0, ts_ctor, ts_init),
+        no_new("TransformStreamDefaultController", tc_init),
+        k("CountQueuingStrategy", 1, count_ctor, count_init),
+        k("ByteLengthQueuingStrategy", 1, bytes_ctor, bytes_init),
+    ]
+    for c in move all { rt.add_class(move c) }
+    filelist_hooks(mut rt)
+    let g: u64 = rt.global
+    rt.members(g, [
+        .{ name: "fetch", f: fetch, len: 1, kind: js.E_METHOD },
+        .{ name: "atob", f: atob, len: 1, kind: js.E_METHOD },
+        .{ name: "btoa", f: btoa, len: 1, kind: js.E_METHOD },
+    ])
+}

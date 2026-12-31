@@ -1,0 +1,352 @@
+/// `URL` and `URLSearchParams`.
+namespace web
+
+// URL slots: 0 href, 1 searchParams or UNDEF, 2.. the parts in UrlPart order, filled when one is first read.
+const URL_HREF: u64 = 0
+const URL_PARAMS: u64 = 1
+const URL_PARTS: u64 = 2
+const PARTS: [net.UrlPart; 11] = [.Href, .Origin, .Protocol, .Username, .Password, .Host, .Hostname, .Port, .Pathname, .Search, .Hash]
+const SEARCH: u64 = 9
+// URLSearchParams slots: 0 list, 1 its URL or UNDEF.
+
+/// The URL a script means by `v`, which may be a string, a URL or anything with toString.
+priv fn parse_args(mut rt: js.Rt, text: u64, base: u64, who: str) -> Option<std.url.Url> {
+    let .Some(t) = rt.to_text(text) else { return .None }
+    if base == js.UNDEF {
+        if net.url_parse(t) is .Some(u) { return .Some(u) }
+        if who != "" { rt.throw_type("Failed to construct 'URL': Invalid URL") }
+        return .None
+    }
+    let .Some(b) = rt.to_text(base) else { return .None }
+    let .Some(from) = net.url_parse(b) else {
+        if who != "" { rt.throw_type("Failed to construct 'URL': Invalid base URL") }
+        return .None
+    }
+    if net.url_resolve(from, t) is .Some(u) { return .Some(u) }
+    if who != "" { rt.throw_type("Failed to construct 'URL': Invalid URL") }
+    .None
+}
+
+priv fn url_slots(mut rt: js.Rt, p: u64, u: std.url.Url) -> u64 {
+    let href: str = net.url_get(u, .Href)
+    let h: u64 = rt.str(href)
+    io_new_from(mut rt, p, TAG_URL, [h, js.UNDEF])
+}
+priv fn url_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_URL)
+    if p == 0 || !rt.need_args(a, 1, "URL") { return js.EXC }
+    let .Some(u) = parse_args(mut rt, rt.arg(a, 0), rt.arg(a, 1), "URL") else { return js.EXC }
+    url_slots(mut rt, p, u)
+}
+priv fn url_parse_static(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(u) = parse_args(mut rt, rt.arg(a, 0), rt.arg(a, 1), "") else { return if rt.exc != js.UNDEF { js.EXC } else { js.NULL } }
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_URL)
+    url_slots(mut rt, p, u)
+}
+priv fn url_can_parse(mut rt: js.Rt, a: js.Args) -> u64 {
+    if parse_args(mut rt, rt.arg(a, 0), rt.arg(a, 1), "") is .Some(_) { return js.TRUE }
+    if rt.exc != js.UNDEF { js.EXC } else { js.FALSE }
+}
+
+priv fn url_of(mut rt: js.Rt, v: u64) -> Option<std.url.Url> {
+    let h: str = rt.to_utf8(io_get(rt, v, URL_HREF))
+    net.url_parse(h)
+}
+priv fn url_part(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
+    if !is_this(mut rt, a, TAG_URL) { return js.EXC }
+    if i == 0 { return io_get(rt, a.this, URL_HREF) }
+    if len_of(rt, rt.host_value(a.this)) <= URL_PARTS {
+        let .Some(u) = url_of(mut rt, a.this) else { return js.UNDEF }
+        for k in 0u64..11 {
+            let s: str = net.url_get(u, PARTS[k])
+            let v: u64 = rt.str(s)
+            rt.array_push(rt.host_value(a.this), v)
+        }
+    }
+    io_get(rt, a.this, URL_PARTS + i)
+}
+/// Stores the URL again after a change; the cached parts go.
+priv fn url_store(mut rt: js.Rt, v: u64, u: std.url.Url) {
+    let href: str = net.url_get(u, .Href)
+    let h: u64 = rt.str(href)
+    let l: u64 = rt.new_array([h, io_get(rt, v, URL_PARAMS)])
+    rt.set_host_value(v, l)
+}
+priv fn url_change(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
+    if !is_this(mut rt, a, TAG_URL) { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(u) = url_of(mut rt, a.this) else { return js.UNDEF }
+    if !net.url_set(mut u, PARTS[i], t) && i == 0 { return rt.throw_type("Failed to set the 'href' property on 'URL': Invalid URL") }
+    url_store(mut rt, a.this, u)
+    if (i == 0 || i == SEARCH) && io_get(rt, a.this, URL_PARAMS) != js.UNDEF {
+        let q: str = net.url_get(u, .Search)
+        let l: u64 = params_list(mut rt, q)
+        io_put(mut rt, io_get(rt, a.this, URL_PARAMS), 0, l)
+    }
+    js.UNDEF
+}
+priv fn url_href(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 0) }
+priv fn url_origin(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 1) }
+priv fn url_protocol(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 2) }
+priv fn url_username(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 3) }
+priv fn url_password(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 4) }
+priv fn url_host(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 5) }
+priv fn url_hostname(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 6) }
+priv fn url_port(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 7) }
+priv fn url_pathname(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 8) }
+priv fn url_search(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 9) }
+priv fn url_hash(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 10) }
+priv fn url_set_href(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 0) }
+priv fn url_set_protocol(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 2) }
+priv fn url_set_username(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 3) }
+priv fn url_set_password(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 4) }
+priv fn url_set_host(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 5) }
+priv fn url_set_hostname(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 6) }
+priv fn url_set_port(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 7) }
+priv fn url_set_pathname(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 8) }
+priv fn url_set_search(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 9) }
+priv fn url_set_hash(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 10) }
+
+priv fn url_params(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_URL) { return js.EXC }
+    let had: u64 = io_get(rt, a.this, URL_PARAMS)
+    if had != js.UNDEF { return had }
+    let .Some(u) = url_of(mut rt, a.this) else { return js.UNDEF }
+    let q: str = net.url_get(u, .Search)
+    let l: u64 = params_list(mut rt, q)
+    let p: u64 = io_new(mut rt, IO_PARAMS, TAG_PARAMS, [l, a.this])
+    io_put(mut rt, a.this, URL_PARAMS, p)
+    p
+}
+
+pub fn url_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "href", f: url_href, kind: js.E_GETTER }, .{ name: "href", f: url_set_href, kind: js.E_SETTER },
+        .{ name: "origin", f: url_origin, kind: js.E_GETTER },
+        .{ name: "protocol", f: url_protocol, kind: js.E_GETTER }, .{ name: "protocol", f: url_set_protocol, kind: js.E_SETTER },
+        .{ name: "username", f: url_username, kind: js.E_GETTER }, .{ name: "username", f: url_set_username, kind: js.E_SETTER },
+        .{ name: "password", f: url_password, kind: js.E_GETTER }, .{ name: "password", f: url_set_password, kind: js.E_SETTER },
+        .{ name: "host", f: url_host, kind: js.E_GETTER }, .{ name: "host", f: url_set_host, kind: js.E_SETTER },
+        .{ name: "hostname", f: url_hostname, kind: js.E_GETTER }, .{ name: "hostname", f: url_set_hostname, kind: js.E_SETTER },
+        .{ name: "port", f: url_port, kind: js.E_GETTER }, .{ name: "port", f: url_set_port, kind: js.E_SETTER },
+        .{ name: "pathname", f: url_pathname, kind: js.E_GETTER }, .{ name: "pathname", f: url_set_pathname, kind: js.E_SETTER },
+        .{ name: "search", f: url_search, kind: js.E_GETTER }, .{ name: "search", f: url_set_search, kind: js.E_SETTER },
+        .{ name: "searchParams", f: url_params, kind: js.E_GETTER },
+        .{ name: "hash", f: url_hash, kind: js.E_GETTER }, .{ name: "hash", f: url_set_hash, kind: js.E_SETTER },
+        .{ name: "toString", f: url_href, kind: js.E_METHOD },
+        .{ name: "toJSON", f: url_href, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "URL")
+    rt.members(c, [
+        .{ name: "parse", f: url_parse_static, len: 1, kind: js.E_METHOD },
+        .{ name: "canParse", f: url_can_parse, len: 1, kind: js.E_METHOD },
+        .{ name: "createObjectURL", f: create_object_url, len: 1, kind: js.E_METHOD },
+        .{ name: "revokeObjectURL", f: revoke_object_url, len: 1, kind: js.E_METHOD },
+    ])
+}
+pub fn url_class() -> js.Class { js.Class.new("URL", 1, url_ctor, url_init) }
+
+// ---- URLSearchParams
+
+/// A new list from a query, with or without its `?`.
+pub fn params_list(mut rt: js.Rt, q: str) -> u64 {
+    let from: u64 = if q.starts_with("?") { 1 } else { 0 }
+    let l: u64 = rt.array_with(8)
+    for p in net.params_parse(q[from..]) {
+        let n: u64 = rt.str(p.0)
+        let v: u64 = rt.str(p.1)
+        rt.array_push(l, n)
+        rt.array_push(l, v)
+    }
+    l
+}
+/// `a=1&b=2` for a URLSearchParams object.
+pub fn params_string(mut rt: js.Rt, v: u64) -> str {
+    let l: u64 = io_get(rt, v, 0)
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) {
+        out.push((rt.to_utf8(at(rt, l, i)), rt.to_utf8(at(rt, l, i + 1))))
+        i += 2
+    }
+    net.params_text(out)
+}
+priv fn params_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_PARAMS)
+    if p == 0 { return js.EXC }
+    let init: u64 = rt.arg(a, 0)
+    if init == js.UNDEF { let l: u64 = rt.array_with(4); return io_new_from(mut rt, p, TAG_PARAMS, [l, js.UNDEF]) }
+    if js.is_obj(init) {
+        rt.root(js.OBJ0 | p)
+        let l: u64 = pairs_from(mut rt, init, "Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements")
+        return if l == js.EXC { l } else { io_new_from(mut rt, p, TAG_PARAMS, [l, js.UNDEF]) }
+    }
+    let .Some(q) = rt.to_text(init) else { return js.EXC }
+    let l: u64 = params_list(mut rt, q)
+    io_new_from(mut rt, p, TAG_PARAMS, [l, js.UNDEF])
+}
+/// Writes the list back into the URL it belongs to.
+priv fn params_changed(mut rt: js.Rt, v: u64) {
+    let owner: u64 = io_get(rt, v, 1)
+    if owner == js.UNDEF { return }
+    let .Some(u) = url_of(mut rt, owner) else { return }
+    let q: str = params_string(mut rt, v)
+    let _ok: bool = net.url_set(mut u, .Search, q)
+    url_store(mut rt, owner, u)
+}
+priv fn params_name(mut rt: js.Rt, a: js.Args, n: u32, what: str) -> u64 {
+    if !is_this(mut rt, a, TAG_PARAMS) || !rt.need_args(a, n, "$what' on 'URLSearchParams") { return js.EXC }
+    let s: u64 = to_usv(mut rt, rt.arg(a, 0))
+    rt.root(s)
+    s
+}
+priv fn params_append(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 2, "append")
+    if n == js.EXC { return n }
+    let v: u64 = to_usv(mut rt, rt.arg(a, 1))
+    if v == js.EXC { return v }
+    let l: u64 = io_get(rt, a.this, 0)
+    rt.array_push(l, n)
+    rt.array_push(l, v)
+    params_changed(mut rt, a.this)
+    js.UNDEF
+}
+/// The value argument of `has` and `delete`: ABSENT when not given.
+priv fn params_value(mut rt: js.Rt, a: js.Args) -> u64 { if rt.arg(a, 1) == js.UNDEF { js.ABSENT } else { to_usv(mut rt, rt.arg(a, 1)) } }
+priv fn params_delete(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 1, "delete")
+    if n == js.EXC { return n }
+    let v: u64 = params_value(mut rt, a)
+    if v == js.EXC { return v }
+    remove_pairs(mut rt, io_get(rt, a.this, 0), n, v, 0)
+    params_changed(mut rt, a.this)
+    js.UNDEF
+}
+/// Drops the pairs named `n` (and with value `v` unless ABSENT) from place `from` on.
+pub fn remove_pairs(mut rt: js.Rt, l: u64, n: u64, v: u64, from: u64) {
+    let kept: u64 = from
+    let i: u64 = from
+    let len: u64 = len_of(rt, l)
+    while i + 1 < len {
+        let gone: bool = rt.str_eq(at(rt, l, i), n) && (v == js.ABSENT || rt.str_eq(at(rt, l, i + 1), v))
+        if !gone {
+            if kept != i { let x: (u64, u64) = (at(rt, l, i), at(rt, l, i + 1)); put_at(mut rt, l, kept, x.0); put_at(mut rt, l, kept + 1, x.1) }
+            kept += 2
+        }
+        i += 2
+    }
+    if kept < len { let _r: u64 = rt.set(l, js.A_length, js.uint(kept), false) }
+}
+priv fn params_get(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 1, "get")
+    if n == js.EXC { return n }
+    let i: u64 = find_pair(mut rt, io_get(rt, a.this, 0), n)
+    if i == js.NULL { js.NULL } else { at(rt, io_get(rt, a.this, 0), i + 1) }
+}
+/// Place of the first pair named `n`, NULL when there is none.
+pub fn find_pair(mut rt: js.Rt, l: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) {
+        if rt.str_eq(at(rt, l, i), n) { return i }
+        i += 2
+    }
+    js.NULL
+}
+pub fn all_pairs(mut rt: js.Rt, l: u64, n: u64) -> u64 {
+    let out: u64 = rt.array_with(2)
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) {
+        if rt.str_eq(at(rt, l, i), n) { let v: u64 = at(rt, l, i + 1); rt.array_push(out, v) }
+        i += 2
+    }
+    out
+}
+priv fn params_get_all(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 1, "getAll")
+    if n == js.EXC { return n }
+    all_pairs(mut rt, io_get(rt, a.this, 0), n)
+}
+priv fn params_has(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 1, "has")
+    if n == js.EXC { return n }
+    let v: u64 = params_value(mut rt, a)
+    if v == js.EXC { return v }
+    let l: u64 = io_get(rt, a.this, 0)
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) {
+        if rt.str_eq(at(rt, l, i), n) && (v == js.ABSENT || rt.str_eq(at(rt, l, i + 1), v)) { return js.TRUE }
+        i += 2
+    }
+    js.FALSE
+}
+/// Replaces the first pair named `n` and drops the others, or adds one.
+pub fn set_pair(mut rt: js.Rt, l: u64, n: u64, v: u64) {
+    let i: u64 = find_pair(mut rt, l, n)
+    if i == js.NULL { rt.array_push(l, n); rt.array_push(l, v); return }
+    put_at(mut rt, l, i + 1, v)
+    remove_pairs(mut rt, l, n, js.ABSENT, i + 2)
+}
+priv fn params_set(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u64 = params_name(mut rt, a, 2, "set")
+    if n == js.EXC { return n }
+    let v: u64 = to_usv(mut rt, rt.arg(a, 1))
+    if v == js.EXC { return v }
+    set_pair(mut rt, io_get(rt, a.this, 0), n, v)
+    params_changed(mut rt, a.this)
+    js.UNDEF
+}
+/// Sorts pairs by name, by UTF-16 units, keeping the order of equal names.
+pub fn sort_pairs(mut rt: js.Rt, l: u64) {
+    let all: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) { all.push((at(rt, l, i), at(rt, l, i + 1))); i += 2 }
+    // Insertion from the back: lists are short and mostly in order.
+    for k in 1..all.len() {
+        let j: u64 = k
+        while j > 0 && rt.str_cmp(all[j - 1].0, all[j].0) > 0 {
+            let x: (u64, u64) = all[j]
+            all[j] = all[j - 1]
+            all[j - 1] = x
+            j -= 1
+        }
+    }
+    for k in 0..all.len() { let x: (u64, u64) = all[k]; put_at(mut rt, l, 2 * k, x.0); put_at(mut rt, l, 2 * k + 1, x.1) }
+}
+priv fn params_sort(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_PARAMS) { return js.EXC }
+    sort_pairs(mut rt, io_get(rt, a.this, 0))
+    params_changed(mut rt, a.this)
+    js.UNDEF
+}
+priv fn params_to_string(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_PARAMS) { return js.EXC }
+    let s: str = params_string(mut rt, a.this)
+    rt.str(s)
+}
+priv fn params_size(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_PARAMS) { js.EXC } else { js.uint(len_of(rt, io_get(rt, a.this, 0)) / 2) } }
+priv fn params_each(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_PARAMS) { js.EXC } else { list_each(mut rt, a, a.this, "URLSearchParams") } }
+priv fn params_entries(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_PARAMS) { js.EXC } else { list_iter(mut rt, a.this, 0, LIST_ENTRIES) } }
+priv fn params_keys(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_PARAMS) { js.EXC } else { list_iter(mut rt, a.this, 0, LIST_KEYS) } }
+priv fn params_values(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_PARAMS) { js.EXC } else { list_iter(mut rt, a.this, 0, LIST_VALUES) } }
+
+pub fn params_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "append", f: params_append, len: 2, kind: js.E_METHOD },
+        .{ name: "delete", f: params_delete, len: 1, kind: js.E_METHOD },
+        .{ name: "get", f: params_get, len: 1, kind: js.E_METHOD },
+        .{ name: "getAll", f: params_get_all, len: 1, kind: js.E_METHOD },
+        .{ name: "has", f: params_has, len: 1, kind: js.E_METHOD },
+        .{ name: "set", f: params_set, len: 2, kind: js.E_METHOD },
+        .{ name: "sort", f: params_sort, kind: js.E_METHOD },
+        .{ name: "size", f: params_size, kind: js.E_GETTER },
+        .{ name: "toString", f: params_to_string, kind: js.E_METHOD },
+        .{ name: "forEach", f: params_each, len: 1, kind: js.E_METHOD },
+        .{ name: "entries", f: params_entries, kind: js.E_METHOD },
+        .{ name: "keys", f: params_keys, kind: js.E_METHOD },
+        .{ name: "values", f: params_values, kind: js.E_METHOD },
+        .{ name: "@@iterator", f: params_entries },
+    ])
+    rt.tag(p, "URLSearchParams")
+}
+pub fn params_class() -> js.Class { js.Class.new("URLSearchParams", 0, params_ctor, params_init) }

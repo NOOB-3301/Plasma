@@ -1,0 +1,270 @@
+/// TextEncoder, TextDecoder, their streams, `atob` and `btoa`.
+namespace web
+
+priv fn encoder_ctor(mut rt: js.Rt, a: js.Args) -> u64 { let p: u64 = ctor_of(mut rt, a, IO_ENCODER); if p == 0 { js.EXC } else { io_new_from(mut rt, p, TAG_ENCODER, []) } }
+priv fn encoder_encoding(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("utf-8") }
+priv fn encoder_encode(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_ENCODER) { return js.EXC }
+    if rt.arg(a, 0) == js.UNDEF { return u8_array(mut rt, []) }
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == js.EXC { return s }
+    let b: Vec<u8> = utf8_bytes(mut rt, s)
+    u8_array(mut rt, move b)
+}
+priv fn encoder_into(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_ENCODER) || !rt.need_args(a, 2, "encodeInto' on 'TextEncoder") { return js.EXC }
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == js.EXC { return s }
+    let d: u64 = rt.arg(a, 1)
+    if !rt.is_kind(d, js.K_TYPED) || rt.heap[js.ref_of(d) + 5] != js.T_U8 { return rt.throw_type("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.") }
+    let w: (u64, u64, u64) = bytes_in(rt, d) ?? (0, 0, 0)
+    let b: Vec<u8> = utf8_bytes(mut rt, s)
+    // Whole characters only.
+    let n: u64 = std.num.min(b.len(), w.2)
+    while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 { n -= 1 }
+    let read: u64 = 0
+    for i in 0..n {
+        rt.buffers[w.0][w.1 + i] = b[i]
+        if (b[i] & 0xC0) != 0x80 { read += if b[i] >= 0xF0 { 2 } else { 1 } }
+    }
+    let r: u64 = rt.new_object()
+    rt.put_named(r, "read", js.uint(read))
+    rt.put_named(r, "written", js.uint(n))
+    r
+}
+pub fn encoder_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "encoding", f: encoder_encoding, kind: js.E_GETTER },
+        .{ name: "encode", f: encoder_encode, kind: js.E_METHOD },
+        .{ name: "encodeInto", f: encoder_into, len: 2, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "TextEncoder")
+}
+
+// TextDecoder slots: 0 charset (CS_*), 1 fatal, 2 ignoreBOM, 3 bytes held back (an ArrayBuffer), 4 past the start
+const CS_UTF8: i32 = 0
+const CS_1252: i32 = 1
+const CS_16LE: i32 = 2
+const CS_16BE: i32 = 3
+const CS_NAMES: [str; 4] = ["utf-8", "windows-1252", "utf-16le", "utf-16be"]
+priv fn charset_number(label: str) -> i32 {
+    match dom.charset_of(label) { .Some(c) => match c { .Utf8 => CS_UTF8, .Windows1252 => CS_1252, .Utf16Le => CS_16LE, .Utf16Be => CS_16BE }, .None => -1 }
+}
+/// Text of a whole body in the encoding `label`, UTF-8 when nobody knows it; the gap is noted on the page.
+pub fn text_value(mut rt: js.Rt, w: (u64, u64, u64), label: str) -> u64 {
+    match charset_number(label) {
+        0 => utf8_of(mut rt, w)
+        -1 => { rt.page.unsupported("text encoding $label"); utf8_of(mut rt, w) }
+        k => { let s: str = dom.decode_text(copy_bytes(rt, w), charset_at(k)); rt.str(s) }
+    }
+}
+priv fn charset_at(k: i32) -> dom.Charset { match k { 1 => .Windows1252, 2 => .Utf16Le, 3 => .Utf16Be, _ => .Utf8 } }
+
+priv fn decoder_slots(mut rt: js.Rt, a: js.Args, who: str) -> Option<[u64; 5]> {
+    let label: str = "utf-8"
+    if rt.arg(a, 0) != js.UNDEF { let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return .None }; label = t }
+    let k: i32 = charset_number(label.trim())
+    if k < 0 {
+        rt.page.unsupported("text encoding $label")
+        rt.throw_range("Failed to construct '$who': The encoding label provided ('$label') is invalid.")
+        return .None
+    }
+    let .Some(fatal) = flag_option(mut rt, rt.arg(a, 1), "fatal") else { return .None }
+    let .Some(keep) = flag_option(mut rt, rt.arg(a, 1), "ignoreBOM") else { return .None }
+    .Some([js.int(k), js.bool(fatal), js.bool(keep), js.UNDEF, js.FALSE])
+}
+priv fn decoder_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_DECODER)
+    if p == 0 { return js.EXC }
+    let .Some(s) = decoder_slots(mut rt, a, "TextDecoder") else { return js.EXC }
+    io_new_from(mut rt, p, TAG_DECODER, s)
+}
+/// Decodes the next piece. `d` has the slots of a TextDecoder. EXC when `fatal` and malformed.
+priv fn decode_piece(mut rt: js.Rt, d: u64, w: (u64, u64, u64), last: bool, what: str) -> u64 {
+    let k: i32 = js.as_int(io_get(rt, d, 0))
+    let held: u64 = io_get(rt, d, 3)
+    let started: bool = io_get(rt, d, 4) == js.TRUE
+    if last { io_put(mut rt, d, 3, js.UNDEF); io_put(mut rt, d, 4, js.FALSE) }
+    let fatal: bool = io_get(rt, d, 1) == js.TRUE
+    let keep_bom: bool = io_get(rt, d, 2) == js.TRUE
+    // The common case: a whole UTF-8 text at once.
+    if last && held == js.UNDEF && k == CS_UTF8 && !fatal && !keep_bom && !started { return utf8_of(mut rt, w) }
+    let b: Vec<u8> = if held == js.UNDEF { [] } else { copy_bytes(rt, bytes_in(rt, held) ?? (0, 0, 0)) }
+    let more: Vec<u8> = copy_bytes(rt, w)
+    b.append_move(move more)
+    if !last {
+        let cut: u64 = whole_length(b, k)
+        if !started && k == CS_UTF8 && b.len() < 3 && b.len() > 0 && b[0] == 0xEF { cut = 0 }
+        if cut < b.len() { let h: u64 = rt.new_buffer(b.view_of()[cut..].to_vec()); io_put(mut rt, d, 3, h); b.truncate(cut) } else { io_put(mut rt, d, 3, js.UNDEF) }
+        if b.len() > 0 { io_put(mut rt, d, 4, js.TRUE) }
+    }
+    if k == CS_UTF8 {
+        if fatal && !std.bytes.is_valid_utf8(b) { return rt.throw_type("Failed to execute '$what': The encoded data was not valid.") }
+        return if started || keep_bom { utf8_raw(mut rt, b) } else { utf8_value(mut rt, b) }
+    }
+    if fatal && k != CS_1252 && b.len() % 2 != 0 { return rt.throw_type("Failed to execute '$what': The encoded data was not valid.") }
+    let s: str = dom.decode_text(b, charset_at(k))
+    rt.str(s)
+}
+/// How many leading bytes hold whole characters.
+priv fn whole_length(b: [u8], k: i32) -> u64 {
+    let n: u64 = b.len()
+    if k == CS_1252 { return n }
+    if k != CS_UTF8 {
+        let e: u64 = n - n % 2
+        if e >= 2 { let hi: u8 = if k == CS_16LE { b[e - 1] } else { b[e - 2] }; if hi >= 0xD8 && hi < 0xDC { return e - 2 } }
+        return e
+    }
+    for back in 1u64..4 {
+        if back > n { break }
+        let c: u8 = b[n - back]
+        if c < 0x80 { break }
+        if c >= 0xC0 { let need: u64 = if c >= 0xF0 { 4 } else { if c >= 0xE0 { 3 } else { 2 } }; return if need > back { n - back } else { n } }
+    }
+    n
+}
+priv fn decoder_decode(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_DECODER) { return js.EXC }
+    let .Some(more) = flag_option(mut rt, rt.arg(a, 1), "stream") else { return js.EXC }
+    let w: (u64, u64, u64) = (0, 0, 0)
+    if rt.arg(a, 0) != js.UNDEF {
+        let .Some(x) = bytes_in(rt, rt.arg(a, 0)) else { return rt.throw_type("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.") }
+        w = x
+    }
+    decode_piece(mut rt, a.this, w, !more, "decode' on 'TextDecoder")
+}
+priv fn coder_name(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_DECODER) { js.EXC } else { rt.str(CS_NAMES[js.as_int(io_get(rt, a.this, 0)).to_u64()]) } }
+priv fn decoder_fatal(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_DECODER) { js.EXC } else { io_get(rt, a.this, 1) } }
+priv fn decoder_bom(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_DECODER) { js.EXC } else { io_get(rt, a.this, 2) } }
+pub fn decoder_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "encoding", f: coder_name, kind: js.E_GETTER },
+        .{ name: "fatal", f: decoder_fatal, kind: js.E_GETTER },
+        .{ name: "ignoreBOM", f: decoder_bom, kind: js.E_GETTER },
+        .{ name: "decode", f: decoder_decode, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "TextDecoder")
+}
+
+// ---- Coding streams: slot 0 is a TransformStream, 1 the decoder's state object, 2 a high surrogate held back
+
+priv fn encoder_stream_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_ENCODER_STREAM)
+    if p == 0 { return js.EXC }
+    let st: u64 = rt.new_array([js.UNDEF])
+    let f: u64 = rt.closure("%encoder.chunk", 2, encoder_chunk, st, js.UNDEF)
+    let g: u64 = rt.closure("%encoder.flush", 1, encoder_flush, st, js.UNDEF)
+    let t: u64 = ts_make(mut rt, f, g)
+    io_new_from(mut rt, p, TAG_CODER_STREAM, [t, js.UNDEF])
+}
+priv fn encoder_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == js.EXC { return s }
+    let st: u64 = rt.data(a, 0)
+    if at(rt, st, 0) != js.UNDEF { s = rt.concat(at(rt, st, 0), s); put_at(mut rt, st, 0, js.UNDEF) }
+    let n: u64 = rt.str_len(s)
+    if n == 0 { return js.UNDEF }
+    let t: js.Text = rt.text(s)
+    let u: u32 = rt.unit(t, n - 1)
+    if u >= 0xD800 && u < 0xDC00 { let h: u64 = rt.substring(s, n - 1, n); put_at(mut rt, st, 0, h); s = rt.substring(s, 0, n - 1) }
+    let b: Vec<u8> = utf8_bytes(mut rt, s)
+    if b.len() == 0 { return js.UNDEF }
+    let v: u64 = u8_array(mut rt, move b)
+    ts_enqueue(mut rt, rt.arg(a, 1), v)
+}
+priv fn encoder_flush(mut rt: js.Rt, a: js.Args) -> u64 {
+    if at(rt, rt.data(a, 0), 0) == js.UNDEF { return js.UNDEF }
+    let v: u64 = u8_array(mut rt, [0xEF, 0xBF, 0xBD])
+    ts_enqueue(mut rt, rt.arg(a, 0), v)
+}
+priv fn decoder_stream_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_DECODER_STREAM)
+    if p == 0 { return js.EXC }
+    let .Some(s) = decoder_slots(mut rt, a, "TextDecoderStream") else { return js.EXC }
+    let d: u64 = io_new(mut rt, IO_DECODER, TAG_DECODER, s)
+    let f: u64 = rt.closure("%decoder.chunk", 2, decoder_chunk, d, js.UNDEF)
+    let g: u64 = rt.closure("%decoder.flush", 1, decoder_flush, d, js.UNDEF)
+    let t: u64 = ts_make(mut rt, f, g)
+    io_new_from(mut rt, p, TAG_CODER_STREAM, [t, d])
+}
+priv fn decoder_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(w) = bytes_in(rt, rt.arg(a, 0)) else { return rt.throw_type("Failed to execute 'write' on 'UnderlyingSinkBase': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'") }
+    let s: u64 = decode_piece(mut rt, rt.data(a, 0), w, false, "decode' on 'TextDecoder")
+    if s == js.EXC || rt.str_len(s) == 0 { return if s == js.EXC { s } else { js.UNDEF } }
+    ts_enqueue(mut rt, rt.arg(a, 1), s)
+}
+priv fn decoder_flush(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = decode_piece(mut rt, rt.data(a, 0), (0, 0, 0), true, "decode' on 'TextDecoder")
+    if s == js.EXC || rt.str_len(s) == 0 { return if s == js.EXC { s } else { js.UNDEF } }
+    ts_enqueue(mut rt, rt.arg(a, 0), s)
+}
+priv fn coder_readable(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_CODER_STREAM) { js.EXC } else { io_get(rt, io_get(rt, a.this, 0), TS_READABLE) } }
+priv fn coder_writable(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_CODER_STREAM) { js.EXC } else { io_get(rt, io_get(rt, a.this, 0), TS_WRITABLE) } }
+priv fn coder_part(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
+    if !is_this(mut rt, a, TAG_CODER_STREAM) { return js.EXC }
+    let d: u64 = io_get(rt, a.this, 1)
+    if i > 0 { return io_get(rt, d, i) }
+    rt.str(if d == js.UNDEF { "utf-8" } else { CS_NAMES[js.as_int(io_get(rt, d, 0)).to_u64()] })
+}
+priv fn coder_encoding(mut rt: js.Rt, a: js.Args) -> u64 { coder_part(mut rt, a, 0) }
+priv fn coder_fatal(mut rt: js.Rt, a: js.Args) -> u64 { coder_part(mut rt, a, 1) }
+priv fn coder_bom(mut rt: js.Rt, a: js.Args) -> u64 { coder_part(mut rt, a, 2) }
+priv fn coder_members(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "encoding", f: coder_encoding, kind: js.E_GETTER },
+        .{ name: "readable", f: coder_readable, kind: js.E_GETTER },
+        .{ name: "writable", f: coder_writable, kind: js.E_GETTER },
+    ])
+}
+pub fn encoder_stream_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; coder_members(mut rt, p); rt.tag(p, "TextEncoderStream") }
+pub fn decoder_stream_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    coder_members(mut rt, p)
+    rt.members(p, [.{ name: "fatal", f: coder_fatal, kind: js.E_GETTER }, .{ name: "ignoreBOM", f: coder_bom, kind: js.E_GETTER }])
+    rt.tag(p, "TextDecoderStream")
+}
+
+// ---- Base64
+
+pub fn btoa(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "btoa' on 'Window") { return js.EXC }
+    let s: u64 = rt.to_str(rt.arg(a, 0))
+    if s == js.EXC { return s }
+    let t: js.Text = rt.text(s)
+    let b: Vec<u8> = Vec.with_capacity(t.len)
+    for i in 0..t.len {
+        let u: u32 = rt.unit(t, i)
+        if u > 255 { return throw_dom(mut rt, "InvalidCharacterError", "Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.") }
+        b.push(u.to_u8())
+    }
+    let out: str = std.enc.base64_str(b, .Standard)
+    rt.str(out)
+}
+pub fn atob(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "atob' on 'Window") { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(b) = net.base64_decode(t) else { return throw_dom(mut rt, "InvalidCharacterError", "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.") }
+    rt.str_latin1(b)
+}
+
+/// 128 bits nobody will guess by accident, as `8-4-4-4-12` hex digits. Not for secrets.
+pub fn random_uuid(mut rt: js.Rt) -> str {
+    let h: str = io_token(mut rt)
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+@overflow(wrap)
+pub fn io_token(mut rt: js.Rt) -> str {
+    let id: u32 = rt.page.next_id()
+    let x: u64 = std.perf.now_ns() ^ (id.to_u64() * 0x9E37_79B9_7F4A_7C15)
+    let out: str = ""
+    for _ in 0u64..32 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        let d: u64 = (x >> 24) & 15
+        out.push("0123456789abcdef"[d..d + 1])
+    }
+    out
+}

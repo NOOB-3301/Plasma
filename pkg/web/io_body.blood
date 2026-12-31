@@ -1,0 +1,304 @@
+/// Bodies: what Request and Response share. Bytes stay in one ArrayBuffer until a script asks for them in some form,
+/// or for `body`, which turns them into a stream.
+namespace web
+
+// Slots of a body, a plain array. Slot 0 of a Request or Response holds it.
+const BD_BUF: u64 = 0           // an ArrayBuffer, UNDEF while there is nothing
+const BD_STATE: u64 = 1         // BD_WHOLE, BD_ARRIVING, BD_FAILED
+const BD_ERR: u64 = 2
+const BD_STREAM: u64 = 3        // once a script saw `body`, or made the body of one
+const BD_WAIT: u64 = 4          // a closure called when the state changes
+const BD_USED: u64 = 5
+const BD_NULL: u64 = 6
+const BD_SHARED: u64 = 7        // a clone has the same buffer
+const BD_NEXT: u64 = 8          // the body of a clone that wants the same bytes from the network
+const BD_ID: u64 = 9            // of the fetch it comes from
+const BD_WHOLE: u64 = 0xFFF9_0000_0000_0000
+const BD_ARRIVING: u64 = js.INT0 | 1
+const BD_FAILED: u64 = js.INT0 | 2
+
+const AS_TEXT: i32 = 0
+const AS_JSON: i32 = 1
+const AS_BUFFER: i32 = 2
+const AS_BLOB: i32 = 3
+const AS_BYTES: i32 = 4
+const AS_FORM: i32 = 5
+
+pub fn body_null(mut rt: js.Rt) -> u64 { rt.new_array([js.UNDEF, BD_WHOLE, js.UNDEF, js.UNDEF, js.UNDEF, js.FALSE, js.TRUE, js.FALSE, js.UNDEF, js.UNDEF]) }
+pub fn body_of_bytes(mut rt: js.Rt, move data: Vec<u8>) -> u64 {
+    let b: u64 = rt.new_buffer(move data)
+    rt.new_array([b, BD_WHOLE, js.UNDEF, js.UNDEF, js.UNDEF, js.FALSE, js.FALSE, js.FALSE, js.UNDEF, js.UNDEF])
+}
+/// A body whose bytes come with `body_data`.
+pub fn body_arriving(mut rt: js.Rt, id: u32) -> u64 {
+    rt.new_array([js.UNDEF, BD_ARRIVING, js.UNDEF, js.UNDEF, js.UNDEF, js.FALSE, js.FALSE, js.FALSE, js.UNDEF, js.uint(id.to_u64())])
+}
+priv fn body_of_stream(mut rt: js.Rt, s: u64) -> u64 { rt.new_array([js.UNDEF, BD_WHOLE, js.UNDEF, s, js.UNDEF, js.FALSE, js.FALSE, js.FALSE, js.UNDEF, js.UNDEF]) }
+
+/// The body a script passes, and its content type or UNDEF. `.None` when it threw.
+pub fn body_from(mut rt: js.Rt, v: u64, what: str) -> Option<(u64, u64)> {
+    if js.is_nullish(v) { return .Some((body_null(mut rt), js.UNDEF)) }
+    let data: Vec<u8> = []
+    let mime: str = ""
+    match rt.host_tag(v) {
+        TAG_BLOB => { data = copy_bytes(rt, blob_bytes(rt, v)); mime = blob_type(mut rt, v) }
+        TAG_PARAMS => { let s: str = params_string(mut rt, v); data = std.bytes.of_str(s); mime = "application/x-www-form-urlencoded;charset=UTF-8" }
+        TAG_FORMDATA => {
+            let boundary: str = "----WebKitFormBoundary${io_token(mut rt)[0..16]}"
+            data = dom.encode_multipart(form_data_entries(mut rt, v), boundary)
+            mime = "multipart/form-data; boundary=$boundary"
+        }
+        TAG_RS => {
+            if rs_locked(rt, v) || rs_disturbed(rt, v) { rt.throw_type("Failed to $what: Response body object should not be disturbed or locked"); return .None }
+            return .Some((body_of_stream(mut rt, v), js.UNDEF))
+        }
+        _ => {
+            if bytes_in(rt, v) is .Some(w) { data = copy_bytes(rt, w) }
+            else {
+                let s: u64 = rt.to_str(v)
+                if s == js.EXC { return .None }
+                data = utf8_bytes(mut rt, s)
+                mime = "text/plain;charset=UTF-8"
+            }
+        }
+    }
+    let b: u64 = body_of_bytes(mut rt, move data)
+    .Some((b, if mime == "" { js.UNDEF } else { rt.str(mime) }))
+}
+
+pub fn body_used(rt: js.Rt, b: u64) -> bool { at(rt, b, BD_USED) == js.TRUE || at(rt, b, BD_STREAM) != js.UNDEF && rs_disturbed(rt, at(rt, b, BD_STREAM)) }
+pub fn body_is_null(rt: js.Rt, b: u64) -> bool { at(rt, b, BD_NULL) == js.TRUE }
+pub fn body_locked(rt: js.Rt, b: u64) -> bool { at(rt, b, BD_STREAM) != js.UNDEF && rs_locked(rt, at(rt, b, BD_STREAM)) }
+
+// ---- Bytes from the network
+
+pub fn body_data(mut rt: js.Rt, body: u64, move data: Vec<u8>) {
+    let b: u64 = body
+    while b != js.UNDEF {
+        let next: u64 = at(rt, b, BD_NEXT)
+        // The last one may have the bytes themselves.
+        let mine: Vec<u8> = if next == js.UNDEF { std.mem.take(mut data) } else { data.clone() }
+        if at(rt, b, BD_STATE) == BD_ARRIVING {
+            let s: u64 = at(rt, b, BD_STREAM)
+            if s != js.UNDEF {
+                if rc_open(rt, rs_ctrl(rt, s)) { let v: u64 = u8_array(mut rt, move mine); let _r: u64 = rc_enqueue(mut rt, rs_ctrl(rt, s), v) }
+            } else { body_append(mut rt, b, move mine) }
+        }
+        b = next
+    }
+}
+priv fn body_append(mut rt: js.Rt, b: u64, move data: Vec<u8>) {
+    let had: u64 = at(rt, b, BD_BUF)
+    if had == js.UNDEF { let v: u64 = rt.new_buffer(move data); put_at(mut rt, b, BD_BUF, v); return }
+    let i: u64 = rt.heap[js.ref_of(had) + 2]
+    rt.buffer_bytes += data.len()
+    rt.buffers[i].append_copy(data)
+}
+/// The end of the body; an error value when it failed.
+pub fn body_end(mut rt: js.Rt, body: u64, err: Option<u64>) {
+    let b: u64 = body
+    while b != js.UNDEF {
+        let next: u64 = at(rt, b, BD_NEXT)
+        if at(rt, b, BD_STATE) == BD_ARRIVING {
+            put_at(mut rt, b, BD_STATE, if err.is_some() { BD_FAILED } else { BD_WHOLE })
+            if err is .Some(e) { put_at(mut rt, b, BD_ERR, e) }
+            let s: u64 = at(rt, b, BD_STREAM)
+            if s != js.UNDEF { if err is .Some(e) { rc_error(mut rt, rs_ctrl(rt, s), e) } else { rc_close(mut rt, rs_ctrl(rt, s)) } }
+            let w: u64 = at(rt, b, BD_WAIT)
+            if w != js.UNDEF { rt.root(w); put_at(mut rt, b, BD_WAIT, js.UNDEF); if rt.call(w, js.UNDEF, []) == js.EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) } }
+        }
+        b = next
+    }
+}
+
+/// The stream behind `body`, made when first asked for.
+pub fn body_stream(mut rt: js.Rt, b: u64) -> u64 {
+    if body_is_null(rt, b) { return js.NULL }
+    let had: u64 = at(rt, b, BD_STREAM)
+    if had != js.UNDEF { return had }
+    let f: u64 = rt.closure("%body.cancel", 1, body_cancelled, b, js.UNDEF)
+    let s: u64 = rs_make(mut rt, 0.0, js.UNDEF, f, js.UNDEF)
+    put_at(mut rt, b, BD_STREAM, s)
+    let c: u64 = rs_ctrl(rt, s)
+    let buf: u64 = at(rt, b, BD_BUF)
+    let used: bool = at(rt, b, BD_USED) == js.TRUE
+    if used { io_put(mut rt, s, RS_DISTURBED, js.TRUE) }
+    if buf != js.UNDEF && !used {
+        put_at(mut rt, b, BD_BUF, js.UNDEF)
+        let w: (u64, u64, u64) = bytes_in(rt, buf) ?? (0, 0, 0)
+        if w.2 > 0 {
+            let v: u64 = if at(rt, b, BD_SHARED) == js.TRUE { u8_array(mut rt, copy_bytes(rt, w)) } else { u8_view(mut rt, buf, 0, w.2) }
+            let _r: u64 = rc_enqueue(mut rt, c, v)
+        }
+    }
+    match at(rt, b, BD_STATE) - js.INT0 { 0 => { rc_close(mut rt, c) }, 2 => { rc_error(mut rt, c, at(rt, b, BD_ERR)) }, _ => {} }
+    s
+}
+priv fn body_cancelled(mut rt: js.Rt, a: js.Args) -> u64 {
+    let b: u64 = rt.data(a, 0)
+    // With a clone still reading, the network goes on.
+    if at(rt, b, BD_STATE) == BD_ARRIVING && at(rt, b, BD_NEXT) == js.UNDEF && at(rt, b, BD_SHARED) == js.FALSE {
+        put_at(mut rt, b, BD_STATE, BD_WHOLE)
+        drop_pending(mut rt, js.f64_of(at(rt, b, BD_ID)).to_u32(), true)
+    }
+    js.UNDEF
+}
+
+/// A second body with the same bytes. The caller has checked that this one is unused and unlocked.
+pub fn body_clone(mut rt: js.Rt, b: u64) -> u64 {
+    if body_is_null(rt, b) { return body_null(mut rt) }
+    if at(rt, b, BD_STREAM) != js.UNDEF {
+        let t: (u64, u64) = rs_tee(mut rt, at(rt, b, BD_STREAM))
+        // The first branch takes the place of the stream; what still arrives keeps going to the old one.
+        let old: u64 = rt.new_array(body_slots(rt, b))
+        for i in 0u64..10 { put_at(mut rt, b, i, js.UNDEF) }
+        for x in [(BD_STATE, BD_WHOLE), (BD_STREAM, t.0), (BD_USED, js.FALSE), (BD_NULL, js.FALSE), (BD_SHARED, js.FALSE)] { put_at(mut rt, b, x.0, x.1) }
+        if at(rt, old, BD_STATE) == BD_ARRIVING { put_at(mut rt, b, BD_NEXT, old) }
+        return body_of_stream(mut rt, t.1)
+    }
+    let c: u64 = rt.new_array(body_slots(rt, b))
+    put_at(mut rt, b, BD_SHARED, js.TRUE)
+    put_at(mut rt, c, BD_SHARED, js.TRUE)
+    if at(rt, b, BD_STATE) == BD_ARRIVING {
+        // Each collects its own copy from here on.
+        if at(rt, b, BD_BUF) != js.UNDEF { let n: u64 = rt.new_buffer(copy_bytes(rt, bytes_in(rt, at(rt, b, BD_BUF)) ?? (0, 0, 0))); put_at(mut rt, c, BD_BUF, n) }
+        put_at(mut rt, b, BD_NEXT, c)
+    }
+    c
+}
+priv fn body_slots(rt: js.Rt, b: u64) -> Vec<u64> { [at(rt, b, i) for i in 0u64..10] }
+
+// ---- Reading it all
+
+/// Starts `text()`, `json()` and the like. Answers the promise.
+pub fn body_read(mut rt: js.Rt, b: u64, kind: i32, mime: u64, what: str) -> u64 {
+    if body_locked(rt, b) && !body_used(rt, b) { return rejected_type(mut rt, "Failed to execute $what: body stream is locked") }
+    if !body_is_null(rt, b) && body_used(rt, b) { return rejected_type(mut rt, "Failed to execute $what: body stream already read") }
+    let out: u64 = rt.new_promise()
+    rt.root(out)
+    // out, kind, mime, body, reader, bytes read so far
+    let d: u64 = rt.new_array([out, js.int(kind), mime, b, js.UNDEF, at(rt, b, BD_BUF)])
+    rt.root(d)
+    put_at(mut rt, b, BD_USED, js.TRUE)
+    if at(rt, b, BD_STREAM) != js.UNDEF {
+        let r: u64 = rs_reader(mut rt, at(rt, b, BD_STREAM))
+        put_at(mut rt, d, 4, r)
+        read_on(mut rt, d)
+        return out
+    }
+    if at(rt, b, BD_STATE) == BD_ARRIVING { let f: u64 = rt.closure("%body.whole", 0, body_whole, d, js.UNDEF); put_at(mut rt, b, BD_WAIT, f) }
+    else { body_finish(mut rt, d) }
+    out
+}
+priv fn body_whole(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    put_at(mut rt, d, 5, at(rt, at(rt, d, 3), BD_BUF))
+    body_finish(mut rt, d)
+    js.UNDEF
+}
+priv fn read_on(mut rt: js.Rt, d: u64) { let f: u64 = rt.closure("%body.chunk", 2, body_chunk, d, js.UNDEF); rs_read(mut rt, at(rt, d, 4), f) }
+priv fn body_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    let how: u64 = rt.arg(a, 1)
+    if how == GOT_ERROR { rt.reject_promise(at(rt, d, 0), rt.arg(a, 0)); return js.UNDEF }
+    if how == GOT_END { body_finish(mut rt, d); return js.UNDEF }
+    let v: u64 = rt.arg(a, 0)
+    let ok: bool = rt.is_kind(v, js.K_TYPED) && rt.heap[js.ref_of(v) + 5] == js.T_U8
+    let w: (u64, u64, u64) = bytes_in(rt, v) ?? (0, 0, 0)
+    if !ok {
+        let e: u64 = rt.new_error(js.C_TYPE_ERROR, "Received non-Uint8Array chunk")
+        rt.reject_promise(at(rt, d, 0), e)
+        return js.UNDEF
+    }
+    let more: Vec<u8> = copy_bytes(rt, w)
+    if at(rt, d, 5) == js.UNDEF { let n: u64 = rt.new_buffer(move more); put_at(mut rt, d, 5, n) }
+    else { let i: u64 = rt.heap[js.ref_of(at(rt, d, 5)) + 2]; rt.buffer_bytes += more.len(); rt.buffers[i].append_copy(more) }
+    // A job of its own, so that a long queue doesn't nest.
+    let f: u64 = rt.closure("%body.on", 1, body_on, d, js.UNDEF)
+    rt.queue_call(f, js.UNDEF)
+    js.UNDEF
+}
+priv fn body_on(mut rt: js.Rt, a: js.Args) -> u64 { read_on(mut rt, rt.data(a, 0)); js.UNDEF }
+priv fn body_finish(mut rt: js.Rt, d: u64) {
+    let b: u64 = at(rt, d, 3)
+    let out: u64 = at(rt, d, 0)
+    if at(rt, b, BD_STATE) == BD_FAILED { rt.reject_promise(out, at(rt, b, BD_ERR)); return }
+    let own: bool = at(rt, b, BD_SHARED) == js.FALSE || at(rt, b, BD_STREAM) != js.UNDEF
+    let v: u64 = body_as(mut rt, at(rt, d, 5), js.as_int(at(rt, d, 1)), at(rt, d, 2), own)
+    if v == js.EXC { if !rt.stopped { let e: u64 = rt.take_exc(); rt.reject_promise(out, e) }; return }
+    rt.root(v)
+    rt.resolve_promise(out, v)
+}
+/// Bytes in the form asked for. `own`: the buffer may be handed out as it is.
+pub fn body_as(mut rt: js.Rt, buf: u64, kind: i32, mime: u64, own: bool) -> u64 {
+    let w: (u64, u64, u64) = if buf == js.UNDEF { (0, 0, 0) } else { bytes_in(rt, buf) ?? (0, 0, 0) }
+    match kind {
+        0 => utf8_of(mut rt, w)
+        1 => { let s: u64 = utf8_of(mut rt, w); json_parse(mut rt, s) }
+        2 => if own && buf != js.UNDEF { buf } else { rt.new_buffer(copy_bytes(rt, w)) }
+        4 => if own && buf != js.UNDEF { u8_view(mut rt, buf, 0, w.2) } else { u8_array(mut rt, copy_bytes(rt, w)) }
+        3 => {
+            let b: u64 = if buf != js.UNDEF { buf } else { rt.new_buffer([]) }
+            let t: u64 = if mime == js.NULL || mime == js.UNDEF { rt.empty_str } else { mime }
+            io_new(mut rt, IO_BLOB, TAG_BLOB, [b, t, js.int(0), js.uint(w.2)])
+        }
+        _ => {
+            let t: str = if js.is_str(mime) { rt.to_utf8(mime) } else { "" }
+            if net.mime_parse(t) is .Some(m) {
+                if m.essence == "application/x-www-form-urlencoded" {
+                    let text: str = std.text.from_utf8_lossy(copy_bytes(rt, w))
+                    let list: Vec<dom.Entry> = []
+                    for x in net.params_parse(text) { list.push(dom.Entry { name: x.0.clone(), value: .Text(x.1.clone()) }) }
+                    return form_data_object(mut rt, list)
+                }
+                if m.essence == "multipart/form-data" && m.param("boundary") is .Some(by) {
+                    if multipart_parse(copy_bytes(rt, w), by) is .Some(list) { return form_data_object(mut rt, list) }
+                }
+            }
+            rt.throw_type("Failed to fetch")
+        }
+    }
+}
+/// `JSON.parse` and `JSON.stringify` as the page has them.
+pub fn json_parse(mut rt: js.Rt, s: u64) -> u64 { json_call(mut rt, "parse", s) }
+pub fn json_text(mut rt: js.Rt, v: u64) -> u64 { json_call(mut rt, "stringify", v) }
+priv fn json_call(mut rt: js.Rt, name: str, v: u64) -> u64 {
+    rt.root(v)
+    let j: u64 = rt.get(js.OBJ0 | rt.global, js.A_JSON)
+    if j == js.EXC { return j }
+    let f: u64 = if j == js.UNDEF { j } else { rt.get_named(j, name) }
+    if !rt.is_callable(f) { return rt.throw_type("unsupported: JSON.$name") }
+    rt.call(f, j, [v])
+}
+
+// ---- The members Request and Response share
+
+/// The body of the receiver, UNDEF when it is neither.
+priv fn body_this(rt: js.Rt, a: js.Args) -> u64 { let t: u32 = rt.host_tag(a.this); if t == TAG_REQUEST || t == TAG_RESPONSE { io_get(rt, a.this, 0) } else { js.UNDEF } }
+priv fn body_method(mut rt: js.Rt, a: js.Args, kind: i32, name: str) -> u64 {
+    let b: u64 = body_this(rt, a)
+    if b == js.UNDEF { return rejected_type(mut rt, "Illegal invocation") }
+    let mime: u64 = if kind == AS_BLOB || kind == AS_FORM { header_get(mut rt, io_get(rt, a.this, 1), "content-type") } else { js.UNDEF }
+    let who: str = if rt.host_tag(a.this) == TAG_REQUEST { "Request" } else { "Response" }
+    body_read(mut rt, b, kind, mime, "'$name' on '$who'")
+}
+priv fn body_text(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_TEXT, "text") }
+priv fn body_json(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_JSON, "json") }
+priv fn body_buffer(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_BUFFER, "arrayBuffer") }
+priv fn body_blob(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_BLOB, "blob") }
+priv fn body_bytes(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_BYTES, "bytes") }
+priv fn body_form(mut rt: js.Rt, a: js.Args) -> u64 { body_method(mut rt, a, AS_FORM, "formData") }
+priv fn body_get(mut rt: js.Rt, a: js.Args) -> u64 { let b: u64 = body_this(rt, a); if b == js.UNDEF { rt.throw_type("Illegal invocation") } else { body_stream(mut rt, b) } }
+priv fn body_used_get(mut rt: js.Rt, a: js.Args) -> u64 { let b: u64 = body_this(rt, a); if b == js.UNDEF { rt.throw_type("Illegal invocation") } else { js.bool(!body_is_null(rt, b) && body_used(rt, b)) } }
+pub fn body_members(mut rt: js.Rt, p: u64) {
+    rt.members(p, [
+        .{ name: "body", f: body_get, kind: js.E_GETTER },
+        .{ name: "bodyUsed", f: body_used_get, kind: js.E_GETTER },
+        .{ name: "arrayBuffer", f: body_buffer, kind: js.E_METHOD },
+        .{ name: "blob", f: body_blob, kind: js.E_METHOD },
+        .{ name: "bytes", f: body_bytes, kind: js.E_METHOD },
+        .{ name: "formData", f: body_form, kind: js.E_METHOD },
+        .{ name: "json", f: body_json, kind: js.E_METHOD },
+        .{ name: "text", f: body_text, kind: js.E_METHOD },
+    ])
+}

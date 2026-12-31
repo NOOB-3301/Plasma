@@ -1,0 +1,335 @@
+/// Shared by the data and network classes: where their state lives, bytes in and out, iteration of name/value lists.
+///
+/// These objects keep their state in a JavaScript array behind `host_value`, one element per slot, so the collector
+/// sees everything and nothing needs freeing. Slot 0 of every event target is left to its listeners.
+namespace web
+
+/// State of a promise nobody settled.
+pub const PENDING: u64 = 0
+
+// Tags of the host objects made here.
+pub const TAG_URL: u32 = 64
+pub const TAG_PARAMS: u32 = 65
+pub const TAG_HEADERS: u32 = 66
+pub const TAG_FORMDATA: u32 = 67
+pub const TAG_BLOB: u32 = 68          // File too
+pub const TAG_FILELIST: u32 = 69
+pub const TAG_FILEREADER: u32 = 70
+pub const TAG_ENCODER: u32 = 71
+pub const TAG_DECODER: u32 = 72
+pub const TAG_CODER_STREAM: u32 = 73
+pub const TAG_REQUEST: u32 = 74
+pub const TAG_RESPONSE: u32 = 75
+pub const TAG_ABORT: u32 = 76
+pub const TAG_SIGNAL: u32 = 77
+pub const TAG_XHR: u32 = 78
+pub const TAG_XHR_UPLOAD: u32 = 79
+pub const TAG_WEBSOCKET: u32 = 80
+pub const TAG_EVENTSOURCE: u32 = 81
+pub const TAG_CHANNEL: u32 = 82
+pub const TAG_RS: u32 = 83
+pub const TAG_RS_READER: u32 = 84
+pub const TAG_RS_CTRL: u32 = 85
+pub const TAG_RS_ITER: u32 = 86
+pub const TAG_WS: u32 = 87
+pub const TAG_WS_WRITER: u32 = 88
+pub const TAG_WS_CTRL: u32 = 89
+pub const TAG_TS: u32 = 90
+pub const TAG_TS_CTRL: u32 = 91
+pub const TAG_STRATEGY: u32 = 92
+
+// Classes, as offsets from `page.io.class0`, in the order `install_io` registers them.
+pub const IO_URL: u32 = 0
+pub const IO_PARAMS: u32 = 1
+pub const IO_HEADERS: u32 = 2
+pub const IO_FORMDATA: u32 = 3
+pub const IO_BLOB: u32 = 4
+pub const IO_FILE: u32 = 5
+pub const IO_FILELIST: u32 = 6
+pub const IO_FILEREADER: u32 = 7
+pub const IO_ENCODER: u32 = 8
+pub const IO_DECODER: u32 = 9
+pub const IO_ENCODER_STREAM: u32 = 10
+pub const IO_DECODER_STREAM: u32 = 11
+pub const IO_REQUEST: u32 = 12
+pub const IO_RESPONSE: u32 = 13
+pub const IO_ABORT: u32 = 14
+pub const IO_SIGNAL: u32 = 15
+pub const IO_XHR_BASE: u32 = 16
+pub const IO_XHR_UPLOAD: u32 = 17
+pub const IO_XHR: u32 = 18
+pub const IO_WEBSOCKET: u32 = 19
+pub const IO_EVENTSOURCE: u32 = 20
+pub const IO_CHANNEL: u32 = 21
+pub const IO_RS: u32 = 22
+pub const IO_RS_READER: u32 = 23
+pub const IO_RS_CTRL: u32 = 24
+pub const IO_RS_BYTE_CTRL: u32 = 25
+pub const IO_RS_ITER: u32 = 26
+pub const IO_WS: u32 = 27
+pub const IO_WS_WRITER: u32 = 28
+pub const IO_WS_CTRL: u32 = 29
+pub const IO_TS: u32 = 30
+pub const IO_TS_CTRL: u32 = 31
+pub const IO_COUNT_STRATEGY: u32 = 32
+pub const IO_BYTE_STRATEGY: u32 = 33
+
+// ---- Objects with slots
+
+/// A new object of class `c` (an `IO_*` offset) with the given slots.
+pub fn io_new(mut rt: js.Rt, c: u32, tag: u32, slots: [u64]) -> u64 {
+    let p: u64 = rt.proto(rt.page.io.class0 + c)
+    io_new_from(mut rt, p, tag, slots)
+}
+/// The same for a constructor: `p` is what `ctor_proto` answered.
+pub fn io_new_from(mut rt: js.Rt, p: u64, tag: u32, slots: [u64]) -> u64 {
+    let s: u64 = rt.new_array(slots)
+    let v: u64 = rt.new_host_from(p, tag, 0)
+    rt.set_host_value(v, s)
+    v
+}
+@inline
+pub fn io_get(rt: js.Rt, v: u64, i: u64) -> u64 { rt.elem_raw(js.ref_of(rt.host_value(v)), i) }
+@inline
+pub fn io_put(mut rt: js.Rt, v: u64, i: u64, x: u64) { let o: u64 = js.ref_of(rt.host_value(v)); rt.put_elem(o, i, x) }
+/// Element `i` of a plain array that scripts never see.
+@inline
+pub fn at(rt: js.Rt, list: u64, i: u64) -> u64 { rt.elem_raw(js.ref_of(list), i) }
+@inline
+pub fn put_at(mut rt: js.Rt, list: u64, i: u64, x: u64) { rt.put_elem(js.ref_of(list), i, x) }
+@inline
+pub fn len_of(rt: js.Rt, list: u64) -> u64 { rt.array_len(js.ref_of(list)) }
+
+pub fn ctor_of(mut rt: js.Rt, a: js.Args, c: u32) -> u64 { let k: u32 = rt.page.io.class0 + c; rt.ctor_proto(a, k) }
+
+/// Is the receiver one of ours? Throws when not.
+pub fn is_this(mut rt: js.Rt, a: js.Args, tag: u32) -> bool {
+    if rt.host_tag(a.this) == tag { return true }
+    rt.throw_type("Illegal invocation")
+    false
+}
+
+/// Boolean option `name`, `.None` when reading it threw.
+pub fn flag_option(mut rt: js.Rt, o: u64, name: str) -> Option<bool> {
+    let v: u64 = rt.option(o, name)
+    if v == js.EXC { return .None }
+    .Some(rt.truthy(v))
+}
+
+/// A promise already rejected with what a native just threw.
+pub fn rejected_now(mut rt: js.Rt) -> u64 {
+    if rt.stopped { return js.EXC }
+    let e: u64 = rt.take_exc()
+    rejected(mut rt, e)
+}
+pub fn rejected(mut rt: js.Rt, e: u64) -> u64 { let p: u64 = rt.new_promise(); rt.reject_promise(p, e); p }
+pub fn rejected_type(mut rt: js.Rt, msg: str) -> u64 { let e: u64 = rt.new_error(js.C_TYPE_ERROR, msg); rejected(mut rt, e) }
+
+priv fn ignore_value(mut rt: js.Rt, a: js.Args) -> u64 { let _: (u64, u32) = (rt.top, a.n); js.UNDEF }
+/// Keeps a rejection of `p` out of the "unhandled" reports.
+pub fn quiet(mut rt: js.Rt, p: u64) { rt.on_settled(p, "ignored", ignore_value, ignore_value, js.UNDEF) }
+
+/// Calls a Blood closure in a job of its own, soon.
+pub fn io_soon(mut rt: js.Rt, f: u64, x: u64) { rt.queue_call(f, x) }
+
+// ---- Bytes
+
+/// Where the bytes of an ArrayBuffer, typed array or DataView are: buffer number, offset, length.
+pub fn bytes_in(rt: js.Rt, v: u64) -> Option<(u64, u64, u64)> {
+    if rt.is_kind(v, js.K_BUFFER) { let b: u64 = rt.heap[js.ref_of(v) + 2]; return .Some((b, 0, buffer_len(rt, b))) }
+    if !rt.is_kind(v, js.K_TYPED) && !rt.is_kind(v, js.K_DATAVIEW) { return .None }
+    let o: u64 = js.ref_of(v)
+    let b: u64 = rt.view_buffer(o)
+    let have: u64 = buffer_len(rt, b)
+    let off: u64 = std.num.min(rt.heap[o + 3], have)
+    let n: u64 = rt.heap[o + 4]
+    let want: u64 = if n == js.LEN_TRACK { have - off } else { if rt.is_kind(v, js.K_TYPED) { n * js.elem_bytes(rt.heap[o + 5]) } else { n } }
+    .Some((b, off, std.num.min(want, have - off)))
+}
+priv fn buffer_len(rt: js.Rt, b: u64) -> u64 { if b == 0 { 0 } else { rt.buffers[b].len() } }
+
+/// A copy of the bytes `bytes_in` found.
+pub fn copy_bytes(rt: js.Rt, w: (u64, u64, u64)) -> Vec<u8> {
+    if w.2 == 0 { return [] }
+    rt.buffers[w.0].view_of()[w.1..w.1 + w.2].to_vec()
+}
+
+/// `new Uint8Array(buffer, off, len)`.
+pub fn u8_view(mut rt: js.Rt, buf: u64, off: u64, len: u64) -> u64 {
+    let p: u64 = rt.proto(js.C_INT8ARRAY + js.T_U8.to_u32())
+    let o: u64 = rt.new_kind(js.K_TYPED, p, 0)
+    rt.heap[o + 2] = buf
+    rt.heap[o + 3] = off
+    rt.heap[o + 4] = len
+    rt.heap[o + 5] = js.T_U8
+    rt.set_flag(o, js.F_EXOTIC)
+    js.OBJ0 | o
+}
+pub fn u8_array(mut rt: js.Rt, move data: Vec<u8>) -> u64 {
+    let n: u64 = data.len()
+    let b: u64 = rt.new_buffer(move data)
+    u8_view(mut rt, b, 0, n)
+}
+
+/// UTF-8 bytes as a string value, bad ones as U+FFFD, a byte order mark dropped.
+pub fn utf8_value(mut rt: js.Rt, b: [u8]) -> u64 {
+    let from: u64 = if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    utf8_raw(mut rt, b[from..])
+}
+pub fn utf8_raw(mut rt: js.Rt, b: [u8]) -> u64 {
+    let top: u8 = 0
+    for c in b { top |= c }
+    if top < 128 { return rt.str_latin1(b) }
+    let s: str = std.text.from_utf8_lossy(b)
+    rt.str(s)
+}
+/// The same for bytes behind an ArrayBuffer object, copied once when they are ASCII.
+pub fn utf8_of(mut rt: js.Rt, w: (u64, u64, u64)) -> u64 {
+    if w.2 == 0 { return rt.empty_str }
+    let data: Vec<u8> = std.mem.take(mut rt.buffers[w.0])
+    let v: u64 = utf8_value(mut rt, data.view_of()[w.1..w.1 + w.2])
+    rt.buffers[w.0] = move data
+    v
+}
+
+/// The bytes of a string value as UTF-8, lone surrogates as U+FFFD.
+pub fn utf8_bytes(mut rt: js.Rt, s: u64) -> Vec<u8> {
+    let t: js.Text = rt.text(s)
+    if !t.wide {
+        let b: [u8] = rt.latin1(t)
+        let top: u8 = 0
+        for c in b { top |= c }
+        if top < 128 { return b.to_vec() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len + t.len / 2)
+    rt.push_text(mut out, t)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// ToString with lone surrogates replaced: WebIDL's USVString. EXC when it threw.
+pub fn to_usv(mut rt: js.Rt, v: u64) -> u64 {
+    let s: u64 = rt.to_str(v)
+    if s == js.EXC { return s }
+    let t: js.Text = rt.text(s)
+    if !t.wide { return s }
+    let u: str = rt.to_utf8(s)
+    rt.str(u)
+}
+
+// ---- Name/value lists: a flat array `[name, value, name, value, ...]`
+
+/// Reads the `init` argument of URLSearchParams and Headers: an iterable of pairs or a record. Strings are converted
+/// with `to_usv`. Answers a new list, EXC when something threw. The caller has rooted nothing; the list is rooted here.
+pub fn pairs_from(mut rt: js.Rt, v: u64, bad_pair: str) -> u64 {
+    let out: u64 = rt.new_array([])
+    rt.root(out)
+    let f: u64 = rt.get(v, js.SYM_iterator)
+    if f == js.EXC { return f }
+    if !js.is_nullish(f) {
+        let r: u64 = rt.iterate(v) { rt, x =>
+            if !js.is_obj(x) { return rt.throw_type(bad_pair) }
+            rt.root(x)
+            let .Some(pair) = rt.list_from(x) else { return js.EXC }
+            if pair.len() != 2 { return rt.throw_type(bad_pair) }
+            rt.root(pair[1])
+            let n: u64 = to_usv(mut rt, pair[0])
+            if n == js.EXC { return n }
+            rt.array_push(out, n)
+            let w: u64 = to_usv(mut rt, pair[1])
+            if w == js.EXC { return w }
+            rt.array_push(out, w)
+            js.TRUE
+        }
+        return if r == js.EXC { r } else { out }
+    }
+    let o: u64 = js.ref_of(v)
+    let .Some(keys) = rt.own_keys(o) else { return js.EXC }
+    for k in keys {
+        let d: js.Desc = rt.get_own(o, k)
+        if (d.attrs & js.E) == 0 { continue }
+        let x: u64 = rt.get(v, k)
+        if x == js.EXC { return x }
+        let w: u64 = to_usv(mut rt, x)
+        if w == js.EXC { return w }
+        let kv: u64 = rt.key_value(k)
+        let n: u64 = to_usv(mut rt, kv)
+        if n == js.EXC { return n }
+        rt.array_push(out, n)
+        rt.array_push(out, w)
+    }
+    out
+}
+
+priv fn step_at(mut rt: js.Rt, it: u64) -> Option<(u64, u64)> {
+    let list: u64 = io_get(rt, rt.heap[it + 3], 0)
+    let i: u64 = js.as_int(rt.heap[it + 4]).to_u64()
+    if i + 1 >= len_of(rt, list) { return .None }
+    rt.heap[it + 4] = js.int((i + 2).to_i32())
+    .Some((at(rt, list, i), at(rt, list, i + 1)))
+}
+priv fn step_entries(mut rt: js.Rt, it: u64) -> u64 {
+    let .Some(p) = step_at(mut rt, it) else { return js.ABSENT }
+    rt.new_array([p.0, p.1])
+}
+priv fn step_keys(mut rt: js.Rt, it: u64) -> u64 { let .Some(p) = step_at(mut rt, it) else { return js.ABSENT }; p.0 }
+priv fn step_values(mut rt: js.Rt, it: u64) -> u64 { let .Some(p) = step_at(mut rt, it) else { return js.ABSENT }; p.1 }
+
+pub const LIST_ENTRIES: u32 = 0
+pub const LIST_KEYS: u32 = 1
+pub const LIST_VALUES: u32 = 2
+
+/// An iterator over slot 0 of `v`, which stays live. `family`: 0 URLSearchParams, 1 Headers, 2 FormData.
+pub fn list_iter(mut rt: js.Rt, v: u64, family: u64, what: u32) -> u64 {
+    let p: u64 = rt.held_value(rt.page.io.iter_protos[family])
+    let w: u32 = rt.page.io.iter0 + what
+    rt.host_iter(w, js.ref_of(p), v)
+}
+
+/// `forEach(callback, thisArg)` over slot 0 of `list`, for the receiver.
+pub fn list_each(mut rt: js.Rt, a: js.Args, list: u64, what: str) -> u64 {
+    if !rt.need_args(a, 1, "forEach' on '$what") { return js.EXC }
+    let f: u64 = rt.arg(a, 0)
+    if !rt.is_callable(f) { return rt.throw_type("Failed to execute 'forEach' on '$what': parameter 1 is not of type 'Function'.") }
+    rt.root(list)
+    let i: u64 = 0
+    while i + 1 < len_of(rt, io_get(rt, list, 0)) {
+        let l: u64 = io_get(rt, list, 0)
+        let r: u64 = rt.call(f, rt.arg(a, 1), [at(rt, l, i + 1), at(rt, l, i), a.this])
+        if r == js.EXC { return r }
+        i += 2
+    }
+    js.UNDEF
+}
+
+/// Registers every class of the `io_*` files. Call it once, right after the classes it extends.
+pub fn install_io(mut rt: js.Rt) {
+    rt.page.io.iter0 = rt.add_iterator(step_entries)
+    let _k: u32 = rt.add_iterator(step_keys)
+    let _v: u32 = rt.add_iterator(step_values)
+    for n in ["URLSearchParams Iterator", "Headers Iterator", "FormData Iterator"] {
+        let p: u64 = rt.host_iter_proto(n)
+        let h: u32 = rt.persist(p)
+        rt.page.io.iter_protos.push(h)
+    }
+    io_classes(mut rt)
+}
+
+// ---- Later
+
+/// Runs closure `f` as a task in `ms` milliseconds. Answers a number for `io_not_later`.
+pub fn io_later(mut rt: js.Rt, f: u64, ms: f64) -> u32 {
+    let id: u32 = rt.page.next_id()
+    let h: u32 = rt.persist(f)
+    let at_ms: f64 = rt.page.now() + ms
+    rt.page.timers.push(page.Timer { id, at: at_ms, seq: id, kind: .Task, callback: h })
+    id
+}
+pub fn io_not_later(mut rt: js.Rt, id: u32) {
+    for i in 0..rt.page.timers.len() {
+        if rt.page.timers[i].id != id { continue }
+        let h: u32 = rt.page.timers[i].callback
+        rt.release(h)
+        let _t = try rt.page.timers.remove(i)
+        return
+    }
+}

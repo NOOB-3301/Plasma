@@ -1,0 +1,176 @@
+/// The network classes against a driver that lives in the test.
+namespace web
+
+priv fn net_rt(gc: bool) -> js.Rt { let rt: js.Rt = io_rt(); let _s: str = io_ev(mut rt, JSON_SHIM); if gc { rt.gc_always = true; rt.poll = 1 }; rt }
+/// The oldest command as text: `Fetch GET url body`.
+priv fn next_command(mut rt: js.Rt) -> (u32, str) {
+    if rt.page.out.len() == 0 { return (0, "none") }
+    let c: page.Command = rt.page.out.remove(0) catch { _ => return (0, "none") }
+    match c {
+        .Fetch { id, req } => {
+            let body: str = if req.body is .Some(b) { " ${std.text.from_utf8_lossy(b)}" } else { "" }
+            let h: str = ""
+            for x in req.headers.list { h.push(" ${x.0}=${x.1}") }
+            (id, "Fetch ${req.method} ${req.url} ${req.mode} ${req.credentials}$h$body")
+        }
+        .Abort(id) => (id, "Abort")
+        .WsOpen { id, url, protocols } => (id, "WsOpen $url ${std.text.join(protocols, "+")}")
+        .WsSend { id, text, bytes } => (id, "WsSend $text ${std.text.from_utf8_lossy(bytes)}")
+        .WsClose { id, code, reason } => (id, "WsClose $code $reason")
+        _ => (0, "other")
+    }
+}
+priv fn head(status: u16, url: str, move headers: Vec<(str, str)>) -> net.Event {
+    .Head(net.Head { id: 9, status, status_text: "OK", headers: net.Headers { list: headers }, url: url.clone(), redirected: false, kind: .Basic, from_cache: false })
+}
+priv fn data(s: str) -> net.Event { .Data { id: 9, bytes: std.bytes.of_str(s) } }
+priv fn failed(kind: net.FailKind) -> net.Event { .Failed { id: 9, kind, text: "net::ERR_X" } }
+/// Runs tasks that are due `ms` from now.
+priv fn pass_time(mut rt: js.Rt, ms: f64) {
+    rt.page.clock.ahead_ms += ms
+    loop {
+        let best: u64 = std.u64.MAX
+        for i in 0..rt.page.timers.len() { if rt.page.timers[i].at <= rt.page.now() && (best == std.u64.MAX || rt.page.timers[i].at < rt.page.timers[best].at) { best = i } }
+        if best == std.u64.MAX { return }
+        let h: u32 = rt.page.timers[best].callback
+        let _t = try rt.page.timers.remove(best)
+        let _r: u64 = rt.callback_call(rt.held_value(h), js.UNDEF, [])
+        rt.release(h)
+    }
+}
+priv fn expect_same(got: str, want: str) { if got != want { dbg(got.clone()); dbg(want.clone()); assert false } }
+
+test "fetch: send, answer, stream" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let _a: str = io_ev(mut rt, """
+            var out = []; fetch('/api?q=1#f', { method: 'POST', body: 'hé', headers: { 'X-A': '1', Host: 'no' }, credentials: 'include' }).then(async (r) => {
+              out.push(r.status, r.url, r.ok, r.type, r.headers.get('X-T')); out.push((await r.json()).a, r.bodyUsed) }); 0
+            """)
+        let c: (u32, str) = next_command(mut rt)
+        expect_same(c.1, "Fetch POST https://app.test/api?q=1#f Cors Include X-A=1 Content-Type=text/plain;charset=UTF-8 hé")
+        assert busy_requests(rt.page) == 1
+        on_net(mut rt, c.0, head(200, "https://app.test/api?q=1#f", [("x-t", "u")]))
+        on_net(mut rt, c.0, data("{\"a\""))
+        on_net(mut rt, c.0, data(":7}"))
+        expect_same(io_ev(mut rt, "0"), "200,https://app.test/api?q=1,true,basic,u")
+        on_net(mut rt, c.0, .Done(9))
+        expect_same(io_ev(mut rt, "0"), "200,https://app.test/api?q=1,true,basic,u,7,true")
+        assert busy_requests(rt.page) == 0
+        // A body read as it comes, and a clone beside it.
+        let _b: str = io_ev(mut rt, "out = []; fetch('/s').then(async (r) => { const c = r.clone(); const d = r.body.getReader(); for (;;) { const x = await d.read(); if (x.done) break; out.push(new TextDecoder().decode(x.value)) } out.push('end', await c.text()) }); 0")
+        let s: (u32, str) = next_command(mut rt)
+        on_net(mut rt, s.0, head(200, "https://app.test/s", []))
+        on_net(mut rt, s.0, data("one"))
+        expect_same(io_ev(mut rt, "0"), "one")
+        on_net(mut rt, s.0, data("two"))
+        on_net(mut rt, s.0, .Done(9))
+        expect_same(io_ev(mut rt, "0"), "one,two,end,onetwo")
+    }
+}
+
+test "fetch: failures and aborts" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let _a: str = io_ev(mut rt, "var out = []; const bad = (e) => out.push(e.name + ': ' + e.message); fetch('/a').catch(bad); var ac = new AbortController(); fetch('/b', { signal: ac.signal }).catch(bad); fetch('/c', { signal: ac.signal }).then((r) => r.text()).catch(bad); fetch('http://[').catch(bad); fetch('/d', { signal: AbortSignal.abort() }).catch(bad); fetch('/t', { signal: AbortSignal.timeout(50) }).catch(bad); 0")
+        let a: (u32, str) = next_command(mut rt)
+        let b: (u32, str) = next_command(mut rt)
+        let c: (u32, str) = next_command(mut rt)
+        let t: (u32, str) = next_command(mut rt)
+        assert next_command(mut rt).1 == "none"
+        on_net(mut rt, a.0, failed(.Connect))
+        assert rt.page.console.len() == 1
+        on_net(mut rt, c.0, head(200, "https://app.test/c", []))
+        on_net(mut rt, c.0, data("par"))
+        let _x: str = io_ev(mut rt, "ac.abort(); 0")
+        assert next_command(mut rt) == (b.0, "Abort") && next_command(mut rt) == (c.0, "Abort")
+        on_net(mut rt, c.0, data("late"))
+        pass_time(mut rt, 60.0)
+        assert next_command(mut rt) == (t.0, "Abort")
+        expect_same(io_ev(mut rt, "out.join('|')"), "TypeError: Failed to execute 'fetch' on 'Window': Failed to parse URL from http://[|AbortError: signal is aborted without reason|TypeError: Failed to fetch|AbortError: signal is aborted without reason|AbortError: signal is aborted without reason|TimeoutError: signal timed out".replace("|", ","))
+        assert rt.page.io.pending.len() == 0
+    }
+}
+
+test "XMLHttpRequest" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let _a: str = io_ev(mut rt, """
+            var out = []; var x = new XMLHttpRequest();
+            for (const t of ['loadstart', 'progress', 'load', 'loadend', 'error', 'abort', 'timeout']) { x['on' + t] = (e) => out.push(t + e.loaded); x.upload['on' + t] = (e) => out.push('up ' + t + e.loaded + '/' + e.total) }
+            x.onreadystatechange = () => out.push('s' + x.readyState);
+            x.open('post', '/x'); x.responseType = 'json'; x.setRequestHeader('A', '1'); x.setRequestHeader('a', '2'); x.send('body'); 0
+            """)
+        let c: (u32, str) = next_command(mut rt)
+        expect_same(c.1, "Fetch POST https://app.test/x Cors SameOrigin A=1, 2 Content-Type=text/plain;charset=UTF-8 body")
+        on_net(mut rt, c.0, head(200, "https://app.test/x", [("Content-Length", "7"), ("B", "c")]))
+        on_net(mut rt, c.0, data("{\"a\":5}"))
+        on_net(mut rt, c.0, .Done(9))
+        expect_same(io_ev(mut rt, "out.push(x.response.a, x.response === x.response, x.status, x.getAllResponseHeaders()); try { x.responseText } catch (e) { out.push(e.name) } out"),
+            "s1,loadstart0,up loadstart0/4,up progress4/4,up load4/4,up loadend4/4,s2,s3,progress7,s4,load7,loadend7,5,true,200,b: c\r\ncontent-length: 7\r\n,InvalidStateError")
+        let _b: str = io_ev(mut rt, "out = []; x.open('GET', '/y'); x.responseType = ''; x.timeout = 9; x.send(); 0")
+        let d: (u32, str) = next_command(mut rt)
+        on_net(mut rt, d.0, failed(.Timeout))
+        let _c: str = io_ev(mut rt, "out.push(x.status); x.open('GET', '/z'); x.send(); x.abort(); out.push(x.readyState); 0")
+        let e: (u32, str) = next_command(mut rt)
+        assert next_command(mut rt) == (e.0, "Abort")
+        expect_same(io_ev(mut rt, "0"), "s1,loadstart0,s4,timeout0,loadend0,0,s1,loadstart0,s4,abort0,loadend0,0")
+        expect_same(io_ev(mut rt, "out = undefined; x.open('GET', '/', false)"), "NotSupportedError: unsupported: synchronous XMLHttpRequest")
+        assert rt.page.missing.contains("synchronous XMLHttpRequest")
+        assert rt.page.io.pending.len() == 0
+    }
+}
+
+test "WebSocket" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let _a: str = io_ev(mut rt, "var out = []; var w = new WebSocket('/ws', ['a', 'b']); try { w.send('x') } catch (e) { out.push(e.name) } w.onopen = () => { out.push('open ' + w.protocol); w.send('hi'); w.send(new Blob(['raw'])) }; w.onmessage = (e) => out.push(e.data, e.origin); w.onerror = () => out.push('error'); w.onclose = (e) => out.push(e.code, e.reason, e.wasClean); w.binaryType = 'arraybuffer'; 0")
+        let c: (u32, str) = next_command(mut rt)
+        expect_same(c.1, "WsOpen wss://app.test/ws a+b")
+        on_net(mut rt, c.0, .WsOpen { id: 9, protocol: "a" })
+        assert next_command(mut rt).1 == "WsSend true hi" && next_command(mut rt).1 == "WsSend false raw"
+        on_net(mut rt, c.0, .WsMessage { id: 9, text: true, bytes: std.bytes.of_str("yo") })
+        on_net(mut rt, c.0, .WsMessage { id: 9, text: false, bytes: [1, 2] })
+        let _b: str = io_ev(mut rt, "w.close(3001, 'bye'); 0")
+        assert next_command(mut rt).1 == "WsClose 3001 bye"
+        on_net(mut rt, c.0, .WsClose { id: 9, code: 3001, reason: "bye", clean: true })
+        expect_same(io_ev(mut rt, "out.push(w.readyState, w.url); out"), "InvalidStateError,open a,yo,wss://app.test,[object ArrayBuffer],wss://app.test,3001,bye,true,3,wss://app.test/ws")
+        expect_same(io_ev(mut rt, "out = undefined; new WebSocket('ftp://x/')"), "SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.")
+        assert busy_requests(rt.page) == 0
+    }
+}
+
+test "EventSource reads, reconnects and closes" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let _a: str = io_ev(mut rt, "var out = []; var s = new EventSource('/e'); s.onopen = () => out.push('open'); s.onmessage = (e) => out.push(e.data, e.lastEventId); s.addEventListener('tick', (e) => out.push('tick ' + e.data)); s.onerror = () => out.push('err' + s.readyState); 0")
+        let c: (u32, str) = next_command(mut rt)
+        expect_same(c.1, "Fetch GET https://app.test/e Cors SameOrigin Accept=text/event-stream")
+        on_net(mut rt, c.0, head(200, "https://app.test/e", [("content-type", "text/event-stream; charset=utf-8")]))
+        on_net(mut rt, c.0, data(": hi\nid: 4\nda"))
+        on_net(mut rt, c.0, data("ta: a\r\ndata:b\r"))
+        on_net(mut rt, c.0, data("\n\r\nevent: tick\ndata: 1\n\nretry: 20\ndata: lost"))
+        on_net(mut rt, c.0, .Done(9))
+        pass_time(mut rt, 30.0)
+        let d: (u32, str) = next_command(mut rt)
+        assert d.1.ends_with("Last-Event-ID=4")
+        on_net(mut rt, d.0, head(500, "https://app.test/e", []))
+        expect_same(io_ev(mut rt, "s.close(); out"), "open,a\nb,4,tick 1,err0,err2")
+    }
+}
+
+test "FileReader, BroadcastChannel, beacon" {
+    for gc in [false, true] {
+        let rt: js.Rt = net_rt(gc)
+        let g: u64 = rt.global
+        rt.method(g, "beacon", 2, send_beacon)
+        let _a: str = io_ev(mut rt, """
+            var out = []; var r = new FileReader(); r.onload = () => { out.push(r.result, r.readyState); if (r.result == 'hi') r.readAsDataURL(new Blob(['hi'], { type: 'a/b' })) }; r.onloadend = (e) => out.push(e.loaded); r.readAsText(new Blob(['hi']));
+            var p = new BroadcastChannel('n'), q = new BroadcastChannel('n'), z = new BroadcastChannel('m'); q.onmessage = (e) => out.push(e.data); p.onmessage = z.onmessage = () => out.push('wrong'); p.postMessage('msg'); q.name;
+            out.push(beacon('/b', 'x')); 0
+            """)
+        pass_time(mut rt, 1.0)
+        assert next_command(mut rt).1.starts_with("Fetch POST https://app.test/b")
+        expect_same(io_ev(mut rt, "q.close(); p.postMessage('no'); 0"), "true,hi,2,2,msg,data:a/b;base64,aGk=,2,2".replace("hi,2,2,msg,", "hi,2,msg,"))
+    }
+}

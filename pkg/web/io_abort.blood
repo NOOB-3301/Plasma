@@ -1,0 +1,137 @@
+/// AbortController and AbortSignal.
+namespace web
+
+// Signal slots: 0 aborted, 1 reason, 2 Blood closures to call when it happens, 3 signals made of this one by `any`.
+const SG_ABORTED: u64 = 0
+const SG_REASON: u64 = 1
+const SG_THEN: u64 = 2
+const SG_FOLLOWERS: u64 = 3
+
+pub fn signal_new(mut rt: js.Rt) -> u64 {
+    let l: u64 = rt.new_array([])
+    let m: u64 = rt.new_array([])
+    io_new(mut rt, IO_SIGNAL, TAG_SIGNAL, [js.FALSE, js.UNDEF, l, m])
+}
+pub fn is_signal(rt: js.Rt, v: u64) -> bool { rt.host_tag(v) == TAG_SIGNAL }
+pub fn signal_aborted(rt: js.Rt, s: u64) -> bool { io_get(rt, s, SG_ABORTED) == js.TRUE }
+pub fn signal_reason(rt: js.Rt, s: u64) -> u64 { io_get(rt, s, SG_REASON) }
+/// Calls closure `f` (without arguments) when `s` aborts, before the `abort` event.
+pub fn signal_add(mut rt: js.Rt, s: u64, f: u64) { let l: u64 = io_get(rt, s, SG_THEN); rt.array_push(l, f) }
+pub fn signal_remove(mut rt: js.Rt, s: u64, f: u64) {
+    let l: u64 = io_get(rt, s, SG_THEN)
+    let kept: u64 = rt.new_array([])
+    for i in 0..len_of(rt, l) { let x: u64 = at(rt, l, i); if x != f { rt.array_push(kept, x) } }
+    io_put(mut rt, s, SG_THEN, kept)
+}
+/// Aborts, once. `reason` UNDEF makes the usual AbortError.
+pub fn signal_abort(mut rt: js.Rt, s: u64, reason: u64) {
+    if signal_aborted(rt, s) { return }
+    let why: u64 = if reason == js.UNDEF { dom_error(mut rt, "AbortError", "signal is aborted without reason") } else { reason }
+    rt.root(s)
+    // Followers see it before any listener runs.
+    let all: u64 = rt.new_array([s])
+    rt.root(all)
+    io_put(mut rt, s, SG_ABORTED, js.TRUE)
+    io_put(mut rt, s, SG_REASON, why)
+    let f: u64 = io_get(rt, s, SG_FOLLOWERS)
+    for i in 0..len_of(rt, f) {
+        let x: u64 = at(rt, f, i)
+        if signal_aborted(rt, x) { continue }
+        io_put(mut rt, x, SG_ABORTED, js.TRUE)
+        io_put(mut rt, x, SG_REASON, why)
+        rt.array_push(all, x)
+    }
+    for i in 0..len_of(rt, all) {
+        let x: u64 = at(rt, all, i)
+        let then: u64 = io_get(rt, x, SG_THEN)
+        rt.root(then)
+        let none: u64 = rt.new_array([])
+        io_put(mut rt, x, SG_THEN, none)
+        for k in 0..len_of(rt, then) { if rt.call(at(rt, then, k), js.UNDEF, []) == js.EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) } }
+        let _ok: bool = fire(mut rt, x, "abort")
+    }
+}
+
+priv fn controller_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_ABORT)
+    if p == 0 { return js.EXC }
+    let s: u64 = signal_new(mut rt)
+    io_new_from(mut rt, p, TAG_ABORT, [s])
+}
+priv fn controller_signal(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_ABORT) { js.EXC } else { io_get(rt, a.this, 0) } }
+priv fn controller_abort(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_ABORT) { return js.EXC }
+    signal_abort(mut rt, io_get(rt, a.this, 0), rt.arg(a, 0))
+    js.UNDEF
+}
+pub fn controller_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "signal", f: controller_signal, kind: js.E_GETTER }, .{ name: "abort", f: controller_abort, kind: js.E_METHOD }])
+    rt.tag(p, "AbortController")
+}
+
+priv fn sg_aborted(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_SIGNAL) { js.EXC } else { io_get(rt, a.this, SG_ABORTED) } }
+priv fn sg_reason(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_SIGNAL) { js.EXC } else { io_get(rt, a.this, SG_REASON) } }
+priv fn sg_throw(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_SIGNAL) { return js.EXC }
+    if signal_aborted(rt, a.this) { let e: u64 = signal_reason(rt, a.this); return rt.throw(e) }
+    js.UNDEF
+}
+priv fn sg_static_abort(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = signal_new(mut rt)
+    rt.root(s)
+    signal_abort(mut rt, s, rt.arg(a, 0))
+    s
+}
+priv fn sg_static_timeout(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "timeout' on 'AbortSignal") { return js.EXC }
+    let .Some(ms) = rt.to_f64(rt.arg(a, 0)) else { return js.EXC }
+    if ms != ms || ms < 0.0 || ms == std.f64.INFINITY { return rt.throw_type("Failed to execute 'timeout' on 'AbortSignal': Value is outside the 'unsigned long long' value range.") }
+    let s: u64 = signal_new(mut rt)
+    let f: u64 = rt.closure("%signal.timeout", 0, sg_timed_out, s, js.UNDEF)
+    let _id: u32 = io_later(mut rt, f, ms)
+    s
+}
+priv fn sg_timed_out(mut rt: js.Rt, a: js.Args) -> u64 {
+    let e: u64 = dom_error(mut rt, "TimeoutError", "signal timed out")
+    rt.root(e)
+    signal_abort(mut rt, rt.data(a, 0), e)
+    js.UNDEF
+}
+priv fn sg_static_any(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "any' on 'AbortSignal") { return js.EXC }
+    let .Some(list) = rt.list_from(rt.arg(a, 0)) else { return js.EXC }
+    let s: u64 = signal_new(mut rt)
+    for x in list {
+        if !is_signal(rt, x) { return rt.throw_type("Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.") }
+        if signal_aborted(rt, x) && !signal_aborted(rt, s) { io_put(mut rt, s, SG_ABORTED, js.TRUE); io_put(mut rt, s, SG_REASON, signal_reason(rt, x)) }
+    }
+    if signal_aborted(rt, s) { return s }
+    for x in list { sg_follow(mut rt, x, s) }
+    s
+}
+/// `s` aborts with `x`, and so with everything `x` follows, which already tells its followers directly.
+priv fn sg_follow(mut rt: js.Rt, x: u64, s: u64) {
+    let f: u64 = io_get(rt, x, SG_FOLLOWERS)
+    rt.array_push(f, s)
+    let up: u64 = io_get(rt, x, 4)
+    let mine: u64 = io_get(rt, s, 4)
+    if mine == js.HOLE { mine = rt.new_array([]); io_put(mut rt, s, 4, mine) }
+    rt.array_push(mine, x)
+    if up == js.HOLE { return }
+    for i in 0..len_of(rt, up) { let y: u64 = at(rt, up, i); let g: u64 = io_get(rt, y, SG_FOLLOWERS); rt.array_push(g, s); rt.array_push(mine, y) }
+}
+pub fn signal_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "aborted", f: sg_aborted, kind: js.E_GETTER },
+        .{ name: "reason", f: sg_reason, kind: js.E_GETTER },
+        .{ name: "throwIfAborted", f: sg_throw, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "AbortSignal")
+    add_handlers(mut rt, p, "abort")
+    rt.members(c, [
+        .{ name: "abort", f: sg_static_abort, kind: js.E_METHOD },
+        .{ name: "timeout", f: sg_static_timeout, len: 1, kind: js.E_METHOD },
+        .{ name: "any", f: sg_static_any, len: 1, kind: js.E_METHOD },
+    ])
+}

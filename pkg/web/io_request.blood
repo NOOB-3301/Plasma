@@ -1,0 +1,282 @@
+/// `Request` and `Response`.
+namespace web
+
+// Request slots: 0 body, 1 headers, then
+const RQ_METHOD: u64 = 2
+const RQ_URL: u64 = 3
+const RQ_MODE: u64 = 4
+const RQ_CREDENTIALS: u64 = 5
+const RQ_CACHE: u64 = 6
+const RQ_REDIRECT: u64 = 7
+const RQ_REFERRER: u64 = 8
+const RQ_POLICY: u64 = 9
+const RQ_INTEGRITY: u64 = 10
+const RQ_KEEPALIVE: u64 = 11
+const RQ_SIGNAL: u64 = 12
+const RQ_DEST: u64 = 13
+// Response slots: 0 body, 1 headers, then
+const RP_STATUS: u64 = 2
+const RP_TEXT: u64 = 3
+const RP_URL: u64 = 4
+const RP_TYPE: u64 = 5
+const RP_REDIRECTED: u64 = 6
+
+const REQUEST_ENUMS: [(str, str, u64, str); 5] = [
+    ("mode", "RequestMode", 4, "navigate same-origin no-cors cors"),
+    ("credentials", "RequestCredentials", 5, "omit same-origin include"),
+    ("cache", "RequestCache", 6, "default no-store reload no-cache force-cache only-if-cached"),
+    ("redirect", "RequestRedirect", 7, "follow error manual"),
+    ("referrerPolicy", "ReferrerPolicy", 9, "no-referrer no-referrer-when-downgrade same-origin origin strict-origin origin-when-cross-origin strict-origin-when-cross-origin unsafe-url"),
+]
+
+/// Builds a Request object from what `new Request` and `fetch` take. EXC when it threw. The result is rooted.
+pub fn request_build(mut rt: js.Rt, p: u64, input: u64, init: u64, what: str) -> u64 {
+    rt.root(js.OBJ0 | p)
+    let from: bool = rt.host_tag(input) == TAG_REQUEST
+    let s: Vec<u64> = []
+    if from { s = [io_get(rt, input, i) for i in 0u64..14] }
+    else {
+        let .Some(t) = rt.to_text(input) else { return js.EXC }
+        let .Some(url) = rt.page.resolve(t) else { return rt.throw_type("Failed to $what: Failed to parse URL from $t") }
+        if net.url_parse(url) is .Some(u) { if u.userinfo != "" { return rt.throw_type("Failed to $what: Request cannot be constructed from a URL that includes credentials: $t") } }
+        let words: [str; 9] = ["GET", url, "cors", "same-origin", "default", "follow", "about:client", "", ""]
+        s = [js.UNDEF, js.UNDEF]
+        for w in words { let v: u64 = rt.str(w); s.push(v) }
+        s.push(js.FALSE)
+        s.push(js.UNDEF)
+        s.push(rt.empty_str)
+    }
+    let r: u64 = io_new_from(mut rt, p, TAG_REQUEST, s)
+    rt.root(r)
+    if !js.is_nullish(init) && !js.is_obj(init) { return rt.throw_type("Failed to $what: The provided value is not of type 'RequestInit'.") }
+    for e in REQUEST_ENUMS {
+        let v: u64 = rt.option(init, e.0)
+        if v == js.EXC { return v }
+        if v == js.UNDEF { continue }
+        let .Some(t) = rt.to_text(v) else { return js.EXC }
+        if !(e.0 == "referrerPolicy" && t == "") && !" ${e.3} ".contains(" $t ") {
+            return rt.throw_type("Failed to $what: Failed to read the '${e.0}' property from 'RequestInit': The provided value '$t' is not a valid enum value of type ${e.1}.")
+        }
+        if t == "navigate" { return rt.throw_type("Failed to $what: Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.") }
+        let w: u64 = rt.str(t)
+        io_put(mut rt, r, e.2, w)
+    }
+    let m: u64 = rt.option(init, "method")
+    if m == js.EXC { return m }
+    if m != js.UNDEF {
+        let .Some(t) = rt.to_text(m) else { return js.EXC }
+        if !net.is_token(t) { return rt.throw_type("Failed to $what: '$t' is not a valid HTTP method.") }
+        let up: str = std.text.ascii_upper_str(t)
+        if up == "CONNECT" || up == "TRACE" || up == "TRACK" { return rt.throw_type("Failed to $what: '$t' HTTP method is unsupported.") }
+        let w: u64 = rt.str(net.normalize_method(t))
+        io_put(mut rt, r, RQ_METHOD, w)
+    }
+    let ref_: u64 = rt.option(init, "referrer")
+    if ref_ == js.EXC { return ref_ }
+    if ref_ != js.UNDEF {
+        let .Some(t) = rt.to_text(ref_) else { return js.EXC }
+        if t != "" && t != "about:client" {
+            let .Some(u) = rt.page.resolve(t) else { return rt.throw_type("Failed to $what: Referrer '$t' is not a valid URL.") }
+            t = u
+        }
+        let w: u64 = rt.str(t)
+        io_put(mut rt, r, RQ_REFERRER, w)
+    }
+    let integrity: u64 = rt.option(init, "integrity")
+    if integrity == js.EXC { return integrity }
+    if integrity != js.UNDEF { let w: u64 = rt.to_str(integrity); if w == js.EXC { return w }; io_put(mut rt, r, RQ_INTEGRITY, w) }
+    let keep: u64 = rt.option(init, "keepalive")
+    if keep == js.EXC { return keep }
+    if keep != js.UNDEF { io_put(mut rt, r, RQ_KEEPALIVE, js.bool(rt.truthy(keep))) }
+    let sig: u64 = rt.option(init, "signal")
+    if sig == js.EXC { return sig }
+    if sig == js.NULL { io_put(mut rt, r, RQ_SIGNAL, js.UNDEF) }
+    else { if sig != js.UNDEF {
+        if !is_signal(rt, sig) { return rt.throw_type("Failed to $what: member signal is not of type AbortSignal.") }
+        io_put(mut rt, r, RQ_SIGNAL, sig)
+    } }
+    // Headers: those of `init`, else those of the request copied from
+    let guard: i32 = if rt.str_is(io_get(rt, r, RQ_MODE), "no-cors") { GUARD_NO_CORS } else { GUARD_REQUEST }
+    let h: u64 = headers_new(mut rt, guard)
+    io_put(mut rt, r, 1, h)
+    let hi: u64 = rt.option(init, "headers")
+    if hi == js.EXC { return hi }
+    if hi == js.UNDEF && from { hi = io_get(rt, input, 1) }
+    if headers_fill(mut rt, h, hi, what) == js.EXC { return js.EXC }
+    // Body
+    let bi: u64 = rt.option(init, "body")
+    if bi == js.EXC { return bi }
+    let method: str = rt.to_utf8(io_get(rt, r, RQ_METHOD))
+    let old: u64 = if from { io_get(rt, input, 0) } else { js.UNDEF }
+    if (!js.is_nullish(bi) || js.is_nullish(bi) && old != js.UNDEF && !body_is_null(rt, old)) && (method == "GET" || method == "HEAD") { return rt.throw_type("Failed to $what: Request with GET/HEAD method cannot have body.") }
+    if js.is_nullish(bi) && old != js.UNDEF {
+        if !body_is_null(rt, old) && (body_used(rt, old) || body_locked(rt, old)) { return rt.throw_type("Failed to $what: Cannot construct a Request with a Request object that has already been used.") }
+        let moved: u64 = rt.new_array(body_slots(rt, old))
+        if !body_is_null(rt, old) { put_at(mut rt, old, BD_USED, js.TRUE); put_at(mut rt, old, BD_STREAM, js.UNDEF) }
+        io_put(mut rt, r, 0, moved)
+        return r
+    }
+    if rt.host_tag(bi) == TAG_RS {
+        let dx: u64 = rt.option(init, "duplex")
+        if dx == js.EXC { return dx }
+        if dx == js.UNDEF { return rt.throw_type("Failed to $what: The `duplex` member must be specified for a request with a streaming body") }
+    }
+    let .Some(b) = body_from(mut rt, bi, what) else { return js.EXC }
+    io_put(mut rt, r, 0, b.0)
+    if b.1 != js.UNDEF && header_get(mut rt, h, "content-type") == js.NULL { let n: u64 = rt.str("Content-Type"); let _x: u64 = header_put(mut rt, h, n, b.1, false, what) }
+    r
+}
+priv fn request_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_REQUEST)
+    if p == 0 || !rt.need_args(a, 1, "Request") { return js.EXC }
+    request_build(mut rt, p, rt.arg(a, 0), rt.arg(a, 1), "construct 'Request'")
+}
+priv fn rq(mut rt: js.Rt, a: js.Args, i: u64) -> u64 { if !is_this(mut rt, a, TAG_REQUEST) { js.EXC } else { io_get(rt, a.this, i) } }
+priv fn rq_method(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_METHOD) }
+priv fn rq_url(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_URL) }
+priv fn rq_headers(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, 1) }
+priv fn rq_mode(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_MODE) }
+priv fn rq_credentials(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_CREDENTIALS) }
+priv fn rq_cache(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_CACHE) }
+priv fn rq_redirect(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_REDIRECT) }
+priv fn rq_referrer(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_REFERRER) }
+priv fn rq_policy(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_POLICY) }
+priv fn rq_integrity(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_INTEGRITY) }
+priv fn rq_keepalive(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_KEEPALIVE) }
+priv fn rq_dest(mut rt: js.Rt, a: js.Args) -> u64 { rq(mut rt, a, RQ_DEST) }
+priv fn rq_duplex(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.str("half") }
+priv fn rq_signal(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rq(mut rt, a, RQ_SIGNAL)
+    if s != js.UNDEF { return s }
+    let n: u64 = signal_new(mut rt)
+    io_put(mut rt, a.this, RQ_SIGNAL, n)
+    n
+}
+priv fn rq_clone(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_REQUEST) { return js.EXC }
+    let b: u64 = io_get(rt, a.this, 0)
+    if !body_is_null(rt, b) && (body_used(rt, b) || body_locked(rt, b)) { return rt.throw_type("Failed to execute 'clone' on 'Request': Request body is already used") }
+    let s: Vec<u64> = [io_get(rt, a.this, i) for i in 0u64..14]
+    s[0] = body_clone(mut rt, b)
+    s[1] = headers_copy(mut rt, s[1])
+    io_new(mut rt, IO_REQUEST, TAG_REQUEST, s)
+}
+priv fn headers_copy(mut rt: js.Rt, h: u64) -> u64 {
+    let l: u64 = io_get(rt, h, 0)
+    let all: Vec<u64> = [at(rt, l, i) for i in 0..len_of(rt, l)]
+    let n: u64 = rt.new_array(all)
+    io_new(mut rt, IO_HEADERS, TAG_HEADERS, [n, io_get(rt, h, 1)])
+}
+pub fn request_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "method", f: rq_method, kind: js.E_GETTER }, .{ name: "url", f: rq_url, kind: js.E_GETTER },
+        .{ name: "headers", f: rq_headers, kind: js.E_GETTER }, .{ name: "destination", f: rq_dest, kind: js.E_GETTER },
+        .{ name: "referrer", f: rq_referrer, kind: js.E_GETTER }, .{ name: "referrerPolicy", f: rq_policy, kind: js.E_GETTER },
+        .{ name: "mode", f: rq_mode, kind: js.E_GETTER }, .{ name: "credentials", f: rq_credentials, kind: js.E_GETTER },
+        .{ name: "cache", f: rq_cache, kind: js.E_GETTER }, .{ name: "redirect", f: rq_redirect, kind: js.E_GETTER },
+        .{ name: "integrity", f: rq_integrity, kind: js.E_GETTER }, .{ name: "keepalive", f: rq_keepalive, kind: js.E_GETTER },
+        .{ name: "signal", f: rq_signal, kind: js.E_GETTER }, .{ name: "duplex", f: rq_duplex, kind: js.E_GETTER },
+        .{ name: "clone", f: rq_clone, kind: js.E_METHOD },
+    ])
+    body_members(mut rt, p)
+    rt.tag(p, "Request")
+}
+
+// ---- Response
+
+/// A Response around `body`.
+pub fn response_new(mut rt: js.Rt, body: u64, headers: u64, status: u32, text: str, url: str, kind: str, redirected: bool) -> u64 {
+    let t: u64 = rt.str(text)
+    let u: u64 = rt.str(url)
+    let ty: u64 = rt.str(kind)
+    io_new(mut rt, IO_RESPONSE, TAG_RESPONSE, [body, headers, js.uint(status.to_u64()), t, u, ty, js.bool(redirected)])
+}
+priv fn response_make(mut rt: js.Rt, p: u64, v: u64, init: u64, what: str, json: bool) -> u64 {
+    rt.root(js.OBJ0 | p)
+    let s: u64 = rt.option(init, "status")
+    if s == js.EXC { return s }
+    let status: i32 = 200
+    if s != js.UNDEF { let .Some(n) = rt.to_i32(s) else { return js.EXC }; status = n }
+    if status < 200 || status > 599 { return rt.throw_range("Failed to $what: The status provided ($status) is outside the range [200, 599].") }
+    let t: u64 = rt.option(init, "statusText")
+    if t == js.EXC { return t }
+    if t == js.UNDEF { t = rt.empty_str } else { t = rt.to_str(t); if t == js.EXC { return t } }
+    rt.root(t)
+    if !net.is_header_value(rt.to_utf8(t)) { return rt.throw_type("Failed to $what: Invalid statusText") }
+    let h: u64 = headers_new(mut rt, GUARD_NONE)
+    rt.root(h)
+    let hi: u64 = rt.option(init, "headers")
+    if hi == js.EXC || headers_fill(mut rt, h, hi, what) == js.EXC { return js.EXC }
+    let .Some(b) = body_from(mut rt, v, what) else { return js.EXC }
+    if !body_is_null(rt, b.0) && (status == 204 || status == 205 || status == 304) { return rt.throw_type("Failed to $what: Response with null body status cannot have body") }
+    let mime: u64 = if json { rt.str("application/json") } else { b.1 }
+    if mime != js.UNDEF && header_get(mut rt, h, "content-type") == js.NULL { let n: u64 = rt.str("content-type"); let _x: u64 = header_put(mut rt, h, n, mime, false, what) }
+    let ty: u64 = rt.str("default")
+    io_new_from(mut rt, p, TAG_RESPONSE, [b.0, h, js.int(status), t, rt.empty_str, ty, js.FALSE])
+}
+priv fn response_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_RESPONSE)
+    if p == 0 { return js.EXC }
+    response_make(mut rt, p, rt.arg(a, 0), rt.arg(a, 1), "construct 'Response'", false)
+}
+priv fn response_json(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = json_text(mut rt, rt.arg(a, 0))
+    if s == js.EXC { return s }
+    if s == js.UNDEF { return rt.throw_type("Failed to execute 'json' on 'Response': The data is not JSON serializable") }
+    rt.root(s)
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_RESPONSE)
+    response_make(mut rt, p, s, rt.arg(a, 1), "execute 'json' on 'Response'", true)
+}
+priv fn response_error(mut rt: js.Rt, a: js.Args) -> u64 {
+    let _: js.Args = a
+    let b: u64 = body_null(mut rt)
+    let h: u64 = headers_new(mut rt, GUARD_IMMUTABLE)
+    response_new(mut rt, b, h, 0, "", "", "error", false)
+}
+priv fn response_redirect(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "redirect' on 'Response") { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(u) = rt.page.resolve(t) else { return rt.throw_type("Failed to execute 'redirect' on 'Response': Failed to parse URL from $t") }
+    let status: i32 = 302
+    if rt.arg(a, 1) != js.UNDEF { let .Some(n) = rt.to_i32(rt.arg(a, 1)) else { return js.EXC }; status = n }
+    if !(status >= 301 && status <= 303 || status == 307 || status == 308) { return rt.throw_range("Failed to execute 'redirect' on 'Response': Invalid status code") }
+    let b: u64 = body_null(mut rt)
+    let h: net.Headers = net.Headers.new()
+    h.append("location", u)
+    let hv: u64 = headers_object(mut rt, h, GUARD_IMMUTABLE)
+    response_new(mut rt, b, hv, status.to_u32(), "", "", "default", false)
+}
+priv fn rp(mut rt: js.Rt, a: js.Args, i: u64) -> u64 { if !is_this(mut rt, a, TAG_RESPONSE) { js.EXC } else { io_get(rt, a.this, i) } }
+priv fn rp_headers(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, 1) }
+priv fn rp_status(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, RP_STATUS) }
+priv fn rp_text(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, RP_TEXT) }
+priv fn rp_url(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, RP_URL) }
+priv fn rp_type(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, RP_TYPE) }
+priv fn rp_redirected(mut rt: js.Rt, a: js.Args) -> u64 { rp(mut rt, a, RP_REDIRECTED) }
+priv fn rp_ok(mut rt: js.Rt, a: js.Args) -> u64 { let s: u64 = rp(mut rt, a, RP_STATUS); if s == js.EXC { s } else { js.bool(js.as_int(s) >= 200 && js.as_int(s) < 300) } }
+priv fn rp_clone(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RESPONSE) { return js.EXC }
+    let b: u64 = io_get(rt, a.this, 0)
+    if !body_is_null(rt, b) && (body_used(rt, b) || body_locked(rt, b)) { return rt.throw_type("Failed to execute 'clone' on 'Response': Response body is already used") }
+    let s: Vec<u64> = [io_get(rt, a.this, i) for i in 0u64..7]
+    s[0] = body_clone(mut rt, b)
+    s[1] = headers_copy(mut rt, s[1])
+    io_new(mut rt, IO_RESPONSE, TAG_RESPONSE, s)
+}
+pub fn response_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(c, [
+        .{ name: "json", f: response_json, len: 1, kind: js.E_METHOD },
+        .{ name: "error", f: response_error, kind: js.E_METHOD },
+        .{ name: "redirect", f: response_redirect, len: 1, kind: js.E_METHOD },
+    ])
+    rt.members(p, [
+        .{ name: "type", f: rp_type, kind: js.E_GETTER }, .{ name: "url", f: rp_url, kind: js.E_GETTER },
+        .{ name: "redirected", f: rp_redirected, kind: js.E_GETTER }, .{ name: "status", f: rp_status, kind: js.E_GETTER },
+        .{ name: "ok", f: rp_ok, kind: js.E_GETTER }, .{ name: "statusText", f: rp_text, kind: js.E_GETTER },
+        .{ name: "headers", f: rp_headers, kind: js.E_GETTER },
+        .{ name: "clone", f: rp_clone, kind: js.E_METHOD },
+    ])
+    body_members(mut rt, p)
+    rt.tag(p, "Response")
+}

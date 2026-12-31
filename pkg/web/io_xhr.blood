@@ -1,0 +1,340 @@
+/// XMLHttpRequest, asynchronous only.
+namespace web
+
+const XR_STATE: u64 = 0
+const XR_METHOD: u64 = 1
+const XR_URL: u64 = 2
+const XR_HEADERS: u64 = 3        // of the request
+const XR_KIND: u64 = 4           // responseType
+const XR_TIMEOUT: u64 = 5
+const XR_CREDENTIALS: u64 = 6
+const XR_UPLOAD: u64 = 7
+const XR_STATUS: u64 = 8
+const XR_STATUS_TEXT: u64 = 9
+const XR_FINAL_URL: u64 = 10
+const XR_ANSWER: u64 = 11        // Headers of the response or UNDEF
+const XR_BODY: u64 = 12          // a body, see io_body.blood
+const XR_MADE: u64 = 13          // `response` once made, UNDEF before
+const XR_ID: u64 = 14
+const XR_SENT: u64 = 15
+const XR_LOADED: u64 = 16
+const XR_TOTAL: u64 = 17
+const XR_MIME: u64 = 18          // overrideMimeType
+const XR_UPSIZE: u64 = 19        // bytes to send, UNDEF without a body or once told
+
+priv fn xhr_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_XHR)
+    if p == 0 { return js.EXC }
+    let e: u64 = rt.empty_str
+    let h: u64 = headers_new(mut rt, GUARD_REQUEST)
+    let up: u64 = io_new(mut rt, IO_XHR_UPLOAD, TAG_XHR_UPLOAD, [])
+    io_new_from(mut rt, p, TAG_XHR, [js.int(0), e, e, h, e, js.int(0), js.FALSE, up, js.int(0), e, e, js.UNDEF, js.UNDEF, js.UNDEF, js.int(0), js.FALSE, js.int(0), js.UNDEF, js.UNDEF, js.UNDEF])
+}
+priv fn xhr_reset(mut rt: js.Rt, x: u64) {
+    let e: u64 = rt.empty_str
+    for v in [(XR_STATUS, js.int(0)), (XR_STATUS_TEXT, e), (XR_FINAL_URL, e), (XR_ANSWER, js.UNDEF), (XR_BODY, js.UNDEF), (XR_MADE, js.UNDEF), (XR_LOADED, js.int(0)), (XR_TOTAL, js.UNDEF), (XR_UPSIZE, js.UNDEF), (XR_SENT, js.FALSE)] { io_put(mut rt, x, v.0, v.1) }
+}
+priv fn xhr_state(mut rt: js.Rt, x: u64, n: i32) { io_put(mut rt, x, XR_STATE, js.int(n)); let _ok: bool = fire(mut rt, x, "readystatechange") }
+priv fn xhr_open(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) || !rt.need_args(a, 2, "open' on 'XMLHttpRequest") { return js.EXC }
+    let .Some(m) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 1)) else { return js.EXC }
+    if !net.is_token(m) { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'open' on 'XMLHttpRequest': '$m' is not a valid HTTP method.") }
+    let up: str = std.text.ascii_upper_str(m)
+    if up == "CONNECT" || up == "TRACE" || up == "TRACK" { return throw_dom(mut rt, "SecurityError", "Failed to execute 'open' on 'XMLHttpRequest': '$m' HTTP method is unsupported.") }
+    let .Some(url) = rt.page.resolve(t) else { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL") }
+    if a.n > 2 && !rt.truthy(rt.arg(a, 2)) {
+        rt.page.unsupported("synchronous XMLHttpRequest")
+        return throw_dom(mut rt, "NotSupportedError", "unsupported: synchronous XMLHttpRequest")
+    }
+    if a.n > 3 && !js.is_nullish(rt.arg(a, 3)) { rt.page.unsupported("XMLHttpRequest.open with a user name") }
+    if js.as_int(io_get(rt, a.this, XR_ID)) != 0 { let _w: bool = drop_pending(mut rt, js.as_int(io_get(rt, a.this, XR_ID)).to_u32(), true); io_put(mut rt, a.this, XR_ID, js.int(0)) }
+    xhr_reset(mut rt, a.this)
+    let mv: u64 = rt.str(net.normalize_method(m))
+    let uv: u64 = rt.str(url)
+    let h: u64 = headers_new(mut rt, GUARD_REQUEST)
+    io_put(mut rt, a.this, XR_METHOD, mv)
+    io_put(mut rt, a.this, XR_URL, uv)
+    io_put(mut rt, a.this, XR_HEADERS, h)
+    if io_get(rt, a.this, XR_STATE) != js.int(1) { xhr_state(mut rt, a.this, 1) }
+    js.UNDEF
+}
+/// Opened and not sent yet? Throws when not.
+priv fn xhr_ready(mut rt: js.Rt, a: js.Args, what: str) -> bool {
+    if !is_this(mut rt, a, TAG_XHR) { return false }
+    if io_get(rt, a.this, XR_STATE) == js.int(1) && io_get(rt, a.this, XR_SENT) == js.FALSE { return true }
+    throw_dom(mut rt, "InvalidStateError", "Failed to execute '$what' on 'XMLHttpRequest': The object's state must be OPENED.")
+    false
+}
+priv fn xhr_set_header(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !xhr_ready(mut rt, a, "setRequestHeader") || !rt.need_args(a, 2, "setRequestHeader' on 'XMLHttpRequest") { return js.EXC }
+    let .Some(n) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let v: u64 = rt.to_str(rt.arg(a, 1))
+    if v == js.EXC { return v }
+    if !net.is_token(n) { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': '$n' is not a valid HTTP header field name.") }
+    if !net.is_header_value(rt.to_utf8(v)) { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': '${rt.to_utf8(v)}' is not a valid HTTP header field value.") }
+    rt.root(v)
+    let h: u64 = io_get(rt, a.this, XR_HEADERS)
+    let had: u64 = header_get(mut rt, h, n)
+    if had != js.NULL { let c: u64 = rt.str(", "); had = rt.concat(had, c); v = rt.concat(had, v) }
+    let nv: u64 = rt.str(n)
+    header_put(mut rt, h, nv, v, true, "execute 'setRequestHeader' on 'XMLHttpRequest'")
+}
+priv fn xhr_send(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !xhr_ready(mut rt, a, "send") { return js.EXC }
+    let x: u64 = a.this
+    let method: str = rt.to_utf8(io_get(rt, x, XR_METHOD))
+    let body: Option<Vec<u8>> = .None
+    let h: u64 = io_get(rt, x, XR_HEADERS)
+    if method != "GET" && method != "HEAD" && !js.is_nullish(rt.arg(a, 0)) {
+        let .Some(b) = body_from(mut rt, rt.arg(a, 0), "execute 'send' on 'XMLHttpRequest'") else { return js.EXC }
+        let buf: u64 = at(rt, b.0, BD_BUF)
+        let data: Vec<u8> = if buf == js.UNDEF { [] } else { copy_bytes(rt, bytes_in(rt, buf) ?? (0, 0, 0)) }
+        io_put(mut rt, x, XR_UPSIZE, js.uint(data.len()))
+        body = .Some(data)
+        if b.1 != js.UNDEF && header_get(mut rt, h, "content-type") == js.NULL { let n: u64 = rt.str("Content-Type"); let _r: u64 = header_put(mut rt, h, n, b.1, false, "send") }
+    }
+    io_put(mut rt, x, XR_SENT, js.TRUE)
+    let id: u32 = rt.page.next_id()
+    io_put(mut rt, x, XR_ID, js.uint(id.to_u64()))
+    fire_progress(mut rt, x, "loadstart", 0, .None)
+    let size: u64 = io_get(rt, x, XR_UPSIZE)
+    if size != js.UNDEF { fire_progress(mut rt, io_get(rt, x, XR_UPLOAD), "loadstart", 0, .Some(js.f64_of(size).to_u64())) }
+    // A listener may have aborted or opened again.
+    if io_get(rt, x, XR_ID) != js.uint(id.to_u64()) || io_get(rt, x, XR_STATE) != js.int(1) { return js.UNDEF }
+    let url: str = rt.to_utf8(io_get(rt, x, XR_URL))
+    wait_for(mut rt, id, WAIT_XHR, x, false)
+    if url.starts_with("blob:") { let f: u64 = rt.closure("%xhr.blob", 0, xhr_blob, x, js.UNDEF); let _t: u32 = io_later(mut rt, f, 0.0); return js.UNDEF }
+    let q: net.Request = rt.page.request(move url, .Xhr)
+    q.method = move method
+    q.headers = headers_list(mut rt, h)
+    q.body = move body
+    q.credentials = if io_get(rt, x, XR_CREDENTIALS) == js.TRUE { .Include } else { .SameOrigin }
+    q.timeout_ms = js.f64_of(io_get(rt, x, XR_TIMEOUT)).to_u64()
+    rt.page.out.push(.Fetch { id, req: move q })
+    js.UNDEF
+}
+priv fn xhr_blob(mut rt: js.Rt, a: js.Args) -> u64 {
+    let x: u64 = rt.data(a, 0)
+    let id: u32 = js.as_int(io_get(rt, x, XR_ID)).to_u32()
+    let url: str = rt.to_utf8(io_get(rt, x, XR_URL))
+    let v: u64 = blob_url_value(rt, url)
+    if v == js.UNDEF { on_net(mut rt, id, .Failed { id: 0, kind: .BadUrl, text: "net::ERR_FILE_NOT_FOUND" }); return js.UNDEF }
+    let h: net.Headers = net.Headers.new()
+    h.append("Content-Type", blob_type(mut rt, v))
+    let data: Vec<u8> = copy_bytes(rt, blob_bytes(rt, v))
+    h.append("Content-Length", "${data.len()}")
+    on_net(mut rt, id, .Head(net.Head { id: 0, status: 200, status_text: "OK", headers: h, url, redirected: false, kind: .Basic, from_cache: false }))
+    on_net(mut rt, id, .Data { id: 0, bytes: move data })
+    on_net(mut rt, id, .Done(0))
+    js.UNDEF
+}
+priv fn xhr_uploaded(mut rt: js.Rt, x: u64) {
+    let size: u64 = io_get(rt, x, XR_UPSIZE)
+    if size == js.UNDEF { return }
+    io_put(mut rt, x, XR_UPSIZE, js.UNDEF)
+    let n: u64 = js.f64_of(size).to_u64()
+    for ty in ["progress", "load", "loadend"] { fire_progress(mut rt, io_get(rt, x, XR_UPLOAD), ty, n, .Some(n)) }
+}
+priv fn xhr_event(mut rt: js.Rt, id: u32, x: u64, move ev: net.Event) {
+    match move ev {
+        .Head(h) => {
+            xhr_uploaded(mut rt, x)
+            if io_get(rt, x, XR_ID) != js.uint(id.to_u64()) { return }
+            let hv: u64 = headers_object(mut rt, h.headers, GUARD_IMMUTABLE)
+            let st: u64 = rt.str(h.status_text)
+            let u: u64 = rt.str(h.url[0..h.url.find("#") catch { _ => h.url.len() }])
+            let b: u64 = body_arriving(mut rt, id)
+            for v in [(XR_STATUS, js.uint(h.status.to_u64())), (XR_STATUS_TEXT, st), (XR_FINAL_URL, u), (XR_ANSWER, hv), (XR_BODY, b)] { io_put(mut rt, x, v.0, v.1) }
+            if h.headers.get("content-length") is .Some(n) { if h.headers.get("content-encoding").is_none() { if (try std.num.parse_u64(n)).ok() is .Some(k) { io_put(mut rt, x, XR_TOTAL, js.uint(k)) } } }
+            xhr_state(mut rt, x, 2)
+        }
+        .Data { bytes, .. } => {
+            let n: u64 = js.f64_of(io_get(rt, x, XR_LOADED)).to_u64() + bytes.len()
+            io_put(mut rt, x, XR_LOADED, js.uint(n))
+            body_data(mut rt, io_get(rt, x, XR_BODY), move bytes)
+            xhr_state(mut rt, x, 3)
+            if io_get(rt, x, XR_ID) != js.uint(id.to_u64()) { return }
+            fire_progress(mut rt, x, "progress", n, xhr_total(rt, x))
+        }
+        .Done(_) => {
+            let _w: bool = drop_pending(mut rt, id, false)
+            io_put(mut rt, x, XR_SENT, js.FALSE)
+            body_end(mut rt, io_get(rt, x, XR_BODY), .None)
+            let n: u64 = js.f64_of(io_get(rt, x, XR_LOADED)).to_u64()
+            xhr_state(mut rt, x, 4)
+            if io_get(rt, x, XR_ID) != js.uint(id.to_u64()) { return }
+            io_put(mut rt, x, XR_ID, js.int(0))
+            fire_progress(mut rt, x, "load", n, xhr_total(rt, x))
+            fire_progress(mut rt, x, "loadend", n, xhr_total(rt, x))
+        }
+        .Failed { kind, text, .. } => {
+            let _w: bool = drop_pending(mut rt, id, false)
+            if !(kind is .Timeout) { log_failure(mut rt, rt.to_utf8(io_get(rt, x, XR_URL)), text) }
+            xhr_failed(mut rt, x, if kind is .Timeout { "timeout" } else { "error" })
+        }
+        _ => {}
+    }
+}
+priv fn xhr_total(rt: js.Rt, x: u64) -> Option<u64> { let t: u64 = io_get(rt, x, XR_TOTAL); if t == js.UNDEF { .None } else { .Some(js.f64_of(t).to_u64()) } }
+priv fn xhr_failed(mut rt: js.Rt, x: u64, why: str) {
+    let up: bool = io_get(rt, x, XR_UPSIZE) != js.UNDEF
+    xhr_reset(mut rt, x)
+    io_put(mut rt, x, XR_ID, js.int(0))
+    xhr_state(mut rt, x, 4)
+    if up { fire_progress(mut rt, io_get(rt, x, XR_UPLOAD), why, 0, .None); fire_progress(mut rt, io_get(rt, x, XR_UPLOAD), "loadend", 0, .None) }
+    fire_progress(mut rt, x, why, 0, .None)
+    fire_progress(mut rt, x, "loadend", 0, .None)
+}
+priv fn xhr_abort(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let id: i32 = js.as_int(io_get(rt, a.this, XR_ID))
+    if id != 0 {
+        let _w: bool = drop_pending(mut rt, id.to_u32(), true)
+        if io_get(rt, a.this, XR_SENT) == js.TRUE { xhr_failed(mut rt, a.this, "abort") }
+    }
+    if io_get(rt, a.this, XR_STATE) == js.int(4) { xhr_reset(mut rt, a.this); io_put(mut rt, a.this, XR_STATE, js.int(0)) }
+    js.UNDEF
+}
+/// The MIME type to read the body by.
+priv fn xhr_mime(mut rt: js.Rt, x: u64) -> str {
+    let m: u64 = io_get(rt, x, XR_MIME)
+    if m != js.UNDEF { return rt.to_utf8(m) }
+    let h: u64 = io_get(rt, x, XR_ANSWER)
+    let v: u64 = if h == js.UNDEF { js.NULL } else { header_get(mut rt, h, "content-type") }
+    if v == js.NULL { "text/xml" } else { rt.to_utf8(v) }
+}
+priv fn xhr_buffer(rt: js.Rt, x: u64) -> u64 { let b: u64 = io_get(rt, x, XR_BODY); if b == js.UNDEF { b } else { at(rt, b, BD_BUF) } }
+priv fn xhr_body_text(mut rt: js.Rt, x: u64) -> u64 {
+    if js.as_int(io_get(rt, x, XR_STATE)) < 3 { return rt.empty_str }
+    let done: bool = io_get(rt, x, XR_STATE) == js.int(4)
+    if done && io_get(rt, x, XR_MADE) != js.UNDEF { return io_get(rt, x, XR_MADE) }
+    let buf: u64 = xhr_buffer(rt, x)
+    if buf == js.UNDEF { return rt.empty_str }
+    let w: (u64, u64, u64) = bytes_in(rt, buf) ?? (0, 0, 0)
+    let label: str = "utf-8"
+    if net.mime_parse(xhr_mime(mut rt, x)) is .Some(m) { if m.param("charset") is .Some(c) { label = c } }
+    let s: u64 = text_value(mut rt, w, label)
+    if done { io_put(mut rt, x, XR_MADE, s) }
+    s
+}
+priv fn xhr_response_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let k: str = rt.to_utf8(io_get(rt, a.this, XR_KIND))
+    if k != "" && k != "text" { return throw_dom(mut rt, "InvalidStateError", "Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text' (was '$k').") }
+    xhr_body_text(mut rt, a.this)
+}
+priv fn xhr_response(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let x: u64 = a.this
+    let k: str = rt.to_utf8(io_get(rt, x, XR_KIND))
+    if k == "" || k == "text" { return xhr_body_text(mut rt, x) }
+    if io_get(rt, x, XR_STATE) != js.int(4) || io_get(rt, x, XR_BODY) == js.UNDEF { return js.NULL }
+    if io_get(rt, x, XR_MADE) != js.UNDEF { return io_get(rt, x, XR_MADE) }
+    let v: u64 = js.NULL
+    if k == "document" { rt.page.unsupported("XMLHttpRequest responseType document") }
+    else {
+        let mime: u64 = if k == "blob" { let m: str = xhr_mime(mut rt, x); rt.str(m) } else { js.UNDEF }
+        v = body_as(mut rt, xhr_buffer(rt, x), match k { "json" => AS_JSON, "blob" => AS_BLOB, _ => AS_BUFFER }, mime, true)
+        // JSON that doesn't parse reads as null.
+        if v == js.EXC { if rt.stopped { return v }; let _e: u64 = rt.take_exc(); v = js.NULL }
+    }
+    io_put(mut rt, x, XR_MADE, v)
+    v
+}
+priv fn xhr_response_xml(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    if io_get(rt, a.this, XR_BODY) != js.UNDEF && xhr_mime(mut rt, a.this).contains("xml") { rt.page.unsupported("XMLHttpRequest.responseXML") }
+    js.NULL
+}
+priv fn xhr_get(mut rt: js.Rt, a: js.Args, i: u64) -> u64 { if !is_this(mut rt, a, TAG_XHR) { js.EXC } else { io_get(rt, a.this, i) } }
+priv fn xhr_ready_state(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_STATE) }
+priv fn xhr_status(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_STATUS) }
+priv fn xhr_status_text(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_STATUS_TEXT) }
+priv fn xhr_final_url(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_FINAL_URL) }
+priv fn xhr_upload(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_UPLOAD) }
+priv fn xhr_kind(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_KIND) }
+priv fn xhr_timeout(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_TIMEOUT) }
+priv fn xhr_credentials(mut rt: js.Rt, a: js.Args) -> u64 { xhr_get(mut rt, a, XR_CREDENTIALS) }
+priv fn xhr_set_kind(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    // Unknown words are ignored, as for every enumerated attribute.
+    match t { "" | "text" | "json" | "blob" | "arraybuffer" | "document" => {}, _ => { return js.UNDEF } }
+    if js.as_int(io_get(rt, a.this, XR_STATE)) >= 3 { return throw_dom(mut rt, "InvalidStateError", "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.") }
+    let v: u64 = rt.str(t)
+    io_put(mut rt, a.this, XR_KIND, v)
+    js.UNDEF
+}
+priv fn xhr_set_timeout(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let .Some(n) = rt.to_i32(rt.arg(a, 0)) else { return js.EXC }
+    io_put(mut rt, a.this, XR_TIMEOUT, js.int(std.num.max(n, 0)))
+    js.UNDEF
+}
+priv fn xhr_set_credentials(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    if js.as_int(io_get(rt, a.this, XR_STATE)) > 1 || io_get(rt, a.this, XR_SENT) == js.TRUE { return throw_dom(mut rt, "InvalidStateError", "Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.") }
+    io_put(mut rt, a.this, XR_CREDENTIALS, js.bool(rt.truthy(rt.arg(a, 0))))
+    js.UNDEF
+}
+priv fn xhr_header(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) || !rt.need_args(a, 1, "getResponseHeader' on 'XMLHttpRequest") { return js.EXC }
+    let .Some(n) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let h: u64 = io_get(rt, a.this, XR_ANSWER)
+    let l: str = std.text.ascii_lower_str(n)
+    if h == js.UNDEF || l == "set-cookie" || l == "set-cookie2" { js.NULL } else { header_get(mut rt, h, n) }
+}
+priv fn xhr_headers(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let h: u64 = io_get(rt, a.this, XR_ANSWER)
+    if h == js.UNDEF { return rt.empty_str }
+    let l: u64 = io_get(rt, headers_sorted(mut rt, h), 0)
+    let out: str = ""
+    let i: u64 = 0
+    while i + 1 < len_of(rt, l) {
+        let n: str = rt.to_utf8(at(rt, l, i))
+        if n != "set-cookie" { out.push("$n: ${rt.to_utf8(at(rt, l, i + 1))}\r\n") }
+        i += 2
+    }
+    rt.str(out)
+}
+priv fn xhr_override(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_XHR) { return js.EXC }
+    let v: u64 = rt.to_str(rt.arg(a, 0))
+    if v == js.EXC { return v }
+    if js.as_int(io_get(rt, a.this, XR_STATE)) >= 3 { return throw_dom(mut rt, "InvalidStateError", "Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.") }
+    io_put(mut rt, a.this, XR_MIME, v)
+    js.UNDEF
+}
+pub fn xhr_base_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    add_handlers(mut rt, p, "loadstart progress abort error load timeout loadend")
+    rt.tag(p, "XMLHttpRequestEventTarget")
+}
+pub fn xhr_upload_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.tag(p, "XMLHttpRequestUpload") }
+pub fn xhr_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "readyState", f: xhr_ready_state, kind: js.E_GETTER },
+        .{ name: "timeout", f: xhr_timeout, kind: js.E_GETTER }, .{ name: "timeout", f: xhr_set_timeout, kind: js.E_SETTER },
+        .{ name: "withCredentials", f: xhr_credentials, kind: js.E_GETTER }, .{ name: "withCredentials", f: xhr_set_credentials, kind: js.E_SETTER },
+        .{ name: "upload", f: xhr_upload, kind: js.E_GETTER },
+        .{ name: "responseURL", f: xhr_final_url, kind: js.E_GETTER },
+        .{ name: "status", f: xhr_status, kind: js.E_GETTER },
+        .{ name: "statusText", f: xhr_status_text, kind: js.E_GETTER },
+        .{ name: "responseType", f: xhr_kind, kind: js.E_GETTER }, .{ name: "responseType", f: xhr_set_kind, kind: js.E_SETTER },
+        .{ name: "response", f: xhr_response, kind: js.E_GETTER },
+        .{ name: "responseText", f: xhr_response_text, kind: js.E_GETTER },
+        .{ name: "responseXML", f: xhr_response_xml, kind: js.E_GETTER },
+        .{ name: "abort", f: xhr_abort, kind: js.E_METHOD },
+        .{ name: "getAllResponseHeaders", f: xhr_headers, kind: js.E_METHOD },
+        .{ name: "getResponseHeader", f: xhr_header, len: 1, kind: js.E_METHOD },
+        .{ name: "open", f: xhr_open, len: 2, kind: js.E_METHOD },
+        .{ name: "overrideMimeType", f: xhr_override, len: 1, kind: js.E_METHOD },
+        .{ name: "send", f: xhr_send, kind: js.E_METHOD },
+        .{ name: "setRequestHeader", f: xhr_set_header, len: 2, kind: js.E_METHOD },
+    ])
+    add_handlers(mut rt, p, "readystatechange")
+    for o in [c, p] { rt.constants(o, [("UNSENT", 0), ("OPENED", 1), ("HEADERS_RECEIVED", 2), ("LOADING", 3), ("DONE", 4)]) }
+    rt.tag(p, "XMLHttpRequest")
+}

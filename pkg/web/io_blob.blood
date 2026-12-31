@@ -1,0 +1,359 @@
+/// Blob, File, FileList, FileReader and `blob:` addresses.
+namespace web
+
+// Blob slots: 0 ArrayBuffer (never shown to scripts), 1 type, 2 offset, 3 size; a File has 4 name, 5 lastModified.
+const BL_BUF: u64 = 0
+const BL_TYPE: u64 = 1
+const BL_OFF: u64 = 2
+const BL_SIZE: u64 = 3
+const BL_NAME: u64 = 4
+const BL_DATE: u64 = 5
+
+pub fn is_blob(rt: js.Rt, v: u64) -> bool { rt.host_tag(v) == TAG_BLOB }
+pub fn is_file(rt: js.Rt, v: u64) -> bool { is_blob(rt, v) && len_of(rt, rt.host_value(v)) > BL_NAME }
+
+pub fn blob_new(mut rt: js.Rt, move data: Vec<u8>, mime: str) -> u64 {
+    let n: u64 = data.len()
+    let b: u64 = rt.new_buffer(move data)
+    let t: u64 = rt.str(mime)
+    io_new(mut rt, IO_BLOB, TAG_BLOB, [b, t, js.int(0), js.uint(n)])
+}
+/// Where a blob's bytes are, as `bytes_in` answers.
+pub fn blob_bytes(rt: js.Rt, v: u64) -> (u64, u64, u64) {
+    (rt.heap[js.ref_of(io_get(rt, v, BL_BUF)) + 2], js.f64_of(io_get(rt, v, BL_OFF)).to_u64(), js.f64_of(io_get(rt, v, BL_SIZE)).to_u64())
+}
+pub fn blob_type(mut rt: js.Rt, v: u64) -> str { rt.to_utf8(io_get(rt, v, BL_TYPE)) }
+/// The `File` object of a chosen file.
+pub fn file_object(mut rt: js.Rt, f: dom.File) -> u64 {
+    let n: u64 = f.bytes.len()
+    let b: u64 = rt.new_buffer(f.bytes.clone())
+    let t: u64 = rt.str(f.mime)
+    let name: u64 = rt.str(f.name)
+    io_new(mut rt, IO_FILE, TAG_BLOB, [b, t, js.int(0), js.uint(n), name, js.num(f.modified_ms)])
+}
+/// A File or Blob object as plain data.
+pub fn file_of(mut rt: js.Rt, v: u64) -> dom.File {
+    let file: bool = is_file(rt, v)
+    let name: str = if file { rt.to_utf8(io_get(rt, v, BL_NAME)) } else { "blob" }
+    let mime: str = blob_type(mut rt, v)
+    let w: (u64, u64, u64) = blob_bytes(rt, v)
+    dom.File { name, mime, bytes: copy_bytes(rt, w), modified_ms: if file { js.f64_of(io_get(rt, v, BL_DATE)) } else { 0.0 } }
+}
+pub fn blob_as_file(mut rt: js.Rt, v: u64, name: u64) -> u64 {
+    let date: f64 = if is_file(rt, v) { js.f64_of(io_get(rt, v, BL_DATE)) } else { now_unix(rt) }
+    io_new(mut rt, IO_FILE, TAG_BLOB, [io_get(rt, v, BL_BUF), io_get(rt, v, BL_TYPE), io_get(rt, v, BL_OFF), io_get(rt, v, BL_SIZE), name, js.num(date)])
+}
+priv fn now_unix(rt: js.Rt) -> f64 { (rt.page.clock.origin_ms + rt.page.now()).floor() }
+
+/// Joins the parts of a Blob constructor. `.None` when it threw.
+priv fn join_parts(mut rt: js.Rt, v: u64, who: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if v == js.UNDEF { return .Some(out) }
+    if !js.is_obj(v) { rt.throw_type("Failed to construct '$who': The provided value cannot be converted to a sequence."); return .None }
+    let f: u64 = rt.get(v, js.SYM_iterator)
+    if f == js.EXC { return .None }
+    if js.is_nullish(f) { rt.throw_type("Failed to construct '$who': The object must have a callable @@iterator property."); return .None }
+    let .Some(list) = rt.list_from(v) else { return .None }
+    let keep: u64 = rt.new_array(list)
+    rt.root(keep)
+    for x in list {
+        if is_blob(rt, x) { let w: (u64, u64, u64) = blob_bytes(rt, x); let b: Vec<u8> = copy_bytes(rt, w); out.append_move(move b); continue }
+        if bytes_in(rt, x) is .Some(w) { let b: Vec<u8> = copy_bytes(rt, w); out.append_move(move b); continue }
+        let s: u64 = rt.to_str(x)
+        if s == js.EXC { return .None }
+        let b: Vec<u8> = utf8_bytes(mut rt, s)
+        out.append_move(move b)
+    }
+    .Some(out)
+}
+/// The `type` option: lowercase, or empty when it holds anything but printable ASCII.
+priv fn blob_type_option(mut rt: js.Rt, o: u64) -> u64 {
+    let v: u64 = rt.option(o, "type")
+    if v == js.EXC { return v }
+    if v == js.UNDEF { return rt.empty_str }
+    let .Some(t) = rt.to_text(v) else { return js.EXC }
+    clean_type(mut rt, t)
+}
+priv fn clean_type(mut rt: js.Rt, t: str) -> u64 {
+    for i in 0..t.len() { if t.byte(i) < 0x20 || t.byte(i) > 0x7E { return rt.empty_str } }
+    let l: str = std.text.ascii_lower_str(t)
+    rt.str(l)
+}
+priv fn blob_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_BLOB)
+    if p == 0 { return js.EXC }
+    let .Some(data) = join_parts(mut rt, rt.arg(a, 0), "Blob") else { return js.EXC }
+    let t: u64 = blob_type_option(mut rt, rt.arg(a, 1))
+    if t == js.EXC { return t }
+    let n: u64 = data.len()
+    let b: u64 = rt.new_buffer(move data)
+    io_new_from(mut rt, p, TAG_BLOB, [b, t, js.int(0), js.uint(n)])
+}
+priv fn file_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_FILE)
+    if p == 0 || !rt.need_args(a, 2, "File") { return js.EXC }
+    let .Some(data) = join_parts(mut rt, rt.arg(a, 0), "File") else { return js.EXC }
+    let name: u64 = to_usv(mut rt, rt.arg(a, 1))
+    if name == js.EXC { return name }
+    rt.root(name)
+    let t: u64 = blob_type_option(mut rt, rt.arg(a, 2))
+    if t == js.EXC { return t }
+    rt.root(t)
+    let d: u64 = rt.option(rt.arg(a, 2), "lastModified")
+    if d == js.EXC { return d }
+    let date: f64 = now_unix(rt)
+    if d != js.UNDEF { let .Some(x) = rt.to_integer(d) else { return js.EXC }; date = x }
+    let n: u64 = data.len()
+    let b: u64 = rt.new_buffer(move data)
+    io_new_from(mut rt, p, TAG_BLOB, [b, t, js.int(0), js.uint(n), name, js.num(date)])
+}
+priv fn blob_size(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_BLOB) { js.EXC } else { io_get(rt, a.this, BL_SIZE) } }
+priv fn blob_type_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_BLOB) { js.EXC } else { io_get(rt, a.this, BL_TYPE) } }
+priv fn blob_slice(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_BLOB) { return js.EXC }
+    let size: u64 = js.f64_of(io_get(rt, a.this, BL_SIZE)).to_u64()
+    let .Some(from) = rt.rel_index(rt.arg(a, 0), size, 0) else { return js.EXC }
+    let .Some(to) = rt.rel_index(rt.arg(a, 1), size, size) else { return js.EXC }
+    let t: u64 = rt.empty_str
+    if rt.arg(a, 2) != js.UNDEF { let .Some(s) = rt.to_text(rt.arg(a, 2)) else { return js.EXC }; t = clean_type(mut rt, s) }
+    let off: f64 = js.f64_of(io_get(rt, a.this, BL_OFF)) + from.to_f64()
+    io_new(mut rt, IO_BLOB, TAG_BLOB, [io_get(rt, a.this, BL_BUF), t, js.num(off), js.uint(if to > from { to - from } else { 0 })])
+}
+priv fn blob_text(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_BLOB)
+    if bad != js.UNDEF { return bad }
+    let w: (u64, u64, u64) = blob_bytes(rt, a.this)
+    let s: u64 = utf8_of(mut rt, w)
+    rt.resolved_promise(s)
+}
+priv fn blob_array_buffer(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_BLOB)
+    if bad != js.UNDEF { return bad }
+    let b: u64 = rt.new_buffer(copy_bytes(rt, blob_bytes(rt, a.this)))
+    rt.resolved_promise(b)
+}
+priv fn blob_bytes_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_BLOB)
+    if bad != js.UNDEF { return bad }
+    let b: u64 = u8_array(mut rt, copy_bytes(rt, blob_bytes(rt, a.this)))
+    rt.resolved_promise(b)
+}
+priv fn blob_stream(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_BLOB) { js.EXC } else { bytes_stream(mut rt, copy_bytes(rt, blob_bytes(rt, a.this))) } }
+/// A stream that gives these bytes in pieces of 64 KB and ends.
+pub fn bytes_stream(mut rt: js.Rt, move data: Vec<u8>) -> u64 {
+    let n: u64 = data.len()
+    let s: u64 = rs_make(mut rt, 0.0, js.UNDEF, js.UNDEF, js.UNDEF)
+    let c: u64 = rs_ctrl(rt, s)
+    let b: u64 = rt.new_buffer(move data)
+    if n <= 65536 { if n > 0 { let v: u64 = u8_view(mut rt, b, 0, n); let _r: u64 = rc_enqueue(mut rt, c, v) } }
+    else {
+        let i: u64 = 0
+        while i < n {
+            let m: u64 = std.num.min(n - i, 65536)
+            let v: u64 = u8_array(mut rt, copy_bytes(rt, (rt.heap[js.ref_of(b) + 2], i, m)))
+            let _r: u64 = rc_enqueue(mut rt, c, v)
+            i += m
+        }
+    }
+    rc_close(mut rt, c)
+    s
+}
+pub fn blob_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "size", f: blob_size, kind: js.E_GETTER },
+        .{ name: "type", f: blob_type_get, kind: js.E_GETTER },
+        .{ name: "arrayBuffer", f: blob_array_buffer, kind: js.E_METHOD },
+        .{ name: "bytes", f: blob_bytes_method, kind: js.E_METHOD },
+        .{ name: "slice", f: blob_slice, kind: js.E_METHOD },
+        .{ name: "stream", f: blob_stream, kind: js.E_METHOD },
+        .{ name: "text", f: blob_text, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "Blob")
+}
+priv fn file_name(mut rt: js.Rt, a: js.Args) -> u64 { if !is_file(rt, a.this) { rt.throw_type("Illegal invocation") } else { io_get(rt, a.this, BL_NAME) } }
+priv fn file_date(mut rt: js.Rt, a: js.Args) -> u64 { if !is_file(rt, a.this) { rt.throw_type("Illegal invocation") } else { io_get(rt, a.this, BL_DATE) } }
+priv fn file_path(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.empty_str }
+pub fn file_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "name", f: file_name, kind: js.E_GETTER },
+        .{ name: "lastModified", f: file_date, kind: js.E_GETTER },
+        .{ name: "webkitRelativePath", f: file_path, kind: js.E_GETTER },
+    ])
+    rt.tag(p, "File")
+}
+
+// ---- FileList: slot 0 is an array of File objects
+
+pub fn file_list(mut rt: js.Rt, files: u64) -> u64 { io_new(mut rt, IO_FILELIST, TAG_FILELIST, [files]) }
+/// The array of File objects behind a FileList.
+pub fn file_list_items(rt: js.Rt, v: u64) -> u64 { io_get(rt, v, 0) }
+priv fn filelist_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if js.is_index(k) { let x: u64 = at(rt, io_get(rt, js.OBJ0 | o, 0), js.index_of(k)); if x != js.HOLE { return js.data_desc(x, js.E | js.C) } }
+    let _: u64 = rt.top
+    js.Desc {}
+}
+priv fn filelist_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: (u64, u64) = (rt.top + o, v); if js.is_index(k) { js.FALSE } else { js.ABSENT } }
+priv fn filelist_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { let _: u64 = rt.top; if js.is_index(k) { js.bool(js.index_of(k) >= len_of(rt, io_get(rt, js.OBJ0 | o, 0))) } else { js.ABSENT } }
+priv fn filelist_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { let _: u64 = rt.top; for i in 0..len_of(rt, io_get(rt, js.OBJ0 | o, 0)) { out.push(js.index_key(i)) } }
+priv fn filelist_length(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_FILELIST) { js.EXC } else { js.uint(len_of(rt, io_get(rt, a.this, 0))) } }
+priv fn filelist_item(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_FILELIST) { return js.EXC }
+    let .Some(i) = rt.to_i32(rt.arg(a, 0)) else { return js.EXC }
+    let x: u64 = if i < 0 { js.HOLE } else { at(rt, io_get(rt, a.this, 0), i.to_u64()) }
+    if x == js.HOLE { js.NULL } else { x }
+}
+pub fn filelist_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "length", f: filelist_length, kind: js.E_GETTER }, .{ name: "item", f: filelist_item, len: 1, kind: js.E_METHOD }])
+    let ap: u64 = rt.proto(js.C_ARRAY)
+    let v: u64 = rt.get(js.OBJ0 | ap, js.A_values)
+    rt.def(p, js.SYM_iterator, v, js.WC)
+    rt.tag(p, "FileList")
+}
+pub fn filelist_hooks(mut rt: js.Rt) { rt.hook_host(TAG_FILELIST, js.HostHooks { own: filelist_own, set: filelist_set, delete: filelist_delete, keys: filelist_keys }) }
+
+// ---- blob: addresses
+
+priv fn create_object_url(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "createObjectURL' on 'URL") { return js.EXC }
+    if !is_blob(rt, rt.arg(a, 0)) { return rt.throw_type("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.") }
+    let origin: str = match net.url_parse(rt.page.url) { .Some(u) => net.url_get(u, .Origin), .None => "null" }
+    let id: str = random_uuid(mut rt)
+    let url: str = "blob:$origin/$id"
+    let h: u32 = rt.persist(rt.arg(a, 0))
+    rt.page.io.blob_urls.push(page.BlobUrl { url: url.clone(), held: h })
+    rt.str(url)
+}
+priv fn revoke_object_url(mut rt: js.Rt, a: js.Args) -> u64 {
+    let .Some(u) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    for i in 0..rt.page.io.blob_urls.len() {
+        if rt.page.io.blob_urls[i].url != u { continue }
+        rt.release(rt.page.io.blob_urls[i].held)
+        let _b = try rt.page.io.blob_urls.remove(i)
+        break
+    }
+    js.UNDEF
+}
+/// The type and bytes behind a `blob:` address of this page (a fragment doesn't count), for images, scripts, links
+/// and frames. `.None` when it was revoked or never existed.
+pub fn blob_url_file(mut rt: js.Rt, url: str) -> Option<dom.File> {
+    let v: u64 = blob_url_value(rt, url)
+    if v == js.UNDEF { return .None }
+    .Some(file_of(mut rt, v))
+}
+pub fn blob_url_value(rt: js.Rt, url: str) -> u64 {
+    let end: u64 = url.find("#") catch { _ => url.len() }
+    for b in rt.page.io.blob_urls { if b.url == url[0..end] { return rt.held_value(b.held) } }
+    js.UNDEF
+}
+
+// ---- FileReader
+
+// Slots: 0 readyState, 1 result, 2 error, 3 number of the running read, 4 the blob, 5 what to make, 6 encoding
+const FR_STATE: u64 = 0
+const FR_RESULT: u64 = 1
+const FR_ERROR: u64 = 2
+const FR_RUN: u64 = 3
+const FR_BLOB: u64 = 4
+const FR_KIND: u64 = 5
+const FR_LABEL: u64 = 6
+const FR_TEXT: i32 = 0
+const FR_BUFFER: i32 = 1
+const FR_DATA_URL: i32 = 2
+const FR_BINARY: i32 = 3
+
+priv fn reader_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_FILEREADER)
+    if p == 0 { return js.EXC }
+    io_new_from(mut rt, p, TAG_FILEREADER, [js.int(0), js.NULL, js.NULL, js.int(0), js.UNDEF, js.int(0), js.UNDEF])
+}
+priv fn reader_start(mut rt: js.Rt, a: js.Args, kind: i32, what: str) -> u64 {
+    if !is_this(mut rt, a, TAG_FILEREADER) || !rt.need_args(a, 1, "$what' on 'FileReader") { return js.EXC }
+    if !is_blob(rt, rt.arg(a, 0)) { return rt.throw_type("Failed to execute '$what' on 'FileReader': parameter 1 is not of type 'Blob'.") }
+    if io_get(rt, a.this, FR_STATE) == js.int(1) { return throw_dom(mut rt, "InvalidStateError", "Failed to execute '$what' on 'FileReader': The object is already busy reading Blobs.") }
+    let label: u64 = js.UNDEF
+    if kind == FR_TEXT && rt.arg(a, 1) != js.UNDEF { label = rt.to_str(rt.arg(a, 1)); if label == js.EXC { return label } }
+    let run: i32 = js.as_int(io_get(rt, a.this, FR_RUN)) + 1
+    for x in [(FR_STATE, js.int(1)), (FR_RESULT, js.NULL), (FR_ERROR, js.NULL), (FR_RUN, js.int(run)), (FR_BLOB, rt.arg(a, 0)), (FR_KIND, js.int(kind)), (FR_LABEL, label)] { io_put(mut rt, a.this, x.0, x.1) }
+    let f: u64 = rt.closure("%reader.run", 0, reader_run, a.this, js.int(run))
+    let _id: u32 = io_later(mut rt, f, 0.0)
+    js.UNDEF
+}
+priv fn reader_text(mut rt: js.Rt, a: js.Args) -> u64 { reader_start(mut rt, a, FR_TEXT, "readAsText") }
+priv fn reader_buffer(mut rt: js.Rt, a: js.Args) -> u64 { reader_start(mut rt, a, FR_BUFFER, "readAsArrayBuffer") }
+priv fn reader_data_url(mut rt: js.Rt, a: js.Args) -> u64 { reader_start(mut rt, a, FR_DATA_URL, "readAsDataURL") }
+priv fn reader_binary(mut rt: js.Rt, a: js.Args) -> u64 { reader_start(mut rt, a, FR_BINARY, "readAsBinaryString") }
+priv fn reader_run(mut rt: js.Rt, a: js.Args) -> u64 {
+    let r: u64 = rt.data(a, 0)
+    let run: u64 = rt.data(a, 1)
+    if io_get(rt, r, FR_RUN) != run { return js.UNDEF }
+    let blob: u64 = io_get(rt, r, FR_BLOB)
+    let w: (u64, u64, u64) = blob_bytes(rt, blob)
+    fire_progress(mut rt, r, "loadstart", 0, .Some(w.2))
+    if io_get(rt, r, FR_RUN) != run { return js.UNDEF }
+    if w.2 > 0 { fire_progress(mut rt, r, "progress", w.2, .Some(w.2)) }
+    if io_get(rt, r, FR_RUN) != run { return js.UNDEF }
+    let v: u64 = match js.as_int(io_get(rt, r, FR_KIND)) {
+        1 => rt.new_buffer(copy_bytes(rt, w))
+        2 => {
+            let mime: str = blob_type(mut rt, blob)
+            let m: str = if mime == "" { "application/octet-stream" } else { mime }
+            let s: str = "data:$m;base64,${std.enc.base64_str(copy_bytes(rt, w), .Standard)}"
+            rt.str(s)
+        }
+        3 => { let b: Vec<u8> = copy_bytes(rt, w); rt.str_latin1(b) }
+        _ => {
+            let label: str = ""
+            if io_get(rt, r, FR_LABEL) != js.UNDEF { label = rt.to_utf8(io_get(rt, r, FR_LABEL)) }
+            if label == "" { label = net.charset_of(net.Headers.new(), copy_bytes(rt, (w.0, w.1, std.num.min(w.2, 4)))) }
+            text_value(mut rt, w, label)
+        }
+    }
+    io_put(mut rt, r, FR_RESULT, v)
+    io_put(mut rt, r, FR_STATE, js.int(2))
+    io_put(mut rt, r, FR_BLOB, js.UNDEF)
+    fire_progress(mut rt, r, "load", w.2, .Some(w.2))
+    if io_get(rt, r, FR_STATE) == js.int(2) { fire_progress(mut rt, r, "loadend", w.2, .Some(w.2)) }
+    js.UNDEF
+}
+priv fn reader_abort(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_FILEREADER) { return js.EXC }
+    io_put(mut rt, a.this, FR_RESULT, js.NULL)
+    if io_get(rt, a.this, FR_STATE) != js.int(1) { return js.UNDEF }
+    let run: i32 = js.as_int(io_get(rt, a.this, FR_RUN)) + 1
+    io_put(mut rt, a.this, FR_RUN, js.int(run))
+    io_put(mut rt, a.this, FR_STATE, js.int(2))
+    let e: u64 = dom_error(mut rt, "AbortError", "An ongoing operation was aborted.")
+    io_put(mut rt, a.this, FR_ERROR, e)
+    fire_progress(mut rt, a.this, "abort", 0, .Some(0))
+    if io_get(rt, a.this, FR_STATE) == js.int(2) { fire_progress(mut rt, a.this, "loadend", 0, .Some(0)) }
+    js.UNDEF
+}
+priv fn reader_state(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_FILEREADER) { js.EXC } else { io_get(rt, a.this, FR_STATE) } }
+priv fn reader_result(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_FILEREADER) { js.EXC } else { io_get(rt, a.this, FR_RESULT) } }
+priv fn reader_error(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_FILEREADER) { js.EXC } else { io_get(rt, a.this, FR_ERROR) } }
+pub fn reader_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "readyState", f: reader_state, kind: js.E_GETTER },
+        .{ name: "result", f: reader_result, kind: js.E_GETTER },
+        .{ name: "error", f: reader_error, kind: js.E_GETTER },
+        .{ name: "readAsText", f: reader_text, len: 1, kind: js.E_METHOD },
+        .{ name: "readAsArrayBuffer", f: reader_buffer, len: 1, kind: js.E_METHOD },
+        .{ name: "readAsDataURL", f: reader_data_url, len: 1, kind: js.E_METHOD },
+        .{ name: "readAsBinaryString", f: reader_binary, len: 1, kind: js.E_METHOD },
+        .{ name: "abort", f: reader_abort, kind: js.E_METHOD },
+    ])
+    for o in [c, p] { rt.constants(o, [("EMPTY", 0), ("LOADING", 1), ("DONE", 2)]) }
+    rt.tag(p, "FileReader")
+    add_handlers(mut rt, p, "loadstart progress load abort error loadend")
+}
+/// Sends a ProgressEvent. Without a total the length isn't computable.
+pub fn fire_progress(mut rt: js.Rt, t: u64, ty: str, loaded: u64, total: Option<u64>) {
+    let e: u64 = new_event(mut rt, W_PROGRESS_EVENT, ty, 0)
+    set_field(mut rt, e, "lengthComputable", js.bool(total.is_some()))
+    set_field(mut rt, e, "loaded", js.uint(loaded))
+    set_field(mut rt, e, "total", js.uint(total ?? 0))
+    let _ok: bool = dispatch(mut rt, t, e)
+}

@@ -1,0 +1,666 @@
+/// ReadableStream, its default reader and controllers, tee, async iteration. `type: "bytes"` streams work with default
+/// readers only.
+namespace web
+
+// ReadableStream slots
+const RS_STATE: u64 = 0         // READABLE, CLOSED, ERRORED
+const RS_READER: u64 = 1
+const RS_ERR: u64 = 2
+const RS_CTRL: u64 = 3
+const RS_DISTURBED: u64 = 4
+// States are small integers as values, spelled out so that `match` takes them.
+const READABLE: u64 = 0xFFF9_0000_0000_0000
+const CLOSED: u64 = 0xFFF9_0000_0000_0001
+const ERRORED: u64 = 0xFFF9_0000_0000_0002
+// Reader slots
+const RD_STREAM: u64 = 0        // UNDEF once released
+const RD_CLOSED: u64 = 1
+const RD_REQS: u64 = 2          // who waits for a chunk: promises, or Blood closures called with (value, how)
+const RD_HEAD: u64 = 3
+// Controller slots
+const RC_STREAM: u64 = 0
+const RC_QUEUE: u64 = 1         // [chunk, size, ...]
+const RC_HEAD: u64 = 2
+const RC_TOTAL: u64 = 3
+const RC_STARTED: u64 = 4
+const RC_CLOSING: u64 = 5
+const RC_PULLING: u64 = 6
+const RC_AGAIN: u64 = 7
+const RC_HWM: u64 = 8
+const RC_SIZE: u64 = 9
+const RC_PULL: u64 = 10
+const RC_CANCEL: u64 = 11
+const RC_SOURCE: u64 = 12
+const RC_BYTES: u64 = 13
+
+/// How a waiting closure is answered: its second argument.
+pub const GOT_CHUNK: u64 = 0xFFF9_0000_0000_0000
+pub const GOT_END: u64 = 0xFFF9_0000_0000_0001
+pub const GOT_ERROR: u64 = 0xFFF9_0000_0000_0002
+
+/// Calls an algorithm and answers a promise for its result, whatever happens. UNDEF does nothing.
+pub fn call_alg(mut rt: js.Rt, f: u64, this: u64, args: [u64]) -> u64 {
+    if f == js.UNDEF { return rt.resolved_promise(js.UNDEF) }
+    let r: u64 = rt.call(f, this, args)
+    if r == js.EXC { return if rt.stopped { rt.new_promise() } else { rejected_now(mut rt) } }
+    if rt.is_kind(r, js.K_PROMISE) { return r }
+    rt.root(r)
+    rt.resolved_promise(r)
+}
+
+// ---- Queue of a controller, readable or writable: slots 1 to 3
+
+pub fn queue_empty(rt: js.Rt, c: u64) -> bool { js.as_int(io_get(rt, c, RC_HEAD)).to_u64() >= len_of(rt, io_get(rt, c, RC_QUEUE)) }
+pub fn queue_push(mut rt: js.Rt, c: u64, chunk: u64, size: u64) {
+    let q: u64 = io_get(rt, c, RC_QUEUE)
+    rt.array_push(q, chunk)
+    rt.array_push(q, size)
+    if size != js.NULL { let t: f64 = js.f64_of(io_get(rt, c, RC_TOTAL)) + js.f64_of(size); io_put(mut rt, c, RC_TOTAL, js.num(t)) }
+}
+/// Takes the front: the chunk and its size (NULL marks the end of a writable's queue).
+pub fn queue_take(mut rt: js.Rt, c: u64) -> (u64, u64) {
+    let q: u64 = io_get(rt, c, RC_QUEUE)
+    let h: u64 = js.as_int(io_get(rt, c, RC_HEAD)).to_u64()
+    let x: (u64, u64) = (at(rt, q, h), at(rt, q, h + 1))
+    if h + 2 >= len_of(rt, q) { let n: u64 = rt.new_array([]); io_put(mut rt, c, RC_QUEUE, n); io_put(mut rt, c, RC_HEAD, js.int(0)) }
+    else { put_at(mut rt, q, h, js.UNDEF); io_put(mut rt, c, RC_HEAD, js.uint(h + 2)) }
+    if x.1 != js.NULL { let t: f64 = js.f64_of(io_get(rt, c, RC_TOTAL)) - js.f64_of(x.1); io_put(mut rt, c, RC_TOTAL, js.num(if t < 0.0 { 0.0 } else { t })) }
+    x
+}
+pub fn queue_clear(mut rt: js.Rt, c: u64) {
+    let n: u64 = rt.new_array([])
+    io_put(mut rt, c, RC_QUEUE, n)
+    io_put(mut rt, c, RC_HEAD, js.int(0))
+    io_put(mut rt, c, RC_TOTAL, js.int(0))
+}
+
+// ---- Making streams
+
+/// A stream fed by Blood code. `pull` and `cancel` are closures or UNDEF; `start` is a promise to wait for or UNDEF.
+pub fn rs_make(mut rt: js.Rt, hwm: f64, pull: u64, cancel: u64, start: u64) -> u64 {
+    let s: u64 = io_new(mut rt, IO_RS, TAG_RS, [READABLE, js.UNDEF, js.UNDEF, js.UNDEF, js.FALSE])
+    rs_controller(mut rt, s, js.num(hwm), js.UNDEF, pull, cancel, js.UNDEF, false)
+    if start == js.UNDEF { io_put(mut rt, io_get(rt, s, RS_CTRL), RC_STARTED, js.TRUE) } else { rs_when_started(mut rt, s, start) }
+    s
+}
+priv fn rs_controller(mut rt: js.Rt, s: u64, hwm: u64, size: u64, pull: u64, cancel: u64, source: u64, bytes: bool) {
+    let q: u64 = rt.new_array([])
+    let kind: u32 = if bytes { IO_RS_BYTE_CTRL } else { IO_RS_CTRL }
+    let c: u64 = io_new(mut rt, kind, TAG_RS_CTRL, [s, q, js.int(0), js.int(0), js.FALSE, js.FALSE, js.FALSE, js.FALSE, hwm, size, pull, cancel, source, js.bool(bytes)])
+    io_put(mut rt, s, RS_CTRL, c)
+}
+priv fn rs_when_started(mut rt: js.Rt, s: u64, start: u64) { rt.on_settled(start, "rs.start", rs_started, rs_failed, io_get(rt, s, RS_CTRL)) }
+priv fn rs_started(mut rt: js.Rt, a: js.Args) -> u64 {
+    let c: u64 = rt.data(a, 0)
+    io_put(mut rt, c, RC_STARTED, js.TRUE)
+    rs_pull(mut rt, c)
+    js.UNDEF
+}
+priv fn rs_failed(mut rt: js.Rt, a: js.Args) -> u64 { rc_error(mut rt, rt.data(a, 0), rt.arg(a, 0)); js.UNDEF }
+
+/// Reads `highWaterMark` and `size` of a queuing strategy. `.None` when it threw.
+pub fn strategy_of(mut rt: js.Rt, v: u64, dflt: f64, who: str) -> Option<(u64, u64)> {
+    if js.is_nullish(v) { return .Some((js.num(dflt), js.UNDEF)) }
+    let h: u64 = rt.option(v, "highWaterMark")
+    if h == js.EXC { return .None }
+    let hwm: f64 = dflt
+    if h != js.UNDEF {
+        let .Some(x) = rt.to_f64(h) else { return .None }
+        if x != x || x < 0.0 { rt.throw_range("Failed to construct '$who': A queuing strategy's highWaterMark property must be a nonnegative, non-NaN number"); return .None }
+        hwm = x
+    }
+    let f: u64 = rt.option(v, "size")
+    if f == js.EXC { return .None }
+    if f != js.UNDEF && !rt.is_callable(f) { rt.throw_type("Failed to construct '$who': Failed to read the 'size' property from 'QueuingStrategy': The provided value is not of type 'Function'."); return .None }
+    rt.root(f)
+    .Some((js.num(hwm), f))
+}
+/// A method of an underlying source, sink or transformer: UNDEF when absent, EXC when it isn't a function.
+pub fn alg_of(mut rt: js.Rt, o: u64, name: str, who: str) -> u64 {
+    if js.is_nullish(o) { return js.UNDEF }
+    let f: u64 = rt.option(o, name)
+    if f == js.EXC || f == js.UNDEF { return f }
+    if !rt.is_callable(f) { return rt.throw_type("Failed to construct '$who': '$name' is not a function") }
+    rt.root(f)
+    f
+}
+
+priv fn rs_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_RS)
+    if p == 0 { return js.EXC }
+    rt.root(js.OBJ0 | p)
+    let src: u64 = rt.arg(a, 0)
+    let kind: u64 = rt.option(src, "type")
+    if kind == js.EXC { return kind }
+    let bytes: bool = kind != js.UNDEF
+    if bytes {
+        let t: u64 = rt.to_str(kind)
+        if t == js.EXC { return t }
+        if !rt.str_is(t, "bytes") { return rt.throw_type("Failed to construct 'ReadableStream': Invalid type is specified") }
+    }
+    let .Some(st) = strategy_of(mut rt, rt.arg(a, 1), if bytes { 0.0 } else { 1.0 }, "ReadableStream") else { return js.EXC }
+    if bytes && st.1 != js.UNDEF { return rt.throw_range("Failed to construct 'ReadableStream': Cannot create byte stream with size() defined on the strategy") }
+    let start: u64 = alg_of(mut rt, src, "start", "ReadableStream")
+    let pull: u64 = if start == js.EXC { start } else { alg_of(mut rt, src, "pull", "ReadableStream") }
+    let cancel: u64 = if pull == js.EXC { pull } else { alg_of(mut rt, src, "cancel", "ReadableStream") }
+    if cancel == js.EXC { return cancel }
+    let s: u64 = io_new_from(mut rt, p, TAG_RS, [READABLE, js.UNDEF, js.UNDEF, js.UNDEF, js.FALSE])
+    rt.root(s)
+    rs_controller(mut rt, s, st.0, st.1, pull, cancel, src, bytes)
+    let r: u64 = js.UNDEF
+    if start != js.UNDEF {
+        r = rt.call(start, src, [io_get(rt, s, RS_CTRL)])
+        if r == js.EXC { return r }
+        rt.root(r)
+    }
+    let w: u64 = rt.resolved_promise(r)
+    rs_when_started(mut rt, s, w)
+    s
+}
+
+// ---- What the controller does
+
+priv fn rs_waiting(rt: js.Rt, s: u64) -> bool {
+    let r: u64 = io_get(rt, s, RS_READER)
+    r != js.UNDEF && js.as_int(io_get(rt, r, RD_HEAD)).to_u64() < len_of(rt, io_get(rt, r, RD_REQS))
+}
+priv fn next_request(mut rt: js.Rt, r: u64) -> u64 {
+    let q: u64 = io_get(rt, r, RD_REQS)
+    let h: u64 = js.as_int(io_get(rt, r, RD_HEAD)).to_u64()
+    let x: u64 = at(rt, q, h)
+    if h + 1 >= len_of(rt, q) { let n: u64 = rt.new_array([]); io_put(mut rt, r, RD_REQS, n); io_put(mut rt, r, RD_HEAD, js.int(0)) }
+    else { put_at(mut rt, q, h, js.UNDEF); io_put(mut rt, r, RD_HEAD, js.uint(h + 1)) }
+    x
+}
+priv fn answer(mut rt: js.Rt, req: u64, v: u64, how: u64) {
+    if rt.is_kind(req, js.K_PROMISE) {
+        if how == GOT_ERROR { rt.reject_promise(req, v); return }
+        let r: u64 = rt.iter_result(v, how == GOT_END)
+        rt.resolve_promise(req, r)
+        return
+    }
+    rt.root(req)
+    rt.root(v)
+    if rt.call(req, js.UNDEF, [v, how]) == js.EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
+}
+
+/// Room left: hwm minus what is queued; `null` when errored, 0 when closed.
+priv fn rc_desired(rt: js.Rt, c: u64) -> u64 {
+    let st: u64 = io_get(rt, io_get(rt, c, RC_STREAM), RS_STATE)
+    if st == ERRORED { return js.NULL }
+    if st == CLOSED { return js.int(0) }
+    js.num(js.f64_of(io_get(rt, c, RC_HWM)) - js.f64_of(io_get(rt, c, RC_TOTAL)))
+}
+pub fn rc_open(rt: js.Rt, c: u64) -> bool { io_get(rt, io_get(rt, c, RC_STREAM), RS_STATE) == READABLE && io_get(rt, c, RC_CLOSING) == js.FALSE }
+
+priv fn rs_pull(mut rt: js.Rt, c: u64) {
+    if !rc_open(rt, c) || io_get(rt, c, RC_STARTED) == js.FALSE || io_get(rt, c, RC_PULL) == js.UNDEF { return }
+    if !rs_waiting(rt, io_get(rt, c, RC_STREAM)) && js.f64_of(rc_desired(rt, c)) <= 0.0 { return }
+    if io_get(rt, c, RC_PULLING) == js.TRUE { io_put(mut rt, c, RC_AGAIN, js.TRUE); return }
+    io_put(mut rt, c, RC_PULLING, js.TRUE)
+    let p: u64 = call_alg(mut rt, io_get(rt, c, RC_PULL), io_get(rt, c, RC_SOURCE), [c])
+    rt.on_settled(p, "rs.pull", rs_pulled, rs_failed, c)
+}
+priv fn rs_pulled(mut rt: js.Rt, a: js.Args) -> u64 {
+    let c: u64 = rt.data(a, 0)
+    io_put(mut rt, c, RC_PULLING, js.FALSE)
+    if io_get(rt, c, RC_AGAIN) == js.TRUE { io_put(mut rt, c, RC_AGAIN, js.FALSE); rs_pull(mut rt, c) }
+    js.UNDEF
+}
+priv fn rc_forget(mut rt: js.Rt, c: u64) { for i in [RC_SIZE, RC_PULL, RC_CANCEL] { io_put(mut rt, c, i, js.UNDEF) } }
+
+/// Adds a chunk. The stream must be open (`rc_open`). EXC when the strategy's `size` threw.
+pub fn rc_enqueue(mut rt: js.Rt, c: u64, chunk: u64) -> u64 {
+    let s: u64 = io_get(rt, c, RC_STREAM)
+    if rs_waiting(rt, s) { let q: u64 = next_request(mut rt, io_get(rt, s, RS_READER)); answer(mut rt, q, chunk, GOT_CHUNK) }
+    else {
+        let size: u64 = js.int(1)
+        if io_get(rt, c, RC_BYTES) == js.TRUE { if bytes_in(rt, chunk) is .Some(w) { size = js.uint(w.2) } }
+        else {
+            size = chunk_size(mut rt, io_get(rt, c, RC_SIZE), chunk)
+            if size == js.EXC {
+                let e: u64 = rt.exc
+                rt.root(e)
+                rc_error(mut rt, c, e)
+                rt.exc = e
+                return js.EXC
+            }
+        }
+        queue_push(mut rt, c, chunk, size)
+    }
+    rs_pull(mut rt, c)
+    js.UNDEF
+}
+pub fn chunk_size(mut rt: js.Rt, f: u64, chunk: u64) -> u64 {
+    if f == js.UNDEF { return js.int(1) }
+    let r: u64 = rt.call(f, js.UNDEF, [chunk])
+    if r == js.EXC { return r }
+    let .Some(x) = rt.to_f64(r) else { return js.EXC }
+    if x != x || x < 0.0 || x == std.f64.INFINITY { return rt.throw_range("The return value of a queuing strategy's size function must be a finite, non-NaN, non-negative number") }
+    js.num(x)
+}
+/// Ends the stream after what is queued.
+pub fn rc_close(mut rt: js.Rt, c: u64) {
+    if !rc_open(rt, c) { return }
+    io_put(mut rt, c, RC_CLOSING, js.TRUE)
+    if queue_empty(rt, c) { rc_forget(mut rt, c); rs_close(mut rt, io_get(rt, c, RC_STREAM)) }
+}
+pub fn rc_error(mut rt: js.Rt, c: u64, e: u64) {
+    let s: u64 = io_get(rt, c, RC_STREAM)
+    if io_get(rt, s, RS_STATE) != READABLE { return }
+    queue_clear(mut rt, c)
+    rc_forget(mut rt, c)
+    io_put(mut rt, s, RS_STATE, ERRORED)
+    io_put(mut rt, s, RS_ERR, e)
+    let r: u64 = io_get(rt, s, RS_READER)
+    if r == js.UNDEF { return }
+    let p: u64 = io_get(rt, r, RD_CLOSED)
+    quiet(mut rt, p)
+    rt.reject_promise(p, e)
+    while rs_waiting(rt, s) { let q: u64 = next_request(mut rt, r); answer(mut rt, q, e, GOT_ERROR) }
+}
+priv fn rs_close(mut rt: js.Rt, s: u64) {
+    io_put(mut rt, s, RS_STATE, CLOSED)
+    let r: u64 = io_get(rt, s, RS_READER)
+    if r == js.UNDEF { return }
+    rt.resolve_promise(io_get(rt, r, RD_CLOSED), js.UNDEF)
+    while rs_waiting(rt, s) { let q: u64 = next_request(mut rt, r); answer(mut rt, q, js.UNDEF, GOT_END) }
+}
+
+// ---- What a consumer does
+
+pub fn rs_ctrl(rt: js.Rt, s: u64) -> u64 { io_get(rt, s, RS_CTRL) }
+pub fn rs_locked(rt: js.Rt, s: u64) -> bool { io_get(rt, s, RS_READER) != js.UNDEF }
+pub fn rs_disturbed(rt: js.Rt, s: u64) -> bool { io_get(rt, s, RS_DISTURBED) == js.TRUE }
+
+/// Locks an unlocked stream to a new reader.
+pub fn rs_reader(mut rt: js.Rt, s: u64) -> u64 {
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_RS_READER)
+    rs_reader_from(mut rt, p, s)
+}
+priv fn rs_reader_from(mut rt: js.Rt, p: u64, s: u64) -> u64 {
+    let q: u64 = rt.new_array([])
+    let w: u64 = rt.new_promise()
+    match io_get(rt, s, RS_STATE) {
+        CLOSED => { rt.resolve_promise(w, js.UNDEF) }
+        ERRORED => { quiet(mut rt, w); rt.reject_promise(w, io_get(rt, s, RS_ERR)) }
+        _ => {}
+    }
+    let r: u64 = io_new_from(mut rt, p, TAG_RS_READER, [s, w, q, js.int(0)])
+    io_put(mut rt, s, RS_READER, r)
+    r
+}
+pub fn rd_closed(rt: js.Rt, r: u64) -> u64 { io_get(rt, r, RD_CLOSED) }
+
+/// Asks for the next chunk. `req` is a promise for `{ value, done }`, or a closure called with (value, GOT_*).
+pub fn rs_read(mut rt: js.Rt, r: u64, req: u64) {
+    let s: u64 = io_get(rt, r, RD_STREAM)
+    io_put(mut rt, s, RS_DISTURBED, js.TRUE)
+    match io_get(rt, s, RS_STATE) {
+        CLOSED => { answer(mut rt, req, js.UNDEF, GOT_END) }
+        ERRORED => { answer(mut rt, req, io_get(rt, s, RS_ERR), GOT_ERROR) }
+        _ => {
+            let c: u64 = io_get(rt, s, RS_CTRL)
+            if queue_empty(rt, c) {
+                let q: u64 = io_get(rt, r, RD_REQS)
+                rt.array_push(q, req)
+                rs_pull(mut rt, c)
+                return
+            }
+            let x: (u64, u64) = queue_take(mut rt, c)
+            rt.root(x.0)
+            rt.root(req)
+            if io_get(rt, c, RC_CLOSING) == js.TRUE && queue_empty(rt, c) { rc_forget(mut rt, c); rs_close(mut rt, s) } else { rs_pull(mut rt, c) }
+            answer(mut rt, req, x.0, GOT_CHUNK)
+        }
+    }
+}
+
+/// Gives up on the stream. Answers a promise.
+pub fn rs_cancel(mut rt: js.Rt, s: u64, reason: u64) -> u64 {
+    io_put(mut rt, s, RS_DISTURBED, js.TRUE)
+    if io_get(rt, s, RS_STATE) == CLOSED { return rt.resolved_promise(js.UNDEF) }
+    if io_get(rt, s, RS_STATE) == ERRORED { return rejected(mut rt, io_get(rt, s, RS_ERR)) }
+    rs_close(mut rt, s)
+    let c: u64 = io_get(rt, s, RS_CTRL)
+    queue_clear(mut rt, c)
+    let f: u64 = io_get(rt, c, RC_CANCEL)
+    rt.root(f)
+    rc_forget(mut rt, c)
+    let p: u64 = call_alg(mut rt, f, io_get(rt, c, RC_SOURCE), [reason])
+    done_after(mut rt, p)
+}
+/// A promise for undefined that settles with `p`.
+pub fn done_after(mut rt: js.Rt, p: u64) -> u64 {
+    let out: u64 = rt.new_promise()
+    rt.on_settled(p, "stream.done", settle_done, settle_failed, out)
+    out
+}
+priv fn settle_done(mut rt: js.Rt, a: js.Args) -> u64 { rt.resolve_promise(rt.data(a, 0), js.UNDEF); js.UNDEF }
+priv fn settle_failed(mut rt: js.Rt, a: js.Args) -> u64 { rt.reject_promise(rt.data(a, 0), rt.arg(a, 0)); js.UNDEF }
+
+pub fn rs_release(mut rt: js.Rt, r: u64) {
+    let s: u64 = io_get(rt, r, RD_STREAM)
+    if s == js.UNDEF { return }
+    let e: u64 = rt.new_error(js.C_TYPE_ERROR, "Releasing Default reader")
+    rt.root(e)
+    let p: u64 = io_get(rt, r, RD_CLOSED)
+    if rt.promise_state(p) != PENDING { p = rt.new_promise(); io_put(mut rt, r, RD_CLOSED, p) }
+    quiet(mut rt, p)
+    rt.reject_promise(p, e)
+    while rs_waiting(rt, s) { let q: u64 = next_request(mut rt, r); answer(mut rt, q, e, GOT_ERROR) }
+    io_put(mut rt, s, RS_READER, js.UNDEF)
+    io_put(mut rt, r, RD_STREAM, js.UNDEF)
+}
+
+// ---- tee
+
+// Slots of the shared state, a plain array.
+const TEE_READER: u64 = 0
+const TEE_READING: u64 = 1
+const TEE_AGAIN: u64 = 2
+const TEE_GONE1: u64 = 3
+const TEE_GONE2: u64 = 4
+const TEE_WHY1: u64 = 5
+const TEE_WHY2: u64 = 6
+const TEE_CANCEL: u64 = 7
+const TEE_S1: u64 = 8
+const TEE_S2: u64 = 9
+
+pub fn rs_tee(mut rt: js.Rt, s: u64) -> (u64, u64) {
+    let r: u64 = rs_reader(mut rt, s)
+    let w: u64 = rt.new_promise()
+    let t: u64 = rt.new_array([r, js.FALSE, js.FALSE, js.FALSE, js.FALSE, js.UNDEF, js.UNDEF, w, js.UNDEF, js.UNDEF])
+    let pull: u64 = rt.closure("%tee.pull", 0, tee_pull, t, js.UNDEF)
+    let c1: u64 = rt.closure("%tee.cancel", 1, tee_cancel, t, js.int(0))
+    let c2: u64 = rt.closure("%tee.cancel", 1, tee_cancel, t, js.int(1))
+    let s1: u64 = rs_make(mut rt, 1.0, pull, c1, js.UNDEF)
+    let s2: u64 = rs_make(mut rt, 1.0, pull, c2, js.UNDEF)
+    put_at(mut rt, t, TEE_S1, s1)
+    put_at(mut rt, t, TEE_S2, s2)
+    rt.on_settled(io_get(rt, r, RD_CLOSED), "tee.closed", ignore_value, tee_error, t)
+    (s1, s2)
+}
+priv fn tee_pull(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    if at(rt, t, TEE_READING) == js.TRUE { put_at(mut rt, t, TEE_AGAIN, js.TRUE); return js.UNDEF }
+    put_at(mut rt, t, TEE_READING, js.TRUE)
+    let f: u64 = rt.closure("%tee.chunk", 2, tee_chunk, t, js.UNDEF)
+    rs_read(mut rt, at(rt, t, TEE_READER), f)
+    js.UNDEF
+}
+priv fn tee_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    let how: u64 = rt.arg(a, 1)
+    put_at(mut rt, t, TEE_READING, js.FALSE)
+    if how == GOT_ERROR { return js.UNDEF }
+    put_at(mut rt, t, TEE_AGAIN, js.FALSE)
+    for k in 0u64..2 {
+        if at(rt, t, TEE_GONE1 + k) == js.TRUE { continue }
+        let c: u64 = rs_ctrl(rt, at(rt, t, TEE_S1 + k))
+        if how == GOT_END { rc_close(mut rt, c) } else { if rc_open(rt, c) && rc_enqueue(mut rt, c, rt.arg(a, 0)) == js.EXC { return js.EXC } }
+    }
+    if how == GOT_END { if at(rt, t, TEE_GONE1) == js.FALSE || at(rt, t, TEE_GONE2) == js.FALSE { rt.resolve_promise(at(rt, t, TEE_CANCEL), js.UNDEF) }; return js.UNDEF }
+    if at(rt, t, TEE_AGAIN) == js.TRUE && at(rt, t, TEE_READING) == js.FALSE { put_at(mut rt, t, TEE_AGAIN, js.FALSE); return tee_pull(mut rt, a) }
+    js.UNDEF
+}
+priv fn tee_error(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    rc_error(mut rt, rs_ctrl(rt, at(rt, t, TEE_S1)), rt.arg(a, 0))
+    rc_error(mut rt, rs_ctrl(rt, at(rt, t, TEE_S2)), rt.arg(a, 0))
+    rt.resolve_promise(at(rt, t, TEE_CANCEL), js.UNDEF)
+    js.UNDEF
+}
+priv fn tee_cancel(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    let k: u64 = js.as_int(rt.data(a, 1)).to_u64()
+    put_at(mut rt, t, TEE_GONE1 + k, js.TRUE)
+    put_at(mut rt, t, TEE_WHY1 + k, rt.arg(a, 0))
+    if at(rt, t, TEE_GONE2 - k) == js.TRUE {
+        let why: u64 = rt.new_array([at(rt, t, TEE_WHY1), at(rt, t, TEE_WHY2)])
+        rt.root(why)
+        let p: u64 = rs_cancel(mut rt, io_get(rt, at(rt, t, TEE_READER), RD_STREAM), why)
+        rt.root(p)
+        rt.resolve_promise(at(rt, t, TEE_CANCEL), p)
+    }
+    at(rt, t, TEE_CANCEL)
+}
+
+// ---- The JavaScript side
+
+/// Answers a rejected promise unless the receiver is one of ours; UNDEF when it is.
+pub fn not_this(mut rt: js.Rt, a: js.Args, tag: u32) -> u64 { if rt.host_tag(a.this) == tag { js.UNDEF } else { rejected_type(mut rt, "Illegal invocation") } }
+
+priv fn rs_locked_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_RS) { js.EXC } else { js.bool(rs_locked(rt, a.this)) } }
+priv fn rs_cancel_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_RS)
+    if bad != js.UNDEF { return bad }
+    if rs_locked(rt, a.this) { return rejected_type(mut rt, "Failed to execute 'cancel' on 'ReadableStream': Cannot cancel a locked stream") }
+    rs_cancel(mut rt, a.this, rt.arg(a, 0))
+}
+priv fn rs_get_reader(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS) { return js.EXC }
+    let m: u64 = rt.option(rt.arg(a, 0), "mode")
+    if m == js.EXC { return m }
+    if m != js.UNDEF {
+        let .Some(t) = rt.to_text(m) else { return js.EXC }
+        if t != "byob" { return rt.throw_type("Failed to execute 'getReader' on 'ReadableStream': Failed to read the 'mode' property from 'ReadableStreamGetReaderOptions': The provided value '$t' is not a valid enum value of type ReadableStreamReaderMode.") }
+        rt.page.unsupported("ReadableStreamBYOBReader")
+        return rt.throw_type("unsupported: ReadableStreamBYOBReader")
+    }
+    if rs_locked(rt, a.this) { return rt.throw_type("Failed to execute 'getReader' on 'ReadableStream': ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader") }
+    rs_reader(mut rt, a.this)
+}
+priv fn rs_tee_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS) { return js.EXC }
+    if rs_locked(rt, a.this) { return rt.throw_type("Failed to execute 'tee' on 'ReadableStream': Cannot tee a locked stream") }
+    let t: (u64, u64) = rs_tee(mut rt, a.this)
+    rt.new_array([t.0, t.1])
+}
+priv fn rs_values(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS) { return js.EXC }
+    let .Some(keep) = flag_option(mut rt, rt.arg(a, 0), "preventCancel") else { return js.EXC }
+    if rs_locked(rt, a.this) { return rt.throw_type("Failed to execute 'values' on 'ReadableStream': Cannot get an iterator for a locked stream") }
+    let r: u64 = rs_reader(mut rt, a.this)
+    io_new(mut rt, IO_RS_ITER, TAG_RS_ITER, [r, js.bool(keep), js.UNDEF, js.FALSE])
+}
+// Iterator slots: 0 reader, 1 preventCancel, 2 the last promise given out, 3 finished
+priv fn rs_iter_next(mut rt: js.Rt, a: js.Args) -> u64 { rs_iter_queue(mut rt, a, false) }
+priv fn rs_iter_return(mut rt: js.Rt, a: js.Args) -> u64 { rs_iter_queue(mut rt, a, true) }
+priv fn rs_iter_queue(mut rt: js.Rt, a: js.Args, ending: bool) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_RS_ITER)
+    if bad != js.UNDEF { return bad }
+    let out: u64 = rt.new_promise()
+    let job: u64 = rt.new_array([a.this, out, js.bool(ending), rt.arg(a, 0)])
+    let last: u64 = io_get(rt, a.this, 2)
+    io_put(mut rt, a.this, 2, out)
+    if last == js.UNDEF || rt.promise_state(last) != PENDING { rs_iter_step(mut rt, job) }
+    else { rt.on_settled(last, "rs.iter", rs_iter_later, rs_iter_later, job) }
+    out
+}
+priv fn rs_iter_later(mut rt: js.Rt, a: js.Args) -> u64 { rs_iter_step(mut rt, rt.data(a, 0)); js.UNDEF }
+priv fn rs_iter_step(mut rt: js.Rt, job: u64) {
+    let it: u64 = at(rt, job, 0)
+    let out: u64 = at(rt, job, 1)
+    let v: u64 = at(rt, job, 3)
+    let ending: bool = at(rt, job, 2) == js.TRUE
+    if io_get(rt, it, 3) == js.TRUE { let r: u64 = rt.iter_result(if ending { v } else { js.UNDEF }, true); rt.resolve_promise(out, r); return }
+    let rd: u64 = io_get(rt, it, 0)
+    if !ending { let f: u64 = rt.closure("%rs.iter.chunk", 2, rs_iter_chunk, it, out); rs_read(mut rt, rd, f); return }
+    io_put(mut rt, it, 3, js.TRUE)
+    let p: u64 = if io_get(rt, it, 1) == js.TRUE { rt.resolved_promise(js.UNDEF) } else { rs_cancel(mut rt, io_get(rt, rd, RD_STREAM), v) }
+    rt.root(p)
+    rs_release(mut rt, rd)
+    rt.on_settled(p, "rs.iter.end", rs_iter_ended, rs_iter_failed, job)
+}
+priv fn rs_iter_ended(mut rt: js.Rt, a: js.Args) -> u64 { let j: u64 = rt.data(a, 0); let r: u64 = rt.iter_result(at(rt, j, 3), true); rt.resolve_promise(at(rt, j, 1), r); js.UNDEF }
+priv fn rs_iter_failed(mut rt: js.Rt, a: js.Args) -> u64 { rt.reject_promise(at(rt, rt.data(a, 0), 1), rt.arg(a, 0)); js.UNDEF }
+priv fn rs_iter_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    let it: u64 = rt.data(a, 0)
+    let out: u64 = rt.data(a, 1)
+    let how: u64 = rt.arg(a, 1)
+    if how != GOT_CHUNK { io_put(mut rt, it, 3, js.TRUE); rs_release(mut rt, io_get(rt, it, 0)) }
+    if how == GOT_ERROR { rt.reject_promise(out, rt.arg(a, 0)); return js.UNDEF }
+    let r: u64 = rt.iter_result(rt.arg(a, 0), how == GOT_END)
+    rt.resolve_promise(out, r)
+    js.UNDEF
+}
+priv fn rs_iter_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    let q: u64 = rt.intrinsic(js.I_ASYNC_ITER_PROTO)
+    let _r: u64 = rt.set_proto(p, q)
+    rt.members(p, [.{ name: "next", f: rs_iter_next, kind: js.E_METHOD }, .{ name: "return", f: rs_iter_return, len: 1, kind: js.E_METHOD }])
+    rt.tag(p, "ReadableStream AsyncIterator")
+}
+
+/// `ReadableStream.from(iterable)`: one `next` per pull.
+priv fn rs_from(mut rt: js.Rt, a: js.Args) -> u64 {
+    let v: u64 = rt.arg(a, 0)
+    if rt.host_tag(v) == TAG_RS { return v }
+    let f: u64 = if js.is_nullish(v) { js.UNDEF } else { rt.get(v, js.SYM_asyncIterator) }
+    if js.is_nullish(f) && !js.is_nullish(v) { f = rt.get(v, js.SYM_iterator) }
+    if f == js.EXC { return f }
+    if !rt.is_callable(f) { return rt.throw_type("Failed to execute 'from' on 'ReadableStream': The object is not iterable") }
+    let it: u64 = rt.call(f, v, [])
+    if it == js.EXC { return it }
+    if !js.is_obj(it) { return rt.throw_type("Failed to execute 'from' on 'ReadableStream': The iterator is not an object") }
+    rt.root(it)
+    let next: u64 = rt.get(it, js.A_next)
+    if next == js.EXC { return next }
+    let pull: u64 = rt.closure("%rs.from.pull", 1, from_pull, it, next)
+    let cancel: u64 = rt.closure("%rs.from.cancel", 1, from_cancel, it, js.UNDEF)
+    rs_make(mut rt, 0.0, pull, cancel, js.UNDEF)
+}
+priv fn from_pull(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = call_alg(mut rt, rt.data(a, 1), rt.data(a, 0), [])
+    let out: u64 = rt.new_promise()
+    let d: u64 = rt.new_array([rt.arg(a, 0), out])
+    rt.on_settled(p, "rs.from", from_got, from_bad, d)
+    out
+}
+priv fn from_got(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    let r: u64 = from_step(mut rt, a, d)
+    if r == js.EXC { if rt.stopped { return r }; let e: u64 = rt.take_exc(); rt.reject_promise(at(rt, d, 1), e) } else { if r == js.UNDEF { rt.resolve_promise(at(rt, d, 1), r) } }
+    js.UNDEF
+}
+priv fn from_step(mut rt: js.Rt, a: js.Args, d: u64) -> u64 {
+    let x: u64 = rt.arg(a, 0)
+    if !js.is_obj(x) { return rt.throw_type("The iterator's result is not an object") }
+    let end: u64 = rt.get(x, js.A_done)
+    if end == js.EXC { return end }
+    if rt.truthy(end) { rc_close(mut rt, at(rt, d, 0)); return js.UNDEF }
+    let v: u64 = rt.get(x, js.A_value)
+    if v == js.EXC { return v }
+    // A plain iterable may give promises.
+    if rt.is_kind(v, js.K_PROMISE) { rt.on_settled(v, "rs.from.value", from_value, from_bad, d); return js.TRUE }
+    if rc_open(rt, at(rt, d, 0)) { rc_enqueue(mut rt, at(rt, d, 0), v) } else { js.UNDEF }
+}
+priv fn from_value(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    if rc_open(rt, at(rt, d, 0)) { let _r: u64 = rc_enqueue(mut rt, at(rt, d, 0), rt.arg(a, 0)) }
+    rt.resolve_promise(at(rt, d, 1), js.UNDEF)
+    js.UNDEF
+}
+priv fn from_bad(mut rt: js.Rt, a: js.Args) -> u64 { rt.reject_promise(at(rt, rt.data(a, 0), 1), rt.arg(a, 0)); js.UNDEF }
+priv fn from_cancel(mut rt: js.Rt, a: js.Args) -> u64 {
+    let f: u64 = rt.get(rt.data(a, 0), js.A_return)
+    if f == js.EXC || js.is_nullish(f) { return f }
+    rt.call(f, rt.data(a, 0), [rt.arg(a, 0)])
+}
+
+pub fn rs_init(mut rt: js.Rt, c: u64, p: u64) {
+    rt.members(p, [
+        .{ name: "locked", f: rs_locked_get, kind: js.E_GETTER },
+        .{ name: "cancel", f: rs_cancel_method, kind: js.E_METHOD },
+        .{ name: "getReader", f: rs_get_reader, kind: js.E_METHOD },
+        .{ name: "pipeThrough", f: rs_pipe_through, len: 1, kind: js.E_METHOD },
+        .{ name: "pipeTo", f: rs_pipe_to, len: 1, kind: js.E_METHOD },
+        .{ name: "tee", f: rs_tee_method, kind: js.E_METHOD },
+        .{ name: "values", f: rs_values, kind: js.E_METHOD },
+        .{ name: "@@asyncIterator", f: rs_values },
+    ])
+    rt.members(c, [.{ name: "from", f: rs_from, len: 1, kind: js.E_METHOD }])
+    rt.tag(p, "ReadableStream")
+}
+
+priv fn rd_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_RS_READER)
+    if p == 0 { return js.EXC }
+    let s: u64 = rt.arg(a, 0)
+    if rt.host_tag(s) != TAG_RS { return rt.throw_type("Failed to construct 'ReadableStreamDefaultReader': parameter 1 is not of type 'ReadableStream'.") }
+    if rs_locked(rt, s) { return rt.throw_type("Failed to construct 'ReadableStreamDefaultReader': ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader") }
+    rs_reader_from(mut rt, p, s)
+}
+const RELEASED_READER: str = "This readable stream reader has been released and cannot be used to read from its previous owner stream"
+priv fn rd_read(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_RS_READER)
+    if bad != js.UNDEF { return bad }
+    if io_get(rt, a.this, RD_STREAM) == js.UNDEF { return rejected_type(mut rt, RELEASED_READER) }
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    rs_read(mut rt, a.this, p)
+    p
+}
+priv fn rd_closed_get(mut rt: js.Rt, a: js.Args) -> u64 { let bad: u64 = not_this(mut rt, a, TAG_RS_READER); if bad != js.UNDEF { bad } else { io_get(rt, a.this, RD_CLOSED) } }
+priv fn rd_cancel(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_RS_READER)
+    if bad != js.UNDEF { return bad }
+    if io_get(rt, a.this, RD_STREAM) == js.UNDEF { return rejected_type(mut rt, RELEASED_READER) }
+    rs_cancel(mut rt, io_get(rt, a.this, RD_STREAM), rt.arg(a, 0))
+}
+priv fn rd_release(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_RS_READER) { return js.EXC }; rs_release(mut rt, a.this); js.UNDEF }
+pub fn rd_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "closed", f: rd_closed_get, kind: js.E_GETTER },
+        .{ name: "cancel", f: rd_cancel, kind: js.E_METHOD },
+        .{ name: "read", f: rd_read, kind: js.E_METHOD },
+        .{ name: "releaseLock", f: rd_release, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "ReadableStreamDefaultReader")
+}
+
+priv fn rc_desired_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_RS_CTRL) { js.EXC } else { rc_desired(rt, a.this) } }
+priv fn rc_name(rt: js.Rt, c: u64) -> str { if io_get(rt, c, RC_BYTES) == js.TRUE { "ReadableByteStreamController" } else { "ReadableStreamDefaultController" } }
+priv fn rc_state_text(rt: js.Rt, c: u64) -> str {
+    match io_get(rt, io_get(rt, c, RC_STREAM), RS_STATE) {
+        CLOSED => "Cannot %s a readable stream that is already closed"
+        ERRORED => "Cannot %s an errored readable stream"
+        _ => "Cannot %s a readable stream that has been requested to be closed"
+    }
+}
+priv fn rc_close_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS_CTRL) { return js.EXC }
+    if !rc_open(rt, a.this) { return rt.throw_type("Failed to execute 'close' on '${rc_name(rt, a.this)}': ${rc_state_text(rt, a.this).replace("%s", "close")}") }
+    rc_close(mut rt, a.this)
+    js.UNDEF
+}
+priv fn rc_enqueue_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS_CTRL) { return js.EXC }
+    let who: str = rc_name(rt, a.this)
+    if io_get(rt, a.this, RC_BYTES) == js.TRUE {
+        let v: u64 = rt.arg(a, 0)
+        if !rt.is_kind(v, js.K_TYPED) && !rt.is_kind(v, js.K_DATAVIEW) { return rt.throw_type("Failed to execute 'enqueue' on '$who': parameter 1 is not of type 'ArrayBufferView'.") }
+        if (bytes_in(rt, v) ?? (0, 0, 0)).2 == 0 { return rt.throw_type("Failed to execute 'enqueue' on '$who': chunk is empty") }
+    }
+    if !rc_open(rt, a.this) { return rt.throw_type("Failed to execute 'enqueue' on '$who': ${rc_state_text(rt, a.this).replace("%s", "enqueue a chunk into")}") }
+    rc_enqueue(mut rt, a.this, rt.arg(a, 0))
+}
+priv fn rc_error_method(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_RS_CTRL) { return js.EXC }; rc_error(mut rt, a.this, rt.arg(a, 0)); js.UNDEF }
+priv fn rc_byob_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_RS_CTRL) { js.EXC } else { js.NULL } }
+pub fn rc_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "desiredSize", f: rc_desired_get, kind: js.E_GETTER },
+        .{ name: "close", f: rc_close_method, kind: js.E_METHOD },
+        .{ name: "enqueue", f: rc_enqueue_method, kind: js.E_METHOD },
+        .{ name: "error", f: rc_error_method, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "ReadableStreamDefaultController")
+}
+pub fn rc_byte_init(mut rt: js.Rt, c: u64, p: u64) {
+    rc_init(mut rt, c, p)
+    rt.members(p, [.{ name: "byobRequest", f: rc_byob_get, kind: js.E_GETTER }])
+    rt.tag(p, "ReadableByteStreamController")
+}

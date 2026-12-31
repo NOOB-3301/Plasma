@@ -1,0 +1,245 @@
+/// TransformStream, the two queuing strategies, and the text coding streams.
+namespace web
+
+// TransformStream slots
+const TS_READABLE: u64 = 0
+const TS_WRITABLE: u64 = 1
+const TS_CTRL: u64 = 2
+const TS_FULL: u64 = 3          // backpressure
+const TS_CHANGE: u64 = 4        // promise of the next change of it
+// Controller slots
+const TC_STREAM: u64 = 0
+const TC_TRANSFORM: u64 = 1
+const TC_FLUSH: u64 = 2
+const TC_CANCEL: u64 = 3
+const TC_SOURCE: u64 = 4
+const TC_FINISH: u64 = 5        // promise of a cancel, abort or flush that runs
+
+/// A transform done by Blood code: closures called with (chunk, controller) and (controller).
+pub fn ts_make(mut rt: js.Rt, transform: u64, flush: u64) -> u64 {
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_TS)
+    ts_from(mut rt, p, js.int(1), js.UNDEF, js.int(0), js.UNDEF, transform, flush, js.UNDEF, js.UNDEF, js.UNDEF)
+}
+priv fn ts_from(mut rt: js.Rt, p: u64, whwm: u64, wsize: u64, rhwm: u64, rsize: u64, transform: u64, flush: u64, cancel: u64, src: u64, start: u64) -> u64 {
+    let ch: u64 = rt.new_promise()
+    let t: u64 = io_new_from(mut rt, p, TAG_TS, [js.UNDEF, js.UNDEF, js.UNDEF, js.TRUE, ch])
+    let c: u64 = io_new(mut rt, IO_TS_CTRL, TAG_TS_CTRL, [t, transform, flush, cancel, src, js.UNDEF])
+    io_put(mut rt, t, TS_CTRL, c)
+    let w: u64 = rt.closure("%ts.write", 1, ts_write, t, js.UNDEF)
+    let cl: u64 = rt.closure("%ts.close", 0, ts_close, t, js.UNDEF)
+    let ab: u64 = rt.closure("%ts.abort", 1, ts_abort, t, js.UNDEF)
+    let ws: u64 = ws_make(mut rt, js.f64_of(whwm), w, cl, ab, start)
+    io_put(mut rt, io_get(rt, ws, WS_CTRL), WC_SIZE, wsize)
+    io_put(mut rt, t, TS_WRITABLE, ws)
+    let pl: u64 = rt.closure("%ts.pull", 0, ts_pull, t, js.UNDEF)
+    let ca: u64 = rt.closure("%ts.cancel", 1, ts_cancel, t, js.UNDEF)
+    let rs: u64 = rs_make(mut rt, js.f64_of(rhwm), pl, ca, start)
+    io_put(mut rt, rs_ctrl(rt, rs), RC_SIZE, rsize)
+    io_put(mut rt, t, TS_READABLE, rs)
+    if start == js.UNDEF { rs_pull(mut rt, rs_ctrl(rt, rs)) }
+    t
+}
+priv fn ts_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_TS)
+    if p == 0 { return js.EXC }
+    rt.root(js.OBJ0 | p)
+    let src: u64 = rt.arg(a, 0)
+    for n in ["readableType", "writableType"] {
+        let v: u64 = rt.option(src, n)
+        if v == js.EXC { return v }
+        if v != js.UNDEF { return rt.throw_range("Failed to construct 'TransformStream': Invalid $n") }
+    }
+    let f: [u64; 4] = [js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF]
+    let names: [str; 4] = ["start", "transform", "flush", "cancel"]
+    for i in 0u64..4 { f[i] = alg_of(mut rt, src, names[i], "TransformStream"); if f[i] == js.EXC { return js.EXC } }
+    let .Some(w) = strategy_of(mut rt, rt.arg(a, 1), 1.0, "TransformStream") else { return js.EXC }
+    let .Some(r) = strategy_of(mut rt, rt.arg(a, 2), 0.0, "TransformStream") else { return js.EXC }
+    let start: u64 = rt.new_promise()
+    rt.root(start)
+    let t: u64 = ts_from(mut rt, p, w.0, w.1, r.0, r.1, f[1], f[2], f[3], src, start)
+    rt.root(t)
+    let v: u64 = js.UNDEF
+    if f[0] != js.UNDEF { v = rt.call(f[0], src, [io_get(rt, t, TS_CTRL)]); if v == js.EXC { return v } }
+    rt.resolve_promise(start, v)
+    t
+}
+priv fn ts_pressure(mut rt: js.Rt, t: u64, full: bool) {
+    if io_get(rt, t, TS_FULL) == js.bool(full) { return }
+    let old: u64 = io_get(rt, t, TS_CHANGE)
+    let p: u64 = rt.new_promise()
+    io_put(mut rt, t, TS_CHANGE, p)
+    io_put(mut rt, t, TS_FULL, js.bool(full))
+    rt.resolve_promise(old, js.UNDEF)
+}
+priv fn tc_forget(mut rt: js.Rt, c: u64) { for i in [TC_TRANSFORM, TC_FLUSH, TC_CANCEL] { io_put(mut rt, c, i, js.UNDEF) } }
+/// Fails both sides.
+pub fn ts_error(mut rt: js.Rt, t: u64, e: u64) {
+    rc_error(mut rt, rs_ctrl(rt, io_get(rt, t, TS_READABLE)), e)
+    ts_error_writable(mut rt, t, e)
+}
+priv fn ts_error_writable(mut rt: js.Rt, t: u64, e: u64) {
+    tc_forget(mut rt, io_get(rt, t, TS_CTRL))
+    ws_error(mut rt, io_get(rt, t, TS_WRITABLE), e)
+    ts_pressure(mut rt, t, false)
+}
+/// Hands a chunk to the readable side. EXC when that side takes none.
+pub fn ts_enqueue(mut rt: js.Rt, c: u64, chunk: u64) -> u64 {
+    let t: u64 = io_get(rt, c, TC_STREAM)
+    let rc: u64 = rs_ctrl(rt, io_get(rt, t, TS_READABLE))
+    if !rc_open(rt, rc) { return rt.throw_type("Failed to execute 'enqueue' on 'TransformStreamDefaultController': ${rc_state_text(rt, rc).replace("%s", "enqueue a chunk into")}") }
+    let r: u64 = rc_enqueue(mut rt, rc, chunk)
+    if r == js.EXC {
+        let e: u64 = rt.exc
+        rt.root(e)
+        ts_error_writable(mut rt, t, e)
+        rt.exc = e
+        return r
+    }
+    let full: bool = !rs_waiting(rt, io_get(rt, t, TS_READABLE)) && js.f64_of(rc_desired(rt, rc)) <= 0.0
+    if full && io_get(rt, t, TS_FULL) == js.FALSE { ts_pressure(mut rt, t, true) }
+    js.UNDEF
+}
+priv fn ts_pull(mut rt: js.Rt, a: js.Args) -> u64 { let t: u64 = rt.data(a, 0); ts_pressure(mut rt, t, false); io_get(rt, t, TS_CHANGE) }
+priv fn ts_write(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    if io_get(rt, t, TS_FULL) == js.FALSE { return ts_transform(mut rt, t, rt.arg(a, 0)) }
+    let out: u64 = rt.new_promise()
+    let d: u64 = rt.new_array([t, rt.arg(a, 0), out])
+    rt.on_settled(io_get(rt, t, TS_CHANGE), "ts.room", ts_write_now, ts_write_now, d)
+    out
+}
+priv fn ts_write_now(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    let t: u64 = at(rt, d, 0)
+    let ws: u64 = io_get(rt, t, TS_WRITABLE)
+    if io_get(rt, ws, WS_STATE) != WRITABLE { rt.reject_promise(at(rt, d, 2), io_get(rt, ws, WS_ERR)); return js.UNDEF }
+    let p: u64 = ts_transform(mut rt, t, at(rt, d, 1))
+    rt.resolve_promise(at(rt, d, 2), p)
+    js.UNDEF
+}
+priv fn ts_transform(mut rt: js.Rt, t: u64, chunk: u64) -> u64 {
+    let c: u64 = io_get(rt, t, TS_CTRL)
+    let f: u64 = io_get(rt, c, TC_TRANSFORM)
+    let p: u64 = js.UNDEF
+    if f == js.UNDEF { p = if ts_enqueue(mut rt, c, chunk) == js.EXC { rejected_now(mut rt) } else { rt.resolved_promise(js.UNDEF) } }
+    else { p = call_alg(mut rt, f, io_get(rt, c, TC_SOURCE), [chunk, c]) }
+    if p == js.EXC { return p }
+    let out: u64 = rt.new_promise()
+    let d: u64 = rt.new_array([t, out])
+    rt.on_settled(p, "ts.transform", ts_transformed, ts_transform_failed, d)
+    out
+}
+priv fn ts_transformed(mut rt: js.Rt, a: js.Args) -> u64 { rt.resolve_promise(at(rt, rt.data(a, 0), 1), js.UNDEF); js.UNDEF }
+priv fn ts_transform_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    ts_error(mut rt, at(rt, d, 0), rt.arg(a, 0))
+    rt.reject_promise(at(rt, d, 1), rt.arg(a, 0))
+    js.UNDEF
+}
+/// Runs flush or cancel once, for whichever of close, abort and cancel comes first.
+priv fn ts_finish(mut rt: js.Rt, t: u64, f: u64, arg: u64, ok: fn(mut js.Rt, js.Args) -> u64) -> u64 {
+    let c: u64 = io_get(rt, t, TS_CTRL)
+    let out: u64 = rt.new_promise()
+    io_put(mut rt, c, TC_FINISH, out)
+    rt.root(f)
+    tc_forget(mut rt, c)
+    let p: u64 = call_alg(mut rt, f, io_get(rt, c, TC_SOURCE), [arg])
+    let d: u64 = rt.new_array([t, out, arg])
+    rt.on_settled(p, "ts.finish", ok, ts_transform_failed, d)
+    out
+}
+priv fn ts_close(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    let c: u64 = io_get(rt, t, TS_CTRL)
+    if io_get(rt, c, TC_FINISH) != js.UNDEF { return io_get(rt, c, TC_FINISH) }
+    ts_finish(mut rt, t, io_get(rt, c, TC_FLUSH), c, ts_flushed)
+}
+priv fn ts_flushed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    let rs: u64 = io_get(rt, at(rt, d, 0), TS_READABLE)
+    if io_get(rt, rs, RS_STATE) == ERRORED { rt.reject_promise(at(rt, d, 1), io_get(rt, rs, RS_ERR)); return js.UNDEF }
+    rc_close(mut rt, rs_ctrl(rt, rs))
+    rt.resolve_promise(at(rt, d, 1), js.UNDEF)
+    js.UNDEF
+}
+priv fn ts_abort(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    let c: u64 = io_get(rt, t, TS_CTRL)
+    if io_get(rt, c, TC_FINISH) != js.UNDEF { return io_get(rt, c, TC_FINISH) }
+    ts_finish(mut rt, t, io_get(rt, c, TC_CANCEL), rt.arg(a, 0), ts_aborted)
+}
+priv fn ts_aborted(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    rc_error(mut rt, rs_ctrl(rt, io_get(rt, at(rt, d, 0), TS_READABLE)), at(rt, d, 2))
+    rt.resolve_promise(at(rt, d, 1), js.UNDEF)
+    js.UNDEF
+}
+priv fn ts_cancel(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    let c: u64 = io_get(rt, t, TS_CTRL)
+    if io_get(rt, c, TC_FINISH) != js.UNDEF { return io_get(rt, c, TC_FINISH) }
+    ts_finish(mut rt, t, io_get(rt, c, TC_CANCEL), rt.arg(a, 0), ts_cancelled)
+}
+priv fn ts_cancelled(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    ts_error_writable(mut rt, at(rt, d, 0), at(rt, d, 2))
+    rt.resolve_promise(at(rt, d, 1), js.UNDEF)
+    js.UNDEF
+}
+
+priv fn ts_readable(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_TS) { js.EXC } else { io_get(rt, a.this, TS_READABLE) } }
+priv fn ts_writable(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_TS) { js.EXC } else { io_get(rt, a.this, TS_WRITABLE) } }
+pub fn ts_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "readable", f: ts_readable, kind: js.E_GETTER }, .{ name: "writable", f: ts_writable, kind: js.E_GETTER }])
+    rt.tag(p, "TransformStream")
+}
+priv fn tc_enqueue(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_TS_CTRL) { js.EXC } else { ts_enqueue(mut rt, a.this, rt.arg(a, 0)) } }
+priv fn tc_error(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_TS_CTRL) { return js.EXC }; ts_error(mut rt, io_get(rt, a.this, TC_STREAM), rt.arg(a, 0)); js.UNDEF }
+priv fn tc_terminate(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_TS_CTRL) { return js.EXC }
+    let t: u64 = io_get(rt, a.this, TC_STREAM)
+    rc_close(mut rt, rs_ctrl(rt, io_get(rt, t, TS_READABLE)))
+    let e: u64 = rt.new_error(js.C_TYPE_ERROR, "The transform stream has been terminated")
+    rt.root(e)
+    ts_error_writable(mut rt, t, e)
+    js.UNDEF
+}
+priv fn tc_desired(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_TS_CTRL) { js.EXC } else { rc_desired(rt, rs_ctrl(rt, io_get(rt, io_get(rt, a.this, TC_STREAM), TS_READABLE))) } }
+pub fn tc_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "desiredSize", f: tc_desired, kind: js.E_GETTER },
+        .{ name: "enqueue", f: tc_enqueue, kind: js.E_METHOD },
+        .{ name: "error", f: tc_error, kind: js.E_METHOD },
+        .{ name: "terminate", f: tc_terminate, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "TransformStreamDefaultController")
+}
+
+// ---- Strategies: slot 0 is highWaterMark
+
+priv fn strategy_ctor(mut rt: js.Rt, a: js.Args, c: u32, who: str) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, c)
+    if p == 0 || !rt.need_args(a, 1, who) { return js.EXC }
+    let h: u64 = rt.option(rt.arg(a, 0), "highWaterMark")
+    if h == js.EXC { return h }
+    if h == js.UNDEF { return rt.throw_type("Failed to construct '$who': Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.") }
+    let .Some(x) = rt.to_f64(h) else { return js.EXC }
+    io_new_from(mut rt, p, TAG_STRATEGY, [js.num(x)])
+}
+priv fn count_ctor(mut rt: js.Rt, a: js.Args) -> u64 { strategy_ctor(mut rt, a, IO_COUNT_STRATEGY, "CountQueuingStrategy") }
+priv fn bytes_ctor(mut rt: js.Rt, a: js.Args) -> u64 { strategy_ctor(mut rt, a, IO_BYTE_STRATEGY, "ByteLengthQueuingStrategy") }
+priv fn strategy_hwm(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_STRATEGY) { js.EXC } else { io_get(rt, a.this, 0) } }
+priv fn size_one(mut rt: js.Rt, a: js.Args) -> u64 { let _: (u64, u32) = (rt.top, a.n); js.int(1) }
+priv fn size_bytes(mut rt: js.Rt, a: js.Args) -> u64 { rt.get(rt.arg(a, 0), js.A_byteLength) }
+pub fn count_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "highWaterMark", f: strategy_hwm, kind: js.E_GETTER }, .{ name: "size", f: size_one, kind: js.E_METHOD }])
+    rt.tag(p, "CountQueuingStrategy")
+}
+pub fn bytes_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "highWaterMark", f: strategy_hwm, kind: js.E_GETTER }, .{ name: "size", f: size_bytes, len: 1, kind: js.E_METHOD }])
+    rt.tag(p, "ByteLengthQueuingStrategy")
+}

@@ -1,0 +1,556 @@
+/// WritableStream with its writer and controller, `pipeTo` and `pipeThrough`.
+namespace web
+
+// WritableStream slots
+const WS_STATE: u64 = 0
+const WS_ERR: u64 = 1
+const WS_WRITER: u64 = 2
+const WS_CTRL: u64 = 3
+const WS_WRITING: u64 = 4       // promise of the write the sink works on
+const WS_CLOSE: u64 = 5         // promise of a close that waits
+const WS_CLOSING: u64 = 6       // promise of the close the sink works on
+const WS_ABORT: u64 = 7         // [promise, reason, was already erroring]
+const WS_REQS: u64 = 8          // promises of the queued writes
+const WS_FULL: u64 = 9          // backpressure
+// As values, like the readable's
+const WRITABLE: u64 = 0xFFF9_0000_0000_0000
+const ERRORING: u64 = 0xFFF9_0000_0000_0001
+const W_ERRORED: u64 = 0xFFF9_0000_0000_0002
+const W_CLOSED: u64 = 0xFFF9_0000_0000_0003
+// Writer slots
+const WR_STREAM: u64 = 0
+const WR_READY: u64 = 1
+const WR_CLOSED: u64 = 2
+// Controller slots; 1 to 3 are the queue, as in a readable's controller
+const WC_STREAM: u64 = 0
+const WC_STARTED: u64 = 4
+const WC_HWM: u64 = 5
+const WC_SIZE: u64 = 6
+const WC_WRITE: u64 = 7
+const WC_CLOSE: u64 = 8
+const WC_ABORT: u64 = 9
+const WC_SINK: u64 = 10
+const WC_SIGNAL: u64 = 11
+
+/// A stream into Blood code. The algorithms are closures or UNDEF, `start` a promise or UNDEF.
+pub fn ws_make(mut rt: js.Rt, hwm: f64, write: u64, close: u64, abort: u64, start: u64) -> u64 {
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_WS)
+    let s: u64 = ws_from(mut rt, p, js.num(hwm), js.UNDEF, write, close, abort, js.UNDEF)
+    if start == js.UNDEF { io_put(mut rt, io_get(rt, s, WS_CTRL), WC_STARTED, js.TRUE) }
+    else { rt.on_settled(start, "ws.start", ws_started, ws_start_failed, io_get(rt, s, WS_CTRL)) }
+    s
+}
+priv fn ws_from(mut rt: js.Rt, p: u64, hwm: u64, size: u64, write: u64, close: u64, abort: u64, sink: u64) -> u64 {
+    let reqs: u64 = rt.new_array([])
+    let s: u64 = io_new_from(mut rt, p, TAG_WS, [WRITABLE, js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF, reqs, js.FALSE])
+    let q: u64 = rt.new_array([])
+    let c: u64 = io_new(mut rt, IO_WS_CTRL, TAG_WS_CTRL, [s, q, js.int(0), js.int(0), js.FALSE, hwm, size, write, close, abort, sink, js.UNDEF])
+    io_put(mut rt, s, WS_CTRL, c)
+    io_put(mut rt, s, WS_FULL, js.bool(js.f64_of(hwm) <= 0.0))
+    s
+}
+priv fn ws_started(mut rt: js.Rt, a: js.Args) -> u64 {
+    let c: u64 = rt.data(a, 0)
+    io_put(mut rt, c, WC_STARTED, js.TRUE)
+    wc_advance(mut rt, c)
+    js.UNDEF
+}
+priv fn ws_start_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let c: u64 = rt.data(a, 0)
+    io_put(mut rt, c, WC_STARTED, js.TRUE)
+    ws_rejected(mut rt, io_get(rt, c, WC_STREAM), rt.arg(a, 0))
+    js.UNDEF
+}
+priv fn ws_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_WS)
+    if p == 0 { return js.EXC }
+    rt.root(js.OBJ0 | p)
+    let sink: u64 = rt.arg(a, 0)
+    let t: u64 = rt.option(sink, "type")
+    if t == js.EXC { return t }
+    if t != js.UNDEF { return rt.throw_range("Failed to construct 'WritableStream': Invalid type is specified") }
+    let .Some(st) = strategy_of(mut rt, rt.arg(a, 1), 1.0, "WritableStream") else { return js.EXC }
+    let f: [u64; 4] = [js.UNDEF, js.UNDEF, js.UNDEF, js.UNDEF]
+    let names: [str; 4] = ["start", "write", "close", "abort"]
+    for i in 0u64..4 { f[i] = alg_of(mut rt, sink, names[i], "WritableStream"); if f[i] == js.EXC { return js.EXC } }
+    let s: u64 = ws_from(mut rt, p, st.0, st.1, f[1], f[2], f[3], sink)
+    rt.root(s)
+    let r: u64 = js.UNDEF
+    if f[0] != js.UNDEF { r = rt.call(f[0], sink, [io_get(rt, s, WS_CTRL)]); if r == js.EXC { return r }; rt.root(r) }
+    let w: u64 = rt.resolved_promise(r)
+    rt.on_settled(w, "ws.start", ws_started, ws_start_failed, io_get(rt, s, WS_CTRL))
+    s
+}
+
+// ---- The state machine
+
+pub fn ws_locked(rt: js.Rt, s: u64) -> bool { io_get(rt, s, WS_WRITER) != js.UNDEF }
+priv fn close_queued(rt: js.Rt, s: u64) -> bool { io_get(rt, s, WS_CLOSE) != js.UNDEF || io_get(rt, s, WS_CLOSING) != js.UNDEF }
+
+priv fn reject_ready(mut rt: js.Rt, w: u64, e: u64) {
+    let p: u64 = io_get(rt, w, WR_READY)
+    if rt.promise_state(p) != PENDING { p = rt.new_promise(); io_put(mut rt, w, WR_READY, p) }
+    quiet(mut rt, p)
+    rt.reject_promise(p, e)
+}
+priv fn start_erroring(mut rt: js.Rt, s: u64, e: u64) {
+    io_put(mut rt, s, WS_STATE, ERRORING)
+    io_put(mut rt, s, WS_ERR, e)
+    if ws_locked(rt, s) { reject_ready(mut rt, io_get(rt, s, WS_WRITER), e) }
+    let busy: bool = io_get(rt, s, WS_WRITING) != js.UNDEF || io_get(rt, s, WS_CLOSING) != js.UNDEF
+    if !busy && io_get(rt, io_get(rt, s, WS_CTRL), WC_STARTED) == js.TRUE { finish_erroring(mut rt, s) }
+}
+priv fn finish_erroring(mut rt: js.Rt, s: u64) {
+    io_put(mut rt, s, WS_STATE, W_ERRORED)
+    let c: u64 = io_get(rt, s, WS_CTRL)
+    let e: u64 = io_get(rt, s, WS_ERR)
+    queue_clear(mut rt, c)
+    let reqs: u64 = io_get(rt, s, WS_REQS)
+    rt.root(reqs)
+    let none: u64 = rt.new_array([])
+    io_put(mut rt, s, WS_REQS, none)
+    for i in 0..len_of(rt, reqs) { rt.reject_promise(at(rt, reqs, i), e) }
+    let ab: u64 = io_get(rt, s, WS_ABORT)
+    if ab == js.UNDEF { reject_closed(mut rt, s); return }
+    rt.root(ab)
+    io_put(mut rt, s, WS_ABORT, js.UNDEF)
+    if at(rt, ab, 2) == js.TRUE { rt.reject_promise(at(rt, ab, 0), e); reject_closed(mut rt, s); return }
+    let p: u64 = call_alg(mut rt, io_get(rt, c, WC_ABORT), io_get(rt, c, WC_SINK), [at(rt, ab, 1)])
+    wc_forget(mut rt, c)
+    let d: u64 = rt.new_array([s, at(rt, ab, 0)])
+    rt.on_settled(p, "ws.abort", abort_done, abort_failed, d)
+}
+priv fn abort_done(mut rt: js.Rt, a: js.Args) -> u64 { let d: u64 = rt.data(a, 0); rt.resolve_promise(at(rt, d, 1), js.UNDEF); reject_closed(mut rt, at(rt, d, 0)); js.UNDEF }
+priv fn abort_failed(mut rt: js.Rt, a: js.Args) -> u64 { let d: u64 = rt.data(a, 0); rt.reject_promise(at(rt, d, 1), rt.arg(a, 0)); reject_closed(mut rt, at(rt, d, 0)); js.UNDEF }
+priv fn reject_closed(mut rt: js.Rt, s: u64) {
+    let e: u64 = io_get(rt, s, WS_ERR)
+    let q: u64 = io_get(rt, s, WS_CLOSE)
+    if q != js.UNDEF { io_put(mut rt, s, WS_CLOSE, js.UNDEF); rt.reject_promise(q, e) }
+    let w: u64 = io_get(rt, s, WS_WRITER)
+    if w != js.UNDEF { let p: u64 = io_get(rt, w, WR_CLOSED); quiet(mut rt, p); rt.reject_promise(p, e) }
+}
+/// The sink failed.
+priv fn ws_rejected(mut rt: js.Rt, s: u64, e: u64) { if io_get(rt, s, WS_STATE) == WRITABLE { start_erroring(mut rt, s, e) } else { finish_erroring(mut rt, s) } }
+
+pub fn ws_error(mut rt: js.Rt, s: u64, e: u64) { if io_get(rt, s, WS_STATE) == WRITABLE { wc_forget(mut rt, io_get(rt, s, WS_CTRL)); start_erroring(mut rt, s, e) } }
+
+pub fn ws_abort(mut rt: js.Rt, s: u64, reason: u64) -> u64 {
+    let st: u64 = io_get(rt, s, WS_STATE)
+    if st == W_CLOSED || st == W_ERRORED { return rt.resolved_promise(js.UNDEF) }
+    let sig: u64 = io_get(rt, io_get(rt, s, WS_CTRL), WC_SIGNAL)
+    if sig != js.UNDEF { signal_abort(mut rt, sig, reason); st = io_get(rt, s, WS_STATE); if st == W_CLOSED || st == W_ERRORED { return rt.resolved_promise(js.UNDEF) } }
+    if io_get(rt, s, WS_ABORT) != js.UNDEF { return at(rt, io_get(rt, s, WS_ABORT), 0) }
+    let was: bool = st == ERRORING
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    let ab: u64 = rt.new_array([p, if was { js.UNDEF } else { reason }, js.bool(was)])
+    io_put(mut rt, s, WS_ABORT, ab)
+    if !was { start_erroring(mut rt, s, reason) }
+    p
+}
+pub fn ws_close(mut rt: js.Rt, s: u64) -> u64 {
+    let st: u64 = io_get(rt, s, WS_STATE)
+    if st == W_CLOSED || st == W_ERRORED { return rejected_type(mut rt, "Cannot close a ${if st == W_CLOSED { "CLOSED" } else { "ERRORED" }} writable stream") }
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    io_put(mut rt, s, WS_CLOSE, p)
+    let w: u64 = io_get(rt, s, WS_WRITER)
+    if w != js.UNDEF && io_get(rt, s, WS_FULL) == js.TRUE && st == WRITABLE { rt.resolve_promise(io_get(rt, w, WR_READY), js.UNDEF) }
+    let c: u64 = io_get(rt, s, WS_CTRL)
+    queue_push(mut rt, c, js.UNDEF, js.NULL)
+    wc_advance(mut rt, c)
+    p
+}
+priv fn wc_forget(mut rt: js.Rt, c: u64) { for i in [WC_SIZE, WC_WRITE, WC_CLOSE, WC_ABORT] { io_put(mut rt, c, i, js.UNDEF) } }
+priv fn wc_desired(rt: js.Rt, c: u64) -> f64 { js.f64_of(io_get(rt, c, WC_HWM)) - js.f64_of(io_get(rt, c, RC_TOTAL)) }
+priv fn ws_pressure(mut rt: js.Rt, s: u64) {
+    if close_queued(rt, s) || io_get(rt, s, WS_STATE) != WRITABLE { return }
+    let full: u64 = js.bool(wc_desired(rt, io_get(rt, s, WS_CTRL)) <= 0.0)
+    let w: u64 = io_get(rt, s, WS_WRITER)
+    if w != js.UNDEF && full != io_get(rt, s, WS_FULL) {
+        if full == js.TRUE { let p: u64 = rt.new_promise(); io_put(mut rt, w, WR_READY, p) } else { rt.resolve_promise(io_get(rt, w, WR_READY), js.UNDEF) }
+    }
+    io_put(mut rt, s, WS_FULL, full)
+}
+priv fn wc_advance(mut rt: js.Rt, c: u64) {
+    let s: u64 = io_get(rt, c, WC_STREAM)
+    if io_get(rt, c, WC_STARTED) == js.FALSE || io_get(rt, s, WS_WRITING) != js.UNDEF || io_get(rt, s, WS_CLOSING) != js.UNDEF { return }
+    let st: u64 = io_get(rt, s, WS_STATE)
+    if st == ERRORING { finish_erroring(mut rt, s); return }
+    if st != WRITABLE || queue_empty(rt, c) { return }
+    let q: u64 = io_get(rt, c, RC_QUEUE)
+    let h: u64 = js.as_int(io_get(rt, c, RC_HEAD)).to_u64()
+    if at(rt, q, h + 1) == js.NULL {
+        let _x: (u64, u64) = queue_take(mut rt, c)
+        io_put(mut rt, s, WS_CLOSING, io_get(rt, s, WS_CLOSE))
+        io_put(mut rt, s, WS_CLOSE, js.UNDEF)
+        let p: u64 = call_alg(mut rt, io_get(rt, c, WC_CLOSE), io_get(rt, c, WC_SINK), [])
+        wc_forget(mut rt, c)
+        rt.on_settled(p, "ws.close", close_done, close_failed, s)
+        return
+    }
+    // The chunk stays queued while it is written, so it counts towards the pressure.
+    let reqs: u64 = io_get(rt, s, WS_REQS)
+    io_put(mut rt, s, WS_WRITING, at(rt, reqs, 0))
+    drop_first(mut rt, reqs)
+    let p: u64 = call_alg(mut rt, io_get(rt, c, WC_WRITE), io_get(rt, c, WC_SINK), [at(rt, q, h), c])
+    rt.on_settled(p, "ws.write", write_done, write_failed, s)
+}
+pub fn drop_first(mut rt: js.Rt, l: u64) {
+    let n: u64 = len_of(rt, l)
+    for i in 1..n { let x: u64 = at(rt, l, i); put_at(mut rt, l, i - 1, x) }
+    let _r: u64 = rt.set(l, js.A_length, js.uint(n - 1), false)
+}
+priv fn write_done(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.data(a, 0)
+    let p: u64 = io_get(rt, s, WS_WRITING)
+    io_put(mut rt, s, WS_WRITING, js.UNDEF)
+    rt.resolve_promise(p, js.UNDEF)
+    let c: u64 = io_get(rt, s, WS_CTRL)
+    if !queue_empty(rt, c) { let _x: (u64, u64) = queue_take(mut rt, c) }
+    ws_pressure(mut rt, s)
+    wc_advance(mut rt, c)
+    js.UNDEF
+}
+priv fn write_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.data(a, 0)
+    if io_get(rt, s, WS_STATE) == WRITABLE { wc_forget(mut rt, io_get(rt, s, WS_CTRL)) }
+    let p: u64 = io_get(rt, s, WS_WRITING)
+    io_put(mut rt, s, WS_WRITING, js.UNDEF)
+    rt.reject_promise(p, rt.arg(a, 0))
+    ws_rejected(mut rt, s, rt.arg(a, 0))
+    js.UNDEF
+}
+priv fn close_done(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.data(a, 0)
+    let p: u64 = io_get(rt, s, WS_CLOSING)
+    io_put(mut rt, s, WS_CLOSING, js.UNDEF)
+    rt.resolve_promise(p, js.UNDEF)
+    let ab: u64 = io_get(rt, s, WS_ABORT)
+    if io_get(rt, s, WS_STATE) == ERRORING && ab != js.UNDEF { rt.resolve_promise(at(rt, ab, 0), js.UNDEF); io_put(mut rt, s, WS_ABORT, js.UNDEF) }
+    io_put(mut rt, s, WS_STATE, W_CLOSED)
+    let w: u64 = io_get(rt, s, WS_WRITER)
+    if w != js.UNDEF { rt.resolve_promise(io_get(rt, w, WR_CLOSED), js.UNDEF) }
+    js.UNDEF
+}
+priv fn close_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: u64 = rt.data(a, 0)
+    let e: u64 = rt.arg(a, 0)
+    let p: u64 = io_get(rt, s, WS_CLOSING)
+    io_put(mut rt, s, WS_CLOSING, js.UNDEF)
+    rt.reject_promise(p, e)
+    let ab: u64 = io_get(rt, s, WS_ABORT)
+    if ab != js.UNDEF { rt.reject_promise(at(rt, ab, 0), e); io_put(mut rt, s, WS_ABORT, js.UNDEF) }
+    ws_rejected(mut rt, s, e)
+    js.UNDEF
+}
+
+// ---- Writers
+
+pub fn ws_writer(mut rt: js.Rt, s: u64) -> u64 { let p: u64 = rt.proto(rt.page.io.class0 + IO_WS_WRITER); ws_writer_from(mut rt, p, s) }
+priv fn ws_writer_from(mut rt: js.Rt, p: u64, s: u64) -> u64 {
+    let ready: u64 = rt.new_promise()
+    let closed: u64 = rt.new_promise()
+    let e: u64 = io_get(rt, s, WS_ERR)
+    match io_get(rt, s, WS_STATE) {
+        WRITABLE => { if close_queued(rt, s) || io_get(rt, s, WS_FULL) == js.FALSE { rt.resolve_promise(ready, js.UNDEF) } }
+        ERRORING => { quiet(mut rt, ready); rt.reject_promise(ready, e) }
+        W_CLOSED => { rt.resolve_promise(ready, js.UNDEF); rt.resolve_promise(closed, js.UNDEF) }
+        _ => { quiet(mut rt, ready); rt.reject_promise(ready, e); quiet(mut rt, closed); rt.reject_promise(closed, e) }
+    }
+    let w: u64 = io_new_from(mut rt, p, TAG_WS_WRITER, [s, ready, closed])
+    io_put(mut rt, s, WS_WRITER, w)
+    w
+}
+pub fn writer_write(mut rt: js.Rt, w: u64, chunk: u64) -> u64 {
+    let s: u64 = io_get(rt, w, WR_STREAM)
+    let c: u64 = io_get(rt, s, WS_CTRL)
+    let size: u64 = js.int(1)
+    if io_get(rt, s, WS_STATE) == WRITABLE {
+        size = chunk_size(mut rt, io_get(rt, c, WC_SIZE), chunk)
+        if size == js.EXC { if rt.stopped { return rt.new_promise() }; let e: u64 = rt.take_exc(); rt.root(e); ws_error(mut rt, s, e); size = js.int(1) }
+    }
+    if s != io_get(rt, w, WR_STREAM) { return rejected_type(mut rt, "This writable stream writer has been released and cannot be used to write") }
+    match io_get(rt, s, WS_STATE) {
+        W_ERRORED | ERRORING => { return rejected(mut rt, io_get(rt, s, WS_ERR)) }
+        W_CLOSED => { return rejected_type(mut rt, "Cannot write to a CLOSED writable stream") }
+        _ => { if close_queued(rt, s) { return rejected_type(mut rt, "Cannot write to a CLOSING writable stream") } }
+    }
+    let p: u64 = rt.new_promise()
+    rt.root(p)
+    let reqs: u64 = io_get(rt, s, WS_REQS)
+    rt.array_push(reqs, p)
+    queue_push(mut rt, c, chunk, size)
+    ws_pressure(mut rt, s)
+    wc_advance(mut rt, c)
+    p
+}
+pub fn writer_release(mut rt: js.Rt, w: u64) {
+    let s: u64 = io_get(rt, w, WR_STREAM)
+    if s == js.UNDEF { return }
+    let e: u64 = rt.new_error(js.C_TYPE_ERROR, "This writable stream writer has been released and cannot be used to monitor the stream's state")
+    rt.root(e)
+    reject_ready(mut rt, w, e)
+    let p: u64 = io_get(rt, w, WR_CLOSED)
+    if rt.promise_state(p) != PENDING { p = rt.new_promise(); io_put(mut rt, w, WR_CLOSED, p) }
+    quiet(mut rt, p)
+    rt.reject_promise(p, e)
+    io_put(mut rt, s, WS_WRITER, js.UNDEF)
+    io_put(mut rt, w, WR_STREAM, js.UNDEF)
+}
+
+priv fn ws_locked_get(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_WS) { js.EXC } else { js.bool(ws_locked(rt, a.this)) } }
+priv fn ws_abort_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_WS)
+    if bad != js.UNDEF { return bad }
+    if ws_locked(rt, a.this) { return rejected_type(mut rt, "Failed to execute 'abort' on 'WritableStream': Cannot abort a locked stream") }
+    ws_abort(mut rt, a.this, rt.arg(a, 0))
+}
+priv fn ws_close_method(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_WS)
+    if bad != js.UNDEF { return bad }
+    if ws_locked(rt, a.this) { return rejected_type(mut rt, "Failed to execute 'close' on 'WritableStream': Cannot close a locked stream") }
+    if close_queued(rt, a.this) { return rejected_type(mut rt, "Failed to execute 'close' on 'WritableStream': Cannot close an already-closing stream") }
+    ws_close(mut rt, a.this)
+}
+priv fn ws_get_writer(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_WS) { return js.EXC }
+    if ws_locked(rt, a.this) { return rt.throw_type("Failed to execute 'getWriter' on 'WritableStream': Cannot create writer when WritableStream is locked") }
+    ws_writer(mut rt, a.this)
+}
+pub fn ws_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "locked", f: ws_locked_get, kind: js.E_GETTER },
+        .{ name: "abort", f: ws_abort_method, kind: js.E_METHOD },
+        .{ name: "close", f: ws_close_method, kind: js.E_METHOD },
+        .{ name: "getWriter", f: ws_get_writer, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "WritableStream")
+}
+
+priv fn wr_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
+    let p: u64 = ctor_of(mut rt, a, IO_WS_WRITER)
+    if p == 0 { return js.EXC }
+    let s: u64 = rt.arg(a, 0)
+    if rt.host_tag(s) != TAG_WS { return rt.throw_type("Failed to construct 'WritableStreamDefaultWriter': parameter 1 is not of type 'WritableStream'.") }
+    if ws_locked(rt, s) { return rt.throw_type("Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked") }
+    ws_writer_from(mut rt, p, s)
+}
+/// The stream of a writer in a method that answers a promise; else the rejected promise in `.1`.
+priv fn wr_stream(mut rt: js.Rt, a: js.Args, what: str) -> (u64, u64) {
+    let bad: u64 = not_this(mut rt, a, TAG_WS_WRITER)
+    if bad != js.UNDEF { return (js.UNDEF, bad) }
+    let s: u64 = io_get(rt, a.this, WR_STREAM)
+    if s == js.UNDEF { return (s, rejected_type(mut rt, "Cannot $what a writer that has been released")) }
+    (s, js.UNDEF)
+}
+priv fn wr_write(mut rt: js.Rt, a: js.Args) -> u64 { let s: (u64, u64) = wr_stream(mut rt, a, "write to"); if s.1 != js.UNDEF { s.1 } else { writer_write(mut rt, a.this, rt.arg(a, 0)) } }
+priv fn wr_close(mut rt: js.Rt, a: js.Args) -> u64 {
+    let s: (u64, u64) = wr_stream(mut rt, a, "close")
+    if s.1 != js.UNDEF { return s.1 }
+    if close_queued(rt, s.0) { return rejected_type(mut rt, "Failed to execute 'close' on 'WritableStreamDefaultWriter': Cannot close an already-closing stream") }
+    ws_close(mut rt, s.0)
+}
+priv fn wr_abort(mut rt: js.Rt, a: js.Args) -> u64 { let s: (u64, u64) = wr_stream(mut rt, a, "abort"); if s.1 != js.UNDEF { s.1 } else { ws_abort(mut rt, s.0, rt.arg(a, 0)) } }
+priv fn wr_ready_get(mut rt: js.Rt, a: js.Args) -> u64 { let bad: u64 = not_this(mut rt, a, TAG_WS_WRITER); if bad != js.UNDEF { bad } else { io_get(rt, a.this, WR_READY) } }
+priv fn wr_closed_get(mut rt: js.Rt, a: js.Args) -> u64 { let bad: u64 = not_this(mut rt, a, TAG_WS_WRITER); if bad != js.UNDEF { bad } else { io_get(rt, a.this, WR_CLOSED) } }
+priv fn wr_desired_get(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_WS_WRITER) { return js.EXC }
+    let s: u64 = io_get(rt, a.this, WR_STREAM)
+    if s == js.UNDEF { return rt.throw_type("Failed to read the 'desiredSize' property from 'WritableStreamDefaultWriter': This writable stream writer has been released") }
+    match io_get(rt, s, WS_STATE) {
+        W_ERRORED | ERRORING => js.NULL
+        W_CLOSED => js.int(0)
+        _ => js.num(wc_desired(rt, io_get(rt, s, WS_CTRL)))
+    }
+}
+priv fn wr_release(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_WS_WRITER) { return js.EXC }; writer_release(mut rt, a.this); js.UNDEF }
+pub fn wr_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [
+        .{ name: "closed", f: wr_closed_get, kind: js.E_GETTER },
+        .{ name: "desiredSize", f: wr_desired_get, kind: js.E_GETTER },
+        .{ name: "ready", f: wr_ready_get, kind: js.E_GETTER },
+        .{ name: "abort", f: wr_abort, kind: js.E_METHOD },
+        .{ name: "close", f: wr_close, kind: js.E_METHOD },
+        .{ name: "releaseLock", f: wr_release, kind: js.E_METHOD },
+        .{ name: "write", f: wr_write, kind: js.E_METHOD },
+    ])
+    rt.tag(p, "WritableStreamDefaultWriter")
+}
+priv fn wc_error_method(mut rt: js.Rt, a: js.Args) -> u64 { if !is_this(mut rt, a, TAG_WS_CTRL) { return js.EXC }; ws_error(mut rt, io_get(rt, a.this, WC_STREAM), rt.arg(a, 0)); js.UNDEF }
+priv fn wc_signal_get(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_WS_CTRL) { return js.EXC }
+    if io_get(rt, a.this, WC_SIGNAL) == js.UNDEF { let g: u64 = signal_new(mut rt); io_put(mut rt, a.this, WC_SIGNAL, g) }
+    io_get(rt, a.this, WC_SIGNAL)
+}
+pub fn wc_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "signal", f: wc_signal_get, kind: js.E_GETTER }, .{ name: "error", f: wc_error_method, kind: js.E_METHOD }])
+    rt.tag(p, "WritableStreamDefaultController")
+}
+
+// ---- pipeTo
+
+// Slots of a running pipe, a plain array
+const PI_SOURCE: u64 = 0
+const PI_DEST: u64 = 1
+const PI_READER: u64 = 2
+const PI_WRITER: u64 = 3
+const PI_OUT: u64 = 4           // the promise pipeTo answered
+const PI_KEEP_CLOSE: u64 = 5    // preventClose, preventAbort, preventCancel
+const PI_KEEP_ABORT: u64 = 6
+const PI_KEEP_CANCEL: u64 = 7
+const PI_SIGNAL: u64 = 8
+const PI_ENDING: u64 = 9
+const PI_LAST: u64 = 10         // the last write's promise
+const PI_LISTENER: u64 = 11
+const PI_ACTION: u64 = 12
+const PI_ERR: u64 = 13          // ABSENT is not storable: NULL-size pair, see PI_HAS_ERR
+const PI_HAS_ERR: u64 = 14
+const ACT_NONE: i32 = 0
+const ACT_ABORT: i32 = 1
+const ACT_CANCEL: i32 = 2
+const ACT_CLOSE: i32 = 3
+const ACT_BOTH: i32 = 4
+
+priv fn pipe_options(mut rt: js.Rt, o: u64) -> Option<[u64; 4]> {
+    let out: [u64; 4] = [js.FALSE, js.FALSE, js.FALSE, js.UNDEF]
+    let names: [str; 3] = ["preventClose", "preventAbort", "preventCancel"]
+    for i in 0u64..3 { let .Some(b) = flag_option(mut rt, o, names[i]) else { return .None }; out[i] = js.bool(b) }
+    let g: u64 = rt.option(o, "signal")
+    if g == js.EXC { return .None }
+    if g != js.UNDEF && rt.host_tag(g) != TAG_SIGNAL { rt.throw_type("Failed to execute 'pipeTo' on 'ReadableStream': member signal is not of type AbortSignal."); return .None }
+    out[3] = g
+    .Some(out)
+}
+priv fn rs_pipe_to(mut rt: js.Rt, a: js.Args) -> u64 {
+    let bad: u64 = not_this(mut rt, a, TAG_RS)
+    if bad != js.UNDEF { return bad }
+    let d: u64 = rt.arg(a, 0)
+    if rt.host_tag(d) != TAG_WS { return rejected_type(mut rt, "Failed to execute 'pipeTo' on 'ReadableStream': parameter 1 is not of type 'WritableStream'.") }
+    let .Some(o) = pipe_options(mut rt, rt.arg(a, 1)) else { return rejected_now(mut rt) }
+    if rs_locked(rt, a.this) { return rejected_type(mut rt, "Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe a locked stream") }
+    if ws_locked(rt, d) { return rejected_type(mut rt, "Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe to a locked stream") }
+    pipe(mut rt, a.this, d, o)
+}
+priv fn rs_pipe_through(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !is_this(mut rt, a, TAG_RS) || !rt.need_args(a, 1, "pipeThrough' on 'ReadableStream") { return js.EXC }
+    let t: u64 = rt.arg(a, 0)
+    let r: u64 = rt.option(t, "readable")
+    if r == js.EXC { return r }
+    if rt.host_tag(r) != TAG_RS { return rt.throw_type("Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'readable' property from 'ReadableWritablePair': Failed to convert value to 'ReadableStream'.") }
+    rt.root(r)
+    let w: u64 = rt.option(t, "writable")
+    if w == js.EXC { return w }
+    if rt.host_tag(w) != TAG_WS { return rt.throw_type("Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'writable' property from 'ReadableWritablePair': Failed to convert value to 'WritableStream'.") }
+    rt.root(w)
+    let .Some(o) = pipe_options(mut rt, rt.arg(a, 1)) else { return js.EXC }
+    if rs_locked(rt, a.this) { return rt.throw_type("Failed to execute 'pipeThrough' on 'ReadableStream': Cannot pipe a locked stream") }
+    if ws_locked(rt, w) { return rt.throw_type("Failed to execute 'pipeThrough' on 'ReadableStream': parameter 1's 'writable' is locked") }
+    let p: u64 = pipe(mut rt, a.this, w, o)
+    quiet(mut rt, p)
+    r
+}
+pub fn pipe(mut rt: js.Rt, s: u64, d: u64, o: [u64; 4]) -> u64 {
+    let r: u64 = rs_reader(mut rt, s)
+    let w: u64 = ws_writer(mut rt, d)
+    io_put(mut rt, s, RS_DISTURBED, js.TRUE)
+    let out: u64 = rt.new_promise()
+    let last: u64 = rt.resolved_promise(js.UNDEF)
+    let t: u64 = rt.new_array([s, d, r, w, out, o[0], o[1], o[2], o[3], js.FALSE, last, js.UNDEF, js.int(0), js.UNDEF, js.FALSE])
+    rt.root(t)
+    rt.root(out)
+    if o[3] != js.UNDEF {
+        let f: u64 = rt.closure("%pipe.signal", 0, pipe_aborted, t, js.UNDEF)
+        put_at(mut rt, t, PI_LISTENER, f)
+        if signal_aborted(rt, o[3]) { pipe_end(mut rt, t, ACT_BOTH, .Some(signal_reason(rt, o[3]))); return out }
+        signal_add(mut rt, o[3], f)
+    }
+    rt.on_settled(io_get(rt, r, RD_CLOSED), "pipe.source", pipe_source_closed, pipe_source_failed, t)
+    rt.on_settled(io_get(rt, w, WR_CLOSED), "pipe.dest", pipe_dest_closed, pipe_dest_failed, t)
+    if io_get(rt, d, WS_STATE) == W_CLOSED || close_queued(rt, d) { pipe_dest_gone(mut rt, t) }
+    pipe_step(mut rt, t)
+    out
+}
+priv fn pipe_step(mut rt: js.Rt, t: u64) {
+    if at(rt, t, PI_ENDING) == js.TRUE { return }
+    rt.on_settled(io_get(rt, at(rt, t, PI_WRITER), WR_READY), "pipe.ready", pipe_ready, ignore_value, t)
+}
+priv fn pipe_ready(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    if at(rt, t, PI_ENDING) == js.TRUE { return js.UNDEF }
+    let f: u64 = rt.closure("%pipe.chunk", 2, pipe_chunk, t, js.UNDEF)
+    rs_read(mut rt, at(rt, t, PI_READER), f)
+    js.UNDEF
+}
+priv fn pipe_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
+    if rt.arg(a, 1) != GOT_CHUNK { return js.UNDEF }
+    let t: u64 = rt.data(a, 0)
+    if io_get(rt, at(rt, t, PI_WRITER), WR_STREAM) == js.UNDEF { return js.UNDEF }
+    let p: u64 = writer_write(mut rt, at(rt, t, PI_WRITER), rt.arg(a, 0))
+    quiet(mut rt, p)
+    put_at(mut rt, t, PI_LAST, p)
+    pipe_step(mut rt, t)
+    js.UNDEF
+}
+priv fn pipe_source_closed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    pipe_end(mut rt, t, if at(rt, t, PI_KEEP_CLOSE) == js.TRUE { ACT_NONE } else { ACT_CLOSE }, .None)
+    js.UNDEF
+}
+priv fn pipe_source_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    pipe_end(mut rt, t, if at(rt, t, PI_KEEP_ABORT) == js.TRUE { ACT_NONE } else { ACT_ABORT }, .Some(rt.arg(a, 0)))
+    js.UNDEF
+}
+priv fn pipe_dest_failed(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: u64 = rt.data(a, 0)
+    pipe_end(mut rt, t, if at(rt, t, PI_KEEP_CANCEL) == js.TRUE { ACT_NONE } else { ACT_CANCEL }, .Some(rt.arg(a, 0)))
+    js.UNDEF
+}
+priv fn pipe_dest_closed(mut rt: js.Rt, a: js.Args) -> u64 { pipe_dest_gone(mut rt, rt.data(a, 0)); js.UNDEF }
+priv fn pipe_dest_gone(mut rt: js.Rt, t: u64) {
+    if at(rt, t, PI_ENDING) == js.TRUE { return }
+    let e: u64 = rt.new_error(js.C_TYPE_ERROR, "The destination stream closed")
+    rt.root(e)
+    pipe_end(mut rt, t, if at(rt, t, PI_KEEP_CANCEL) == js.TRUE { ACT_NONE } else { ACT_CANCEL }, .Some(e))
+}
+priv fn pipe_aborted(mut rt: js.Rt, a: js.Args) -> u64 { let t: u64 = rt.data(a, 0); pipe_end(mut rt, t, ACT_BOTH, .Some(signal_reason(rt, at(rt, t, PI_SIGNAL)))); js.UNDEF }
+priv fn pipe_end(mut rt: js.Rt, t: u64, action: i32, err: Option<u64>) {
+    if at(rt, t, PI_ENDING) == js.TRUE { return }
+    put_at(mut rt, t, PI_ENDING, js.TRUE)
+    put_at(mut rt, t, PI_ACTION, js.int(action))
+    if err is .Some(e) { put_at(mut rt, t, PI_ERR, e); put_at(mut rt, t, PI_HAS_ERR, js.TRUE) }
+    // What was read is written before anything else happens.
+    let d: u64 = at(rt, t, PI_DEST)
+    if io_get(rt, d, WS_STATE) == WRITABLE && !close_queued(rt, d) { rt.on_settled(at(rt, t, PI_LAST), "pipe.flushed", pipe_act, pipe_act, t) } else { pipe_do(mut rt, t) }
+}
+priv fn pipe_act(mut rt: js.Rt, a: js.Args) -> u64 { pipe_do(mut rt, rt.data(a, 0)); js.UNDEF }
+priv fn pipe_do(mut rt: js.Rt, t: u64) {
+    let e: u64 = at(rt, t, PI_ERR)
+    let d: u64 = at(rt, t, PI_DEST)
+    let s: u64 = at(rt, t, PI_SOURCE)
+    let act: i32 = js.as_int(at(rt, t, PI_ACTION))
+    let p: u64 = js.UNDEF
+    if act == ACT_CLOSE {
+        let st: u64 = io_get(rt, d, WS_STATE)
+        p = if st == W_CLOSED || close_queued(rt, d) { rt.resolved_promise(js.UNDEF) } else { if st == W_ERRORED { rejected(mut rt, io_get(rt, d, WS_ERR)) } else { ws_close(mut rt, d) } }
+    }
+    if act == ACT_ABORT || act == ACT_BOTH && at(rt, t, PI_KEEP_ABORT) == js.FALSE && io_get(rt, d, WS_STATE) == WRITABLE { p = ws_abort(mut rt, d, e); rt.root(p) }
+    if act == ACT_CANCEL || act == ACT_BOTH && at(rt, t, PI_KEEP_CANCEL) == js.FALSE && io_get(rt, s, RS_STATE) == READABLE {
+        let q: u64 = rs_cancel(mut rt, s, e)
+        if p == js.UNDEF { p = q } else { quiet(mut rt, q) }
+    }
+    if p == js.UNDEF { p = rt.resolved_promise(js.UNDEF) }
+    rt.on_settled(p, "pipe.done", pipe_done, pipe_act_failed, t)
+}
+priv fn pipe_done(mut rt: js.Rt, a: js.Args) -> u64 { let t: u64 = rt.data(a, 0); pipe_finish(mut rt, t, at(rt, t, PI_HAS_ERR) == js.TRUE, at(rt, t, PI_ERR)); js.UNDEF }
+priv fn pipe_act_failed(mut rt: js.Rt, a: js.Args) -> u64 { pipe_finish(mut rt, rt.data(a, 0), true, rt.arg(a, 0)); js.UNDEF }
+priv fn pipe_finish(mut rt: js.Rt, t: u64, failed: bool, e: u64) {
+    writer_release(mut rt, at(rt, t, PI_WRITER))
+    rs_release(mut rt, at(rt, t, PI_READER))
+    if at(rt, t, PI_SIGNAL) != js.UNDEF { signal_remove(mut rt, at(rt, t, PI_SIGNAL), at(rt, t, PI_LISTENER)) }
+    if failed { rt.reject_promise(at(rt, t, PI_OUT), e) } else { rt.resolve_promise(at(rt, t, PI_OUT), js.UNDEF) }
+}

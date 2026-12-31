@@ -1,0 +1,66 @@
+namespace web
+
+fn io_rt() -> js.Rt {
+    let rt: js.Rt = js.Rt.new(page.Page.new("https://app.test/dir/page"))
+    shim_install(mut rt)
+    rt
+}
+/// The value of a script as text once its promise jobs are done, or the first line of its error. A script that waits
+/// leaves its answer in the global `out`.
+priv fn io_ev(mut rt: js.Rt, src: str) -> str {
+    let v: u64 = rt.run_script(src, "t.js")
+    rt.root(v)
+    rt.run_jobs()
+    if v == js.EXC { return io_error(mut rt) }
+    let o: u64 = rt.get_named(js.OBJ0 | rt.global, "out")
+    let s: u64 = rt.to_str(if o != js.UNDEF { o } else { v })
+    if s == js.EXC { return io_error(mut rt) }
+    rt.to_utf8(s)
+}
+priv fn io_error(mut rt: js.Rt) -> str {
+    let e: u64 = rt.take_exc()
+    for l in rt.error_text(e).lines() { return l.clone() }
+    ""
+}
+priv fn io_run(src: str) -> str { let rt: js.Rt = io_rt(); io_ev(mut rt, src) }
+/// The same with a collection at every chance.
+priv fn io_run_gc(src: str) -> str { let rt: js.Rt = io_rt(); rt.gc_always = true; rt.poll = 1; io_ev(mut rt, src) }
+
+test "URL parts and setters" {
+    let s: str = """
+        const u = new URL('/a/b?x=1&y=2#z', 'https://me:pw@Example.com:8080/q');
+        const r = [u.href, u.origin, u.host, u.port, u.pathname, u.search, u.hash, u.username];
+        u.port = '443'; u.pathname = '/c d'; u.searchParams.append('k', 'v w');
+        r.push(u.href, u.searchParams.get('y')); u.search = '?q=9'; r.push(u.searchParams.get('q'), '' + u, u.searchParams === u.searchParams);
+        r.join('|')
+        """
+    let want: str = "https://me:pw@example.com:8080/a/b?x=1&y=2#z|https://example.com:8080|example.com:8080|8080|/a/b|?x=1&y=2|#z|me|https://me:pw@example.com/c%20d?x=1&y=2&k=v+w#z|2|9|https://me:pw@example.com/c%20d?q=9#z|true"
+    assert io_run(s) == want
+    assert io_run_gc(s) == want
+}
+
+test "URL errors and statics" {
+    assert io_run("new URL('nope')") == "TypeError: Failed to construct 'URL': Invalid URL"
+    assert io_run("new URL('a', 'nope')") == "TypeError: Failed to construct 'URL': Invalid base URL"
+    assert io_run("new URL()") == "TypeError: Failed to construct 'URL': 1 argument required, but only 0 present."
+    assert io_run("const u = new URL('http://a/'); u.href = 'x'") == "TypeError: Failed to set the 'href' property on 'URL': Invalid URL"
+    assert io_run("[URL.canParse('x'), URL.canParse('x', 'http://a'), URL.parse('x'), URL.parse('x', 'http://a')].join()") == "false,true,,http://a/x"
+}
+
+test "URLSearchParams" {
+    let s: str = """
+        const p = new URLSearchParams('?a=1&b=2&a=3');
+        const r = [p.get('a'), p.getAll('a').join('/'), p.has('b', '2'), p.has('b', '3'), p.size, p.get('zz')];
+        p.set('a', '9'); r.push(p + ''); p.append('A', 'é&'); p.sort(); r.push(p.toString());
+        r.push([...p].map((e) => e.join(':')).join(), [...p.keys()].join(), [...p.values()].join());
+        p.delete('a'); p.forEach((v, k, o) => r.push(k + v + (o === p)));
+        r.push(new URLSearchParams({ q: 1, r: true }) + '', new URLSearchParams([['x', 'y'], new Set(['z', 'w'])]) + '', new URLSearchParams(p) + '');
+        for (const [k] of p) p.delete(k); r.push(p.size, Object.prototype.toString.call(p.keys()));
+        r.join('|')
+        """
+    let want: str = "1|1/3|true|false|3||a=9&b=2|A=%C3%A9%26&a=9&b=2|A:é&,a:9,b:2|A,a,b|é&,9,2|Aé&true|b2true|q=1&r=true|x=y&z=w|A=%C3%A9%26&b=2|1|[object URLSearchParams Iterator]"
+    assert io_run(s) == want
+    assert io_run_gc(s) == want
+    assert io_run("new URLSearchParams([['a']])") == "TypeError: Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements"
+    assert io_run("URLSearchParams.prototype.get.call({}, 'a')") == "TypeError: Illegal invocation"
+}

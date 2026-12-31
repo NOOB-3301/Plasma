@@ -1,0 +1,102 @@
+namespace web
+
+priv fn streams_same(src: str, want: str) {
+    let got: str = io_run(src)
+    if got != want { dbg(got.clone()); assert false }
+    let again: str = io_run_gc(src)
+    if again != want { dbg(again.clone()); assert false }
+}
+
+test "a readable stream, read by hand" {
+    streams_same("""
+        var out = []; let pulls = 0, c;
+        const s = new ReadableStream({ start(x) { c = x; x.enqueue('a') }, pull(x) { pulls++; if (pulls == 2) { x.enqueue('b'); x.close() } }, cancel() {} });
+        (async () => {
+          const r = s.getReader(); out.push(s.locked);
+          for (;;) { const { value, done } = await r.read(); if (done) break; out.push(value) }
+          await r.closed; r.releaseLock(); out.push(s.locked, pulls);
+          try { await r.read() } catch (e) { out.push(e.constructor.name) }
+          try { c.enqueue(1) } catch (e) { out.push(e.message) }
+        })()
+        """, "true,a,b,false,2,TypeError,Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into a readable stream that is already closed")
+}
+
+test "errors, cancel and strategy" {
+    streams_same("""
+        var out = [];
+        (async () => {
+          const s = new ReadableStream({ pull() { throw new Error('no') } });
+          try { await s.getReader().read() } catch (e) { out.push(e.message) }
+          let why; const t = new ReadableStream({ cancel(r) { why = r; return 5 } });
+          out.push(await t.cancel('done'), why);
+          const u = new ReadableStream({ start(c) { out.push(c.desiredSize); c.enqueue('abc'); out.push(c.desiredSize) } }, { highWaterMark: 5, size: (x) => x.length });
+          out.push(u.getReader({}).constructor.name);
+          try { new ReadableStream({ start() { throw new RangeError('s') } }) } catch (e) { out.push(e.message) }
+          try { u.getReader() } catch (e) { out.push(e.name) }
+        })()
+        """, "no,,done,5,2,ReadableStreamDefaultReader,s,TypeError")
+}
+
+test "tee, iteration, from" {
+    streams_same("""
+        var out = [];
+        (async () => {
+          const s = new ReadableStream({ start(c) { c.enqueue(1); c.enqueue(2); c.close() } });
+          const [a, b] = s.tee(); for await (const x of a) out.push('a' + x); for await (const x of b) out.push('b' + x);
+          const f = ReadableStream.from((async function* () { yield 'x'; yield 'y' })());
+          for await (const x of f) { out.push(x); break }
+          out.push(f.locked);
+          for await (const x of ReadableStream.from([7, 8])) out.push(x);
+          const e = new ReadableStream({ start(c) { c.error(new Error('bad')) } }).tee();
+          try { await e[1].getReader().read() } catch (x) { out.push(x.message) }
+        })()
+        """, "a1,a2,b1,b2,x,false,7,8,bad")
+}
+
+test "writable streams" {
+    streams_same("""
+        var out = [];
+        (async () => {
+          const w = new WritableStream({ write(c) { out.push(c); return Promise.resolve() }, close() { out.push('closed') } }, { highWaterMark: 2 });
+          const g = w.getWriter(); out.push(g.desiredSize); g.write('a'); g.write('b'); out.push(g.desiredSize);
+          await g.ready; await g.close(); out.push('end');
+          const x = new WritableStream({ write() { throw new Error('full') } }).getWriter();
+          try { await x.write(1) } catch (e) { out.push(e.message) }
+          try { await x.closed } catch (e) { out.push(e.message) }
+          let why; const y = new WritableStream({ abort(r) { why = r } }); await y.abort('stop'); out.push(why);
+          try { await y.getWriter().write(1) } catch (e) { out.push(e) }
+        })()
+        """, "2,0,a,b,closed,end,full,full,stop,stop")
+}
+
+test "transform and pipes" {
+    streams_same("""
+        var out = [];
+        (async () => {
+          const up = new TransformStream({ transform(c, k) { k.enqueue(c.toString() + '!') }, flush(k) { k.enqueue('end') } });
+          const src = () => new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close() } });
+          for await (const x of src().pipeThrough(up)) out.push(x);
+          const id = new TransformStream(); const w = id.writable.getWriter(); w.write(5); w.close();
+          for await (const x of id.readable) out.push(x);
+          await src().pipeTo(new WritableStream({ write(c) { out.push('w' + c) }, close() { out.push('closed') } }));
+          const bad = new ReadableStream({ pull(c) { c.error(new Error('src')) } });
+          try { await bad.pipeTo(new WritableStream({ abort(e) { out.push('abort ' + e.message) } })) } catch (e) { out.push(e.message) }
+          const ac = new AbortController(); const slow = new ReadableStream({ cancel(e) { out.push(e.name) } });
+          const p = slow.pipeTo(new WritableStream(), { signal: ac.signal }); ac.abort();
+          try { await p } catch (e) { out.push(e.name) }
+          const t = new TransformStream({ transform() { throw new Error('tx') } }); const tw = t.writable.getWriter(); tw.write(1).catch((e) => out.push(e.message));
+          try { await t.readable.getReader().read() } catch (e) { out.push(e.message) }
+        })()
+        """, "a!,b!,end,5,wa,wb,closed,abort src,src,AbortError,AbortError,tx,tx")
+}
+
+test "abort signals" {
+    streams_same("""
+        var out = []; const a = new AbortController(), b = new AbortController();
+        const any = AbortSignal.any([a.signal, b.signal]); const deep = AbortSignal.any([any]);
+        any.onabort = (e) => out.push(e.type, any.reason, deep.aborted); b.abort('why'); b.abort('again');
+        out.push(a.signal.aborted, b.signal.reason); try { any.throwIfAborted() } catch (e) { out.push(e) }
+        a.abort(); out.push(a.signal.reason.name, a.signal.reason.message, AbortSignal.abort(3).reason);
+        out
+        """, "abort,why,true,false,why,why,AbortError,signal is aborted without reason,3")
+}

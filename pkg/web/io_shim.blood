@@ -1,0 +1,53 @@
+/// SHIM: stands in for webcore's core.blood, events.blood and install.blood until they land.
+namespace web
+pub fn shim_install(mut rt: js.Rt) {
+    install(mut rt)
+    let tp: u64 = rt.proto(W_EVENT_TARGET)
+    target_init(mut rt, 0, tp)
+}
+fn target_init(mut rt: js.Rt, c: u64, p: u64) {
+    let _: u64 = c
+    rt.members(p, [.{ name: "addEventListener", f: shim_listen, len: 2, kind: js.E_METHOD }])
+}
+fn shim_listen(mut rt: js.Rt, a: js.Args) -> u64 {
+    let t: str = rt.to_utf8(rt.arg(a, 0))
+    let k: str = "_l_$t"
+    let l: u64 = rt.get_named(a.this, k)
+    if l == js.UNDEF { l = rt.new_array([]); let _s: u64 = rt.set_named(a.this, k, l) }
+    rt.array_push(l, rt.arg(a, 1))
+    js.UNDEF
+}
+pub fn add_handlers(mut rt: js.Rt, o: u64, types: str) { let _: (u64, u64) = (o + rt.top, types.len()) }
+pub fn new_event(mut rt: js.Rt, class: u32, ty: str, flags: u32) -> u64 {
+    let _: u32 = flags
+    let e: u64 = rt.new_host(class, 0x3FF, 0)
+    let t: u64 = rt.str(ty)
+    rt.put(e, js.A_type, t)
+    e
+}
+/// Sets a field that `new_event` left at its default.
+pub fn set_field(mut rt: js.Rt, e: u64, name: str, v: u64) { rt.put_named(e, name, v) }
+pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
+    let mark: u64 = rt.root_mark()
+    rt.root(t)
+    rt.root(e)
+    rt.put_named(e, "target", t)
+    let ty: str = rt.to_utf8(rt.get(e, js.A_type))
+    let h: u64 = rt.get_named(t, "on$ty")
+    if rt.is_callable(h) { let _r: u64 = rt.callback_call(h, t, [e]) }
+    let l: u64 = rt.get_named(t, "_l_$ty")
+    if l != js.UNDEF { for i in 0..len_of(rt, l) { let _r: u64 = rt.callback_call(at(rt, l, i), t, [e]) } }
+    rt.unroot_to(mark)
+    true
+}
+pub fn fire(mut rt: js.Rt, t: u64, ty: str) -> bool { let e: u64 = new_event(mut rt, W_EVENT, ty, 0); dispatch(mut rt, t, e) }
+pub fn dom_error(mut rt: js.Rt, name: str, message: str) -> u64 {
+    let e: u64 = rt.new_error(js.C_ERROR, message)
+    let n: u64 = rt.str(name)
+    rt.def(js.ref_of(e), js.A_name, n, js.WC)
+    e
+}
+pub fn throw_dom(mut rt: js.Rt, name: str, message: str) -> u64 { let e: u64 = dom_error(mut rt, name, message); rt.throw(e) }
+pub fn node_of(rt: js.Rt, v: u64) -> u32 { let _: u64 = v + rt.top; 0 }
+pub const EV_BUBBLES: u32 = 1
+pub fn clone_value(mut rt: js.Rt, v: u64) -> u64 { if js.is_obj(v) { rt.throw_type("shim") } else { v } }

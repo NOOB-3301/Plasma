@@ -1,0 +1,181 @@
+/// `fetch`, `navigator.sendBeacon`, and the one door through which the driver's answers come in: `on_net`.
+namespace web
+
+const WAIT_FETCH: u32 = 1
+const WAIT_XHR: u32 = 2
+const WAIT_SOCKET: u32 = 3
+const WAIT_EVENTS: u32 = 4
+
+/// Notes that `v` waits for answers to command `id`.
+pub fn wait_for(mut rt: js.Rt, id: u32, kind: u32, v: u64, background: bool) {
+    let h: u32 = rt.persist(v)
+    rt.page.io.pending.push(page.Pending { id, kind, held: h, background })
+}
+/// Forgets command `id`; `tell` also asks the driver to stop it. False when nobody waited.
+pub fn drop_pending(mut rt: js.Rt, id: u32, tell: bool) -> bool {
+    for i in 0..rt.page.io.pending.len() {
+        let p: page.Pending = rt.page.io.pending[i]
+        if p.id != id { continue }
+        rt.release(p.held)
+        let _p = try rt.page.io.pending.remove(i)
+        if tell { rt.page.out.push(.Abort(id)) }
+        return true
+    }
+    false
+}
+/// Requests that hold up "the page has settled": not sockets or event streams.
+pub fn busy_requests(p: page.Page) -> u64 {
+    let n: u64 = 0
+    for x in p.io.pending { if !x.background { n += 1 } }
+    n
+}
+
+/// The driver's answer to a `Fetch` or `SocketOpen` command. `id` is the command's; the ids inside `ev` don't matter.
+/// Events for a command nobody waits for any more are dropped. Runs the scripts and promise jobs that follow.
+pub fn on_net(mut rt: js.Rt, id: u32, move ev: net.Event) {
+    let kind: u32 = 0
+    let v: u64 = js.UNDEF
+    for p in rt.page.io.pending { if p.id == id { kind = p.kind; v = rt.held_value(p.held) } }
+    if kind == 0 { return }
+    let mark: u64 = rt.root_mark()
+    rt.root(v)
+    match kind {
+        WAIT_FETCH => { fetch_event(mut rt, id, v, move ev) }
+        WAIT_XHR => { xhr_event(mut rt, id, v, move ev) }
+        WAIT_SOCKET => { socket_event(mut rt, id, v, move ev) }
+        _ => { events_event(mut rt, id, v, move ev) }
+    }
+    if rt.depth == 0 { rt.run_jobs() }
+    rt.unroot_to(mark)
+}
+
+/// Puts a failed request on the console, as browsers do.
+pub fn log_failure(mut rt: js.Rt, url: str, text: str) {
+    let at_ms: f64 = rt.page.now()
+    rt.page.console.push(page.ConsoleLine { level: .Error, text: "Failed to load resource: $text", url: url.clone(), at_ms })
+}
+
+// ---- fetch
+
+// Slots of a running fetch, a plain array: 0 promise, 1 signal, 2 its closure, 3 body, 4 id, 5 url
+pub fn fetch(mut rt: js.Rt, a: js.Args) -> u64 {
+    if a.n < 1 { return rejected_type(mut rt, "Failed to execute 'fetch' on 'Window': 1 argument required, but only 0 present.") }
+    let p: u64 = rt.proto(rt.page.io.class0 + IO_REQUEST)
+    let r: u64 = request_build(mut rt, p, rt.arg(a, 0), rt.arg(a, 1), "execute 'fetch' on 'Window'")
+    if r == js.EXC { return rejected_now(mut rt) }
+    let out: u64 = rt.new_promise()
+    rt.root(out)
+    let sig: u64 = io_get(rt, r, RQ_SIGNAL)
+    if sig != js.UNDEF && signal_aborted(rt, sig) { rt.reject_promise(out, signal_reason(rt, sig)); return out }
+    let f: u64 = rt.new_array([out, sig, js.UNDEF, js.UNDEF, js.int(0), io_get(rt, r, RQ_URL)])
+    rt.root(f)
+    if sig != js.UNDEF { let g: u64 = rt.closure("%fetch.abort", 0, fetch_aborted, f, js.UNDEF); put_at(mut rt, f, 2, g); signal_add(mut rt, sig, g) }
+    let b: u64 = io_get(rt, r, 0)
+    if at(rt, b, BD_STREAM) != js.UNDEF {
+        // A streamed body is collected first: the request goes out when it's whole.
+        let whole: u64 = body_read(mut rt, b, AS_BYTES, js.UNDEF, "'fetch' on 'Window'")
+        let d: u64 = rt.new_array([f, r])
+        rt.on_settled(whole, "fetch.body", fetch_body_ready, fetch_body_failed, d)
+        return out
+    }
+    fetch_send(mut rt, f, r, at(rt, b, BD_BUF))
+    out
+}
+priv fn fetch_body_ready(mut rt: js.Rt, a: js.Args) -> u64 {
+    let d: u64 = rt.data(a, 0)
+    if rt.promise_state(at(rt, at(rt, d, 0), 0)) == PENDING { fetch_send(mut rt, at(rt, d, 0), at(rt, d, 1), rt.arg(a, 0)) }
+    js.UNDEF
+}
+priv fn fetch_body_failed(mut rt: js.Rt, a: js.Args) -> u64 { let e: u64 = rt.new_error(js.C_TYPE_ERROR, "Failed to fetch"); rt.reject_promise(at(rt, at(rt, rt.data(a, 0), 0), 0), e); js.UNDEF }
+
+priv fn fetch_send(mut rt: js.Rt, f: u64, r: u64, body: u64) {
+    let url: str = rt.to_utf8(io_get(rt, r, RQ_URL))
+    let null_body: bool = body_is_null(rt, io_get(rt, r, 0))
+    if url.starts_with("blob:") { fetch_blob(mut rt, f, r, url); return }
+    let q: net.Request = rt.page.request(url.clone(), .Fetch)
+    q.method = rt.to_utf8(io_get(rt, r, RQ_METHOD))
+    q.headers = headers_list(mut rt, io_get(rt, r, 1))
+    if !null_body { q.body = .Some(if body == js.UNDEF { [] } else { copy_bytes(rt, bytes_in(rt, body) ?? (0, 0, 0)) }) }
+    q.mode = match rt.to_utf8(io_get(rt, r, RQ_MODE)) { "no-cors" => .NoCors, "same-origin" => .SameOrigin, _ => .Cors }
+    q.credentials = match rt.to_utf8(io_get(rt, r, RQ_CREDENTIALS)) { "omit" => .Omit, "include" => .Include, _ => .SameOrigin }
+    q.redirect = match rt.to_utf8(io_get(rt, r, RQ_REDIRECT)) { "error" => .Error, "manual" => .Manual, _ => .Follow }
+    q.cache = match rt.to_utf8(io_get(rt, r, RQ_CACHE)) { "no-store" => .NoStore, "reload" => .Reload, "no-cache" => .NoCache, "force-cache" => .ForceCache, "only-if-cached" => .OnlyIfCached, _ => .Default }
+    if rt.str_len(io_get(rt, r, RQ_REFERRER)) == 0 { q.referrer_policy = .NoReferrer }
+    else { if net.referrer_policy_parse(rt.to_utf8(io_get(rt, r, RQ_POLICY))) is .Some(p) { q.referrer_policy = p } }
+    if rt.str_len(io_get(rt, r, RQ_INTEGRITY)) > 0 { rt.page.unsupported("fetch integrity") }
+    let id: u32 = rt.page.next_id()
+    put_at(mut rt, f, 4, js.uint(id.to_u64()))
+    wait_for(mut rt, id, WAIT_FETCH, f, false)
+    rt.page.out.push(.Fetch { id, req: move q })
+}
+priv fn fetch_blob(mut rt: js.Rt, f: u64, r: u64, url: str) {
+    let v: u64 = blob_url_value(rt, url)
+    if v == js.UNDEF || !rt.str_is(io_get(rt, r, RQ_METHOD), "GET") { fetch_reject(mut rt, f); return }
+    let w: (u64, u64, u64) = blob_bytes(rt, v)
+    let h: net.Headers = net.Headers.new()
+    h.append("Content-Type", blob_type(mut rt, v))
+    h.append("Content-Length", "${w.2}")
+    let b: u64 = body_of_bytes(mut rt, copy_bytes(rt, w))
+    let hv: u64 = headers_object(mut rt, h, GUARD_IMMUTABLE)
+    let resp: u64 = response_new(mut rt, b, hv, 200, "OK", url, "basic", false)
+    fetch_detach(mut rt, f)
+    rt.resolve_promise(at(rt, f, 0), resp)
+}
+priv fn fetch_reject(mut rt: js.Rt, f: u64) { let e: u64 = rt.new_error(js.C_TYPE_ERROR, "Failed to fetch"); fetch_detach(mut rt, f); rt.reject_promise(at(rt, f, 0), e) }
+priv fn fetch_detach(mut rt: js.Rt, f: u64) { if at(rt, f, 1) != js.UNDEF { signal_remove(mut rt, at(rt, f, 1), at(rt, f, 2)) } }
+priv fn fetch_aborted(mut rt: js.Rt, a: js.Args) -> u64 {
+    let f: u64 = rt.data(a, 0)
+    let why: u64 = signal_reason(rt, at(rt, f, 1))
+    let _was: bool = drop_pending(mut rt, js.as_int(at(rt, f, 4)).to_u32(), true)
+    rt.reject_promise(at(rt, f, 0), why)
+    if at(rt, f, 3) != js.UNDEF { body_end(mut rt, at(rt, f, 3), .Some(why)) }
+    js.UNDEF
+}
+priv fn fetch_event(mut rt: js.Rt, id: u32, f: u64, move ev: net.Event) {
+    match move ev {
+        .Head(h) => {
+            let null_body: bool = h.status == 204 || h.status == 205 || h.status == 304 || h.kind is .OpaqueRedirect || h.kind is .Opaque
+            let b: u64 = if null_body { body_null(mut rt) } else { body_arriving(mut rt, id) }
+            rt.root(b)
+            if !null_body { put_at(mut rt, f, 3, b) }
+            let opaque: bool = h.kind is .Opaque || h.kind is .OpaqueRedirect
+            let hv: u64 = headers_object(mut rt, if opaque { net.Headers.new() } else { h.headers }, GUARD_IMMUTABLE)
+            let kind: str = match h.kind { .Basic => "basic", .Cors => "cors", .Opaque => "opaque", .OpaqueRedirect => "opaqueredirect" }
+            let url: str = if opaque && h.kind is .Opaque { "" } else { h.url[0..h.url.find("#") catch { _ => h.url.len() }] }
+            let r: u64 = response_new(mut rt, b, hv, if opaque { 0 } else { h.status.to_u32() }, if opaque { "" } else { h.status_text.clone() }, url, kind, h.redirected && !opaque)
+            rt.resolve_promise(at(rt, f, 0), r)
+        }
+        .Data { bytes, .. } => { if at(rt, f, 3) != js.UNDEF { body_data(mut rt, at(rt, f, 3), move bytes) } }
+        .Done(_) => {
+            let _was: bool = drop_pending(mut rt, id, false)
+            fetch_detach(mut rt, f)
+            if at(rt, f, 3) != js.UNDEF { body_end(mut rt, at(rt, f, 3), .None) }
+        }
+        .Failed { text, .. } => {
+            let _was: bool = drop_pending(mut rt, id, false)
+            log_failure(mut rt, rt.to_utf8(at(rt, f, 5)), text)
+            if at(rt, f, 3) != js.UNDEF { fetch_detach(mut rt, f); let e: u64 = rt.new_error(js.C_TYPE_ERROR, "network error"); body_end(mut rt, at(rt, f, 3), .Some(e)) }
+            else { fetch_reject(mut rt, f) }
+        }
+        _ => {}
+    }
+}
+
+/// `navigator.sendBeacon(url, data)`: a POST nobody hears back from.
+pub fn send_beacon(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "sendBeacon' on 'Navigator") { return js.EXC }
+    let .Some(t) = rt.to_text(rt.arg(a, 0)) else { return js.EXC }
+    let .Some(url) = rt.page.resolve(t) else { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported.") }
+    if !url.starts_with("http") { return rt.throw_type("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).") }
+    let .Some(b) = body_from(mut rt, rt.arg(a, 1), "execute 'sendBeacon' on 'Navigator'") else { return js.EXC }
+    let q: net.Request = rt.page.request(move url, .Ping)
+    q.method = "POST"
+    q.background = true
+    q.credentials = .Include
+    let buf: u64 = at(rt, b.0, BD_BUF)
+    q.body = .Some(if buf == js.UNDEF { [] } else { copy_bytes(rt, bytes_in(rt, buf) ?? (0, 0, 0)) })
+    if b.1 != js.UNDEF { q.headers.append("Content-Type", rt.to_utf8(b.1)); if !net.is_cors_safe_header("content-type", rt.to_utf8(b.1)) { q.mode = .Cors } }
+    let id: u32 = rt.page.next_id()
+    rt.page.out.push(.Fetch { id, req: move q })
+    js.TRUE
+}
