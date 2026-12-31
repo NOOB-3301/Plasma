@@ -1,5 +1,6 @@
+/// The web's JavaScript interfaces over a `page.Page`.
 Package {
     name: "web"
     caps: []
-    deps: [Dep { name: "js" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "netbase" }]
+    deps: [Dep { name: "js" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "layout" }, Dep { name: "raster" }, Dep { name: "netbase" }]
 }

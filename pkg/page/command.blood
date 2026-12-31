@@ -1,0 +1,43 @@
+/// What scripts ask of the outside. Natives push these on `Page.out`; the driver takes them after each turn, does the
+/// work and answers through `web.on_*` with the command's id.
+namespace page
+
+pub enum Command {
+    /// Give `req` to the network loop. Answers: `web.on_response_head`, `on_response_data`, `on_response_done`, or
+    /// `on_response_failed`. The driver fills in `context` and `initiator`.
+    Fetch { id: u64, req: net.Request }
+    /// Nobody wants request or socket `id` any more. No answer is expected.
+    Abort { id: u64 }
+    /// Answers: `web.on_ws_open`, any number of `on_ws_message`, then `on_ws_close`.
+    WsOpen { id: u64, url: str, protocols: Vec<str> }
+    WsSend { id: u64, text: bool, bytes: Vec<u8> }
+    /// Start the closing handshake. `code` 0 sends none.
+    WsClose { id: u64, code: u16, reason: str }
+    /// A script put a `<script>` in the page. Load it (`req`), or for an inline module take `source`; then
+    /// `web.run_loaded_script` or `web.on_load_failed`. `ordered` ones run in the order they were asked for.
+    Script { id: u64, node: u32, req: net.Request, module: bool, ordered: bool, source: Option<str> }
+    /// A `<link rel=stylesheet>` (`rule` 0) or an `@import`. Answer with `web.on_style` or `web.on_load_failed`.
+    Style { id: u64, node: u32, rule: u32, req: net.Request }
+    /// Answer with `web.on_image` or `web.on_load_failed`. `node` may be detached (`new Image()`).
+    Image { id: u64, node: u32, req: net.Request }
+    /// A web font some text wants; `face` is its number in `fonts`. Answer with `web.on_font`.
+    Font { id: u64, face: u32, req: net.Request }
+    /// `modulepreload` and `preload` links: only worth warming the cache.
+    Preload { id: u64, node: u32, req: net.Request }
+    /// Leave this document. `replace` keeps the number of history entries.
+    Navigate { req: net.Request, replace: bool }
+    Reload
+    /// `history.go(delta)`. For an entry of this document call `web.on_traverse`, else load its address.
+    Traverse(i32)
+    /// `window.open` or a link with a target: another tab.
+    OpenTab { req: net.Request, name: str, opener: bool }
+    CloseTab
+    /// A link with `download`, or a blob a script saves. `bytes` is there when no request is needed.
+    Download { req: net.Request, name: str, bytes: Option<Vec<u8>> }
+    /// `document.cookie = text`, already applied to `Page.cookies`.
+    SetCookie { url: str, text: str }
+    /// localStorage changed: other tabs of the origin take the value and call `web.on_storage`.
+    StorageChanged { key: Option<str>, old: Option<str>, new: Option<str> }
+    /// An `<input type=file>` was clicked.
+    ChooseFiles { node: u32 }
+}

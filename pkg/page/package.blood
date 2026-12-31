@@ -1,5 +1,5 @@
 Package {
     name: "page"
     caps: []
-    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "netbase" }]
+    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "netbase" }]
 }

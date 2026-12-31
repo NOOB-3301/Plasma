@@ -1,6 +1,244 @@
-/// One tab's plain data. JavaScript, layout and the agent commands all read and write it.
+/// One tab's plain data. JavaScript bindings, the driver and the agent commands all read and write it.
+///
+/// Nothing here runs scripts or does I/O. What a script asks of the outside goes to `out`, and the driver answers
+/// by calling the `web` function named beside the command. Numbers called `handle` are values held in the
+/// JavaScript engine (`rt.persist`); 0xFFFF_FFFF is none.
 namespace page
+
+pub const NO_HANDLE: u32 = 0xFFFF_FFFF
 
 pub struct Page {
     pub doc: dom.Doc
+    pub styles: css.Styles = css.Styles.new()
+    pub tree: layout.Tree = layout.Tree.new()
+    pub fonts: raster.Fonts = raster.Fonts.new(raster.Settings.host())
+    /// Viewport and media features. Change it, then call `web.on_viewport_changed`.
+    pub env: css.Env = css.Env {}
+    initial: css.Computed = css.Computed.initial()
+    // Address and state of the document
+    pub url: str = "about:blank"           // kept equal to `doc.url`; set both with `set_url`
+    pub base: str = ""                     // of the first <base href>, "" = the document's own address
+    pub referrer: str = ""
+    pub ready: Ready = .Loading
+    pub visible: bool = true
+    pub focused: bool = true
+    pub online: bool = true
+    pub history: History = History {}
+    pub cookies: net.CookieJar = net.CookieJar.new() // a copy the driver refreshes; scripts write to it and to `out`
+    pub user_agent: str = net.user_agent()
+    pub languages: Vec<str> = ["en-US", "en"]
+    pub local: Storage = Storage {}
+    pub session: Storage = Storage {}
+    pub clipboard: str = ""
+    // What happened, for the agent
+    pub console: Vec<ConsoleLine> = []
+    pub errors: Vec<PageError> = []
+    pub dialogs: Vec<Dialog> = []
+    pub dialog_answers: Vec<DialogAnswer> = [] // for the next dialogs, first one first
+    pub dialog_default: DialogAnswer = DialogAnswer {}
+    pub missing: Vec<str> = []             // unsupported features that scripts or the page asked for
+    // Work for the outside
+    pub out: Vec<Command> = []
+    // Work for later turns
+    pub clock: Clock = Clock.new()
+    pub timers: Vec<Timer> = []
+    pub frames: Vec<Frame> = []            // requestAnimationFrame callbacks waiting for the next frame
+    pub next_frame_ms: f64 = 0.0           // when that frame is due
+    pub endings: Vec<Ending> = []          // transitionend and animationend events to come
+    /// Bookkeeping of `web`'s own files, and of those that talk to the network.
+    pub web: Web = Web {}
+    pub io: Io = Io {}
 }
+
+@derive(Copy, Eq, Show)
+pub enum Ready { Loading, Interactive, Complete }
+
+@derive(Copy, Eq, Show)
+pub enum Level { Debug, Log, Info, Warn, Error }
+
+pub struct ConsoleLine {
+    pub level: Level
+    pub text: str
+    pub url: str = ""      // where the call stood
+    pub line: u32 = 0
+    pub col: u32 = 0
+    pub at_ms: f64 = 0.0
+    pub repeats: u32 = 1   // equal lines in a row are counted, not kept
+}
+
+/// An error nobody caught.
+pub struct PageError {
+    pub text: str          // `TypeError: x is not a function`
+    pub stack: str = ""
+    pub url: str = ""
+    pub line: u32 = 0
+    pub col: u32 = 0
+    pub in_promise: bool = false
+    pub at_ms: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum DialogKind { Alert, Confirm, Prompt, BeforeUnload }
+
+pub struct Dialog {
+    pub kind: DialogKind
+    pub message: str
+    pub default_text: str = ""
+    pub accepted: bool
+    pub answer: str = ""
+}
+
+/// How `confirm` and `prompt` are answered: scripts can't wait, so the answer is chosen beforehand.
+pub struct DialogAnswer {
+    pub accept: bool = false
+    pub text: Option<str> = .None   // for `prompt`; none answers its default text
+}
+
+/// One step of the tab's history. `document` tells entries of one loaded document from others.
+pub struct HistoryEntry {
+    pub url: str
+    pub title: str = ""
+    pub state: Vec<u8> = []        // `history.state` in the form of `web.pack`; empty is null
+    pub document: u32 = 0
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+}
+
+pub struct History {
+    pub entries: Vec<HistoryEntry> = []
+    pub at: u32 = 0
+    pub document: u32 = 0          // the number of the document that is loaded now
+    pub manual_scroll: bool = false
+}
+
+/// localStorage or sessionStorage of the page's origin.
+pub struct Storage {
+    pub items: Map<str, str> = Map.new()
+    pub version: u64 = 0           // raised by every change
+    pub used: u64 = 0              // UTF-8 bytes of keys and values
+}
+
+/// `real_ns` never goes back; tests may hold the page's time still or push it on.
+pub struct Clock {
+    pub start_ns: u64
+    /// Unix time of `start_ns`. The driver sets it, because reading the wall clock is I/O.
+    pub origin_ms: f64 = 1767225600000.0
+    pub ahead_ms: f64 = 0.0
+    pub held_at: Option<f64> = .None
+}
+pub fn Clock.new() -> Clock { Clock { start_ns: std.perf.now_ns() } }
+
+pub struct Timer {
+    pub id: u32
+    pub at: f64                    // page time in ms
+    pub seq: u32                   // equal times run in this order
+    pub every: f64 = -1.0          // setInterval's period
+    pub level: u32 = 0             // nested timeouts wait at least 4 ms from the fifth on
+    pub kind: TimerKind = .Script
+    pub callback: u32 = NO_HANDLE
+    pub args: u32 = NO_HANDLE      // an array
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimerKind { Script, Idle, Task }
+
+@derive(Copy)
+pub struct Frame { pub id: u32, pub callback: u32 }
+
+pub struct Ending { pub at: f64, pub node: u32, pub gen: u16, pub name: str, pub animation: bool, pub elapsed: f64, pub pseudo: str }
+
+pub fn Page.new(move url: str) -> Page {
+    let p = Page { doc: dom.Doc.new() }
+    p.set_url(url)
+    p.history.entries.push(HistoryEntry { url: move url })
+    p
+}
+
+pub fn Page.set_url(mut p: Page, url: str) {
+    p.url = url.clone()
+    p.doc.url = url.clone()
+}
+
+/// Commands of all kinds and pending requests share one row of numbers.
+pub fn Page.next_id(mut p: Page) -> u64 { p.io.next_id += 1; p.io.next_id - 1 }
+
+/// Milliseconds since the page's time origin, as `performance.now()` has it.
+pub fn Page.now(p: Page) -> f64 {
+    if p.clock.held_at is .Some(t) { return t }
+    ((std.perf.now_ns() - p.clock.start_ns) / 1000).to_f64() / 1000.0 + p.clock.ahead_ms
+}
+
+/// Notes a feature Plasma lacks, once. The caller then behaves as a browser without the feature would.
+pub fn Page.unsupported(mut p: Page, name: str) { if !p.missing.contains(name) { p.missing.push(name.clone()) } }
+
+/// The address relative ones start from.
+pub fn Page.base_url(p: Page) -> str { if p.base != "" { p.base.clone() } else { p.url.clone() } }
+
+/// `text` as an absolute address; none when it isn't one.
+pub fn Page.resolve(p: Page, text: str) -> Option<str> {
+    let base = net.url_parse(p.base_url())
+    let u = if base is .Some(b) { net.url_resolve(b, text) } else { net.url_parse(text) }
+    if u is .Some(x) { .Some(net.url_get(x, .Href)) } else { .None }
+}
+
+/// A request for something this document uses, with the document as its referrer.
+pub fn Page.request(p: Page, move url: str, dest: net.Dest) -> net.Request {
+    let r = net.Request.new(move url)
+    r.dest = dest
+    r.mode = match dest { .Document => .Navigate, .Fetch | .Xhr | .Font | .EventSource => .Cors, _ => .NoCors }
+    r.credentials = match dest { .Fetch | .Font => .SameOrigin, _ => .Include }
+    r.page = p.url.clone()
+    r
+}
+
+// ---- Style and layout on demand
+
+/// Brings styles, boxes and positions up to date. Cheap when nothing changed.
+pub fn Page.refresh(mut p: Page) {
+    p.refresh_styles()
+    if !p.tree.is_stale(p.doc, p.env.width, p.env.height) { return }
+    p.tree.update(mut p.doc, p.styles, mut p.fonts, p.env.width, p.env.height)
+    if p.tree.unsupported.len() > 0 {
+        for s in std.mem.take(mut p.tree.unsupported) { p.unsupported(s) }
+    }
+    if p.fonts.unsupported.len() > 0 { for s in std.mem.take(mut p.fonts.unsupported) { p.unsupported(s) } }
+    p.web.laid_out += 1
+}
+
+/// Styles alone, for `getComputedStyle` values that don't depend on layout.
+pub fn Page.refresh_styles(mut p: Page) {
+    if p.web.sheets_stale { p.collect_sheets() }
+    p.styles.update(mut p.doc, p.env)
+    if p.styles.changes.len() > 0 {
+        p.tree.restyled(mut p.doc, p.styles)
+        if p.styles.started.len() > 0 { p.note_endings() }
+    }
+}
+
+/// Transitions jump to their end; their events still come when they would have.
+priv fn Page.note_endings(mut p: Page) {
+    let now = p.now()
+    for s in std.mem.take(mut p.styles.started) {
+        let total = s.duration_ms * s.iterations
+        if !(s.delay_ms + total < 1.0e9) { continue }
+        let gen = p.doc.nodes[s.node].gen
+        let pseudo = match s.pseudo { .Before => "::before", .After => "::after", _ => "" }
+        p.endings.push(Ending { at: now + s.delay_ms + total, node: s.node, gen, name: s.name.clone(), animation: s.animation, elapsed: total / 1000.0, pseudo })
+    }
+}
+
+/// Runs a layout query with what it needs beside the tree. Call `refresh` first.
+pub fn Page.rect_of(mut p: Page, n: u32) -> layout.Rect {
+    p.tree.bounding_rect(layout.env(p.doc, p.styles, p.initial), n)
+}
+pub fn Page.rects_of(mut p: Page, n: u32) -> Vec<layout.Rect> { p.tree.client_rects(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.offset_rect(p: Page, n: u32) -> layout.Rect { p.tree.offset_rect(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.offset_parent(p: Page, n: u32) -> u32 { p.tree.offset_parent(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.client_rect(p: Page, n: u32) -> layout.Rect { p.tree.client_rect(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.scroll_size(mut p: Page, n: u32) -> (f32, f32) { p.tree.scroll_size(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.max_scroll(mut p: Page, n: u32) -> (f32, f32) { p.tree.max_scroll(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.scroll_parent(p: Page, n: u32) -> u32 { p.tree.scroll_parent(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.hit(mut p: Page, x: f32, y: f32) -> u32 { p.tree.hit(layout.env(p.doc, p.styles, p.initial), x, y) }
+pub fn Page.topmost_at_center(mut p: Page, n: u32) -> u32 { p.tree.topmost_at_center(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.is_visible(mut p: Page, n: u32) -> bool { p.tree.is_visible(layout.env(p.doc, p.styles, p.initial), n) }
+pub fn Page.text_rects(mut p: Page, n: u32, from: u64, to: u64) -> Vec<layout.Rect> { p.tree.text_rects(layout.env(p.doc, p.styles, p.initial), n, from, to) }

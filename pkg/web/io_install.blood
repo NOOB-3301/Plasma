@@ -1,0 +1,18 @@
+/// The bindings that talk to the network register here, from class number `W_IO` on.
+namespace web
+
+pub fn install_io(mut rt: js.Rt) { let _: u64 = rt.classes.len() }
+
+/// The `File` object of a chosen file.
+pub fn file_object(mut rt: js.Rt, f: dom.File) -> u64 {
+    let _: str = f.name.clone()
+    rt.page.unsupported("File")
+    js.NULL
+}
+
+/// The files a `FormData` built for `form` holds are a matter of `dom.form_entries`; this makes the object.
+pub fn form_data_object(mut rt: js.Rt, entries: Vec<dom.Entry>) -> u64 {
+    let _: u64 = entries.len()
+    rt.page.unsupported("FormData")
+    js.NULL
+}

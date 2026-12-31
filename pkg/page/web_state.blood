@@ -1,0 +1,161 @@
+/// Bookkeeping of the JavaScript bindings: observers, custom elements, stylesheets in use, focus of the user.
+namespace page
+
+pub struct Web {
+    /// By native function number less `meta_base`: which attribute or field a table-driven accessor stands for.
+    pub meta: Vec<u32> = []
+    pub meta_base: u32 = 0
+    pub edits: u64 = 0                 // with `doc.epoch`, tells live lists when to look again
+    pub laid_out: u64 = 0              // layouts done
+    pub keys: Vec<u32> = []            // hidden property names, see `web/core.blood`
+    pub atoms: Vec<u32> = []           // JavaScript atom -> DOM atom + 1, for names that never go away
+    pub selectors: css.SelectorCache = css.SelectorCache.new()
+    pub current_script: u32 = 0
+    pub current_event: u32 = NO_HANDLE
+    pub dispatching: u32 = 0
+    pub last_node: u32 = 0             // sequence for ids that need no meaning
+    // Observers
+    pub mutation: Vec<MutationObserver> = []
+    pub mutation_due: bool = false     // the microtask that delivers records is queued
+    pub resize: Vec<ResizeObserver> = []
+    pub resize_left: u64 = 0           // targets watched
+    pub crossing: Vec<CrossingObserver> = []
+    pub crossing_left: u64 = 0
+    pub seen_layout: u64 = std.u64.MAX // what resize and crossing observers last looked at
+    pub seen_scroll: u64 = 0
+    pub scrolls: u64 = 0               // raised by every scroll
+    pub scrolled: Vec<u32> = []        // elements (or the document) whose `scroll` event is due
+    pub media: Vec<MediaWatch> = []
+    // Custom elements
+    pub custom: Vec<CustomDef> = []
+    pub custom_ids: Map<u32, u32> = Map.new()   // by DOM atom of the name
+    pub waiting: Map<str, u32> = Map.new()      // whenDefined promises
+    pub under_construction: Vec<u32> = []       // elements being upgraded
+    // Stylesheets
+    pub sheets: Vec<UsedSheet> = []             // of <style> and <link> elements
+    pub adopted: Vec<(u32, Vec<u32>)> = []      // document or shadow root -> sheets
+    pub sheets_stale: bool = false
+    pub loads: Vec<Load> = []                   // what was asked of `out` and has not been answered
+    pub images: Map<u32, ImageInfo> = Map.new() // by element
+    // Forms and user input
+    pub top_layer: Vec<u32> = []                // open modal dialogs and popovers, last one on top
+    pub returns: Map<u32, str> = Map.new()      // dialog.returnValue
+    pub focus_value: str = ""                   // value of the focused text box when it was last committed
+    pub commit_node: u32 = 0
+    pub storage_objects: [u32; 2] = [NO_HANDLE, NO_HANDLE]
+    pub marks: Vec<Mark> = []                   // performance.mark and measure
+}
+
+pub struct MutationObserver {
+    pub object: u32 = NO_HANDLE        // held while it watches something
+    pub callback: u32 = NO_HANDLE
+    pub records: u32 = NO_HANDLE       // an array, when some wait
+    pub watches: Vec<MutationWatch> = []
+}
+pub struct MutationWatch {
+    pub node: u32
+    pub gen: u16
+    pub children: bool
+    pub attributes: bool
+    pub text: bool
+    pub subtree: bool
+    pub old_attr: bool
+    pub old_text: bool
+    pub filter: Option<Vec<u32>> = .None
+}
+
+pub struct ResizeObserver { pub object: u32, pub callback: u32, pub targets: Vec<ResizeTarget> = [] }
+@derive(Copy)
+pub struct ResizeTarget { pub node: u32, pub gen: u16, pub border: bool, pub w: f32 = -1.0, pub h: f32 = -1.0 }
+
+pub struct CrossingObserver {
+    pub object: u32
+    pub callback: u32
+    pub root: u32 = 0
+    pub margins: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub in_percent: [bool; 4] = [false, false, false, false]
+    pub thresholds: Vec<f64> = [0.0]
+    pub targets: Vec<CrossingTarget> = []
+}
+@derive(Copy)
+pub struct CrossingTarget { pub node: u32, pub gen: u16, pub step: i32 = -1 }
+
+pub struct MediaWatch { pub object: u32, pub cond: css.Cond, pub text: str, pub on: bool }
+
+pub struct CustomDef {
+    pub name: str
+    pub atom: u32                      // the element's DOM name
+    pub ctor: u32                      // handles
+    pub connected: u32 = NO_HANDLE
+    pub disconnected: u32 = NO_HANDLE
+    pub adopted: u32 = NO_HANDLE
+    pub changed: u32 = NO_HANDLE
+    pub observed: Vec<u32> = []        // DOM atoms
+    pub form_associated: bool = false
+}
+
+@derive(Copy)
+pub struct UsedSheet { pub node: u32, pub sheet: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum LoadKind { Script, Style, Image, Font, Preload }
+pub struct Load { pub id: u64, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "" }
+
+pub struct ImageInfo { pub url: str, pub width: u32 = 0, pub height: u32 = 0, pub done: bool = false, pub failed: bool = false }
+
+pub struct Mark { pub name: str, pub measure: bool, pub start: f64, pub duration: f64 = 0.0, pub detail: u32 = NO_HANDLE }
+
+// ---- Stylesheets
+
+/// The sheet of a `<style>` or `<link>` element, 0 when it has none.
+pub fn Page.sheet_of(p: Page, node: u32) -> u32 {
+    for s in p.web.sheets { if s.node == node { return s.sheet } }
+    0
+}
+
+/// Gives an element its stylesheet, in place of an earlier one.
+pub fn Page.set_sheet(mut p: Page, node: u32, move text: str, move url: str) -> u32 {
+    let media = p.doc.attr_or_empty(node, dom.names.MEDIA).to_owned()
+    p.drop_sheet(node)
+    let id = p.styles.add_sheet(mut p.doc, move text, node, move url, media)
+    p.web.sheets.push(UsedSheet { node, sheet: id })
+    p.web.sheets_stale = true
+    id
+}
+
+pub fn Page.drop_sheet(mut p: Page, node: u32) {
+    for i in 0..p.web.sheets.len() {
+        if p.web.sheets[i].node != node { continue }
+        let id = p.web.sheets[i].sheet
+        p.styles.rules.remove_sheet(id)
+        let _ = try p.web.sheets.swap_remove(i)
+        p.web.sheets_stale = true
+        return
+    }
+}
+
+/// Lists the sheets that apply, in tree order, adopted ones last.
+fn Page.collect_sheets(mut p: Page) {
+    p.web.sheets_stale = false
+    let all = p.sheets_in_order()
+    p.styles.use_sheets(mut p.doc, all)
+}
+
+pub fn Page.sheets_in_order(p: Page) -> Vec<u32> {
+    let list: Vec<UsedSheet> = p.web.sheets.clone()
+    list.sort_by { a, b => if a.node == b.node { Ordering.Equal } else if p.is_earlier(a.node, b.node) { Ordering.Less } else { Ordering.Greater } }
+    let out: Vec<u32> = []
+    for s in list { out.push(s.sheet) }
+    for (_, sheets) in p.web.adopted { for s in sheets { if !out.contains(s) { out.push(s) } } }
+    out
+}
+
+/// Tree order through shadow roots, good enough for sheets: a shadow tree counts where its host stands.
+priv fn Page.is_earlier(p: Page, a: u32, b: u32) -> bool {
+    let ra = p.doc.root_of(a)
+    let rb = p.doc.root_of(b)
+    if ra == rb { return p.doc.is_before(a, b) }
+    let x = if p.doc.kind(ra) == dom.Kind.ShadowRoot { p.doc.up(ra) } else { a }
+    let y = if p.doc.kind(rb) == dom.Kind.ShadowRoot { p.doc.up(rb) } else { b }
+    if x == y || p.doc.root_of(x) != p.doc.root_of(y) { ra < rb } else { p.doc.is_before(x, y) }
+}
