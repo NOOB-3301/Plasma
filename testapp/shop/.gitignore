@@ -1,3 +1,4 @@
 dist/
 .e2e/
 .e2e-bugs/
+.e2e-bench/

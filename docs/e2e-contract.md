@@ -16,7 +16,7 @@ those differ, they win.
 | Config | `engine: plasma({ app: { url } })` | `engine: web({ app: { url }, connect: { cdpEndpoint: () => 'ws://…' } })` |
 | We write | about 25 methods with plain JSON shapes | a large part of the Chrome DevTools Protocol, isolated worlds included |
 | Who finds, waits, clicks | our browser, in one call each | their page scripts, many round trips per action |
-| `import { test } from '@e2e-dev/web'` | users change it to our package | works unchanged |
+| Tests that `import { test } from '@e2e-dev/web'` | run unchanged; `test` is the same object, only its types name `web()` | run unchanged |
 
 **Use the own engine.** `web()` injects roughly 50 page helpers (`packages/dom/src/in-page`) that read
 prototype getters, shadow roots, animations and layout; all of that must be exact for the CDP route to work,
@@ -329,7 +329,21 @@ test('refunds an order', async ({ screen }) => {
   3 infrastructure (`ENGINE_FAILURE`, `APP_UNREACHABLE`), 4 a runner bug, 130 interrupted.
 - **Reporters**: `list`, `dot`, `line`, `json` (stdout), `junit`, `markdown`, `ctrf`; output in `.e2e/` with `trace.md` for each failed test.
 
-## 10. Order of work
+## 10. A small working example
+
+`testapp/shop/e2e/jsdom-engine.ts` fills in this contract in about 270 lines over jsdom, and the 27 shop tests pass on it with e2e
+0.27.0-beta.2: `npx e2e run --target jsdom` in `testapp/shop`. It is a check of the tests and of this page, not a browser: it has no layout.
+Learned from running it:
+
+- The runner refuses a handle whose groups are not whole at launch, and an `extend` member with a core name.
+- `--output` must lie inside the project.
+- The `chromium` target downloads its browser on the first run if there is none; `e2e doctor` tells beforehand.
+- React Router compares a link with the **rendered** location. A second click in the same few milliseconds, before React has committed the first
+  navigation, replaces the history entry instead of adding one. A very fast browser will meet this more often than Chromium: returning from `perform` after the
+  resulting render, not just after the event, keeps us like the others.
+- `useMutation().isPending` shows only after a render. Two clicks of a `doubleTap` arrive before it, here as in Chromium's own fast double clicks.
+
+## 11. Order of work
 
 1. `start`, `launch`, `dispose`, `navigate`, `locate`, `perform` with `tap`, `fill`, `press`, `check`, `uncheck`, `selectOption`, `screens`, `logs`, `errors`.
    That runs most of `testapp/shop/e2e`.
