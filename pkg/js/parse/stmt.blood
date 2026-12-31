@@ -1,0 +1,518 @@
+/// Statements.
+namespace js.parse
+
+/// Ends a statement: a `;`, or a place where one may be left out.
+@inline
+priv fn semicolon(mut p: Parser) fails { Stop } {
+    if p.t.k == .Semi { return next(mut p)? }
+    if p.t.nl || p.t.k == .RBrace || p.t.k == .Eof { return }
+    fail unexpected(mut p)
+}
+
+/// A statement or declaration at the top of a script, module or function body.
+priv fn list_item(mut p: Parser) -> u32 fails { Stop } { item(mut p, false)? }
+
+priv fn item(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
+    match p.t.k {
+        .Function => function_decl(mut p, in_block, false)?,
+        .Class => class_decl(mut p, false)?,
+        .Const => {
+            let n = declaration(mut p, .Const)?
+            semicolon(mut p)?
+            n
+        }
+        .Ident => {
+            if p.t.name == N_LET && !p.t.esc && starts_let(mut p) {
+                let n = declaration(mut p, .Let)?
+                semicolon(mut p)?
+                return n
+            }
+            if at_word(p, N_ASYNC) && starts_async_fn(mut p) { return function_decl(mut p, in_block, false)? }
+            statement_in(mut p, in_block)?
+        }
+        _ => statement_in(mut p, in_block)?,
+    }
+}
+
+/// Whether the word `let` starts a declaration.
+priv fn starts_let(mut p: Parser) -> bool {
+    peek(mut p).k is .Ident | .LBrack | .LBrace | .EscKw
+}
+
+priv fn starts_async_fn(mut p: Parser) -> bool {
+    let n = peek(mut p)
+    n.k == .Function && !n.nl
+}
+
+/// `var`, `let` or `const` and its declarators, without the `;`.
+priv fn declaration(mut p: Parser, kind: js.ast.VarKind) -> u32 fails { Stop } {
+    let start = p.t.start
+    next(mut p)?
+    let mark = p.tmp.len()
+    while true {
+        let at = p.t.start
+        let target = binding_target(mut p, if kind == .Var { .Var } else { .Lexical })?
+        let init: u32 = 0
+        if p.t.k == .Assign {
+            next(mut p)?
+            init = value(mut p)?
+        }
+        else if !(p.no_in && (p.t.k == .In || at_word(p, N_OF)) && p.tmp.len() == mark) {
+            // The heads of for-in and for-of loops need no value; anything else might.
+            if kind == .Const { fail stop(mut p, p.t.start, "Missing initializer in const declaration") }
+            if !(kind_of(p, target) is .Ident) { fail stop(mut p, p.t.start, "Missing initializer in destructuring declaration") }
+        }
+        let d = node(mut p, .Declarator, target, init, 0, 0, at)
+        p.tmp.push(d)
+        if p.t.k != .Comma { break }
+        next(mut p)?
+    }
+    let l = end_list(mut p, mark)
+    node(mut p, .VarDecl, kind.tag().to_u32(), l, 0, 0, start)
+}
+
+/// A function declaration, `async` included. `is_default` allows leaving the name out.
+priv fn function_decl(mut p: Parser, in_block: bool, is_default: bool) -> u32 fails { Stop } {
+    let start = p.t.start
+    let is_async = p.t.k == .Ident
+    if is_async { next(mut p)? }
+    next(mut p)?
+    let is_gen = p.t.k == .Star
+    if is_gen { next(mut p)? }
+    let name: u32 = N_DEFAULT
+    if !is_default || p.t.k != .LParen {
+        let n = binding_name(mut p, false)?
+        name = p.ast.nodes[n].a
+    }
+    let f = function_tail(mut p, FnOpts { name: name, start: start, is_async: is_async, is_gen: is_gen })?
+    let fi = p.ast.nodes[f].a
+    let n = node(mut p, .FunctionDecl, fi, 0, 0, 0, start)
+    if in_block && !p.cx.strict && !is_async && !is_gen { p.block_fns.push(n) }
+    n
+}
+
+priv fn class_decl(mut p: Parser, is_default: bool) -> u32 fails { Stop } {
+    let start = p.t.start
+    let c = class(mut p, true, is_default)?
+    node(mut p, .ClassDecl, c, 0, 0, 0, start)
+}
+
+priv fn statement(mut p: Parser) -> u32 fails { Stop } { statement_in(mut p, true)? }
+
+priv fn statement_in(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(mut p) }
+    let r = statement_at(mut p, in_block)?
+    p.depth -= 1
+    r
+}
+
+priv fn statement_at(mut p: Parser, in_block: bool) -> u32 fails { Stop } {
+    let start = p.t.start
+    match p.t.k {
+        .LBrace => block(mut p)?,
+        .Semi => {
+            next(mut p)?
+            node(mut p, .Empty, 0, 0, 0, 0, start)
+        }
+        .Var => {
+            let n = declaration(mut p, .Var)?
+            semicolon(mut p)?
+            n
+        }
+        .If => if_statement(mut p)?,
+        .For => for_statement(mut p)?,
+        .While => {
+            next(mut p)?
+            let cond = in_parens(mut p)?
+            let body = loop_body(mut p)?
+            node(mut p, .While, cond, 0, 0, body, start)
+        }
+        .Do => {
+            next(mut p)?
+            let body = loop_body(mut p)?
+            expect(mut p, .While)?
+            let cond = in_parens(mut p)?
+            if p.t.k == .Semi { next(mut p)? }
+            node(mut p, .DoWhile, cond, 0, 0, body, start)
+        }
+        .Return => {
+            if !p.cx.in_fn { fail stop(mut p, start, "Illegal return statement") }
+            next(mut p)?
+            let e: u32 = 0
+            if !(p.t.nl || (p.t.k is .Semi | .RBrace | .Eof)) { e = expression(mut p)? }
+            semicolon(mut p)?
+            node(mut p, .Return, e, 0, 0, 0, start)
+        }
+        .Break | .Continue => jump(mut p)?,
+        .Throw => {
+            next(mut p)?
+            if p.t.nl { fail stop(mut p, start, "Illegal newline after throw") }
+            let e = expression(mut p)?
+            semicolon(mut p)?
+            node(mut p, .Throw, e, 0, 0, 0, start)
+        }
+        .Try => try_statement(mut p)?,
+        .Switch => switch_statement(mut p)?,
+        .With => {
+            if p.cx.strict { fail stop(mut p, start, "Strict mode code may not include a with statement") }
+            next(mut p)?
+            let o = in_parens(mut p)?
+            let body = statement(mut p)?
+            node(mut p, .With, o, body, 0, 0, start)
+        }
+        .Debugger => {
+            next(mut p)?
+            semicolon(mut p)?
+            node(mut p, .Debugger, 0, 0, 0, 0, start)
+        }
+        .Function => {
+            fail stop(mut p, start, if p.cx.strict { "In strict mode code, functions can only be declared at top level or inside a block." } else { "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement." })
+        }
+        .Class => fail unexpected(mut p),
+        .Const => fail stop(mut p, start, "Lexical declaration cannot appear in a single-statement context"),
+        .Import => {
+            let k = peek(mut p).k
+            if k != .LParen && k != .Dot { fail stop(mut p, start, "Cannot use import statement outside a module") }
+            expression_statement(mut p)?
+        }
+        .Ident => {
+            if peek_colon(p) {
+                let t = p.t
+                check_name(mut p, t)?
+                next(mut p)?
+                if p.t.k == .Colon { return labeled(mut p, t, in_block)? }
+                // A comment stood between; carry on with the name as an expression.
+                let e = resume_expression(mut p, t)?
+                semicolon(mut p)?
+                return node(mut p, .ExprStmt, e, 0, 0, 0, start)
+            }
+            if p.t.name == N_LET && !p.t.esc && peek(mut p).k == .LBrack {
+                fail stop(mut p, start, "Lexical declaration cannot appear in a single-statement context")
+            }
+            if p.t.name == N_ASYNC && !p.t.esc && starts_async_fn(mut p) {
+                fail stop(mut p, start, "Async functions can only be declared at the top level or inside a block.")
+            }
+            expression_statement(mut p)?
+        }
+        _ => expression_statement(mut p)?,
+    }
+}
+
+priv fn expression_statement(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    let e = expression(mut p)?
+    semicolon(mut p)?
+    node(mut p, .ExprStmt, e, 0, 0, 0, start)
+}
+
+/// Whether a `:` comes after the current name, looking past blanks only.
+priv fn peek_colon(p: Parser) -> bool {
+    let i: u64 = p.t.end.to_u64()
+    while p.src[i] == ' ' || p.src[i] == '\t' || p.src[i] == '\n' || p.src[i] == '\r' { i += 1 }
+    p.src[i] == ':' || (p.src[i] == '/' && (p.src[i + 1] == '/' || p.src[i + 1] == '*'))
+}
+
+/// Goes on with an expression statement whose first token, the name `t`, was read to look past it.
+priv fn resume_expression(mut p: Parser, t: Tok) -> u32 fails { Stop } {
+    p.pos = t.end.to_u64()
+    p.t = t
+    expression(mut p)?
+}
+
+priv fn labeled(mut p: Parser, t: Tok, in_block: bool) -> u32 fails { Stop } {
+    let from: u64 = p.cx.labels.to_u64()
+    for i in from..p.labels.len() {
+        if p.labels[i].name == t.name {
+            let text = name_text(p, t.name)
+            fail stop(mut p, t.start, "Label '$text' has already been declared")
+        }
+    }
+    next(mut p)?
+    p.labels.push(Label { name: t.name })
+    let me = p.labels.len() - 1
+    let body: u32 = 0
+    if p.t.k == .For || p.t.k == .While || p.t.k == .Do {
+        // Every label directly around the loop names it.
+        let i = me + 1
+        while i > from && p.labels[i - 1].open {
+            i -= 1
+            p.labels[i].is_loop = true
+            p.labels[i].open = false
+        }
+        body = statement(mut p)?
+    }
+    else if p.t.k == .Function {
+        if p.cx.strict { fail stop(mut p, p.t.start, "In strict mode code, functions can only be declared at top level or inside a block.") }
+        if peek(mut p).k == .Star { fail stop(mut p, p.t.start, "Generators can only be declared at the top level or inside a block.") }
+        body = function_decl(mut p, in_block, false)?
+    }
+    else {
+        if !(p.t.k == .Ident && peek_colon(p)) { close_labels(mut p, from) }
+        body = statement_in(mut p, in_block)?
+    }
+    p.labels.truncate(me)
+    node(mut p, .Labeled, t.name, body, 0, 0, t.start)
+}
+
+/// The labels open so far turned out not to be directly around a loop.
+priv fn close_labels(mut p: Parser, from: u64) {
+    for i in from..p.labels.len() { p.labels[i].open = false }
+}
+
+priv fn name_text(p: Parser, id: u32) -> str {
+    let i: u64 = id.to_u64()
+    std.text.from_utf8_slice(p.pool.view_of()[p.pool_at[i].to_u64()..p.pool_at[i + 1].to_u64()]) ?? ""
+}
+
+priv fn jump(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    let is_break = p.t.k == .Break
+    next(mut p)?
+    let name: u32 = 0
+    if p.t.k == .Ident && !p.t.nl {
+        let t = p.t
+        check_name(mut p, t)?
+        name = t.name
+        let found = false
+        let is_loop = false
+        for i in p.cx.labels.to_u64()..p.labels.len() {
+            if p.labels[i].name == name {
+                found = true
+                is_loop = p.labels[i].is_loop
+            }
+        }
+        let text = name_text(p, name)
+        if !found { fail stop(mut p, t.start, "Undefined label '$text'") }
+        if !is_break && !is_loop { fail stop(mut p, start, "Illegal continue statement: '$text' does not denote an iteration statement") }
+        next(mut p)?
+    }
+    else if is_break {
+        if p.cx.loops == 0 && p.cx.switches == 0 { fail stop(mut p, start, "Illegal break statement") }
+    }
+    if !is_break && p.cx.loops == 0 { fail stop(mut p, start, "Illegal continue statement: no surrounding iteration statement") }
+    semicolon(mut p)?
+    node(mut p, if is_break { .Break } else { .Continue }, name, 0, 0, 0, start)
+}
+
+priv fn in_parens(mut p: Parser) -> u32 fails { Stop } {
+    expect(mut p, .LParen)?
+    let e = expression(mut p)?
+    expect(mut p, .RParen)?
+    e
+}
+
+priv fn loop_body(mut p: Parser) -> u32 fails { Stop } {
+    p.cx.loops += 1
+    let b = statement(mut p)?
+    p.cx.loops -= 1
+    b
+}
+
+/// `{ ... }`
+priv fn block(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    expect(mut p, .LBrace)?
+    let mark = p.tmp.len()
+    while p.t.k != .RBrace {
+        let s = item(mut p, true)?
+        p.tmp.push(s)
+    }
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    node(mut p, .Block, l, 0, 0, 0, start)
+}
+
+/// The branch of an `if`. In sloppy code a function there acts as if it had a block around it.
+priv fn branch(mut p: Parser) -> u32 fails { Stop } {
+    if p.t.k == .Function && !p.cx.strict {
+        let start = p.t.start
+        if peek(mut p).k == .Star { fail unexpected(mut p) }
+        let f = function_decl(mut p, true, false)?
+        let mark = p.tmp.len()
+        p.tmp.push(f)
+        let l = end_list(mut p, mark)
+        return node(mut p, .Block, l, 0, 0, 0, start)
+    }
+    statement(mut p)?
+}
+
+/// A whole `else if` ladder is read in one loop, so long ones don't nest.
+priv fn if_statement(mut p: Parser) -> u32 fails { Stop } {
+    let mark = p.tmp.len()
+    let last: u32 = 0
+    while true {
+        let start = p.t.start
+        next(mut p)?
+        let cond = in_parens(mut p)?
+        let then = branch(mut p)?
+        p.tmp.push(start)
+        p.tmp.push(cond)
+        p.tmp.push(then)
+        if p.t.k != .Else { break }
+        next(mut p)?
+        if p.t.k == .If { continue }
+        last = branch(mut p)?
+        break
+    }
+    let i = p.tmp.len()
+    while i > mark {
+        i -= 3
+        last = node(mut p, .If, p.tmp[i + 1], p.tmp[i + 2], last, 0, p.tmp[i])
+    }
+    p.tmp.truncate(mark)
+    last
+}
+
+priv fn for_statement(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    next(mut p)?
+    let is_await = false
+    if p.t.k == .Ident && p.t.name == N_AWAIT && !p.t.esc {
+        if !p.cx.in_async { fail unexpected(mut p) }
+        is_await = true
+        if p.module && !p.cx.in_fn { p.ast.has_tla = true }
+        next(mut p)?
+    }
+    expect(mut p, .LParen)?
+    let old_in = p.no_in
+    p.no_in = true
+    let init: u32 = 0
+    let lexical = false
+    let is_of = false
+    let at = p.t.start
+    if p.t.k == .Semi {}
+    else if p.t.k == .Var || p.t.k == .Const || (at_word(p, N_LET) && starts_let(mut p)) {
+        let kind: js.ast.VarKind = if p.t.k == .Var { .Var } else if p.t.k == .Const { .Const } else { .Let }
+        lexical = kind != .Var
+        init = declaration(mut p, kind)?
+        is_of = at_word(p, N_OF)
+        if p.t.k == .In || is_of {
+            let l = p.ast.nodes[init].b
+            if list_len(p, l) != 1 { fail stop(mut p, at, "Invalid left-hand side in for-loop: Must have a single binding.") }
+            let d = p.ast.nodes[list_at(p, l, 0)]
+            if d.b != 0 && (is_of || lexical || p.cx.strict || !(kind_of(p, d.a) is .Ident)) {
+                fail stop(mut p, at, if is_of { "for-of loop variable declaration may not have an initializer." } else { "for-in loop variable declaration may not have an initializer." })
+            }
+        }
+    }
+    else {
+        let first = p.t
+        let cover = p.cover
+        p.cover = NONE
+        let e = assign(mut p)?
+        is_of = at_word(p, N_OF)
+        if p.t.k == .In || is_of {
+            let nd = p.ast.nodes[e]
+            if is_of && first.k == .Ident && !first.esc {
+                if first.name == N_LET { fail stop(mut p, at, "The left-hand side of a for-of loop may not be 'let'.") }
+                if first.name == N_ASYNC && !is_await && nd.kind is .Ident && nd.d == 0 {
+                    fail stop(mut p, at, "The left-hand side of a for-of loop may not be 'async'.")
+                }
+            }
+            if (nd.kind is .Array | .Object) && nd.d == 0 {
+                p.cover = NONE
+                to_pattern(mut p, e, false)?
+            }
+            else { simple_target(mut p, e, at, if is_of { "Invalid left-hand side in for-loop" } else { "Invalid left-hand side in for-in loop" })? }
+            init = e
+        }
+        else {
+            if p.cover != NONE { fail cover_error(mut p) }
+            if p.t.k == .Comma { e = sequence(mut p, e)? }
+            init = node(mut p, .ExprStmt, e, 0, 0, 0, at)
+        }
+        if p.cover != NONE { fail cover_error(mut p) }
+        p.cover = cover
+    }
+    p.no_in = false
+    let n: u32 = 0
+    if is_of || p.t.k == .In {
+        if is_await && !is_of { fail unexpected(mut p) }
+        next(mut p)?
+        let o = if is_of { value(mut p)? } else { expression(mut p)? }
+        expect(mut p, .RParen)?
+        p.no_in = old_in
+        let body = loop_body(mut p)?
+        n = node(mut p, if is_of { .ForOf } else { .ForIn }, init, o, if is_await { 1 } else { 0 }, body, start)
+    }
+    else {
+        if is_await { fail unexpected(mut p) }
+        expect(mut p, .Semi)?
+        let cond: u32 = 0
+        if p.t.k != .Semi { cond = expression(mut p)? }
+        expect(mut p, .Semi)?
+        let update: u32 = 0
+        if p.t.k != .RParen { update = expression(mut p)? }
+        expect(mut p, .RParen)?
+        p.no_in = old_in
+        let body = loop_body(mut p)?
+        n = node(mut p, .For, init, cond, update, body, start)
+    }
+    if lexical { n = node(mut p, .ForScope, 0, n, 0, 0, start) }
+    n
+}
+
+priv fn try_statement(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    next(mut p)?
+    if p.t.k != .LBrace { fail unexpected(mut p) }
+    let body = block(mut p)?
+    let handler: u32 = 0
+    let last: u32 = 0
+    if p.t.k == .Catch {
+        let at = p.t.start
+        next(mut p)?
+        let param: u32 = 0
+        if p.t.k == .LParen {
+            next(mut p)?
+            param = binding_target(mut p, .Param)?
+            expect(mut p, .RParen)?
+        }
+        let b = block(mut p)?
+        handler = node(mut p, .Catch, param, 0, b, 0, at)
+    }
+    if p.t.k == .Finally {
+        next(mut p)?
+        last = block(mut p)?
+    }
+    if handler == 0 && last == 0 { fail stop(mut p, p.t.start, "Missing catch or finally after try") }
+    node(mut p, .Try, body, handler, last, 0, start)
+}
+
+priv fn switch_statement(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    next(mut p)?
+    let value = in_parens(mut p)?
+    expect(mut p, .LBrace)?
+    p.cx.switches += 1
+    let mark = p.tmp.len()
+    let has_default = false
+    while p.t.k != .RBrace {
+        let at = p.t.start
+        let cond: u32 = 0
+        if p.t.k == .Case {
+            next(mut p)?
+            cond = expression(mut p)?
+        }
+        else if p.t.k == .Default {
+            if has_default { fail stop(mut p, at, "More than one default clause in switch statement") }
+            has_default = true
+            next(mut p)?
+        }
+        else { fail unexpected(mut p) }
+        expect(mut p, .Colon)?
+        let inner = p.tmp.len()
+        while !(p.t.k is .Case | .Default | .RBrace) {
+            let s = item(mut p, true)?
+            p.tmp.push(s)
+        }
+        let l = end_list(mut p, inner)
+        let c = node(mut p, .Case, cond, l, 0, 0, at)
+        p.tmp.push(c)
+    }
+    p.cx.switches -= 1
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    node(mut p, .Switch, value, l, 0, 0, start)
+}

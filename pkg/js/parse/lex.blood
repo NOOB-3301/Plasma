@@ -1,0 +1,658 @@
+/// The parser's state, the name table, and the scanner that produces one token at a time.
+namespace js.parse
+
+const NONE: u32 = std.u32.MAX
+
+/// Raised once the parser has recorded an error; the message is in `Parser.err`.
+priv struct Stop {}
+
+/// One token. Its text is `src[start..end]`.
+@derive(Copy)
+priv struct Tok {
+    k: T = .Eof
+    nl: bool = false        // a line break came before it
+    esc: bool = false       // names and strings: the text contains escapes
+    form: u8 = 0            // numbers: a NUM_* value
+    name: u32 = 0           // names: index into the name table
+    start: u32 = 0
+    end: u32 = 0
+}
+
+const NUM_INT: u8 = 0       // plain decimal digits
+const NUM_DEC: u8 = 1       // decimal with a point or an exponent
+const NUM_HEX: u8 = 2
+const NUM_OCT: u8 = 3
+const NUM_BIN: u8 = 4
+const NUM_OLD_OCT: u8 = 5   // 017
+const NUM_OLD_DEC: u8 = 6   // 089
+
+/// What the code being parsed may contain; saved and restored around functions.
+@derive(Copy)
+priv struct Cx {
+    strict: bool = false
+    in_async: bool = false      // `await` is an operator
+    await_word: bool = false    // `await` is reserved without being an operator
+    in_gen: bool = false        // `yield` is an operator
+    in_fn: bool = false         // `return` is allowed
+    new_target: bool = false
+    super_prop: bool = false
+    super_call: bool = false
+    no_args: bool = false       // class field or static block: `arguments` isn't allowed
+    loops: u32 = 0
+    switches: u32 = 0
+    labels: u32 = 0             // labels from here on belong to this function
+}
+
+priv struct Label {
+    name: u32
+    is_loop: bool = false
+    open: bool = true       // only other labels so far between it and what it labels
+}
+
+/// Facts about a function that only scope analysis needs; parallel to `Ast.fns`.
+@derive(Copy)
+priv struct FnAux {
+    vars: u32 = 0               // list of Ident nodes and names declared with `var`
+    block_fns: u32 = 0          // list of FunctionDecl nodes inside blocks that Annex B may hoist
+}
+
+priv struct Parser {
+    src: Vec<u8>                // followed by zero bytes, so looking ahead is safe
+    len: u32
+    pos: u64 = 0
+    t: Tok = Tok {}             // the current token
+    prev_end: u32 = 0
+    cx: Cx = Cx {}
+    module: bool = false
+    no_in: bool = false         // in a `for` head, where `in` isn't an operator
+    depth: u32 = 0
+    /// Position of the first `{a = 1}` or repeated `__proto__` that is only valid if the literal around it
+    /// turns out to be a pattern, else NONE.
+    cover: u32 = std.u32.MAX
+    cover_proto: bool = false
+    last_yield: u32 = 0         // 1 + position of the last `yield` or `await` expression in this function
+    last_await_word: u32 = 0    // 1 + position of the last `await` used as a name
+    ast: js.ast.Ast
+    aux: Vec<FnAux> = []
+    tmp: Vec<u32> = []          // lists under construction
+    vars: Vec<u32> = []         // `var` names of the functions being parsed
+    block_fns: Vec<u32> = []
+    labels: Vec<Label> = []
+    exported: Vec<u8> = []      // by name: 1 when it has been exported
+    export_pos: Vec<u32> = []   // parallel to Ast.exports
+    err: js.ast.SyntaxError
+    // Name table: open addressing, `hash << 32 | name`
+    slots: Vec<u64>
+    pool: Vec<u8> = []          // text of all names, end to end
+    pool_at: Vec<u32> = [0, 0]  // where each name starts; one more entry than names
+    name_str: Vec<u32> = []     // Ast.strs index of a name used as a property key, 0 = none yet
+    buf: Vec<u8> = []           // scratch for decoding
+}
+
+@cold
+priv fn stop(mut p: Parser, at: u32, move msg: str) -> Stop {
+    p.err = js.ast.SyntaxError { msg: msg, pos: at }
+    Stop {}
+}
+
+// ---- Names ----
+
+const HASH_SEED: u32 = 0x811c9dc5
+const HASH_MUL: u32 = 0x01000193
+
+@inline
+@overflow(wrap)
+priv fn hash_byte(h: u32, c: u8) -> u32 {
+    (h ^ c.to_u32()) * HASH_MUL
+}
+
+priv fn hash_text(b: [u8]) -> u32 {
+    let h: u32 = HASH_SEED
+    for c in b { h = hash_byte(h, c) }
+    h
+}
+
+/// The number of the name spelled `text`, whose hash is `h`.
+priv fn intern(mut slots: Vec<u64>, mut pool: Vec<u8>, mut pool_at: Vec<u32>, text: [u8], h: u32) -> u32 {
+    let mask: u64 = slots.len() - 1
+    let i: u64 = (h ^ (h >> 15)).to_u64() & mask
+    while slots[i] != 0 {
+        let e = slots[i]
+        if (e >> 32).to_u32() == h {
+            let id: u64 = e & 0xffffffff
+            let a: u64 = pool_at[id].to_u64()
+            let b: u64 = pool_at[id + 1].to_u64()
+            if b - a == text.len() && same(pool.view_of()[a..b], text) { return id.to_u32() }
+        }
+        i = (i + 1) & mask
+    }
+    let id: u64 = pool_at.len() - 1
+    slots[i] = (h.to_u64() << 32) | id
+    pool.push_bytes(text)
+    pool_at.push(pool.len().to_u32())
+    if id * 2 > mask { grow(mut slots) }
+    id.to_u32()
+}
+
+@inline
+priv fn same(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n > 16 { return a.eq(b) }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@cold
+priv fn grow(mut slots: Vec<u64>) {
+    let n: u64 = slots.len() * 4
+    let old = std.mem.replace(mut slots, Vec.filled(n, 0))
+    for e in old {
+        if e == 0 { continue }
+        let h: u32 = (e >> 32).to_u32()
+        let i: u64 = (h ^ (h >> 15)).to_u64() & (n - 1)
+        while slots[i] != 0 { i = (i + 1) & (n - 1) }
+        slots[i] = e
+    }
+}
+
+priv fn intern_buf(mut p: Parser) -> u32 {
+    let h = hash_text(p.buf)
+    intern(mut p.slots, mut p.pool, mut p.pool_at, p.buf, h)
+}
+
+priv fn new_parser(src: str, opts: js.ast.ParseOptions) -> Parser {
+    let text: [u8] = src
+    let copy: Vec<u8> = Vec.with_capacity(text.len() + 8)
+    copy.push_bytes(text)
+    copy.push_bytes(b"\0\0\0\0\0\0\0\0")
+    // Sized for typical code so that growing is rare.
+    let slots: u64 = 256
+    while slots < text.len() / 64 { slots *= 2 }
+    let n: u64 = text.len()
+    let ast = js.ast.Ast {
+        nodes: Vec.with_capacity(n / 4 + 16),
+        lists: Vec.with_capacity(n / 8 + 16),
+        refs: Vec.with_capacity(n / 12 + 16),
+        is_module: opts.module,
+    }
+    ast.nodes.push(js.ast.Node {})
+    ast.lists.push(0)
+    ast.strs.push(js.ast.JsStr.Utf8(""))
+    ast.fns.push(js.ast.Fn {})
+    let p = Parser {
+        src: move copy,
+        len: n.to_u32(),
+        ast: move ast,
+        module: opts.module,
+        slots: Vec.filled(slots, 0),
+        err: js.ast.SyntaxError { msg: "", pos: 0 },
+    }
+    p.aux.push(FnAux {})
+    for w in WORDS {
+        let b: [u8] = w
+        intern(mut p.slots, mut p.pool, mut p.pool_at, b, hash_text(b))
+    }
+    p
+}
+
+// ---- Tokens ----
+
+/// Moves to the next token.
+@inline
+priv fn next(mut p: Parser) fails { Stop } {
+    p.prev_end = p.t.end
+    lex(mut p)?
+}
+
+/// The token after the current one. One that doesn't scan comes back as `Eof`.
+priv fn peek(mut p: Parser) -> Tok {
+    let t = p.t
+    let pos = p.pos
+    lex(mut p) catch { Stop {} => { p.t = Tok {} } }
+    let r = p.t
+    p.t = t
+    p.pos = pos
+    r
+}
+
+@inline
+priv fn op(mut p: Parser, k: T, start: u64, n: u64) {
+    p.t.k = k
+    p.t.start = start.to_u32()
+    p.t.end = (start + n).to_u32()
+    p.pos = start + n
+}
+
+@overflow(wrap)
+priv fn lex(mut p: Parser) fails { Stop } {
+    let i: u64 = p.pos
+    let nl = false
+    let c: u8 = 0
+    // Blanks and comments
+    while true {
+        c = p.src[i]
+        if c > ' ' {
+            if c == '/' {
+                let d = p.src[i + 1]
+                if d == '/' {
+                    i = line_end(p, i + 2)
+                    continue
+                }
+                if d == '*' {
+                    let from = i
+                    i += 2
+                    while true {
+                        let e = p.src[i]
+                        if e == '*' && p.src[i + 1] == '/' { break }
+                        if e == '\n' || e == '\r' { nl = true }
+                        else if e == 0xe2 && p.src[i + 1] == 0x80 && (p.src[i + 2] | 1) == 0xa9 { nl = true }
+                        else if e == 0 && i >= p.len { fail stop(mut p, from.to_u32(), "Invalid or unexpected token") }
+                        i += 1
+                    }
+                    i += 2
+                    continue
+                }
+                break
+            }
+            if c == '-' && !p.module && (nl || i == 0 || p.t.end == 0) && p.src[i + 1] == '-' && p.src[i + 2] == '>' {
+                i = line_end(p, i + 3)
+                continue
+            }
+            if c == '<' && !p.module && p.src[i + 1] == '!' && p.src[i + 2] == '-' && p.src[i + 3] == '-' {
+                i = line_end(p, i + 4)
+                continue
+            }
+            if c < 0x80 { break }
+            let n = blank_len(p, i)
+            if n == 0 { break }
+            if n == 4 {
+                nl = true
+                n = 3
+            }
+            i += n
+            continue
+        }
+        if c == ' ' || c == '\t' || c == 11 || c == 12 { i += 1 }
+        else if c == '\n' || c == '\r' {
+            nl = true
+            i += 1
+        }
+        else { break }
+    }
+    p.t.nl = nl
+    p.t.esc = false
+    if ID_CLASS[c] == 1 {
+        let start = i
+        let h: u32 = HASH_SEED
+        while ID_CLASS[c] - 1 < 2 {
+            h = (h ^ c.to_u32()) * HASH_MUL
+            i += 1
+            c = p.src[i]
+        }
+        if ID_CLASS[c] == 3 { return lex_name_slow(mut p, start)? }
+        p.t.start = start.to_u32()
+        p.t.end = i.to_u32()
+        p.pos = i
+        let id = intern(mut p.slots, mut p.pool, mut p.pool_at, p.src.view_of()[start..i], h)
+        p.t.name = id
+        p.t.k = if id <= LAST_RESERVED { WORD_KIND[id] } else { .Ident }
+        return
+    }
+    let d: u8 = p.src[i + 1]
+    match c {
+        '(' => op(mut p, .LParen, i, 1),
+        ')' => op(mut p, .RParen, i, 1),
+        '{' => op(mut p, .LBrace, i, 1),
+        '}' => op(mut p, .RBrace, i, 1),
+        '[' => op(mut p, .LBrack, i, 1),
+        ']' => op(mut p, .RBrack, i, 1),
+        ',' => op(mut p, .Comma, i, 1),
+        ';' => op(mut p, .Semi, i, 1),
+        ':' => op(mut p, .Colon, i, 1),
+        '~' => op(mut p, .Tilde, i, 1),
+        '`' => op(mut p, .Backtick, i, 1),
+        '"' | '\'' => lex_string(mut p, i, c)?,
+        '.' => {
+            if d >= '0' && d <= '9' { lex_number(mut p, i)? }
+            else if d == '.' && p.src[i + 2] == '.' { op(mut p, .Ellipsis, i, 3) }
+            else { op(mut p, .Dot, i, 1) }
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => lex_number(mut p, i)?,
+        '=' => {
+            if d == '=' {
+                if p.src[i + 2] == '=' { op(mut p, .EqEqEq, i, 3) } else { op(mut p, .EqEq, i, 2) }
+            }
+            else if d == '>' { op(mut p, .Arrow, i, 2) }
+            else { op(mut p, .Assign, i, 1) }
+        }
+        '!' => {
+            if d == '=' {
+                if p.src[i + 2] == '=' { op(mut p, .BangEqEq, i, 3) } else { op(mut p, .BangEq, i, 2) }
+            }
+            else { op(mut p, .Bang, i, 1) }
+        }
+        '+' => {
+            if d == '+' { op(mut p, .Inc, i, 2) }
+            else if d == '=' { op(mut p, .PlusAssign, i, 2) }
+            else { op(mut p, .Plus, i, 1) }
+        }
+        '-' => {
+            if d == '-' { op(mut p, .Dec, i, 2) }
+            else if d == '=' { op(mut p, .MinusAssign, i, 2) }
+            else { op(mut p, .Minus, i, 1) }
+        }
+        '*' => {
+            if d == '*' {
+                if p.src[i + 2] == '=' { op(mut p, .PowAssign, i, 3) } else { op(mut p, .StarStar, i, 2) }
+            }
+            else if d == '=' { op(mut p, .StarAssign, i, 2) }
+            else { op(mut p, .Star, i, 1) }
+        }
+        '/' => { if d == '=' { op(mut p, .SlashAssign, i, 2) } else { op(mut p, .Slash, i, 1) } }
+        '%' => { if d == '=' { op(mut p, .PercentAssign, i, 2) } else { op(mut p, .Percent, i, 1) } }
+        '^' => { if d == '=' { op(mut p, .CaretAssign, i, 2) } else { op(mut p, .Caret, i, 1) } }
+        '&' => {
+            if d == '&' {
+                if p.src[i + 2] == '=' { op(mut p, .AndAssign, i, 3) } else { op(mut p, .AndAnd, i, 2) }
+            }
+            else if d == '=' { op(mut p, .AmpAssign, i, 2) }
+            else { op(mut p, .Amp, i, 1) }
+        }
+        '|' => {
+            if d == '|' {
+                if p.src[i + 2] == '=' { op(mut p, .OrAssign, i, 3) } else { op(mut p, .OrOr, i, 2) }
+            }
+            else if d == '=' { op(mut p, .BarAssign, i, 2) }
+            else { op(mut p, .Bar, i, 1) }
+        }
+        '?' => {
+            if d == '?' {
+                if p.src[i + 2] == '=' { op(mut p, .NullishAssign, i, 3) } else { op(mut p, .Nullish, i, 2) }
+            }
+            else if d == '.' && !(p.src[i + 2] >= '0' && p.src[i + 2] <= '9') { op(mut p, .QDot, i, 2) }
+            else { op(mut p, .Question, i, 1) }
+        }
+        '<' => {
+            if d == '<' {
+                if p.src[i + 2] == '=' { op(mut p, .ShlAssign, i, 3) } else { op(mut p, .Shl, i, 2) }
+            }
+            else if d == '=' { op(mut p, .LtEq, i, 2) }
+            else { op(mut p, .Lt, i, 1) }
+        }
+        '>' => {
+            if d == '>' {
+                let e = p.src[i + 2]
+                if e == '>' {
+                    if p.src[i + 3] == '=' { op(mut p, .UShrAssign, i, 4) } else { op(mut p, .UShr, i, 3) }
+                }
+                else if e == '=' { op(mut p, .ShrAssign, i, 3) }
+                else { op(mut p, .Shr, i, 2) }
+            }
+            else if d == '=' { op(mut p, .GtEq, i, 2) }
+            else { op(mut p, .Gt, i, 1) }
+        }
+        '#' => lex_private(mut p, i)?,
+        _ => {
+            if i >= p.len { op(mut p, .Eof, p.len.to_u64(), 0) }
+            else { lex_name_slow(mut p, i)? }
+        }
+    }
+}
+
+/// Where the line containing `i` ends, before its line break.
+priv fn line_end(p: Parser, i: u64) -> u64 {
+    let s: [u8] = p.src
+    let at = i
+    while true {
+        let c = s[at]
+        if c == '\n' || c == '\r' { break }
+        if c == 0xe2 && s[at + 1] == 0x80 && (s[at + 2] | 1) == 0xa9 { break }
+        if c == 0 && at >= p.len { break }
+        at += 1
+    }
+    at
+}
+
+/// Length of the non-ASCII blank at `i`, 0 when it isn't one, 4 for a (three-byte) line break.
+@cold
+priv fn blank_len(p: Parser, i: u64) -> u64 {
+    let a = p.src[i]
+    let b = p.src[i + 1]
+    let c = p.src[i + 2]
+    if a == 0xc2 && b == 0xa0 { return 2 }
+    if a == 0xe2 && b == 0x80 {
+        if c == 0xa8 || c == 0xa9 { return 4 }
+        if c <= 0x8a || c == 0xaf { return 3 }
+    }
+    if a == 0xe2 && b == 0x81 && c == 0x9f { return 3 }
+    if a == 0xef && b == 0xbb && c == 0xbf { return 3 }
+    if a == 0xe1 && b == 0x9a && c == 0x80 { return 3 }
+    if a == 0xe3 && b == 0x80 && c == 0x80 { return 3 }
+    0
+}
+
+/// The code point at byte `i` and its length. The source is well-formed UTF-8.
+priv fn char_at(s: [u8], i: u64) -> (u32, u64) {
+    let a: u32 = s[i].to_u32()
+    if a < 0x80 { return (a, 1) }
+    let b: u32 = s[i + 1].to_u32() & 63
+    if a < 0xe0 { return (((a & 31) << 6) | b, 2) }
+    let c: u32 = s[i + 2].to_u32() & 63
+    if a < 0xf0 { return (((a & 15) << 12) | (b << 6) | c, 3) }
+    let d: u32 = s[i + 3].to_u32() & 63
+    (((a & 7) << 18) | (b << 12) | (c << 6) | d, 4)
+}
+
+/// Appends code point `c`, a lone surrogate included, in UTF-8's scheme.
+priv fn put_char(mut b: Vec<u8>, c: u32) {
+    if c < 0x80 { b.push(c.to_u8()) }
+    else if c < 0x800 {
+        b.push((0xc0 | (c >> 6)).to_u8())
+        b.push((0x80 | (c & 63)).to_u8())
+    }
+    else if c < 0x10000 {
+        b.push((0xe0 | (c >> 12)).to_u8())
+        b.push((0x80 | ((c >> 6) & 63)).to_u8())
+        b.push((0x80 | (c & 63)).to_u8())
+    }
+    else {
+        b.push((0xf0 | (c >> 18)).to_u8())
+        b.push((0x80 | ((c >> 12) & 63)).to_u8())
+        b.push((0x80 | ((c >> 6) & 63)).to_u8())
+        b.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+priv fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { return (l - 'a').to_u32() + 10 }
+    16
+}
+
+/// The code point of a `\u` escape whose digits (or brace) start at `i`, and where it ends.
+/// NONE when malformed.
+priv fn unicode_escape(s: [u8], i: u64) -> (u32, u64) {
+    let v: u32 = 0
+    let at = i
+    if s[at] == '{' {
+        at += 1
+        let digits: u32 = 0
+        while hex_digit(s[at]) < 16 {
+            v = v * 16 + hex_digit(s[at])
+            if v > 0x10ffff { return (NONE, at) }
+            at += 1
+            digits += 1
+        }
+        if digits == 0 || s[at] != '}' { return (NONE, at) }
+        return (v, at + 1)
+    }
+    for _ in 0u64..4 {
+        let d = hex_digit(s[at])
+        if d > 15 { return (NONE, at) }
+        v = v * 16 + d
+        at += 1
+    }
+    (v, at)
+}
+
+/// Decodes a name with escapes or non-ASCII letters from `start` into `p.buf` (after what is there), and
+/// answers where it ends.
+priv fn decode_name(mut p: Parser, start: u64) -> u64 fails { Stop } {
+    let i = start
+    while true {
+        let (c, n) = char_at(p.src, i)
+        let esc = c == '\\'
+        if esc {
+            if p.src[i + 1] != 'u' { fail stop(mut p, i.to_u32(), "Invalid or unexpected token") }
+            let (u, end) = unicode_escape(p.src, i + 2)
+            if u == NONE { fail stop(mut p, i.to_u32(), "Invalid Unicode escape sequence") }
+            c = u
+            n = end - i
+        }
+        let ok = if i == start { is_id_start(c) } else { is_id_part(c) }
+        if !ok {
+            if esc || i == start { fail stop(mut p, i.to_u32(), "Invalid or unexpected token") }
+            break
+        }
+        if esc { p.t.esc = true }
+        put_char(mut p.buf, c)
+        i += n
+    }
+    i
+}
+
+@cold
+priv fn lex_name_slow(mut p: Parser, start: u64) fails { Stop } {
+    p.buf.clear()
+    let end = decode_name(mut p, start)?
+    let id = intern_buf(mut p)
+    p.t.name = id
+    p.t.k = if id <= LAST_RESERVED { .EscKw } else { .Ident }
+    p.t.start = start.to_u32()
+    p.t.end = end.to_u32()
+    p.pos = end
+}
+
+priv fn lex_private(mut p: Parser, start: u64) fails { Stop } {
+    if start == 0 && p.src[1] == '!' {
+        p.pos = line_end(p, 2)
+        return lex(mut p)?
+    }
+    p.buf.clear()
+    p.buf.push('#')
+    let end = decode_name(mut p, start + 1)?
+    p.t.name = intern_buf(mut p)
+    p.t.k = .PrivName
+    p.t.start = start.to_u32()
+    p.t.end = end.to_u32()
+    p.pos = end
+}
+
+@overflow(wrap)
+priv fn lex_string(mut p: Parser, start: u64, quote: u8) fails { Stop } {
+    let s: [u8] = p.src
+    let i = start + 1
+    let esc = false
+    while true {
+        let c = s[i]
+        if c == quote { break }
+        if c == '\\' {
+            esc = true
+            // `\` before CR LF: the LF is taken by the check below.
+            if s[i + 1] == '\r' && s[i + 2] == '\n' { i += 1 }
+            i += 2
+            continue
+        }
+        if c < 14 && (c == '\n' || c == '\r' || (c == 0 && i >= p.len)) {
+            fail stop(mut p, start.to_u32(), "Invalid or unexpected token")
+        }
+        i += 1
+    }
+    if i >= p.len { fail stop(mut p, start.to_u32(), "Invalid or unexpected token") }
+    p.t.k = .Str
+    p.t.esc = esc
+    p.t.start = start.to_u32()
+    p.t.end = (i + 1).to_u32()
+    p.pos = i + 1
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Skips digits of `radix` with single `_` between them, and answers where they end. NONE when a
+/// separator is misplaced or there are no digits.
+priv fn skip_digits(s: [u8], from: u64, radix: u32) -> u64 {
+    let i = from
+    let last_sep = true
+    while true {
+        let c = s[i]
+        if hex_digit(c) < radix { last_sep = false }
+        else if c == '_' {
+            if last_sep { return std.u64.MAX }
+            last_sep = true
+        }
+        else { break }
+        i += 1
+    }
+    if last_sep { std.u64.MAX } else { i }
+}
+
+priv fn lex_number(mut p: Parser, start: u64) fails { Stop } {
+    let s: [u8] = p.src
+    let i = start
+    let form = NUM_INT
+    let big_ok = true
+    let bad: u64 = std.u64.MAX
+    if s[i] == '0' && s[i + 1] > '.' {
+        let l = s[i + 1] | 32
+        if l == 'x' || l == 'o' || l == 'b' {
+            form = if l == 'x' { NUM_HEX } else if l == 'o' { NUM_OCT } else { NUM_BIN }
+            i = skip_digits(s, i + 2, if l == 'x' { 16 } else if l == 'o' { 8 } else { 2 })
+        }
+        else if is_digit(s[i + 1]) {
+            form = NUM_OLD_OCT
+            i += 1
+            while is_digit(s[i]) {
+                if s[i] > '7' { form = NUM_OLD_DEC }
+                i += 1
+            }
+            big_ok = false
+        }
+        else { i += 1 }
+    }
+    else if s[i] != '.' { i = skip_digits(s, i, 10) }
+    if i != bad && (form == NUM_INT || form == NUM_OLD_DEC) {
+        if s[i] == '.' {
+            form = if form == NUM_INT { NUM_DEC } else { form }
+            big_ok = false
+            i += 1
+            if is_digit(s[i]) { i = skip_digits(s, i, 10) }
+            else if s[i] == '_' { i = bad }
+        }
+        if i != bad && (s[i] | 32) == 'e' {
+            form = if form == NUM_INT { NUM_DEC } else { form }
+            big_ok = false
+            i += 1
+            if s[i] == '+' || s[i] == '-' { i += 1 }
+            i = skip_digits(s, i, 10)
+        }
+    }
+    if i == bad { fail stop(mut p, start.to_u32(), "Invalid or unexpected token") }
+    p.t.k = .Num
+    if s[i] == 'n' && big_ok {
+        p.t.k = .BigInt
+        i += 1
+    }
+    let k = ID_CLASS[s[i]]
+    if k != 0 {
+        let (c, _) = char_at(s, i)
+        if k < 3 || c == '\\' || is_id_start(c) { fail stop(mut p, start.to_u32(), "Invalid or unexpected token") }
+    }
+    p.t.form = form
+    p.t.start = start.to_u32()
+    p.t.end = i.to_u32()
+    p.pos = i
+}

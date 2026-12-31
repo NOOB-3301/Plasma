@@ -11,8 +11,9 @@ pub const NIL: u32 = 0
 /// `list` = list index, `name` = index into `Ast.names`, `fn` = index into `Ast.fns`,
 /// `scope` = index into `Ast.scopes`, `op` = an `Op` tag, `flag` = 0 or 1.
 ///
-/// `d` is 1 on an Ident, Array, Object, Assign, Logical or Function that was written in parentheses
-/// (`(x) = function () {}` doesn't name the function).
+/// `d` isn't 0 on an Ident, Array, Object, Assign, Logical or Function that was written in parentheses
+/// (`(x) = function () {}` doesn't name the function). On an Array or Object it may also be 2, which means
+/// nothing to the compiler.
 @derive(Copy, Eq, Show)
 @repr(u8)
 pub enum Kind {
@@ -95,7 +96,7 @@ pub enum Kind {
     ExportDefault   // a = expression, b = reference to the `*default*` binding (declarations appear as FunctionDecl / ClassDecl bound to `*default*`)
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.EnumTag)
 @repr(u8)
 pub enum Op {
     Nop
@@ -135,7 +136,7 @@ pub enum Op {
     Dec
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.EnumTag)
 @repr(u8)
 pub enum PropKind {
     Init       // `key: value`, a method, or a class field (PROP_FIELD)
@@ -150,7 +151,7 @@ pub const PROP_STATIC: u32 = 8
 pub const PROP_FIELD: u32 = 16     // class field; `b` is a Function node wrapping the initializer (called with `this`), or Nil
 pub const PROP_PROTO: u32 = 32     // `__proto__: v` in an object literal
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.EnumTag)
 @repr(u8)
 pub enum VarKind {
     Var
@@ -223,8 +224,8 @@ pub struct Scope {
     pub bindings: Vec<Binding> = []
     pub env_slots: u32 = 0     // captured bindings
     pub fn_decls: Vec<u32> = [] // FunctionDecl nodes to create on entry, in order (a later one wins)
-    pub start: u32 = 0         // source byte range; a class scope's is the class's text, for toString
-    pub end: u32 = 0
+    pub start: u32 = 0         // where it starts in the source
+    pub end: u32 = 0           // where a function or class ends, for toString; 0 for other scopes
     pub is_with: bool = false
     pub has_eval: bool = false // a direct eval can see this scope by name: every binding is captured
 }
@@ -261,12 +262,14 @@ pub struct Fn {
     pub has_eval: bool = false       // contains a direct eval
 }
 
+@derive(Copy)
 pub struct ImportEntry {
     pub module: u32            // index into Ast.requests
     pub imported: u32          // name, or 0 for `* as ns`
     pub local: u32             // name; its Binding has kind Import
 }
 
+@derive(Copy)
 pub struct ExportEntry {
     pub exported: u32          // name; 0 for `export * from`
     pub local: u32 = 0         // local name, when not a re-export
@@ -280,6 +283,7 @@ pub enum JsStr {
     Utf16(Vec<u16>)
 }
 
+@derive(Default)
 pub struct Ast {
     pub nodes: Vec<Node> = []
     pub lists: Vec<u32> = []

@@ -1,0 +1,177 @@
+/// Tokens, and the table that turns names into small numbers.
+namespace js.parse
+
+/// What a token is. Reserved words have their own kinds; words that are only sometimes special
+/// (`let`, `yield`, `async`, `of` ...) are `Ident`, told apart by name number.
+@derive(Copy, Eq, Ord, Show)
+@repr(u8)
+priv enum T {
+    Eof
+    Ident
+    EscKw       // a reserved word spelled with an escape: only good as a property name
+    PrivName    // `#x`
+    Num
+    BigInt
+    Str
+    Backtick    // the parser reads the template itself, chunk by chunk
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBrack
+    RBrack
+    Dot
+    Ellipsis
+    Semi
+    Comma
+    Question
+    QDot
+    Colon
+    Tilde
+    Bang
+    Arrow
+    Inc
+    Dec
+    // Binary operators
+    Nullish
+    OrOr
+    AndAnd
+    Bar
+    Caret
+    Amp
+    EqEq
+    BangEq
+    EqEqEq
+    BangEqEq
+    Lt
+    Gt
+    LtEq
+    GtEq
+    Shl
+    Shr
+    UShr
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    StarStar
+    // Assignment operators
+    Assign
+    PlusAssign
+    MinusAssign
+    StarAssign
+    SlashAssign
+    PercentAssign
+    PowAssign
+    ShlAssign
+    ShrAssign
+    UShrAssign
+    AmpAssign
+    BarAssign
+    CaretAssign
+    AndAssign
+    OrAssign
+    NullishAssign
+    // Reserved words, in the order of `WORDS`
+    Break
+    Case
+    Catch
+    Class
+    Const
+    Continue
+    Debugger
+    Default
+    Delete
+    Do
+    Else
+    Enum
+    Export
+    Extends
+    False
+    Finally
+    For
+    Function
+    If
+    Import
+    In
+    Instanceof
+    New
+    Null
+    Return
+    Super
+    Switch
+    This
+    Throw
+    True
+    Try
+    Typeof
+    Var
+    Void
+    While
+    With
+}
+
+/// Names every parse starts with, numbered from 1 in this order. The first 36 are the reserved words.
+const WORDS: [str; 62] = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+    "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof",
+    "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
+    "while", "with", "implements", "interface", "let", "package", "private", "protected", "public",
+    "static", "yield", "await", "async", "of", "get", "set", "from", "as", "meta", "target", "eval",
+    "arguments", "constructor", "prototype", "__proto__", "*default*", "#constructor", "type",
+]
+
+const WORD_KIND: [T; 37] = [
+    T.Ident,
+    T.Break, T.Case, T.Catch, T.Class, T.Const, T.Continue, T.Debugger, T.Default, T.Delete, T.Do, T.Else,
+    T.Enum, T.Export, T.Extends, T.False, T.Finally, T.For, T.Function, T.If, T.Import, T.In, T.Instanceof,
+    T.New, T.Null, T.Return, T.Super, T.Switch, T.This, T.Throw, T.True, T.Try, T.Typeof, T.Var, T.Void,
+    T.While, T.With,
+]
+
+/// Name numbers of the words the parser looks for.
+pub const N_DEFAULT: u32 = 8
+const N_IMPLEMENTS: u32 = 37
+const N_INTERFACE: u32 = 38
+const N_LET: u32 = 39
+const N_PACKAGE: u32 = 40
+const N_PRIVATE: u32 = 41
+const N_PROTECTED: u32 = 42
+const N_PUBLIC: u32 = 43
+const N_STATIC: u32 = 44
+const N_YIELD: u32 = 45
+const N_AWAIT: u32 = 46
+const N_ASYNC: u32 = 47
+const N_OF: u32 = 48
+const N_GET: u32 = 49
+const N_SET: u32 = 50
+const N_FROM: u32 = 51
+const N_AS: u32 = 52
+const N_META: u32 = 53
+const N_TARGET: u32 = 54
+pub const N_EVAL: u32 = 55
+pub const N_ARGUMENTS: u32 = 56
+pub const N_CONSTRUCTOR: u32 = 57
+pub const N_PROTOTYPE: u32 = 58
+pub const N_PROTO: u32 = 59
+pub const N_STAR_DEFAULT: u32 = 60
+const N_HASH_CONSTRUCTOR: u32 = 61
+const N_TYPE: u32 = 62
+
+/// Names up to here are reserved words.
+const LAST_RESERVED: u32 = 36
+/// Names from there up to here are reserved in strict code.
+const LAST_STRICT: u32 = 45
+
+/// For each byte: 1 starts an identifier, 2 only continues one, 3 needs the slow path (`\\` or not ASCII).
+const ID_CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 3, 0, 0, 1,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+]

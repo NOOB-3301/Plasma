@@ -1,0 +1,292 @@
+/// `import` and `export` declarations, and the entry point.
+namespace js.parse
+
+/// Parses a whole script, module or piece of eval code, and resolves its names.
+pub fn parse(src: str, opts: js.ast.ParseOptions) -> js.ast.Ast fails { js.ast.SyntaxError } {
+    let p = new_parser(src, opts)
+    program(mut p, opts) catch { Stop {} => fail js.ast.SyntaxError { msg: p.err.msg.clone(), pos: p.err.pos } }
+    find_lines(mut p)
+    analyze(move p, opts)?
+}
+
+priv fn program(mut p: Parser, opts: js.ast.ParseOptions) fails { Stop } {
+    p.cx = Cx {
+        strict: opts.strict || opts.module,
+        in_async: opts.module,
+        new_target: opts.in_function,
+        super_prop: opts.allow_super,
+    }
+    let f = new_fn(mut p, FnOpts {})
+    lex(mut p)?
+    directives(mut p, true)?
+    while p.t.k != .Eof {
+        let s = if p.module && p.t.k == .Export { export(mut p)? } else if p.module && p.t.k == .Import { import(mut p)? } else { list_item(mut p)? }
+        if s != 0 { p.tmp.push(s) }
+    }
+    let l = end_list(mut p, 0)
+    let b = node(mut p, .Block, l, 0, 0, 0, 0)
+    p.ast.fns[f].body = b
+    p.ast.fns[f].end = p.len
+    p.ast.fns[f].is_strict = p.cx.strict
+    p.ast.fns[f].is_async = p.module && p.ast.has_tla
+    end_vars(mut p, f, 0, 0)
+}
+
+@overflow(wrap)
+priv fn find_lines(mut p: Parser) {
+    let s: [u8] = p.src
+    p.ast.line_starts.push(0)
+    let n: u64 = p.len.to_u64()
+    for i in 0..n {
+        let c = s[i]
+        if c > 13 && c != 0xe2 { continue }
+        if c == '\n' || (c == '\r' && s[i + 1] != '\n') { p.ast.line_starts.push((i + 1).to_u32()) }
+        else if c == 0xe2 && s[i + 1] == 0x80 && (s[i + 2] | 1) == 0xa9 { p.ast.line_starts.push((i + 3).to_u32()) }
+    }
+}
+
+/// The name in an import or export list: a word, or a string.
+priv fn module_name(mut p: Parser) -> u32 fails { Stop } {
+    let t = p.t
+    if t.k == .Str {
+        let s = string_value(mut p, t)?
+        if !(p.ast.strs[s] is .Utf8(_)) { fail stop(mut p, t.start, "Invalid module export name: contains unpaired surrogate character") }
+        let name: u32 = 0
+        if t.esc { name = intern_buf(mut p) }
+        else {
+            let text: [u8] = p.src.view_of()[t.start.to_u64() + 1..t.end.to_u64() - 1]
+            name = intern(mut p.slots, mut p.pool, mut p.pool_at, text, hash_text(text))
+        }
+        next(mut p)?
+        return name
+    }
+    if !(t.k == .Ident || t.k >= .Break || t.k == .EscKw) { fail unexpected(mut p) }
+    next(mut p)?
+    t.name
+}
+
+/// `"specifier"` and its `with { ... }`. Answers an index into `Ast.requests`.
+priv fn request(mut p: Parser) -> u32 fails { Stop } {
+    if p.t.k != .Str { fail unexpected(mut p) }
+    let t = p.t
+    let s = string_value(mut p, t)?
+    let text: str = match p.ast.strs[s] {
+        .Utf8(u) => u.clone(),
+        _ => fail stop(mut p, t.start, "Invalid module specifier"),
+    }
+    next(mut p)?
+    let kind: str = ""
+    if p.t.k == .With {
+        next(mut p)?
+        expect(mut p, .LBrace)?
+        let seen: Vec<u32> = []
+        while p.t.k != .RBrace {
+            let at = p.t.start
+            if !(p.t.k == .Str || p.t.k == .Ident || p.t.k >= .Break) { fail unexpected(mut p) }
+            let key = module_name(mut p)?
+            let word = name_text(p, key)
+            if seen.contains(key) { fail stop(mut p, at, "Import attributes has a duplicate key '$word'") }
+            seen.push(key)
+            expect(mut p, .Colon)?
+            if p.t.k != .Str { fail unexpected(mut p) }
+            let v = string_value(mut p, p.t)?
+            if key != N_TYPE { fail stop(mut p, at, "Import attribute '$word' is not supported") }
+            if p.ast.strs[v] is .Utf8(u) { kind = u.clone() }
+            next(mut p)?
+            if p.t.k != .Comma { break }
+            next(mut p)?
+        }
+        expect(mut p, .RBrace)?
+    }
+    for i in 0..p.ast.requests.len() {
+        if p.ast.requests[i] == text && p.ast.request_types[i] == kind { return i.to_u32() }
+    }
+    p.ast.requests.push(move text)
+    p.ast.request_types.push(move kind)
+    (p.ast.requests.len() - 1).to_u32()
+}
+
+/// An import declaration, which leaves no node behind, or an expression statement that starts with `import`.
+/// Until scope analysis, an entry's `local` is the Ident node of its name.
+priv fn import(mut p: Parser) -> u32 fails { Stop } {
+    let after = peek(mut p).k
+    if after == .LParen || after == .Dot { return list_item(mut p)? }
+    next(mut p)?
+    if p.t.k == .Str {
+        request(mut p)?
+        semicolon(mut p)?
+        return 0
+    }
+    let from = p.ast.imports.len()
+    if p.t.k == .Ident {
+        let n = binding_name(mut p, true)?
+        p.ast.imports.push(js.ast.ImportEntry { module: 0, imported: N_DEFAULT, local: n })
+        if p.t.k == .Comma {
+            next(mut p)?
+            if p.t.k != .Star && p.t.k != .LBrace { fail unexpected(mut p) }
+        }
+        else if !at_word(p, N_FROM) { fail unexpected(mut p) }
+    }
+    if p.t.k == .Star {
+        next(mut p)?
+        if !at_word(p, N_AS) { fail unexpected(mut p) }
+        next(mut p)?
+        let n = binding_name(mut p, true)?
+        p.ast.imports.push(js.ast.ImportEntry { module: 0, imported: 0, local: n })
+    }
+    else if p.t.k == .LBrace {
+        next(mut p)?
+        while p.t.k != .RBrace {
+            let t = p.t
+            let name = module_name(mut p)?
+            let n: u32 = 0
+            if at_word(p, N_AS) {
+                next(mut p)?
+                n = binding_name(mut p, true)?
+            }
+            else {
+                if t.k != .Ident { fail stop(mut p, t.start, "Unexpected token") }
+                check_binding(mut p, t, .Lexical)?
+                n = node(mut p, .Ident, name, 0, 0, 0, t.start)
+            }
+            p.ast.imports.push(js.ast.ImportEntry { module: 0, imported: name, local: n })
+            if p.t.k != .Comma { break }
+            next(mut p)?
+        }
+        expect(mut p, .RBrace)?
+    }
+    if !at_word(p, N_FROM) { fail unexpected(mut p) }
+    next(mut p)?
+    let m = request(mut p)?
+    for i in from..p.ast.imports.len() { p.ast.imports[i].module = m }
+    semicolon(mut p)?
+    0
+}
+
+priv fn add_export(mut p: Parser, name: u32, at: u32, e: js.ast.ExportEntry) fails { Stop } {
+    let i: u64 = name.to_u64()
+    if name != 0 {
+        while p.exported.len() <= i { p.exported.push(0) }
+        if p.exported[i] != 0 {
+            let text = name_text(p, name)
+            fail stop(mut p, at, "Duplicate export of '$text'")
+        }
+        p.exported[i] = 1
+    }
+    p.ast.exports.push(e)
+    p.export_pos.push(at)
+}
+
+/// Exports every name the pattern or name `n` declares.
+priv fn export_names(mut p: Parser, n: u32) fails { Stop } {
+    let nd = p.ast.nodes[n]
+    match nd.kind {
+        .Ident => add_export(mut p, nd.a, nd.pos, js.ast.ExportEntry { exported: nd.a, local: nd.a })?,
+        .ArrayPattern | .ObjectPattern => {
+            for i in 0..list_len(p, nd.a) { export_names(mut p, list_at(p, nd.a, i))? }
+        }
+        .Prop => export_names(mut p, nd.b)?,
+        .Default | .Rest | .Declarator => export_names(mut p, nd.a)?,
+        _ => {}
+    }
+}
+
+/// An export declaration: the declaration it wraps, an ExportDefault, or 0 when nothing runs.
+priv fn export(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    next(mut p)?
+    let t = p.t
+    match t.k {
+        .Star => {
+            next(mut p)?
+            let name: u32 = 0
+            let at = p.t.start
+            if at_word(p, N_AS) {
+                next(mut p)?
+                at = p.t.start
+                name = module_name(mut p)?
+            }
+            if !at_word(p, N_FROM) { fail unexpected(mut p) }
+            next(mut p)?
+            let m = request(mut p)?
+            semicolon(mut p)?
+            add_export(mut p, name, at, js.ast.ExportEntry { exported: name, module: m })?
+            0
+        }
+        .LBrace => {
+            next(mut p)?
+            let from = p.ast.exports.len()
+            // The first name that couldn't be a local variable, should there be no `from`.
+            let bad: Tok = Tok {}
+            while p.t.k != .RBrace {
+                let l = p.t
+                let local = module_name(mut p)?
+                if bad.k == .Eof && (l.k != .Ident || (l.name > LAST_RESERVED && l.name <= N_AWAIT)) { bad = l }
+                let name = local
+                let at = l.start
+                if at_word(p, N_AS) {
+                    next(mut p)?
+                    at = p.t.start
+                    name = module_name(mut p)?
+                }
+                add_export(mut p, name, at, js.ast.ExportEntry { exported: name, local: local })?
+                if p.t.k != .Comma { break }
+                next(mut p)?
+            }
+            expect(mut p, .RBrace)?
+            if at_word(p, N_FROM) {
+                next(mut p)?
+                let m = request(mut p)?
+                for i in from..p.ast.exports.len() {
+                    p.ast.exports[i].module = m
+                    p.ast.exports[i].imported = p.ast.exports[i].local
+                    p.ast.exports[i].local = 0
+                }
+            }
+            else if bad.k != .Eof { fail stop(mut p, bad.start, "Unexpected token") }
+            semicolon(mut p)?
+            0
+        }
+        .Default => {
+            next(mut p)?
+            let n: u32 = 0
+            let local = N_STAR_DEFAULT
+            if p.t.k == .Function || (at_word(p, N_ASYNC) && starts_async_fn(mut p)) {
+                n = function_decl(mut p, false, true)?
+                let name = p.ast.fns[p.ast.nodes[n].a].name
+                if name != N_DEFAULT { local = name }
+            }
+            else if p.t.k == .Class {
+                n = class_decl(mut p, true)?
+                let name = p.ast.nodes[p.ast.nodes[n].a].a
+                if name != N_DEFAULT { local = name }
+            }
+            else {
+                let e = value(mut p)?
+                semicolon(mut p)?
+                n = node(mut p, .ExportDefault, e, 0, 0, 0, start)
+            }
+            add_export(mut p, N_DEFAULT, t.start, js.ast.ExportEntry { exported: N_DEFAULT, local: local })?
+            n
+        }
+        .Var | .Const | .Function | .Class | .Ident => {
+            if t.k == .Ident && !(at_word(p, N_LET) || (at_word(p, N_ASYNC) && starts_async_fn(mut p))) { fail unexpected(mut p) }
+            let n = list_item(mut p)?
+            let nd = p.ast.nodes[n]
+            if nd.kind is .FunctionDecl {
+                let name = p.ast.fns[nd.a].name
+                add_export(mut p, name, t.start, js.ast.ExportEntry { exported: name, local: name })?
+            }
+            else if nd.kind is .ClassDecl {
+                let name = p.ast.nodes[nd.a].a
+                add_export(mut p, name, t.start, js.ast.ExportEntry { exported: name, local: name })?
+            }
+            else if nd.kind is .VarDecl {
+                for i in 0..list_len(p, nd.b) { export_names(mut p, list_at(p, nd.b, i))? }
+            }
+            else { fail stop(mut p, t.start, "Unexpected token") }
+            n
+        }
+        _ => fail unexpected(mut p),
+    }
+}

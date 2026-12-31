@@ -1,0 +1,426 @@
+/// The values of number, string, template and regular expression literals.
+namespace js.parse
+
+const POW10: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0,
+    10000000000000000.0, 100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0,
+    100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// The value of the number token `t`.
+priv fn number_value(mut p: Parser, t: Tok) -> f64 {
+    let a: u64 = t.start.to_u64()
+    let b: u64 = t.end.to_u64()
+    let s: [u8] = p.src
+    if t.form == NUM_HEX || t.form == NUM_OCT || t.form == NUM_BIN || t.form == NUM_OLD_OCT {
+        let bits: u32 = if t.form == NUM_HEX { 4 } else if t.form == NUM_BIN { 1 } else { 3 }
+        return radix_value(s[(if t.form == NUM_OLD_OCT { a + 1 } else { a + 2 })..b], bits)
+    }
+    // Up to 15 digits and a small scale: both parts are exact, so one division rounds correctly.
+    let m: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let point = false
+    let simple = true
+    for i in a..b {
+        let c = s[i]
+        if is_digit(c) {
+            digits += 1
+            if digits > 15 {
+                simple = false
+                break
+            }
+            m = m * 10 + (c - '0').to_u64()
+            if point { frac += 1 }
+        }
+        else if c == '.' { point = true }
+        else if c != '_' {
+            simple = false
+            break
+        }
+    }
+    if simple { return if frac == 0 { m.to_f64() } else { m.to_f64() / POW10[frac] } }
+    p.buf.clear()
+    let after_point = false
+    for i in a..b {
+        let c = p.src[i]
+        // `1.` and `1.e5` are spelled `1.0` and `1.0e5` for the library.
+        if after_point && !is_digit(c) { p.buf.push('0') }
+        after_point = c == '.'
+        if c == '.' && p.buf.is_empty() { p.buf.push('0') }
+        if c != '_' { p.buf.push(c) }
+    }
+    if after_point { p.buf.push('0') }
+    std.num.parse_f64_bytes(p.buf) ?? 0.0
+}
+
+/// The value of digits in base `2^bits`, rounded to nearest, ties to even.
+priv fn radix_value(s: [u8], bits: u32) -> f64 {
+    let m: u64 = 0
+    let extra: i32 = 0      // bits dropped below `m`
+    let sticky = false
+    for c in s {
+        if c == '_' { continue }
+        let d = hex_digit(c)
+        let k = bits
+        while k > 0 {
+            k -= 1
+            let bit = ((d >> k) & 1).to_u64()
+            if m >> 62 == 0 { m = (m << 1) | bit }
+            else {
+                extra += 1
+                if bit == 1 { sticky = true }
+            }
+        }
+    }
+    if extra == 0 && m < 0x20000000000000 { return m.to_f64() }
+    if sticky { m |= 1 }
+    let v = m.to_f64()
+    while extra > 0 && v < std.f64.INFINITY {
+        v = v * 2.0
+        extra -= 1
+    }
+    v
+}
+
+/// The decimal digits of BigInt token `t`.
+priv fn bigint_digits(p: Parser, t: Tok) -> str {
+    let a: u64 = t.start.to_u64()
+    let b: u64 = t.end.to_u64() - 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if t.form == NUM_INT {
+        for i in a..b { if p.src[i] != '_' { out.push_byte(p.src[i]) } }
+        return out.to_str() ?? ""
+    }
+    let mul: u64 = if t.form == NUM_HEX { 16 } else if t.form == NUM_OCT { 8 } else { 2 }
+    // Little-endian base 10^9
+    let v: Vec<u64> = [0]
+    for i in a + 2..b {
+        if p.src[i] == '_' { continue }
+        let carry: u64 = hex_digit(p.src[i]).to_u64()
+        for j in 0..v.len() {
+            let x = v[j] * mul + carry
+            v[j] = x % 1_000_000_000
+            carry = x / 1_000_000_000
+        }
+        if carry > 0 { v.push(carry) }
+    }
+    let n = v.len()
+    out.push_u64(v[n - 1])
+    for k in 1..n {
+        let x = v[n - 1 - k]
+        let unit: u64 = 100_000_000
+        while unit > 0 {
+            out.push_byte((x / unit % 10).to_u8() + '0')
+            unit /= 10
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// What went wrong while decoding escapes.
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Esc {
+    Ok
+    Hex
+    Unicode
+    Octal       // valid, but not in strict code or templates
+}
+
+/// Decodes `src[a..b]` (string or template text) into `p.buf`, joining surrogate pairs. The flag says
+/// whether lone surrogates remain (written in UTF-8's scheme).
+priv fn decode_text(mut p: Parser, a: u64, b: u64, template: bool) -> (Esc, bool) {
+    p.buf.clear()
+    let i = a
+    let res: Esc = .Ok
+    let lone = false
+    let high: u64 = std.u64.MAX   // where in `buf` an unpaired high surrogate ends
+    while i < b {
+        let c = p.src[i]
+        if c != '\\' {
+            if template && c == '\r' {
+                p.buf.push('\n')
+                i += if p.src[i + 1] == '\n' { 2 } else { 1 }
+                continue
+            }
+            p.buf.push(c)
+            i += 1
+            continue
+        }
+        let e = p.src[i + 1]
+        i += 2
+        let v: u32 = 0
+        match e {
+            'n' => v = 10,
+            't' => v = 9,
+            'r' => v = 13,
+            'b' => v = 8,
+            'f' => v = 12,
+            'v' => v = 11,
+            '\r' => {
+                if p.src[i] == '\n' { i += 1 }
+                continue
+            }
+            '\n' => continue,
+            'x' => {
+                let h = hex_digit(p.src[i])
+                let l = hex_digit(p.src[i + 1])
+                if h > 15 || l > 15 { return (.Hex, false) }
+                v = h * 16 + l
+                i += 2
+            }
+            'u' => {
+                let (u, end) = unicode_escape(p.src, i)
+                if u == NONE { return (.Unicode, false) }
+                v = u
+                i = end
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                v = (e - '0').to_u32()
+                let more = p.src[i]
+                if e != '0' || is_digit(more) { res = .Octal }
+                if more >= '0' && more <= '7' && i < b {
+                    v = v * 8 + (more - '0').to_u32()
+                    i += 1
+                    let last = p.src[i]
+                    if e < '4' && last >= '0' && last <= '7' && i < b {
+                        v = v * 8 + (last - '0').to_u32()
+                        i += 1
+                    }
+                }
+            }
+            '8' | '9' => {
+                v = e.to_u32()
+                res = .Octal
+            }
+            _ => {
+                let (u, n) = char_at(p.src, i - 1)
+                i = i - 1 + n
+                if u == 0x2028 || u == 0x2029 { continue }
+                v = u
+            }
+        }
+        if v >= 0xd800 && v < 0xe000 {
+            if v >= 0xdc00 && high == p.buf.len() {
+                let n = p.buf.len()
+                let hi: u32 = 0xd000 | ((p.buf[n - 2].to_u32() & 63) << 6) | (p.buf[n - 1].to_u32() & 63)
+                p.buf.truncate(n - 3)
+                put_char(mut p.buf, 0x10000 + ((hi - 0xd800) << 10) + (v - 0xdc00))
+                continue
+            }
+            lone = true
+            put_char(mut p.buf, v)
+            if v < 0xdc00 { high = p.buf.len() }
+            continue
+        }
+        put_char(mut p.buf, v)
+    }
+    if lone && !has_surrogate(p.buf) { lone = false }
+    (res, lone)
+}
+
+priv fn has_surrogate(b: [u8]) -> bool {
+    for i in 1..b.len() {
+        if b[i - 1] == 0xed && b[i] >= 0xa0 { return true }
+    }
+    false
+}
+
+/// `p.buf` as a string constant.
+priv fn buf_string(p: Parser, lone: bool) -> js.ast.JsStr {
+    if !lone { return .Utf8(std.text.from_utf8_slice(p.buf) ?? "") }
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    let b: [u8] = p.buf
+    while i < b.len() {
+        let (c, n) = char_at(b, i)
+        if c >= 0x10000 {
+            out.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+        else { out.push(c.to_u16()) }
+        i += n
+    }
+    .Utf16(out)
+}
+
+priv fn add_str(mut p: Parser, move s: js.ast.JsStr) -> u32 {
+    p.ast.strs.push(move s)
+    (p.ast.strs.len() - 1).to_u32()
+}
+
+/// The strs index of source text `a..b`, taken as it is.
+priv fn raw_str(mut p: Parser, a: u64, b: u64) -> u32 {
+    let s: str = std.text.from_utf8_slice(p.src.view_of()[a..b]) ?? ""
+    add_str(mut p, .Utf8(s))
+}
+
+/// The strs index of name `id`, for a property key; made once per name.
+priv fn str_of_name(mut p: Parser, id: u32) -> u32 {
+    let i: u64 = id.to_u64()
+    while p.name_str.len() <= i { p.name_str.push(0) }
+    if p.name_str[i] != 0 { return p.name_str[i] }
+    let a: u64 = p.pool_at[i].to_u64()
+    let b: u64 = p.pool_at[i + 1].to_u64()
+    let s: str = std.text.from_utf8_slice(p.pool.view_of()[a..b]) ?? ""
+    let r = add_str(mut p, .Utf8(s))
+    p.name_str[i] = r
+    r
+}
+
+/// The strs index of string token `t`.
+priv fn string_value(mut p: Parser, t: Tok) -> u32 fails { Stop } {
+    let a: u64 = t.start.to_u64() + 1
+    let b: u64 = t.end.to_u64() - 1
+    if !t.esc { return raw_str(mut p, a, b) }
+    let (r, lone) = decode_text(mut p, a, b, false)
+    match r {
+        .Hex => fail stop(mut p, t.start, "Invalid hexadecimal escape sequence"),
+        .Unicode => fail stop(mut p, t.start, "Invalid Unicode escape sequence"),
+        .Octal => {
+            if p.cx.strict { fail stop(mut p, t.start, "Octal escape sequences are not allowed in strict mode.") }
+        }
+        .Ok => {}
+    }
+    let s = buf_string(p, lone)
+    add_str(mut p, move s)
+}
+
+/// Reads a template from its backtick (the current token) to its closing one.
+priv fn template(mut p: Parser, tagged: bool) -> u32 fails { Stop } {
+    let start = p.t.start
+    let cooked: Vec<u32> = []
+    let raws: Vec<u32> = []
+    let mark = p.tmp.len()
+    let from: u64 = p.t.end.to_u64()
+    let old_in = p.no_in
+    p.no_in = false
+    while true {
+        let i = from
+        let esc = false
+        let cr = false
+        while true {
+            let c = p.src[i]
+            if c == '`' || (c == '$' && p.src[i + 1] == '{') { break }
+            if c == '\\' {
+                esc = true
+                i += 1
+                if p.src[i] == '\r' { cr = true }
+            }
+            else if c == '\r' { cr = true }
+            else if c == 0 && i >= p.len { fail stop(mut p, start, "Unterminated template literal") }
+            i += 1
+        }
+        if i >= p.len { fail stop(mut p, start, "Unterminated template literal") }
+        if !esc && !cr {
+            let s = raw_str(mut p, from, i)
+            cooked.push(s)
+            raws.push(s)
+        }
+        else {
+            let (r, lone) = decode_text(mut p, from, i, true)
+            if r is .Ok {
+                let s = buf_string(p, lone)
+                cooked.push(add_str(mut p, move s))
+            }
+            else {
+                if !tagged {
+                    let msg = match r {
+                        .Hex => "Invalid hexadecimal escape sequence",
+                        .Unicode => "Invalid Unicode escape sequence",
+                        _ => "Octal escape sequences are not allowed in template strings",
+                    }
+                    fail stop(mut p, from.to_u32(), msg)
+                }
+                cooked.push(NONE)
+            }
+            // Raw text keeps escapes but not carriage returns.
+            p.buf.clear()
+            let j = from
+            while j < i {
+                let c = p.src[j]
+                if c == '\r' {
+                    p.buf.push('\n')
+                    if p.src[j + 1] == '\n' { j += 1 }
+                }
+                else { p.buf.push(c) }
+                j += 1
+            }
+            let raw = buf_string(p, false)
+            raws.push(add_str(mut p, move raw))
+        }
+        if p.src[i] == '`' {
+            p.t.end = (i + 1).to_u32()
+            p.pos = i + 1
+            break
+        }
+        p.pos = i + 2
+        next(mut p)?
+        let e = expression(mut p)?
+        p.tmp.push(e)
+        if p.t.k != .RBrace { fail unexpected(mut p) }
+        from = p.t.end.to_u64()
+    }
+    p.no_in = old_in
+    next(mut p)?
+    let exprs = end_list(mut p, mark)
+    let a = add_list(mut p, cooked)
+    let b = add_list(mut p, raws)
+    node(mut p, .Template, a, b, exprs, 0, start)
+}
+
+/// Reads a regular expression whose `/` or `/=` is the current token. Whether the pattern itself is valid
+/// is for the regular expression compiler to say: a hook that runs it here would make its errors early.
+priv fn regex(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    let i: u64 = start.to_u64() + 1
+    let in_class = false
+    while true {
+        let c = p.src[i]
+        if c == '\\' {
+            i += 1
+            c = p.src[i]
+            if c < 0x80 && c != '\n' && c != '\r' && c != 0 {
+                i += 1
+                continue
+            }
+        }
+        else if c == '[' { in_class = true }
+        else if c == ']' { in_class = false }
+        else if c == '/' && !in_class { break }
+        if c == '\n' || c == '\r' || (c == 0 && i >= p.len) || (c == 0xe2 && blank_len(p, i) == 4) {
+            fail stop(mut p, start, "Invalid regular expression: missing /")
+        }
+        i += 1
+    }
+    let body = raw_str(mut p, start.to_u64() + 1, i)
+    let from = i + 1
+    i = from
+    let seen: u32 = 0
+    while ID_CLASS[p.src[i]] != 0 {
+        let c = p.src[i]
+        let bit: u32 = match c {
+            'd' => 1,
+            'g' => 2,
+            'i' => 4,
+            'm' => 8,
+            's' => 16,
+            'u' => 32,
+            'v' => 64,
+            'y' => 128,
+            _ => 0,
+        }
+        if c >= 0x80 && !is_id_part(char_at(p.src, i).0) { break }
+        if bit == 0 || seen & bit != 0 { fail stop(mut p, start, "Invalid regular expression flags") }
+        seen |= bit
+        i += 1
+    }
+    if seen & 96 == 96 { fail stop(mut p, start, "Invalid regular expression flags") }
+    let flags = raw_str(mut p, from, i)
+    p.t.end = i.to_u32()
+    p.pos = i
+    next(mut p)?
+    node(mut p, .Regex, body, flags, 0, 0, start)
+}

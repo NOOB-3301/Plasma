@@ -1,0 +1,706 @@
+/// Functions, parameters, binding patterns, object literals and classes.
+namespace js.parse
+
+/// What kind of variables a binding pattern declares.
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Decl {
+    Param
+    Var
+    Lexical
+}
+
+/// A name or pattern being declared, without an initializer.
+priv fn binding_target(mut p: Parser, how: Decl) -> u32 fails { Stop } {
+    if p.t.k == .Ident {
+        let n = binding_name(mut p, how == .Lexical)?
+        if how == .Var { p.vars.push(n) }
+        return n
+    }
+    if p.t.k != .LBrack && p.t.k != .LBrace { fail unexpected(mut p) }
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(mut p) }
+    let start = p.t.start
+    let mark = p.tmp.len()
+    let old = p.no_in
+    p.no_in = false
+    let array = p.t.k == .LBrack
+    let close: T = if array { .RBrack } else { .RBrace }
+    next(mut p)?
+    while p.t.k != close {
+        if array && p.t.k == .Comma {
+            p.tmp.push(0)
+            next(mut p)?
+            continue
+        }
+        if p.t.k == .Ellipsis {
+            let at = p.t.start
+            next(mut p)?
+            if !array && p.t.k != .Ident { fail unexpected(mut p) }
+            let target = binding_target(mut p, how)?
+            let r = node(mut p, .Rest, target, 0, 0, 0, at)
+            p.tmp.push(r)
+            if p.t.k != close { fail stop(mut p, at, "Rest element must be last element") }
+            break
+        }
+        let e: u32 = 0
+        if array { e = binding_element(mut p, how)? }
+        else {
+            let t = p.t
+            let key = property_key(mut p, false)?
+            let flags: u32 = if key.computed { js.ast.PROP_COMPUTED } else { 0 }
+            let target: u32 = 0
+            if p.t.k == .Colon {
+                next(mut p)?
+                target = binding_element(mut p, how)?
+            }
+            else {
+                if t.k != .Ident { fail unexpected(mut p) }
+                check_binding(mut p, t, how)?
+                flags = js.ast.PROP_SHORTHAND
+                target = node(mut p, .Ident, t.name, 0, 0, 0, t.start)
+                if how == .Var { p.vars.push(target) }
+                target = initializer(mut p, target)?
+            }
+            e = node(mut p, .Prop, key.node, target, 0, flags, t.start)
+        }
+        p.tmp.push(e)
+        if p.t.k != .Comma { break }
+        next(mut p)?
+    }
+    if p.t.k != close { fail unexpected(mut p) }
+    p.no_in = old
+    p.depth -= 1
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    node(mut p, if array { .ArrayPattern } else { .ObjectPattern }, l, 0, 0, 0, start)
+}
+
+/// The checks of `binding_name` for a name that has been read already.
+priv fn check_binding(mut p: Parser, t: Tok, how: Decl) fails { Stop } {
+    check_name(mut p, t)?
+    if p.cx.strict && (t.name == N_EVAL || t.name == N_ARGUMENTS) {
+        fail stop(mut p, t.start, "Unexpected eval or arguments in strict mode")
+    }
+    if p.cx.no_args && t.name == N_ARGUMENTS {
+        fail stop(mut p, t.start, "'arguments' is not allowed in class field initializer or static initialization block")
+    }
+    if how == .Lexical && t.name == N_LET { fail stop(mut p, t.start, "let is disallowed as a lexically bound name") }
+}
+
+priv fn binding_element(mut p: Parser, how: Decl) -> u32 fails { Stop } {
+    let target = binding_target(mut p, how)?
+    initializer(mut p, target)?
+}
+
+/// `target`, or a Default around it when `= value` follows.
+@inline
+priv fn initializer(mut p: Parser, target: u32) -> u32 fails { Stop } {
+    if p.t.k != .Assign { return target }
+    next(mut p)?
+    let v = value_in(mut p)?
+    let pos = p.ast.nodes[target].pos
+    node(mut p, .Default, target, v, 0, 0, pos)
+}
+
+// ---- Functions ----
+
+@derive(Copy)
+priv struct FnOpts {
+    name: u32 = 0
+    start: u32 = 0
+    is_async: bool = false
+    is_gen: bool = false
+    is_method: bool = false
+    is_ctor: bool = false
+    is_derived: bool = false
+    is_getter: bool = false
+    is_setter: bool = false
+}
+
+priv fn new_fn(mut p: Parser, o: FnOpts) -> u32 {
+    p.ast.fns.push(js.ast.Fn {
+        name: o.name,
+        start: o.start,
+        is_async: o.is_async,
+        is_generator: o.is_gen,
+        is_method: o.is_method,
+        is_ctor: o.is_ctor,
+        is_derived: o.is_derived,
+        is_getter: o.is_getter,
+        is_setter: o.is_setter,
+    })
+    p.aux.push(FnAux {})
+    (p.ast.fns.len() - 1).to_u32()
+}
+
+/// Parameters and body of a function; the current token is its `(`. Answers a Function node.
+priv fn function_tail(mut p: Parser, o: FnOpts) -> u32 fails { Stop } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(mut p) }
+    let f = new_fn(mut p, o)
+    let cx = p.cx
+    let old_in = p.no_in
+    let last_yield = p.last_yield
+    let last_await_word = p.last_await_word
+    p.no_in = false
+    p.last_yield = 0
+    p.cx = Cx {
+        strict: cx.strict,
+        in_async: o.is_async,
+        in_gen: o.is_gen,
+        in_fn: true,
+        new_target: true,
+        super_prop: o.is_method,
+        super_call: o.is_ctor && o.is_derived,
+        labels: p.labels.len().to_u32(),
+    }
+    let at = p.t.start
+    expect(mut p, .LParen)?
+    let mark = p.tmp.len()
+    while p.t.k != .RParen {
+        let e: u32 = 0
+        if p.t.k == .Ellipsis {
+            if o.is_setter { fail stop(mut p, at, "Setter function argument must not be a rest parameter") }
+            e = rest_param(mut p)?
+            p.tmp.push(e)
+            if p.t.k != .RParen {
+                let here = p.t.start
+                fail stop(mut p, here, "Rest parameter must be last formal parameter")
+            }
+            break
+        }
+        e = binding_element(mut p, .Param)?
+        p.tmp.push(e)
+        if p.t.k != .Comma { break }
+        next(mut p)?
+    }
+    if p.t.k != .RParen {
+        if p.t.k == .Eof || p.tmp.len() == mark { fail unexpected(mut p) }
+        let here = p.t.start
+        fail stop(mut p, here, "missing ) after formal parameters")
+    }
+    let count = p.tmp.len() - mark
+    if o.is_getter && count != 0 { fail stop(mut p, at, "Getter must not have any formal parameters.") }
+    if o.is_setter && count != 1 { fail stop(mut p, at, "Setter must have exactly one formal parameter.") }
+    if p.last_yield != 0 {
+        let y = p.last_yield - 1
+        fail stop(mut p, y, if o.is_gen { "Yield expression not allowed in formal parameter" } else { "Illegal await-expression in formal parameters of async function" })
+    }
+    set_params(mut p, f, mark)
+    next(mut p)?
+    function_body(mut p, f)?
+    p.cx = cx
+    p.no_in = old_in
+    p.last_yield = last_yield
+    p.last_await_word = last_await_word
+    p.depth -= 1
+    node(mut p, .Function, f, 0, 0, 0, o.start)
+}
+
+/// Stores the parameters pushed on `p.tmp` since `mark`.
+priv fn set_params(mut p: Parser, f: u32, mark: u64) {
+    let simple = true
+    let length: u32 = 0
+    for i in mark..p.tmp.len() {
+        let k = kind_of(p, p.tmp[i])
+        if k is .Default | .Rest { simple = false }
+        else {
+            if !(k is .Ident) { simple = false }
+            if length == (i - mark).to_u32() { length += 1 }
+        }
+    }
+    let l = end_list(mut p, mark)
+    p.ast.fns[f].params = l
+    p.ast.fns[f].simple_params = simple
+    p.ast.fns[f].length = length
+}
+
+/// The `{ ... }` of function `f`, whose parameters are set.
+priv fn function_body(mut p: Parser, f: u32) fails { Stop } {
+    let start = p.t.start
+    expect(mut p, .LBrace)?
+    let vars = p.vars.len()
+    let fns = p.block_fns.len()
+    let mark = p.tmp.len()
+    let was_strict = p.cx.strict
+    directives(mut p, p.ast.fns[f].simple_params)?
+    if p.cx.strict && !was_strict { check_strict_names(mut p, f)? }
+    while p.t.k != .RBrace {
+        let s = list_item(mut p)?
+        p.tmp.push(s)
+    }
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    let b = node(mut p, .Block, l, 0, 0, 0, start)
+    p.ast.fns[f].body = b
+    p.ast.fns[f].end = p.prev_end
+    p.ast.fns[f].is_strict = p.cx.strict
+    end_vars(mut p, f, vars, fns)
+}
+
+/// Hands the `var` names and block functions collected since the marks to function `f`.
+priv fn end_vars(mut p: Parser, f: u32, vars: u64, fns: u64) {
+    if p.vars.len() > vars {
+        p.aux[f].vars = p.ast.lists.len().to_u32()
+        p.ast.lists.push((p.vars.len() - vars).to_u32())
+        for i in vars..p.vars.len() { p.ast.lists.push(p.vars[i]) }
+        p.vars.truncate(vars)
+    }
+    if p.block_fns.len() > fns {
+        p.aux[f].block_fns = p.ast.lists.len().to_u32()
+        p.ast.lists.push((p.block_fns.len() - fns).to_u32())
+        for i in fns..p.block_fns.len() { p.ast.lists.push(p.block_fns[i]) }
+        p.block_fns.truncate(fns)
+    }
+}
+
+/// The statements at the start of a body that are only a string. `"use strict"` takes effect at once.
+priv fn directives(mut p: Parser, simple: bool) fails { Stop } {
+    let octal: u32 = NONE
+    while p.t.k == .Str {
+        let t = p.t
+        let s = list_item(mut p)?
+        p.tmp.push(s)
+        let e = p.ast.nodes[p.ast.nodes[s].a]
+        if !(kind_of(p, s) is .ExprStmt) || !(e.kind is .Str) || e.pos != t.start { return }
+        let a: u64 = t.start.to_u64()
+        let b: u64 = t.end.to_u64()
+        if t.esc {
+            let (r, _) = decode_text(mut p, a + 1, b - 1, false)
+            if r is .Octal { octal = t.start }
+        }
+        else if b - a == 12 && p.src.view_of()[a + 1..b - 1].eq(b"use strict") {
+            if !simple { fail stop(mut p, t.start, "Illegal 'use strict' directive in function with non-simple parameter list") }
+            p.cx.strict = true
+        }
+        if p.cx.strict && octal != NONE { fail stop(mut p, octal, "Octal escape sequences are not allowed in strict mode.") }
+    }
+}
+
+/// Checks the name and simple parameters of a function whose own body made it strict.
+priv fn check_strict_names(mut p: Parser, f: u32) fails { Stop } {
+    let name = p.ast.fns[f].name
+    let start = p.ast.fns[f].start
+    if bad_in_strict(name) && !p.ast.fns[f].is_method { fail stop(mut p, start, "Unexpected eval or arguments in strict mode") }
+    let l = p.ast.fns[f].params
+    for i in 0..list_len(p, l) {
+        let nd = p.ast.nodes[list_at(p, l, i)]
+        if bad_in_strict(nd.a) {
+            fail stop(mut p, nd.pos, if nd.a <= LAST_STRICT { "Unexpected strict mode reserved word" } else { "Unexpected eval or arguments in strict mode" })
+        }
+    }
+}
+
+priv fn bad_in_strict(name: u32) -> bool {
+    (name > LAST_RESERVED && name <= LAST_STRICT) || name == N_EVAL || name == N_ARGUMENTS
+}
+
+/// An arrow function whose parameters are on `p.tmp` since `mark` and whose `=>` is the current token.
+/// A `yield` or `await` expression at or after `yield_from - 1`, or for an async arrow the word `await`
+/// at or after `await_from - 1`, stands in the parameters and is an error; 0 skips the check.
+priv fn arrow(mut p: Parser, mark: u64, start: u32, is_async: bool, yield_from: u32, await_from: u32) -> u32 fails { Stop } {
+    if yield_from != 0 && p.last_yield >= yield_from {
+        let y = p.last_yield - 1
+        fail stop(mut p, y, "Yield or await expression not allowed in formal parameters of an arrow function")
+    }
+    if await_from != 0 && p.last_await_word >= await_from {
+        let y = p.last_await_word - 1
+        fail stop(mut p, y, "Unexpected reserved word")
+    }
+    let count = p.tmp.len()
+    for i in mark..count {
+        let e = p.tmp[i]
+        let nd = p.ast.nodes[e]
+        if nd.kind is .Rest { continue }
+        if nd.kind is .Spread {
+            if i + 1 != count { fail stop(mut p, nd.pos, "Rest parameter must be last formal parameter") }
+            if kind_of(p, nd.a) is .Assign { fail stop(mut p, nd.pos, "Rest parameter may not have a default initializer") }
+            to_pattern(mut p, nd.a, true)?
+            p.ast.nodes[e].kind = .Rest
+            continue
+        }
+        to_pattern(mut p, e, true)?
+    }
+    let f = new_fn(mut p, FnOpts { start: start, is_async: is_async })
+    p.ast.fns[f].is_arrow = true
+    set_params(mut p, f, mark)
+    let cx = p.cx
+    let last_yield = p.last_yield
+    let last_await_word = p.last_await_word
+    p.cx = Cx {
+        in_async: is_async,
+        await_word: false,
+        in_gen: false,
+        in_fn: true,
+        loops: 0,
+        switches: 0,
+        labels: p.labels.len().to_u32(),
+        ..cx
+    }
+    next(mut p)?
+    if p.t.k == .LBrace {
+        let old_in = p.no_in
+        p.no_in = false
+        function_body(mut p, f)?
+        p.no_in = old_in
+    }
+    else {
+        let e = value(mut p)?
+        p.ast.fns[f].body = e
+        p.ast.fns[f].expr_body = true
+        p.ast.fns[f].end = p.prev_end
+        p.ast.fns[f].is_strict = p.cx.strict
+    }
+    p.cx = cx
+    p.last_yield = last_yield
+    p.last_await_word = last_await_word
+    node(mut p, .Function, f, 0, 0, 0, start)
+}
+
+/// A function expression; the current token is `function`.
+priv fn function_expr(mut p: Parser, start: u32, is_async: bool) -> u32 fails { Stop } {
+    next(mut p)?
+    let is_gen = p.t.k == .Star
+    if is_gen { next(mut p)? }
+    let name: u32 = 0
+    if p.t.k != .LParen {
+        // The name belongs to the function, so its own rules for `yield` and `await` apply.
+        let cx = p.cx
+        p.cx.in_async = is_async
+        p.cx.in_gen = is_gen
+        p.cx.await_word = false
+        p.cx.no_args = false
+        let last = p.last_await_word
+        let n = binding_name(mut p, false)?
+        p.last_await_word = last
+        name = p.ast.nodes[n].a
+        p.cx = cx
+    }
+    function_tail(mut p, FnOpts { name: name, start: start, is_async: is_async, is_gen: is_gen })?
+}
+
+// ---- Object literals ----
+
+@derive(Copy)
+priv struct Key {
+    node: u32
+    name: u32 = 0           // when it's a plain name or string
+    computed: bool = false
+}
+
+/// A property name in a literal, a pattern or, when `class` is set, a class.
+priv fn property_key(mut p: Parser, class: bool) -> Key fails { Stop } {
+    let t = p.t
+    if t.k == .Ident || t.k >= .Break || t.k == .EscKw {
+        next(mut p)?
+        let s = str_of_name(mut p, t.name)
+        let n = node(mut p, .Str, s, 0, 0, 0, t.start)
+        return Key { node: n, name: t.name }
+    }
+    match t.k {
+        .Str => {
+            let s: u32 = 0
+            let name: u32 = 0
+            if t.esc {
+                s = string_value(mut p, t)?
+                if p.ast.strs[s] is .Utf8(_) { name = intern_buf(mut p) }
+            }
+            else {
+                let a: u64 = t.start.to_u64() + 1
+                let text: [u8] = p.src.view_of()[a..t.end.to_u64() - 1]
+                name = intern(mut p.slots, mut p.pool, mut p.pool_at, text, hash_text(text))
+                s = str_of_name(mut p, name)
+            }
+            next(mut p)?
+            let n = node(mut p, .Str, s, 0, 0, 0, t.start)
+            Key { node: n, name: name }
+        }
+        .Num | .BigInt => {
+            let n = primary(mut p)?
+            Key { node: n }
+        }
+        .LBrack => {
+            next(mut p)?
+            let e = value_in(mut p)?
+            expect(mut p, .RBrack)?
+            Key { node: e, computed: true }
+        }
+        .PrivName if class => {
+            next(mut p)?
+            let n = node(mut p, .PrivateName, t.name, 0, 0, 0, t.start)
+            Key { node: n }
+        }
+        _ => fail unexpected(mut p),
+    }
+}
+
+/// Whether `k` after a word like `get` means the word was itself the property's name.
+priv fn ends_key(k: T) -> bool {
+    k is .LParen | .Assign | .Semi | .RBrace | .Comma | .Colon | .Eof
+}
+
+priv fn object_literal(mut p: Parser) -> u32 fails { Stop } {
+    let start = p.t.start
+    let old = p.no_in
+    p.no_in = false
+    let mark = p.tmp.len()
+    let after_rest = false
+    let proto = false
+    next(mut p)?
+    while p.t.k != .RBrace {
+        let t = p.t
+        if t.k == .Ellipsis {
+            next(mut p)?
+            let e = assign(mut p)?
+            let s = node(mut p, .Spread, e, 0, 0, 0, t.start)
+            p.tmp.push(s)
+            if p.t.k == .Comma { after_rest = true }
+        }
+        else {
+            let o = FnOpts { start: t.start, is_method: true }
+            let key = Key { node: 0 }
+            if t.k == .Ident && !t.esc && (t.name == N_GET || t.name == N_SET || t.name == N_ASYNC) {
+                next(mut p)?
+                if ends_key(p.t.k) {
+                    let s = str_of_name(mut p, t.name)
+                    let n = node(mut p, .Str, s, 0, 0, 0, t.start)
+                    key = Key { node: n, name: t.name }
+                }
+                else if t.name == N_ASYNC {
+                    if p.t.nl { fail unexpected(mut p) }
+                    o.is_async = true
+                }
+                else {
+                    o.is_getter = t.name == N_GET
+                    o.is_setter = t.name == N_SET
+                }
+            }
+            if p.t.k == .Star && key.node == 0 && !o.is_getter && !o.is_setter {
+                next(mut p)?
+                o.is_gen = true
+            }
+            if key.node == 0 { key = property_key(mut p, false)? }
+            let flags: u32 = if key.computed { js.ast.PROP_COMPUTED } else { 0 }
+            let kind: js.ast.PropKind = if o.is_getter { .Get } else if o.is_setter { .Set } else { .Init }
+            let v: u32 = 0
+            if p.t.k == .LParen || o.is_async || o.is_gen || o.is_getter || o.is_setter {
+                if p.t.k != .LParen { fail unexpected(mut p) }
+                v = function_tail(mut p, o)?
+                flags |= js.ast.PROP_METHOD
+            }
+            else if p.t.k == .Colon {
+                next(mut p)?
+                v = assign(mut p)?
+                if key.name == N_PROTO && !key.computed {
+                    if proto && p.cover == NONE {
+                        p.cover = t.start
+                        p.cover_proto = true
+                    }
+                    proto = true
+                    flags |= js.ast.PROP_PROTO
+                }
+            }
+            else {
+                if t.k != .Ident || key.computed {
+                    if t.k >= .Break && !(p.t.k is .Eof) { fail stop(mut p, t.start, "Unexpected reserved word") }
+                    fail unexpected(mut p)
+                }
+                check_name(mut p, t)?
+                flags = js.ast.PROP_SHORTHAND
+                v = ident_node(mut p, t)?
+                if p.t.k == .Assign {
+                    let at = p.t.start
+                    let had = p.cover
+                    v = initializer(mut p, v)?
+                    p.cover = if had == NONE { at } else { had }
+                    if had == NONE { p.cover_proto = false }
+                }
+            }
+            let pr = node(mut p, .Prop, key.node, v, kind.tag().to_u32(), flags, t.start)
+            p.tmp.push(pr)
+        }
+        if p.t.k != .Comma { break }
+        next(mut p)?
+    }
+    if p.t.k != .RBrace { fail unexpected(mut p) }
+    p.no_in = old
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    node(mut p, .Object, l, 0, 0, if after_rest { 2 } else { 0 }, start)
+}
+
+// ---- Classes ----
+
+/// A class; the current token is `class`. Until scope analysis, `d` holds where its text ends.
+/// `named` asks for a name, `is_default` calls a nameless one "default".
+priv fn class(mut p: Parser, named: bool, is_default: bool) -> u32 fails { Stop } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(mut p) }
+    let start = p.t.start
+    let cx = p.cx
+    let old_in = p.no_in
+    p.no_in = false
+    p.cx.strict = true
+    next(mut p)?
+    let name: u32 = if is_default { N_DEFAULT } else { 0 }
+    if p.t.k != .LBrace && p.t.k != .Extends {
+        let n = binding_name(mut p, true)?
+        name = p.ast.nodes[n].a
+    }
+    else if named && !is_default { fail unexpected(mut p) }
+    let parent: u32 = 0
+    if p.t.k == .Extends {
+        next(mut p)?
+        let at = p.t.start
+        let cover = p.cover
+        p.cover = NONE
+        let base = primary(mut p)?
+        parent = chain(mut p, base, at, true)?
+        if p.cover != NONE { fail cover_error(mut p) }
+        p.cover = cover
+    }
+    if p.t.k != .LBrace { fail unexpected(mut p) }
+    next(mut p)?
+    let mark = p.tmp.len()
+    let ctor: u32 = 0
+    while p.t.k != .RBrace {
+        if p.t.k == .Semi {
+            next(mut p)?
+            continue
+        }
+        let e = class_element(mut p, parent != 0, mut ctor)?
+        p.tmp.push(e)
+    }
+    p.cx = cx
+    p.no_in = old_in
+    next(mut p)?
+    if ctor != 0 {
+        p.ast.fns[ctor].name = name
+        p.ast.fns[ctor].start = start
+        p.ast.fns[ctor].end = p.prev_end
+    }
+    p.depth -= 1
+    let l = end_list(mut p, mark)
+    node(mut p, .Class, name, parent, l, p.prev_end, start)
+}
+
+priv fn class_element(mut p: Parser, derived: bool, mut ctor: u32) -> u32 fails { Stop } {
+    let t = p.t
+    let flags: u32 = 0
+    let key = Key { node: 0 }
+    if at_word(p, N_STATIC) {
+        next(mut p)?
+        if ends_key(p.t.k) { key = word_key(mut p, t) }
+        else {
+            flags = js.ast.PROP_STATIC
+            if p.t.k == .LBrace { return static_block(mut p, t.start)? }
+        }
+    }
+    let m = p.t
+    let start = if key.node == 0 { m.start } else { t.start }
+    let o = FnOpts { start: start, is_method: true }
+    if key.node == 0 && m.k == .Ident && !m.esc && (m.name == N_GET || m.name == N_SET || m.name == N_ASYNC) {
+        next(mut p)?
+        if ends_key(p.t.k) || (p.t.nl && (m.name == N_ASYNC || p.t.k == .Star)) { key = word_key(mut p, m) }
+        else if m.name == N_ASYNC { o.is_async = true }
+        else {
+            o.is_getter = m.name == N_GET
+            o.is_setter = m.name == N_SET
+        }
+    }
+    if p.t.k == .Star && key.node == 0 && !o.is_getter && !o.is_setter {
+        next(mut p)?
+        o.is_gen = true
+    }
+    let at = p.t.start
+    if key.node == 0 { key = property_key(mut p, true)? }
+    else { at = start }
+    if key.computed { flags |= js.ast.PROP_COMPUTED }
+    let is_static = flags & js.ast.PROP_STATIC != 0
+    let private = kind_of(p, key.node) is .PrivateName && !key.computed
+    if private && p.ast.nodes[key.node].a == N_HASH_CONSTRUCTOR {
+        fail stop(mut p, at, "Classes may not have a private field named '#constructor'")
+    }
+    let special = o.is_async || o.is_gen || o.is_getter || o.is_setter
+    if p.t.k == .LParen || special {
+        if p.t.k != .LParen { fail unexpected(mut p) }
+        if is_static && key.name == N_PROTOTYPE { fail stop(mut p, at, "Classes may not have a static property named 'prototype'") }
+        if !is_static && key.name == N_CONSTRUCTOR {
+            if special {
+                fail stop(mut p, at, if o.is_gen { "Class constructor may not be a generator" } else if o.is_async { "Class constructor may not be an async method" } else { "Class constructor may not be an accessor" })
+            }
+            if ctor != 0 { fail stop(mut p, at, "A class may only have one constructor") }
+            o.is_ctor = true
+            o.is_derived = derived
+        }
+        let v = function_tail(mut p, o)?
+        if o.is_ctor { ctor = p.ast.nodes[v].a }
+        let kind: js.ast.PropKind = if o.is_getter { .Get } else if o.is_setter { .Set } else { .Init }
+        return node(mut p, .Prop, key.node, v, kind.tag().to_u32(), flags | js.ast.PROP_METHOD, start)
+    }
+    if key.name == N_CONSTRUCTOR { fail stop(mut p, at, "Classes may not have a field named 'constructor'") }
+    if is_static && key.name == N_PROTOTYPE { fail stop(mut p, at, "Classes may not have a static property named 'prototype'") }
+    let v: u32 = 0
+    if p.t.k == .Assign {
+        next(mut p)?
+        let from = p.t.start
+        let f = new_fn(mut p, FnOpts { start: from, is_method: true })
+        let cx = p.cx
+        p.cx = field_cx(p)
+        let e = value_in(mut p)?
+        p.cx = cx
+        p.ast.fns[f].body = e
+        p.ast.fns[f].expr_body = true
+        p.ast.fns[f].is_strict = true
+        p.ast.fns[f].end = p.prev_end
+        v = node(mut p, .Function, f, 0, 0, 0, from)
+    }
+    semicolon(mut p)?
+    node(mut p, .Prop, key.node, v, 0, flags | js.ast.PROP_FIELD, start)
+}
+
+/// The context of a field initializer or static block.
+priv fn field_cx(p: Parser) -> Cx {
+    Cx {
+        strict: true,
+        await_word: p.cx.in_async || p.cx.await_word,
+        new_target: true,
+        super_prop: true,
+        no_args: true,
+        in_fn: true,
+        labels: p.labels.len().to_u32(),
+    }
+}
+
+priv fn word_key(mut p: Parser, t: Tok) -> Key {
+    let s = str_of_name(mut p, t.name)
+    let n = node(mut p, .Str, s, 0, 0, 0, t.start)
+    Key { node: n, name: t.name }
+}
+
+priv fn static_block(mut p: Parser, start: u32) -> u32 fails { Stop } {
+    let f = new_fn(mut p, FnOpts { start: start, is_method: true })
+    let cx = p.cx
+    let vars = p.vars.len()
+    let fns = p.block_fns.len()
+    let at = p.t.start
+    p.cx = field_cx(p)
+    p.cx.await_word = true
+    p.cx.in_fn = false
+    next(mut p)?
+    let mark = p.tmp.len()
+    while p.t.k != .RBrace {
+        let s = list_item(mut p)?
+        p.tmp.push(s)
+    }
+    p.cx = cx
+    next(mut p)?
+    let l = end_list(mut p, mark)
+    let b = node(mut p, .Block, l, 0, 0, 0, at)
+    p.ast.fns[f].body = b
+    p.ast.fns[f].is_strict = true
+    p.ast.fns[f].end = p.prev_end
+    end_vars(mut p, f, vars, fns)
+    node(mut p, .StaticBlock, f, 0, 0, 0, start)
+}

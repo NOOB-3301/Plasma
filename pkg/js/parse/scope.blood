@@ -1,0 +1,1085 @@
+/// Scope analysis: a second walk over the finished tree that declares every name, resolves every use, and
+/// decides which variables live in registers and which in heap environments.
+///
+/// Names resolve in one step: `top[name]` is always the innermost declaration in force. That needs every
+/// declaration of a scope to be known on entry, so the parser hands over each function's `var` names and
+/// blocks are scanned for their own declarations first. Whether a variable is captured is only known at the
+/// end, so uses are recorded as (binding, scope) pairs and turned into `Ref`s by `finish`.
+///
+/// The walk follows evaluation order, function declarations first because they are hoisted. So a use
+/// reached before its `let` or `const` is one that may run before it: that is what sets `needs_tdz`.
+namespace js.parse
+
+@derive(Copy)
+priv struct Bind {
+    name: u32
+    kind: js.ast.BindKind
+    scope: u32
+    func: u32
+    pos: u32
+    prev: u32               // the outer declaration of the same name, 0 = none
+    next: u32 = 0           // the next binding of the same scope
+    captured: bool = false
+    tdz: bool = false
+    ready: bool = false     // the walk has passed its initialization
+    used: bool = false
+    pattern: bool = false   // a catch parameter that is a pattern
+    slot: u32 = std.u32.MAX // before `finish`: a simple parameter's position
+}
+
+@derive(Copy)
+priv struct ScopeAux {
+    first: u32 = 0          // its bindings, linked through `next`
+    last: u32 = 0
+    dynamic: bool = false   // names can appear in it at run time: `with`, or a sloppy direct eval
+    switch: bool = false    // a jump can skip initializations
+    class: bool = false
+    envs: u32 = 0           // environments from here to the outermost
+    dynamics: u32 = 0       // dynamic scopes from here to the outermost
+    locals: u32 = 0         // register slots in use once its bindings have theirs
+}
+
+@derive(Copy)
+priv struct FnInfo {
+    parent: u32 = 0
+    base: u32 = 0           // itself, or for an arrow the nearest enclosing non-arrow function
+    depth: u32 = 0
+    var_scope: u32 = 0
+    params: u32 = 0         // how many register slots its arguments take
+}
+
+@derive(Copy)
+priv struct Use {
+    bind: u32               // 0 = not declared in this source
+    scope: u32
+}
+
+priv struct Walker {
+    ast: js.ast.Ast
+    aux: Vec<FnAux>
+    opts: js.ast.ParseOptions
+    top: Vec<u32>           // by name: innermost binding in force, 0 = none
+    binds: Vec<Bind>
+    scopes: Vec<ScopeAux>
+    uses: Vec<Use>          // parallel to Ast.refs
+    fns: Vec<FnInfo>
+    scope: u32 = 0
+    func: u32 = 0
+    catch_block: u32 = 0    // the Block node of the innermost catch clause
+    catch_body: u32 = 0     // its scope, while its declarations are made
+    spine: Vec<u32> = []    // operators whose right sides are still to be visited
+    err: js.ast.SyntaxError
+}
+
+priv fn analyze(move p: Parser, opts: js.ast.ParseOptions) -> js.ast.Ast fails { js.ast.SyntaxError } {
+    let n = p.pool_at.len() - 1
+    let names: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        names.push(std.text.from_utf8_slice(p.pool.view_of()[p.pool_at[i].to_u64()..p.pool_at[i + 1].to_u64()]) ?? "")
+    }
+    let export_pos = std.mem.take(mut p.export_pos)
+    let w = Walker {
+        ast: std.mem.take(mut p.ast),
+        aux: std.mem.take(mut p.aux),
+        opts: opts,
+        top: Vec.filled(n, 0),
+        binds: [],
+        scopes: [],
+        uses: [],
+        fns: [],
+        err: js.ast.SyntaxError { msg: "", pos: 0 },
+    }
+    w.ast.names = move names
+    w.ast.scopes.push(js.ast.Scope { parent: 0, func: 0 })
+    w.scopes.push(ScopeAux {})
+    w.binds.push(Bind { name: 0, kind: .Var, scope: 0, func: 0, pos: 0, prev: 0 })
+    w.uses.push(Use { bind: 0, scope: 0 })
+    w.uses.reserve(w.ast.nodes.len() / 4)
+    w.fns = Vec.filled(w.ast.fns.len(), FnInfo {})
+    walk_program(mut w, export_pos) catch { Stop {} => fail js.ast.SyntaxError { msg: w.err.msg.clone(), pos: w.err.pos } }
+    finish(mut w)
+    std.mem.take(mut w.ast)
+}
+
+@cold
+priv fn halt(mut w: Walker, at: u32, move msg: str) -> Stop {
+    w.err = js.ast.SyntaxError { msg: msg, pos: at }
+    Stop {}
+}
+
+@cold
+priv fn redeclared(mut w: Walker, name: u32, at: u32) -> Stop {
+    let text = w.ast.names[name].clone()
+    halt(mut w, at, "Identifier '$text' has already been declared")
+}
+
+// ---- Scopes and declarations ----
+
+priv fn open_scope(mut w: Walker, start: u32, end: u32) -> u32 {
+    let s = w.ast.scopes.len().to_u32()
+    w.ast.scopes.push(js.ast.Scope { parent: w.scope, func: w.func, start: start, end: end })
+    w.scopes.push(ScopeAux {})
+    w.scope = s
+    s
+}
+
+/// Leaves the current scope: its names go out of force.
+priv fn close_scope(mut w: Walker) {
+    let b = w.scopes[w.scope].first
+    while b != 0 {
+        let bd = w.binds[b]
+        w.top[bd.name] = bd.prev
+        b = bd.next
+    }
+    w.scope = w.ast.scopes[w.scope].parent
+}
+
+/// Adds a binding to scope `s`, which must be the current one or have no `name` inside it.
+priv fn add_bind(mut w: Walker, s: u32, name: u32, kind: js.ast.BindKind, pos: u32) -> u32 {
+    let b = w.binds.len().to_u32()
+    let ready = kind is .Var | .Function | .Param | .CatchParam | .FnName | .Private
+    w.binds.push(Bind { name: name, kind: kind, scope: s, func: w.ast.scopes[s].func, pos: pos, prev: w.top[name], ready: ready })
+    w.top[name] = b
+    let last = w.scopes[s].last
+    if last == 0 { w.scopes[s].first = b } else { w.binds[last].next = b }
+    w.scopes[s].last = b
+    b
+}
+
+/// The binding of `name` in the current scope itself, or 0.
+@inline
+priv fn own(w: Walker, name: u32) -> u32 {
+    let b = w.top[name]
+    if b != 0 && w.binds[b].scope == w.scope { b } else { 0 }
+}
+
+/// Declares a `let`, `const`, class or import name in the current scope.
+priv fn declare_lexical(mut w: Walker, name: u32, kind: js.ast.BindKind, pos: u32) fails { Stop } {
+    if own(w, name) != 0 { fail redeclared(mut w, name, pos) }
+    // The names of an enclosing parameter list or catch clause can't be declared again by its body.
+    let b = w.top[name]
+    if b != 0 && w.binds[b].scope == w.ast.scopes[w.scope].parent && w.binds[b].func == w.func {
+        let k = w.binds[b].kind
+        let body = w.fns[w.func].var_scope == w.scope
+        if (k is .Param && body) || (k is .CatchParam && w.catch_body == w.scope) { fail redeclared(mut w, name, pos) }
+    }
+    let _ = add_bind(mut w, w.scope, name, kind, pos)
+}
+
+/// Declares every name in pattern `n` in the current scope.
+priv fn declare_pattern(mut w: Walker, n: u32, kind: js.ast.BindKind) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => declare_lexical(mut w, nd.a, kind, nd.pos)?,
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { declare_pattern(mut w, w.ast.lists[l + 1 + i], kind)? }
+        }
+        .Prop => declare_pattern(mut w, nd.b, kind)?,
+        .Default | .Rest | .Declarator => declare_pattern(mut w, nd.a, kind)?,
+        _ => {}
+    }
+}
+
+/// Declares parameter names. A repeated one is an error unless `repeats` allows it; then the last wins.
+priv fn declare_params(mut w: Walker, n: u32, repeats: bool, ready: bool) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => {
+            let b = own(w, nd.a)
+            if b != 0 {
+                if !repeats { fail halt(mut w, nd.pos, "Duplicate parameter name not allowed in this context") }
+                return
+            }
+            let nb = add_bind(mut w, w.scope, nd.a, .Param, nd.pos)
+            w.binds[nb].ready = ready
+        }
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { declare_params(mut w, w.ast.lists[l + 1 + i], repeats, ready)? }
+        }
+        .Prop => declare_params(mut w, nd.b, repeats, ready)?,
+        .Default | .Rest => declare_params(mut w, nd.a, repeats, ready)?,
+        _ => {}
+    }
+}
+
+/// The function a statement declares, looking through labels, else 0.
+priv fn declared_fn(w: Walker, n: u32) -> u32 {
+    let s = n
+    while w.ast.nodes[s].kind is .Labeled { s = w.ast.nodes[s].b }
+    if w.ast.nodes[s].kind is .FunctionDecl { s } else { 0 }
+}
+
+/// Whether statement `n` declares something in its block's own scope.
+priv fn is_lexical(w: Walker, n: u32) -> bool {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .VarDecl => nd.a != 0,
+        .ClassDecl | .FunctionDecl => true,
+        .Labeled => declared_fn(w, n) != 0,
+        _ => false,
+    }
+}
+
+/// Declares what the statements in list `l` declare in the current scope. At the `top` of a function or
+/// script a function declaration behaves like a `var`.
+priv fn declare_list(mut w: Walker, l: u32, top: bool) fails { Stop } {
+    let at: u64 = l.to_u64()
+    for i in 0..w.ast.lists[at].to_u64() {
+        let n = w.ast.lists[at + 1 + i]
+        let nd = w.ast.nodes[n]
+        match nd.kind {
+            .VarDecl => {
+                if nd.a == 0 { continue }
+                let kind: js.ast.BindKind = if nd.a == 1 { .Let } else { .Const }
+                let d: u64 = nd.b.to_u64()
+                for j in 0..w.ast.lists[d].to_u64() { declare_pattern(mut w, w.ast.lists[d + 1 + j], kind)? }
+            }
+            .ClassDecl => {
+                let name = w.ast.nodes[nd.a].a
+                declare_lexical(mut w, if name == N_DEFAULT { N_STAR_DEFAULT } else { name }, .Class, nd.pos)?
+            }
+            .FunctionDecl | .Labeled => {
+                let f = declared_fn(w, n)
+                if f != 0 { declare_fn(mut w, f, top)? }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn declare_fn(mut w: Walker, n: u32, top: bool) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    let f: u64 = nd.a.to_u64()
+    let name = w.ast.fns[f].name
+    if name == N_DEFAULT { name = N_STAR_DEFAULT }
+    let b = own(w, name)
+    if b == 0 {
+        if top { b = add_bind(mut w, w.scope, name, .Function, nd.pos) }
+        else {
+            declare_lexical(mut w, name, .Function, nd.pos)?
+            b = w.top[name]
+        }
+    }
+    else {
+        let k = w.binds[b].kind
+        let plain = !w.ast.fns[f].is_async && !w.ast.fns[f].is_generator
+        let ok = if top { k is .Var | .Function | .Param }
+        else { k is .Function && !w.ast.fns[w.func].is_strict && plain && !w.binds[b].pattern }
+        if !ok { fail redeclared(mut w, name, nd.pos) }
+        if k is .Var { w.binds[b].kind = .Function }
+    }
+    // `pattern` marks a block's async or generator function, which no other may repeat.
+    if !top && (w.ast.fns[f].is_async || w.ast.fns[f].is_generator) { w.binds[b].pattern = true }
+    w.ast.scopes[w.scope].fn_decls.push(n)
+}
+
+// ---- Uses ----
+
+/// Records a use of binding `b` (0 = undeclared) from the current scope and answers its place in `Ast.refs`.
+@inline
+priv fn add_use(mut w: Walker, b: u32) -> u32 {
+    let r = w.uses.len().to_u32()
+    w.uses.push(Use { bind: b, scope: w.scope })
+    if b != 0 {
+        w.binds[b].used = true
+        if w.binds[b].func != w.func { w.binds[b].captured = true }
+    }
+    r
+}
+
+/// The binding `name` resolves to here, or 0.
+priv fn lookup(mut w: Walker, name: u32) -> u32 {
+    let b = w.top[name]
+    if name == N_ARGUMENTS { return lookup_arguments(mut w, b) }
+    b
+}
+
+/// `arguments` belongs to the nearest function that isn't an arrow, unless something inside it declares
+/// the name. It's declared there on first use.
+priv fn lookup_arguments(mut w: Walker, b: u32) -> u32 {
+    let base = w.fns[w.func].base
+    if base == 1 || base == 0 { return b }
+    if b != 0 && w.fns[w.binds[b].func].depth >= w.fns[base].depth { return b }
+    w.ast.fns[base].uses_args = true
+    add_bind(mut w, w.ast.fns[base].scope, N_ARGUMENTS, .Var, w.ast.fns[base].start)
+}
+
+/// Resolves the Ident node `n` as a read or write.
+@inline
+priv fn use_name(mut w: Walker, n: u32) {
+    let b = lookup(mut w, w.ast.nodes[n].a)
+    if b != 0 && !w.binds[b].ready { w.binds[b].tdz = true }
+    w.ast.nodes[n].b = add_use(mut w, b)
+}
+
+/// Resolves the Ident node `n` where its declaration gives it a value.
+priv fn init_name(mut w: Walker, n: u32) {
+    let b = lookup(mut w, w.ast.nodes[n].a)
+    w.ast.nodes[n].b = add_use(mut w, b)
+    if b != 0 && !w.scopes[w.binds[b].scope].switch { w.binds[b].ready = true }
+}
+
+/// Notes that the current function needs `this`, `super` or `new.target`.
+priv fn use_this(mut w: Walker) {
+    let f = w.func
+    let crossed = false
+    while true {
+        if w.ast.fns[f].is_arrow && w.fns[f].parent != 0 {
+            if w.ast.fns[f].uses_this { return }
+            w.ast.fns[f].uses_this = true
+            crossed = true
+            f = w.fns[f].parent
+            continue
+        }
+        w.ast.fns[f].uses_this = true
+        if crossed { w.ast.fns[f].this_captured = true }
+        return
+    }
+}
+
+/// Notes a direct eval here: it can see every scope around it by name.
+priv fn use_eval(mut w: Walker) {
+    w.ast.fns[w.func].has_eval = true
+    lookup(mut w, N_ARGUMENTS)
+    use_this(mut w)
+    let base = w.fns[w.func].base
+    w.ast.fns[base].this_captured = true
+    let home = w.fns[w.func].var_scope
+    // At the top of a script it adds to the global object, where names end up anyway.
+    if !w.ast.fns[w.func].is_strict && home != 1 { w.scopes[home].dynamic = true }
+    let s = w.scope
+    while s != 0 && !w.ast.scopes[s].has_eval {
+        w.ast.scopes[s].has_eval = true
+        s = w.ast.scopes[s].parent
+    }
+}
+
+// ---- Functions ----
+
+priv fn enter_fn(mut w: Walker, f: u32) {
+    let parent = w.func
+    let arrow = w.ast.fns[f].is_arrow
+    w.fns[f] = FnInfo {
+        parent: parent,
+        base: if arrow && parent != 0 { w.fns[parent].base } else { f },
+        depth: w.fns[parent].depth + 1,
+        params: w.ast.lists[w.ast.fns[f].params],
+    }
+    w.func = f
+}
+
+/// Whether pattern `n` holds an expression to run: a default or a computed key.
+priv fn has_code(w: Walker, n: u32) -> bool {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Default => true,
+        .Rest => has_code(w, nd.a),
+        .Prop => nd.d & js.ast.PROP_COMPUTED != 0 || has_code(w, nd.b),
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { if has_code(w, w.ast.lists[l + 1 + i]) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Analyzes function `f`, reached by an expression (`expr`, whose own name is visible inside) or a declaration.
+priv fn walk_fn(mut w: Walker, f: u32, expr: bool) fails { Stop } {
+    let outer_fn = w.func
+    let outer_scope = w.scope
+    enter_fn(mut w, f)
+    let start = w.ast.fns[f].start
+    let end = w.ast.fns[f].end
+    let s = open_scope(mut w, start, end)
+    w.ast.fns[f].scope = s
+    w.fns[f].var_scope = s
+    let params: u64 = w.ast.fns[f].params.to_u64()
+    let count: u64 = w.ast.lists[params].to_u64()
+    let simple = w.ast.fns[f].simple_params
+    let code = false
+    if count > 0 {
+        let repeats = simple && !w.ast.fns[f].is_strict && !w.ast.fns[f].is_arrow && !w.ast.fns[f].is_method
+        if !simple { for i in 0..count { if has_code(w, w.ast.lists[params + 1 + i]) { code = true } } }
+        for i in 0..count {
+            let n = w.ast.lists[params + 1 + i]
+            declare_params(mut w, n, repeats, !code)?
+            // A repeated name means the last argument of that name.
+            if simple { w.binds[w.top[w.ast.nodes[n].a]].slot = i.to_u32() }
+        }
+    }
+    let name = w.ast.fns[f].name
+    let expr_body = w.ast.fns[f].expr_body
+    let body = w.ast.fns[f].body
+    if code {
+        // The parameters are complete before the body's names exist, so a name in a default that the body
+        // also declares means the outer one.
+        if expr && name != 0 && own(w, name) == 0 && !w.ast.fns[f].is_method { add_bind(mut w, s, name, .FnName, start) }
+        for i in 0..count { init_target(mut w, w.ast.lists[params + 1 + i])? }
+        if !expr_body {
+            let bs = open_scope(mut w, w.ast.nodes[body].pos, end)
+            w.ast.fns[f].body_scope = bs
+            w.fns[f].var_scope = bs
+        }
+    }
+    if expr_body {
+        if !code { for i in 0..count { init_target(mut w, w.ast.lists[params + 1 + i])? } }
+        visit(mut w, body)?
+    }
+    else {
+        declare_vars(mut w, f)
+        let list = w.ast.nodes[body].a
+        declare_list(mut w, list, true)?
+        hoist_block_fns(mut w, f, list)?
+        if !code {
+            if expr && name != 0 && own(w, name) == 0 && !w.ast.fns[f].is_method { add_bind(mut w, s, name, .FnName, start) }
+            for i in 0..count { init_target(mut w, w.ast.lists[params + 1 + i])? }
+        }
+        walk_list(mut w, list)?
+        if code { close_scope(mut w) }
+    }
+    close_scope(mut w)
+    w.scope = outer_scope
+    w.func = outer_fn
+}
+
+/// Declares the `var` names of function `f`, whose variable scope is the current one.
+priv fn declare_vars(mut w: Walker, f: u32) {
+    let l: u64 = w.aux[f].vars.to_u64()
+    for i in 0..w.ast.lists[l].to_u64() {
+        let nd = w.ast.nodes[w.ast.lists[l + 1 + i]]
+        if own(w, nd.a) != 0 { continue }
+        if nd.a == N_ARGUMENTS && w.fns[f].base == f && f != 1 {
+            // `var arguments` still starts out as the arguments object.
+            w.ast.fns[f].uses_args = true
+            let s = w.ast.fns[f].scope
+            let b = w.top[nd.a]
+            if s != w.scope && (b == 0 || w.binds[b].scope != s) { add_bind(mut w, s, nd.a, .Var, nd.pos) }
+        }
+        add_bind(mut w, w.scope, nd.a, .Var, nd.pos)
+    }
+}
+
+/// Creates the current scope's function declarations' insides, then walks its statements.
+priv fn walk_list(mut w: Walker, l: u32) fails { Stop } {
+    let s = w.scope
+    for i in 0..w.ast.scopes[s].fn_decls.len() {
+        let n = w.ast.scopes[s].fn_decls[i]
+        let f = w.ast.nodes[n].a
+        let name = w.ast.fns[f].name
+        let b = w.top[if name == N_DEFAULT { N_STAR_DEFAULT } else { name }]
+        w.ast.nodes[n].b = add_use(mut w, b)
+        walk_fn(mut w, f, false)?
+    }
+    walk_items(mut w, l)?
+}
+
+priv fn walk_items(mut w: Walker, l: u32) fails { Stop } {
+    let at: u64 = l.to_u64()
+    for i in 0..w.ast.lists[at].to_u64() { visit(mut w, w.ast.lists[at + 1 + i])? }
+}
+
+// ---- Annex B: functions in blocks of sloppy code ----
+
+/// Decides which functions declared in blocks also get a `var` in function `f`, and declares those. The rest
+/// is as if they had been written as `var`: a name that a `let` in between would refuse stays in its block.
+priv fn hoist_block_fns(mut w: Walker, f: u32, body: u32) fails { Stop } {
+    let l: u64 = w.aux[f].block_fns.to_u64()
+    if l == 0 { return }
+    for i in 0..w.ast.lists[l].to_u64() { w.ast.nodes[w.ast.lists[l + 1 + i]].d = 1 }
+    let names: Vec<u32> = []
+    scan_items(mut w, body, mut names, true)
+}
+
+/// Looks for marked functions in the statements of `l`. `names` holds what the blocks around them declare.
+priv fn scan_items(mut w: Walker, l: u32, mut names: Vec<u32>, top: bool) {
+    let mark = names.len()
+    let at: u64 = l.to_u64()
+    let n: u64 = w.ast.lists[at].to_u64()
+    if !top {
+        for i in 0..n {
+            let s = w.ast.lists[at + 1 + i]
+            let f = declared_fn(w, s)
+            if f == 0 || w.ast.nodes[f].d != 1 { continue }
+            w.ast.nodes[f].d = 0
+            let name = w.ast.fns[w.ast.nodes[f].a].name
+            let outer = w.top[name]
+            let own_outer = outer != 0 && w.binds[outer].func == w.func
+            let refuse = names.contains(name) || (own_outer && (w.binds[outer].kind is .Let | .Const | .Class | .Param))
+            if refuse { continue }
+            w.ast.nodes[f].c = 1
+            if own(w, name) == 0 { add_bind(mut w, w.scope, name, .Var, w.ast.nodes[f].pos) }
+        }
+        for i in 0..n { lexical_names(w, w.ast.lists[at + 1 + i], mut names) }
+    }
+    for i in 0..n { scan(mut w, w.ast.lists[at + 1 + i], mut names) }
+    names.truncate(mark)
+}
+
+priv fn lexical_names(w: Walker, n: u32, mut names: Vec<u32>) {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .VarDecl => {
+            if nd.a == 0 { return }
+            let l: u64 = nd.b.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { pattern_names(w, w.ast.lists[l + 1 + i], mut names) }
+        }
+        .ClassDecl => names.push(w.ast.nodes[nd.a].a),
+        .FunctionDecl | .Labeled => {
+            let f = declared_fn(w, n)
+            if f != 0 { names.push(w.ast.fns[w.ast.nodes[f].a].name) }
+        }
+        _ => {}
+    }
+}
+
+priv fn pattern_names(w: Walker, n: u32, mut names: Vec<u32>) {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => names.push(nd.a),
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { pattern_names(w, w.ast.lists[l + 1 + i], mut names) }
+        }
+        .Prop => pattern_names(w, nd.b, mut names),
+        .Default | .Rest | .Declarator => pattern_names(w, nd.a, mut names),
+        _ => {}
+    }
+}
+
+priv fn scan(mut w: Walker, n: u32, mut names: Vec<u32>) {
+    let nd = w.ast.nodes[n]
+    let mark = names.len()
+    match nd.kind {
+        .Block => scan_items(mut w, nd.a, mut names, false),
+        .If => {
+            scan(mut w, nd.b, mut names)
+            scan(mut w, nd.c, mut names)
+        }
+        .For | .ForIn | .ForOf | .While | .DoWhile => scan(mut w, nd.d, mut names),
+        .ForScope => {
+            let loop_node = w.ast.nodes[nd.b]
+            lexical_names(w, loop_node.a, mut names)
+            scan(mut w, loop_node.d, mut names)
+        }
+        .Labeled | .With => scan(mut w, nd.b, mut names),
+        .Try => {
+            scan(mut w, nd.a, mut names)
+            let c = w.ast.nodes[nd.b]
+            if nd.b != 0 {
+                // A plain catch parameter doesn't stand in a `var`'s way; one from a pattern does.
+                if !(w.ast.nodes[c.a].kind is .Ident) { pattern_names(w, c.a, mut names) }
+                scan(mut w, c.c, mut names)
+                names.truncate(mark)
+            }
+            scan(mut w, nd.c, mut names)
+        }
+        .Switch => {
+            // The cases share one scope.
+            let all: Vec<u32> = []
+            let l: u64 = nd.b.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() {
+                let k: u64 = w.ast.nodes[w.ast.lists[l + 1 + i]].b.to_u64()
+                for j in 0..w.ast.lists[k].to_u64() { all.push(w.ast.lists[k + 1 + j]) }
+            }
+            if all.len() > 0 {
+                let list = w.ast.lists.len().to_u32()
+                w.ast.lists.push(all.len().to_u32())
+                for x in all { w.ast.lists.push(x) }
+                scan_items(mut w, list, mut names, false)
+            }
+        }
+        _ => {}
+    }
+    names.truncate(mark)
+}
+
+// ---- The walk ----
+
+priv fn walk_program(mut w: Walker, export_pos: [u32]) fails { Stop } {
+    enter_fn(mut w, 1)
+    let s = open_scope(mut w, 0, w.ast.fns[1].end)
+    w.ast.fns[1].scope = s
+    w.fns[1].var_scope = s
+    let body = w.ast.nodes[w.ast.fns[1].body].a
+    for i in 0..w.ast.imports.len() {
+        let nd = w.ast.nodes[w.ast.imports[i].local]
+        w.ast.imports[i].local = nd.a
+        declare_lexical(mut w, nd.a, .Import, nd.pos)?
+        w.binds[w.top[nd.a]].captured = true
+        w.binds[w.top[nd.a]].tdz = true
+    }
+    declare_vars(mut w, 1)
+    for i in 0..w.ast.exports.len() {
+        if w.ast.exports[i].local == N_STAR_DEFAULT && own(w, N_STAR_DEFAULT) == 0 {
+            // A nameless function or class declares it itself.
+            if !declares_default(w, body) { declare_lexical(mut w, N_STAR_DEFAULT, .Let, 0)? }
+        }
+    }
+    declare_list(mut w, body, !w.ast.is_module)?
+    hoist_block_fns(mut w, 1, body)?
+    walk_list(mut w, body)?
+    for i in 0..w.ast.exports.len() {
+        let e = w.ast.exports[i]
+        if e.local == 0 { continue }
+        let b = own(w, e.local)
+        if b == 0 {
+            let text = w.ast.names[e.local].clone()
+            fail halt(mut w, export_pos[i], "Export '$text' is not defined in module")
+        }
+        w.binds[b].captured = true
+        w.binds[b].used = true
+        if w.binds[b].kind is .Import {
+            // Exporting an import passes on the other module's binding.
+            for j in 0..w.ast.imports.len() {
+                let im = w.ast.imports[j]
+                if im.local == e.local {
+                    w.ast.exports[i] = js.ast.ExportEntry { exported: e.exported, module: im.module, imported: im.imported }
+                }
+            }
+        }
+        // Another module can read it at any time.
+        if w.binds[b].kind is .Let | .Const | .Class { w.binds[b].tdz = true }
+    }
+    close_scope(mut w)
+}
+
+priv fn declares_default(w: Walker, l: u32) -> bool {
+    let at: u64 = l.to_u64()
+    for i in 0..w.ast.lists[at].to_u64() {
+        let nd = w.ast.nodes[w.ast.lists[at + 1 + i]]
+        if nd.kind is .FunctionDecl && w.ast.fns[nd.a].name == N_DEFAULT { return true }
+        if nd.kind is .ClassDecl && w.ast.nodes[nd.a].a == N_DEFAULT { return true }
+    }
+    false
+}
+
+/// Visits a declaration's target: its names get their first value here, in order.
+priv fn init_target(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => init_name(mut w, n),
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { init_target(mut w, w.ast.lists[l + 1 + i])? }
+        }
+        .Prop => {
+            if nd.d & js.ast.PROP_COMPUTED != 0 { visit(mut w, nd.a)? }
+            init_target(mut w, nd.b)?
+        }
+        .Default => {
+            visit(mut w, nd.b)?
+            init_target(mut w, nd.a)?
+        }
+        .Rest => init_target(mut w, nd.a)?,
+        _ => {}
+    }
+}
+
+/// Fails when a `var` named by pattern `n` crosses a `let` or the like on its way out of the blocks around it.
+priv fn check_var(mut w: Walker, n: u32, in_for_of: bool) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => {
+            let b = w.top[nd.a]
+            let home = w.fns[w.func].var_scope
+            while b != 0 && w.binds[b].func == w.func && w.binds[b].scope != home {
+                let k = w.binds[b].kind
+                if w.binds[b].scope == w.ast.fns[w.func].scope { break }
+                if !(k is .CatchParam && !w.binds[b].pattern && !in_for_of) { fail redeclared(mut w, nd.a, nd.pos) }
+                b = w.binds[b].prev
+            }
+        }
+        .ArrayPattern | .ObjectPattern => {
+            let l: u64 = nd.a.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { check_var(mut w, w.ast.lists[l + 1 + i], in_for_of)? }
+        }
+        .Prop => check_var(mut w, nd.b, in_for_of)?,
+        .Default | .Rest => check_var(mut w, nd.a, in_for_of)?,
+        _ => {}
+    }
+}
+
+/// Visits the nodes in list `l`, passing over holes.
+priv fn visit_items(mut w: Walker, l: u32) fails { Stop } {
+    let at: u64 = l.to_u64()
+    for i in 0..w.ast.lists[at].to_u64() {
+        let n = w.ast.lists[at + 1 + i]
+        if n != 0 { visit(mut w, n)? }
+    }
+}
+
+priv fn visit(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    match nd.kind {
+        .Ident => use_name(mut w, n),
+        .Nil | .Num | .Str | .BigInt | .Regex | .True | .False | .Null | .ImportMeta | .Empty | .Debugger | .Break | .Continue => {}
+        .This | .Super | .NewTarget => use_this(mut w),
+        // Long chains of these lean left, so the left side is followed in a loop.
+        .Binary | .Logical | .Member | .Index | .Call | .PrivateMember | .TaggedTemplate => visit_spine(mut w, n)?,
+        .Assign => {
+            visit(mut w, nd.b)?
+            visit(mut w, nd.c)?
+        }
+        .Default | .ImportCall => {
+            visit(mut w, nd.a)?
+            visit(mut w, nd.b)?
+        }
+        .While => {
+            visit(mut w, nd.a)?
+            visit(mut w, nd.d)?
+        }
+        .DoWhile => {
+            visit(mut w, nd.d)?
+            visit(mut w, nd.a)?
+        }
+        .Cond => {
+            visit(mut w, nd.a)?
+            visit(mut w, nd.b)?
+            visit(mut w, nd.c)?
+        }
+        .If => {
+            // `else if` ladders are followed in a loop.
+            let at = nd
+            while true {
+                visit(mut w, at.a)?
+                visit(mut w, at.b)?
+                let e = w.ast.nodes[at.c]
+                if !(e.kind is .If) {
+                    visit(mut w, at.c)?
+                    break
+                }
+                at = e
+            }
+        }
+        .Unary | .Update => visit(mut w, nd.b)?,
+        .Spread | .Rest | .Chain | .Yield | .Await | .ExprStmt | .Return | .Throw => visit(mut w, nd.a)?,
+        .Array | .Object | .Sequence | .ArrayPattern | .ObjectPattern => visit_items(mut w, nd.a)?,
+        .Prop => {
+            if nd.d & js.ast.PROP_COMPUTED != 0 { visit(mut w, nd.a)? }
+            visit(mut w, nd.b)?
+        }
+        .Template => visit_items(mut w, nd.c)?,
+        .New => {
+            visit(mut w, nd.a)?
+            visit_items(mut w, nd.b)?
+        }
+        .Function => walk_fn(mut w, nd.a, true)?,
+        .Class => visit_class(mut w, n)?,
+        .PrivateName => w.ast.nodes[n].b = use_private(mut w, nd.a, nd.pos)?,
+        .StaticBlock => {}
+        .ClassDecl => {
+            visit_class(mut w, nd.a)?
+            let name = w.ast.nodes[nd.a].a
+            let b = w.top[if name == N_DEFAULT { N_STAR_DEFAULT } else { name }]
+            w.ast.nodes[n].b = add_use(mut w, b)
+            if !w.scopes[w.scope].switch { w.binds[b].ready = true }
+        }
+        .FunctionDecl => {
+            // Its inside was walked on scope entry. What's left is the copy to the function's own `var`.
+            if nd.c == 1 {
+                let name = w.ast.fns[nd.a].name
+                let b = w.top[name]
+                let home = w.fns[w.func].var_scope
+                while b != 0 && w.binds[b].scope != home { b = w.binds[b].prev }
+                w.ast.nodes[n].c = add_use(mut w, b)
+            }
+        }
+        .VarDecl => visit_vars(mut w, n, false)?,
+        .Declarator => {}
+        .ExportDefault => {
+            visit(mut w, nd.a)?
+            let b = w.top[N_STAR_DEFAULT]
+            w.ast.nodes[n].b = add_use(mut w, b)
+            w.binds[b].ready = true
+        }
+        .Block => visit_block(mut w, n)?,
+        .For => {
+            visit(mut w, nd.a)?
+            visit(mut w, nd.b)?
+            // The body runs before the update.
+            visit(mut w, nd.d)?
+            visit(mut w, nd.c)?
+        }
+        .ForScope => {
+            let s = open_scope(mut w, nd.pos, 0)
+            w.ast.nodes[n].a = s
+            let head = w.ast.nodes[w.ast.nodes[nd.b].a]
+            let kind: js.ast.BindKind = if head.a == 1 { .Let } else { .Const }
+            let l: u64 = head.b.to_u64()
+            for i in 0..w.ast.lists[l].to_u64() { declare_pattern(mut w, w.ast.lists[l + 1 + i], kind)? }
+            visit(mut w, nd.b)?
+            close_scope(mut w)
+        }
+        .ForIn | .ForOf => {
+            let decl = w.ast.nodes[nd.a].kind is .VarDecl
+            if !decl {
+                visit(mut w, nd.b)?
+                visit(mut w, nd.a)?
+            }
+            else if w.ast.nodes[nd.a].a == 0 {
+                visit(mut w, nd.b)?
+                visit_vars(mut w, nd.a, nd.kind is .ForOf)?
+            }
+            else {
+                // The object is evaluated where the loop's names exist but have no value yet.
+                visit(mut w, nd.b)?
+                visit_vars(mut w, nd.a, false)?
+            }
+            visit(mut w, nd.d)?
+        }
+        .Try => {
+            visit(mut w, nd.a)?
+            if nd.b != 0 { visit_catch(mut w, nd.b)? }
+            visit(mut w, nd.c)?
+        }
+        .Catch | .Case => {}
+        .Switch => visit_switch(mut w, n)?,
+        .Labeled => visit(mut w, nd.b)?,
+        .With => {
+            visit(mut w, nd.a)?
+            let s = open_scope(mut w, nd.pos, 0)
+            w.ast.nodes[n].c = s
+            w.ast.scopes[s].is_with = true
+            w.scopes[s].dynamic = true
+            visit(mut w, nd.b)?
+            close_scope(mut w)
+        }
+    }
+}
+
+/// Visits an operator, access or call and everything down its left side.
+priv fn visit_spine(mut w: Walker, n: u32) fails { Stop } {
+    let mark = w.spine.len()
+    let at = n
+    while true {
+        let nd = w.ast.nodes[at]
+        match nd.kind {
+            .Binary | .Logical => {
+                w.spine.push(at)
+                at = nd.b
+            }
+            .Call => {
+                w.spine.push(at)
+                if nd.c == 0 && w.ast.nodes[nd.a].kind is .Ident && w.ast.nodes[nd.a].a == N_EVAL { use_eval(mut w) }
+                at = nd.a
+            }
+            .Member | .Index | .PrivateMember | .TaggedTemplate => {
+                w.spine.push(at)
+                at = nd.a
+            }
+            _ => {
+                visit(mut w, at)?
+                break
+            }
+        }
+    }
+    while w.spine.len() > mark {
+        let top = w.spine.len() - 1
+        let i = w.spine[top]
+        w.spine.truncate(top)
+        let nd = w.ast.nodes[i]
+        match nd.kind {
+            .Binary | .Logical => visit(mut w, nd.c)?,
+            .Call => visit_items(mut w, nd.b)?,
+            .Index | .TaggedTemplate => visit(mut w, nd.b)?,
+            .PrivateMember => w.ast.nodes[i].d = use_private(mut w, nd.b, nd.pos)?,
+            _ => {}
+        }
+    }
+}
+
+/// Visits a `var`, `let` or `const` statement, or the head of a for-in or for-of loop.
+priv fn visit_vars(mut w: Walker, n: u32, in_for_of: bool) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    let l: u64 = nd.b.to_u64()
+    for i in 0..w.ast.lists[l].to_u64() {
+        let d = w.ast.nodes[w.ast.lists[l + 1 + i]]
+        if nd.a == 0 { check_var(mut w, d.a, in_for_of)? }
+        visit(mut w, d.b)?
+        init_target(mut w, d.a)?
+    }
+}
+
+priv fn visit_block(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    let l: u64 = nd.a.to_u64()
+    for i in 0..w.ast.lists[l].to_u64() {
+        if is_lexical(w, w.ast.lists[l + 1 + i]) {
+            let s = open_scope(mut w, nd.pos, 0)
+            w.ast.nodes[n].b = s
+            let was = w.catch_body
+            if w.catch_block == n { w.catch_body = s }
+            declare_list(mut w, nd.a, false)?
+            w.catch_body = was
+            walk_list(mut w, nd.a)?
+            close_scope(mut w)
+            return
+        }
+    }
+    walk_items(mut w, nd.a)?
+}
+
+priv fn visit_catch(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    if nd.a == 0 { return visit(mut w, nd.c)? }
+    let s = open_scope(mut w, nd.pos, 0)
+    w.ast.nodes[n].b = s
+    declare_pattern(mut w, nd.a, .CatchParam)?
+    if !(w.ast.nodes[nd.a].kind is .Ident) {
+        let b = w.scopes[s].first
+        while b != 0 {
+            w.binds[b].pattern = true
+            w.binds[b].ready = false
+            b = w.binds[b].next
+        }
+    }
+    init_target(mut w, nd.a)?
+    w.catch_block = nd.c
+    visit(mut w, nd.c)?
+    close_scope(mut w)
+}
+
+priv fn visit_switch(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    visit(mut w, nd.a)?
+    let l: u64 = nd.b.to_u64()
+    let cases: u64 = w.ast.lists[l].to_u64()
+    let lexical = false
+    for i in 0..cases {
+        let k: u64 = w.ast.nodes[w.ast.lists[l + 1 + i]].b.to_u64()
+        for j in 0..w.ast.lists[k].to_u64() { if is_lexical(w, w.ast.lists[k + 1 + j]) { lexical = true } }
+    }
+    if lexical {
+        let s = open_scope(mut w, nd.pos, 0)
+        w.ast.nodes[n].c = s
+        w.scopes[s].switch = true
+        for i in 0..cases { declare_list(mut w, w.ast.nodes[w.ast.lists[l + 1 + i]].b, false)? }
+        walk_list(mut w, 0)?
+    }
+    for i in 0..cases {
+        let c = w.ast.nodes[w.ast.lists[l + 1 + i]]
+        visit(mut w, c.a)?
+        walk_items(mut w, c.b)?
+    }
+    if lexical { close_scope(mut w) }
+}
+
+// ---- Classes ----
+
+priv fn use_private(mut w: Walker, name: u32, at: u32) -> u32 fails { Stop } {
+    let b = w.top[name]
+    if b == 0 {
+        let text = w.ast.names[name].clone()
+        fail halt(mut w, at, "Private field '$text' must be declared in an enclosing class")
+    }
+    add_use(mut w, b)
+}
+
+priv fn visit_class(mut w: Walker, n: u32) fails { Stop } {
+    let nd = w.ast.nodes[n]
+    let s = open_scope(mut w, nd.pos, nd.d)
+    w.ast.nodes[n].d = s
+    w.scopes[s].class = true
+    let inner: u32 = 0
+    if nd.a != 0 && nd.a != N_DEFAULT { inner = add_bind(mut w, s, nd.a, .Const, nd.pos) }
+    let l: u64 = nd.c.to_u64()
+    let count: u64 = w.ast.lists[l].to_u64()
+    visit(mut w, nd.b)?
+    for i in 0..count { declare_private(mut w, w.ast.lists[l + 1 + i])? }
+    for i in 0..count {
+        let pr = w.ast.nodes[w.ast.lists[l + 1 + i]]
+        if pr.kind is .Prop && pr.d & js.ast.PROP_COMPUTED != 0 { visit(mut w, pr.a)? }
+        else if w.ast.nodes[pr.a].kind is .PrivateName && pr.kind is .Prop { visit(mut w, pr.a)? }
+    }
+    if inner != 0 { w.binds[inner].ready = true }
+    for i in 0..count {
+        let e = w.ast.lists[l + 1 + i]
+        let pr = w.ast.nodes[e]
+        if pr.kind is .StaticBlock { walk_fn(mut w, pr.a, false)? }
+        else if pr.b != 0 { walk_fn(mut w, w.ast.nodes[pr.b].a, true)? }
+    }
+    close_scope(mut w)
+}
+
+/// Declares the private name of class element `n`. Only a getter and a setter may share one, both static or
+/// both not.
+priv fn declare_private(mut w: Walker, n: u32) fails { Stop } {
+    let pr = w.ast.nodes[n]
+    if !(pr.kind is .Prop) || pr.d & js.ast.PROP_COMPUTED != 0 { return }
+    let key = w.ast.nodes[pr.a]
+    if !(key.kind is .PrivateName) { return }
+    // 1 getter, 2 setter, 3 anything else; +4 when static
+    let what: u32 = if pr.c == 0 { 3 } else { pr.c }
+    let tag = what | (if pr.d & js.ast.PROP_STATIC != 0 { 4 } else { 0 })
+    let b = own(w, key.a)
+    if b == 0 {
+        let nb = add_bind(mut w, w.scope, key.a, .Private, key.pos)
+        w.binds[nb].slot = tag
+        return
+    }
+    let old = w.binds[b].slot
+    if (old ^ tag) != 3 { fail redeclared(mut w, key.a, key.pos) }
+    w.binds[b].slot = old | tag
+}
+
+// ---- Slots ----
+
+/// Gives every binding its slot and turns uses into `Ref`s. Scopes are numbered outside in, so one pass in
+/// order sees each parent before its children.
+priv fn finish(mut w: Walker) {
+    // What a script declares at its top, and a sloppy eval's `var`s, live outside this source.
+    let script = !w.opts.module && !w.opts.eval
+    let caller = w.opts.eval && !w.ast.fns[1].is_strict
+    for s in 1..w.ast.scopes.len() {
+        let parent: u64 = w.ast.scopes[s].parent.to_u64()
+        let f: u64 = w.ast.scopes[s].func.to_u64()
+        let env: u32 = if w.ast.scopes[s].is_with { 1 } else { 0 }
+        let local: u32 = w.fns[f].params
+        if parent != 0 && w.ast.scopes[parent].func == f { local = w.scopes[parent].locals }
+        let has_eval = w.ast.scopes[s].has_eval
+        let at: u64 = w.scopes[s].first.to_u64()
+        while at != 0 {
+            let bd = w.binds[at]
+            let here = at
+            at = bd.next.to_u64()
+            // The name a function or class has for itself, when nothing asks for it.
+            if !bd.used && !has_eval && (bd.kind is .FnName || (w.scopes[s].class && bd.kind is .Const)) { continue }
+            let captured = bd.captured || has_eval
+            let slot: u32 = std.u32.MAX
+            if s == 1 && (script || (caller && bd.kind is .Var | .Function)) { captured = false }
+            else if captured {
+                slot = env
+                env += 1
+            }
+            else if bd.kind is .Param && bd.slot != std.u32.MAX { slot = bd.slot }
+            else {
+                slot = local
+                local += 1
+            }
+            w.binds[here].slot = slot
+            w.binds[here].captured = captured
+            w.ast.scopes[s].bindings.push(js.ast.Binding { name: bd.name, kind: bd.kind, captured: captured, slot: slot, needs_tdz: bd.tdz })
+        }
+        w.ast.scopes[s].env_slots = env
+        w.scopes[s].locals = local
+        if local > w.ast.fns[f].locals { w.ast.fns[f].locals = local }
+        w.scopes[s].envs = w.scopes[parent].envs + (if env > 0 { 1 } else { 0 })
+        w.scopes[s].dynamics = w.scopes[parent].dynamics + (if w.scopes[s].dynamic { 1 } else { 0 })
+    }
+    w.ast.refs.reserve(w.uses.len())
+    w.ast.refs.push(.Global)
+    for i in 1..w.uses.len() {
+        let u = w.uses[i]
+        let bd = w.binds[u.bind]
+        let r: js.ast.Ref = .Global
+        if w.scopes[u.scope].dynamics > w.scopes[bd.scope].dynamics { r = .Dynamic }
+        else if u.bind == 0 { if w.opts.eval { r = .Dynamic } }
+        else if bd.slot == std.u32.MAX { if !script { r = .Dynamic } }
+        else if bd.captured { r = .Env { depth: w.scopes[u.scope].envs - w.scopes[bd.scope].envs, slot: bd.slot } }
+        else { r = .Local(bd.slot) }
+        w.ast.refs.push(r)
+    }
+}
