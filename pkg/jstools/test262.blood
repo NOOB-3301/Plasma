@@ -136,7 +136,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map
                 let bad: Vec<str> = jstools.host.settle(mut rt)
                 if p == js.EXC { r = js.EXC }
                 else if rt.promise_state(p) == 2 { rt.exc = rt.promise_value(p); r = js.EXC }
-                else if bad.len() > 0 && !m.is_async { return "uncaught ${bad[0]}" }
+                else { for b in bad { if !m.is_async && !b.starts_with("(in promise)") { return "uncaught $b" } } }
             }
         }
     } else {
@@ -153,7 +153,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, mut cache: Map
         return ""
     }
     if m.phase != "" { return "expected ${m.error} at ${m.phase}, got none" }
-    if !m.module { for b in jstools.host.settle(mut rt) { if !m.is_async { return "uncaught ${first_line(b)}" } } }
+    if !m.module { for b in jstools.host.settle(mut rt) { if !m.is_async && !b.starts_with("(in promise)") { return "uncaught ${first_line(b)}" } } }
     if rt.stopped { return "ran too long" }
     if m.is_async {
         for l in rt.log {

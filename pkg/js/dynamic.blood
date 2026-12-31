@@ -76,7 +76,8 @@ struct Found {
 }
 
 /// Walks scopes (from the syntax tree) and environments (cells) in step. `w` is name | scope << 32.
-fn Rt.resolve(mut rt: Rt, w: u64, env: u64) -> Found {
+/// `skip` passes over objects.
+fn Rt.resolve(mut rt: Rt, w: u64, env: u64, skip: bool) -> Found {
     let k: u32 = w.to_u32()
     let s: u32 = (w >> 32).to_u32()
     let e: u64 = env
@@ -86,6 +87,7 @@ fn Rt.resolve(mut rt: Rt, w: u64, env: u64) -> Found {
             let f: u32 = rt.units[unit].ast.scopes[s].func
             let has_env: bool = rt.units[unit].ast.scopes[s].env_slots > 0
             if rt.units[unit].ast.scopes[s].is_with {
+                if skip { e = rt.heap[e] & 0xFFFF_FFFF; s = rt.units[unit].ast.scopes[s].parent; continue }
                 let o: u64 = rt.heap[e + 1]
                 let h: u64 = rt.has(ref_of(o), k)
                 if h == EXC { return Found { exc: true } }
@@ -106,7 +108,7 @@ fn Rt.resolve(mut rt: Rt, w: u64, env: u64) -> Found {
             let fnode: js.ast.Fn = rt.units[unit].ast.fns[f]
             if fnode.scope == s && f != 1 && fnode.has_eval && !fnode.is_strict {
                 let o: u64 = ref_of(rt.heap[e + 1])
-                if rt.has_own(o, k) == TRUE { return Found { obj: o } }
+                if !skip && rt.has_own(o, k) == TRUE { return Found { obj: o } }
                 e = rt.heap[e] & 0xFFFF_FFFF
             }
             s = rt.units[unit].ast.scopes[s].parent
@@ -127,11 +129,24 @@ fn Rt.unit_atom(mut rt: Rt, unit: u32, i: u32) -> u32 {
     k
 }
 
-/// `how`: 0 value, 1 for typeof, 2 for a call, which also leaves `this` in `rt.result`.
-fn Rt.dyn_get(mut rt: Rt, w: u64, env: u64, how: u32) -> u64 {
+/// The object that holds a name, for an assignment that finds its target before its value. UNDEFINED for a
+/// name held elsewhere, NULL for one that exists nowhere.
+fn Rt.dyn_find(mut rt: Rt, w: u64, env: u64) -> u64 {
+    let f: Found = rt.resolve(w, env, false)
+    if f.exc { return EXC }
+    if f.obj != 0 { return OBJ0 | f.obj }
+    if f.env != 0 || rt.lexical(w.to_u32()) != NO_LEXICAL { return UNDEF }
+    let h: u64 = rt.has(rt.global, w.to_u32())
+    if h == FALSE { NULL } else if h == EXC { EXC } else { UNDEF }
+}
+
+/// `how`: 0 value, 1 for typeof, 2 for a call, which also leaves `this` in `rt.result`; +4 when `at` is
+/// from `dyn_find`, +8 in strict code.
+fn Rt.dyn_get(mut rt: Rt, w: u64, env: u64, flags: u32, at: u64) -> u64 {
     let k: u32 = w.to_u32()
+    let how: u32 = flags & 3
     rt.result = UNDEF
-    let f: Found = rt.resolve(w, env)
+    let f: Found = if (flags & 4) == 0 { rt.resolve(w, env, false) } else if is_obj(at) { Found { obj: ref_of(at), with: true } } else { rt.resolve(w, env, true) }
     if f.exc { return EXC }
     if f.env != 0 {
         let v: u64 = rt.heap[f.env + 1 + f.slot.to_u64()]
@@ -140,6 +155,11 @@ fn Rt.dyn_get(mut rt: Rt, w: u64, env: u64, how: u32) -> u64 {
         return v
     }
     if f.obj != 0 {
+        if f.with {
+            let h: u64 = rt.has(f.obj, k)
+            if h == EXC { return EXC }
+            if h == FALSE { return if (flags & 8) != 0 { rt.throw_reference("${rt.key_text(k)} is not defined") } else { UNDEF } }
+        }
         let v: u64 = rt.get(OBJ0 | f.obj, k)
         if f.with { rt.result = OBJ0 | f.obj }
         return v
@@ -154,9 +174,11 @@ fn Rt.dyn_get(mut rt: Rt, w: u64, env: u64, how: u32) -> u64 {
     v
 }
 
-fn Rt.dyn_set(mut rt: Rt, w: u64, env: u64, v: u64, strict: bool) -> u64 {
+/// `at` is the result of `dyn_find` when `found`.
+fn Rt.dyn_set(mut rt: Rt, w: u64, env: u64, v: u64, strict: bool, found: bool, at: u64) -> u64 {
     let k: u32 = w.to_u32()
-    let f: Found = rt.resolve(w, env)
+    if found && at == NULL && strict { return rt.throw_reference("${rt.key_text(k)} is not defined") }
+    let f: Found = if !found { rt.resolve(w, env, false) } else if is_obj(at) { Found { obj: ref_of(at) } } else { rt.resolve(w, env, true) }
     if f.exc { return EXC }
     if f.env != 0 {
         let at: u64 = f.env + 1 + f.slot.to_u64()
@@ -167,9 +189,9 @@ fn Rt.dyn_set(mut rt: Rt, w: u64, env: u64, v: u64, strict: bool) -> u64 {
         return TRUE
     }
     if f.obj != 0 {
+        let h: u64 = rt.has(f.obj, k)
+        if h == EXC { return EXC }
         if strict {
-            let h: u64 = rt.has(f.obj, k)
-            if h == EXC { return EXC }
             if h == FALSE { return rt.throw_reference("${rt.key_text(k)} is not defined") }
         }
         return rt.set(OBJ0 | f.obj, k, v, strict)
@@ -179,7 +201,7 @@ fn Rt.dyn_set(mut rt: Rt, w: u64, env: u64, v: u64, strict: bool) -> u64 {
 
 fn Rt.dyn_delete(mut rt: Rt, w: u64, env: u64) -> u64 {
     let k: u32 = w.to_u32()
-    let f: Found = rt.resolve(w, env)
+    let f: Found = rt.resolve(w, env, false)
     if f.exc { return EXC }
     if f.env != 0 { return FALSE }
     if f.obj != 0 { return rt.delete(f.obj, k) }
@@ -197,6 +219,17 @@ fn Rt.load(mut rt: Rt, src: str, url: str, opts: js.ast.ParseOptions) -> u32 {
             let e: u64 = rt.new_error(C_SYNTAX_ERROR, msg)
             rt.syntax_at = "$url:$line:$col"
             rt.throw(e)
+            return 0
+        }
+    }
+    // A bad regular expression is an error of the whole source. The compiled ones are kept for later.
+    for nd in ast.nodes {
+        if !(nd.kind is .Regex) { continue }
+        let sv: u64 = match ast.strs[nd.a] { .Utf8(s) => rt.str(s), .Utf16(w) => rt.str_utf16(w) }
+        let fv: u64 = match ast.strs[nd.b] { .Utf8(s) => rt.str(s), .Utf16(w) => rt.str_utf16(w) }
+        if rt.regex_compile(sv, fv) == NONE {
+            let (line, col): (u32, u32) = text_line_col(src, nd.pos)
+            rt.syntax_at = "$url:$line:$col"
             return 0
         }
     }
@@ -301,7 +334,7 @@ fn Rt.direct_eval(mut rt: Rt, src: u64, w: u64, t: u64, base: u64) -> u64 {
         sc = rt.units[un].outer_scope
         un = rt.units[un].outer_unit
     }
-    if in_fn && (rt.fns[rt.units[un].fn_ids[rt.units[un].ast.scopes[sc].func]].flags & FN_FIELDS) != 0 { field = true }
+    if in_fn && (rt.fns[rt.units[un].fn_ids[rt.units[un].ast.scopes[sc].func]].flags & FN_FIELDS) != 0 { field = true; method = true }
     let text: str = rt.to_utf8(src)
     let u: u32 = rt.load(text, "eval", js.ast.ParseOptions { strict, in_function: in_fn, allow_super: method, eval: true })
     if u == 0 { return EXC }
@@ -309,11 +342,35 @@ fn Rt.direct_eval(mut rt: Rt, src: u64, w: u64, t: u64, base: u64) -> u64 {
     rt.units[u].outer_unit = unit
     rt.units[u].outer_scope = s
     rt.units[u].outer_derived = (t >> 32) != 0
+    for i in 0..rt.units[u].ast.nodes.len() {
+        let nd: js.ast.Node = rt.units[u].ast.nodes[i]
+        let id: u32 = if nd.kind is .PrivateName { nd.a } else if nd.kind is .PrivateMember { nd.b } else { continue }
+        let n: str = rt.units[u].ast.names[id].clone()
+        let k: u32 = rt.atom(n)
+        if !rt.private_visible(unit, s, k) && !rt.private_visible(u, 0, k) { return rt.throw_syntax("Private field '$n' must be declared in an enclosing class") }
+    }
     let sloppy: bool = !rt.units[u].ast.fns[1].is_strict
     if sloppy && rt.eval_vars(u, unit, s, env) == EXC { return EXC }
     let cell: u64 = if (t & 0xFFFF_FFFF) == NOREG.to_u64() { UNDEF } else { rt.stack[base + (t & 0xFFFF)] }
     let g: u64 = rt.unit_function(u, env, cell, FN_EVAL)
     rt.call(g, rt.stack[base], [])
+}
+
+/// Does a class around scope `s0` declare the private name? With `s0` 0, any class of the unit.
+fn Rt.private_visible(mut rt: Rt, unit0: u32, s0: u32, k: u32) -> bool {
+    let unit: u32 = unit0
+    let s: u32 = s0
+    if s0 == 0 {
+        for i in 1..rt.units[unit].ast.scopes.len() { if rt.scope_has(unit, i.to_u32(), k) { return true } }
+        return false
+    }
+    while true {
+        while s != 0 { if rt.scope_has(unit, s, k) { return true }; s = rt.units[unit].ast.scopes[s].parent }
+        if rt.units[unit].outer_unit == 0 { return false }
+        s = rt.units[unit].outer_scope
+        unit = rt.units[unit].outer_unit
+    }
+    false
 }
 
 fn Rt.mentions_arguments(rt: Rt, u: u32) -> bool {
@@ -330,11 +387,12 @@ fn Rt.eval_vars(mut rt: Rt, u: u32, unit0: u32, s0: u32, env: u64) -> u64 {
     let unit: u32 = unit0
     let s: u32 = s0
     let e: u64 = ref_of(env)
+    let in_body: bool = false // did the way out cross the body's own scope, or is this code among the parameters?
     while true {
         while s != 0 {
             let f: u32 = rt.units[unit].ast.scopes[s].func
             let fd: js.ast.Fn = rt.units[unit].ast.fns[f]
-            let var_scope: bool = fd.scope == s || fd.body_scope == s
+            if fd.body_scope == s { in_body = true }
             // A let or const between the eval and the function clashes.
             for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
                 let x: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
@@ -349,12 +407,13 @@ fn Rt.eval_vars(mut rt: Rt, u: u32, unit0: u32, s0: u32, env: u64) -> u64 {
                 for b in bs {
                     if b.slot != std.u32.MAX { continue }
                     let k: u32 = rt.unit_atom(u, b.name)
-                    if rt.function_has(unit, fd, k) { continue }
+                    if fd.body_scope != 0 && !in_body {
+                        if rt.scope_has(unit, fd.scope, k) || k == A_arguments && !fd.is_arrow { return rt.throw_syntax("Identifier '${rt.key_text(k)}' has already been declared") }
+                    } else if rt.scope_has(unit, fd.scope, k) || rt.scope_has(unit, fd.body_scope, k) { continue }
                     if rt.has_own(o, k) == FALSE { rt.def(o, k, UNDEF, WEC) }
                 }
                 return TRUE
             }
-            let _: bool = var_scope
             s = rt.units[unit].ast.scopes[s].parent
         }
         if rt.units[unit].outer_unit == 0 { break }
@@ -364,14 +423,12 @@ fn Rt.eval_vars(mut rt: Rt, u: u32, unit0: u32, s0: u32, env: u64) -> u64 {
     rt.declare_globals(u, true)
 }
 
-/// Does the function itself declare the name as a variable or parameter?
-fn Rt.function_has(mut rt: Rt, unit: u32, f: js.ast.Fn, k: u32) -> bool {
-    for s in [f.scope, f.body_scope] {
-        if s == 0 { continue }
-        for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
-            let b: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
-            if !(b.kind is .FnName) && rt.unit_atom(unit, b.name) == k { return true }
-        }
+/// Does a function's scope declare the name as a variable or parameter?
+fn Rt.scope_has(mut rt: Rt, unit: u32, s: u32, k: u32) -> bool {
+    if s == 0 { return false }
+    for i in 0..rt.units[unit].ast.scopes[s].bindings.len() {
+        let b: js.ast.Binding = rt.units[unit].ast.scopes[s].bindings[i]
+        if !(b.kind is .FnName) && rt.unit_atom(unit, b.name) == k { return true }
     }
     false
 }

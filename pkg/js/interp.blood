@@ -15,6 +15,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
     let bad: bool = throwing
     while true {
         if bad {
+            if rt.pc == OUTSIDE { ip = 0; rt.pc = 0 }
             let to: u64 = rt.unwind(ip)
             if to == 0 { return rt.result }
             pc = to
@@ -253,6 +254,28 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                         v = rt.get_value(o, k)
                         if v == EXC { break }
                     }
+                    rt.stack[a] = v
+                }
+                B_GETIK => {
+                    let o: u64 = rt.stack[b]
+                    let k: u64 = rt.stack[c]
+                    let v: u64 = HOLE
+                    if (o >> 48) == TAG_OBJ && (k >> 48) == TAG_INT {
+                        let i: u64 = o & 0xFFFF_FFFF
+                        let e: u64 = rt.heap[i + 1] >> 32
+                        let n: u64 = k & 0xFFFF_FFFF
+                        if e != 0 && (rt.heap[i] & (F_SPARSE | F_EXOTIC)) == 0 && n < (rt.heap[e] & 0xFFFF_FFFF) { v = rt.heap[e + 1 + n] }
+                    }
+                    if v == HOLE {
+                        rt.pc = pc
+                        if is_obj(k) && !is_nullish(o) {
+                            k = rt.to_primitive(k, HINT_STRING)
+                            if k == EXC { break }
+                        }
+                        v = rt.get_value(o, k)
+                        if v == EXC { break }
+                    }
+                    rt.stack[base + ((w >> 8) & 0xFF)] = k
                     rt.stack[a] = v
                 }
                 B_SETI => {
@@ -759,6 +782,9 @@ fn Rt.safepoint(mut rt: Rt) -> bool {
     if rt.steps > rt.max_steps { rt.stopped = true; rt.exc = UNDEF; return false }
     true
 }
+
+/// `rt.pc` of an error that the running function's own handlers must not see.
+const OUTSIDE: u64 = std.u64.MAX
 
 /// Finds who handles `rt.exc`, thrown at `ip` in the current frame: the place to go on, or 0 when the
 /// entry frame ended (`rt.result`).

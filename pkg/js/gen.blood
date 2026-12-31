@@ -246,11 +246,12 @@ fn gen_function(mut c: Fc, mut rt: Rt, mut u: Unit, unit: u32) {
         enter_scope(mut c, mut rt, mut u, f.body_scope, true)
         inherit_params(mut c, mut rt, mut u, f)
     }
-    if !(program && u.ast.is_module) { hoist_functions(mut c, mut rt, mut u, f.scope) }
-    if f.body_scope != 0 { hoist_functions(mut c, mut rt, mut u, f.body_scope) }
+    hoist_functions(mut c, mut rt, mut u, f.scope, program && u.ast.is_module)
+    if f.body_scope != 0 { hoist_functions(mut c, mut rt, mut u, f.body_scope, false) }
     if c.is_gen { emit(mut c, mut rt, B_INITGEN, 0, 0, 0) }
     if f.expr_body {
-        let r: u32 = ex(mut c, mut rt, mut u, f.body, NOREG)
+        // A field's initializer gives an anonymous function the field's name.
+        let r: u32 = named(mut c, mut rt, mut u, f.body, if (rt.fns[c.id].flags & FN_FIELDS) != 0 { rt.fns[c.id].name } else { 0 }, NOREG)
         emit(mut c, mut rt, B_RET, r, 0, 0)
     } else {
         stmts(mut c, mut rt, mut u, u.ast.nodes[f.body].a)
@@ -410,7 +411,7 @@ fn enter_scope(mut c: Fc, mut rt: Rt, mut u: Unit, s: u32, later: bool) {
             c.next = save
         }
     }
-    if !later { hoist_functions(mut c, mut rt, mut u, s) }
+    if !later { hoist_functions(mut c, mut rt, mut u, s, false) }
 }
 
 fn lexical(k: js.ast.BindKind) -> bool { k is .Let | .Const | .Class | .Import }
@@ -423,10 +424,12 @@ fn leave_scope(mut c: Fc, u: Unit) {
     // belongs to one scope at a time, so restoring is only needed for nested scopes that reuse none.
 }
 
-fn hoist_functions(mut c: Fc, mut rt: Rt, mut u: Unit, s: u32) {
+/// Creates a scope's functions. `linked`: linking a module already made those in its environment.
+fn hoist_functions(mut c: Fc, mut rt: Rt, mut u: Unit, s: u32, linked: bool) {
     let ds: Vec<u32> = u.ast.scopes[s].fn_decls.clone()
     for d in ds {
         let n: js.ast.Node = u.ast.nodes[d]
+        if linked && u.ast.refs[n.b] is .Env { .. } { continue }
         let save: u32 = c.next
         let r: u32 = closure(mut c, mut rt, mut u, n.a, 0, NOREG)
         store_ref(mut c, mut rt, mut u, n.b, u.ast.fns[n.a].name, r, true)

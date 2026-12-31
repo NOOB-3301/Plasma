@@ -53,7 +53,6 @@ pub const I_GENFN_PROTO: u64 = 13
 pub const I_ASYNCGEN_PROTO: u64 = 14
 pub const I_ASYNCGENFN_PROTO: u64 = 15
 pub const I_ASYNCFN_PROTO: u64 = 16
-pub const I_EVAL: u64 = 17
 pub const I_HAS_INSTANCE: u64 = 18
 pub const I_PROMISE_THEN: u64 = 19
 pub const I_HELPER_PROTO: u64 = 20
@@ -116,6 +115,7 @@ fn Rt.setup_globals(mut rt: Rt) {
     rt.add_library()
     rt.lazy_value(g, "Reflect", make_reflect, WC)
     rt.method(g, "eval", 1, global_eval)
+    rt.eval_native = (rt.natives.len() - 1).to_u32()
 }
 
 fn no_op(mut rt: Rt, a: Args) -> u64 { let _: (u64, u32) = (rt.top, a.n); UNDEF }
@@ -171,7 +171,6 @@ fn Rt.make_intrinsic(mut rt: Rt, i: u64) {
             rt.intrinsics[i] = OBJ0 | f
             rt.hidden_ctor(OBJ0 | f, "AsyncFunction", async_function_ctor)
         }
-        I_EVAL => { let f: u64 = rt.get(OBJ0 | rt.global, A_eval); rt.intrinsics[i] = f }
         I_HAS_INSTANCE => {
             let f: u64 = rt.closure("[Symbol.hasInstance]", 1, fn_has_instance, UNDEF, UNDEF)
             rt.intrinsics[i] = f

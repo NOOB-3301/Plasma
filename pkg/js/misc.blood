@@ -33,10 +33,11 @@ fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
         B_INITG => { rt.init_lexical(rt.code[pc].to_u32(), rt.stack[a]); words = 1; store = false }
         B_GETDYN => {
             words = 1
-            v = rt.dyn_get(rt.code[pc], rt.env_of(w, b, base), x)
+            v = rt.dyn_get(rt.code[pc], rt.env_of(w, b, base), x, rt.stack[base + (w >> 48)])
             if x == 2 { rt.stack[a + 1] = rt.result }
         }
-        B_SETDYN => { words = 1; store = false; v = rt.dyn_set(rt.code[pc], rt.env_of(w, b, base), rt.stack[a], strict) }
+        B_SETDYN => { words = 1; store = false; v = rt.dyn_set(rt.code[pc], rt.env_of(w, b, base), rt.stack[a], strict, (x & 2) != 0, rt.stack[base + (w >> 48)]) }
+        B_FINDDYN => { words = 1; v = rt.dyn_find(rt.code[pc], rt.env_of(w, b, base)) }
         B_DELDYN => { words = 1; v = rt.dyn_delete(rt.code[pc], rt.env_of(w, b, base)) }
         B_DEFI => { store = false; let k: u32 = rt.to_key(rt.stack[b]); v = if k == KEY_EXC { EXC } else { rt.def(ref_of(rt.stack[a]), k, rt.stack[c], WEC); TRUE } }
         B_DEFACC => { store = false; let k: u32 = rt.key_of_prim(rt.stack[b]); v = rt.def_half(ref_of(rt.stack[a]), k, rt.stack[c], strict, C | (if (x & 2) != 0 { E } else { 0 })) }
@@ -116,7 +117,8 @@ fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
             let f: u64 = ref_of(rt.stack[a])
             let k: u32 = rt.key_of_prim(rt.stack[b])
             let class: bool = rt.kind(f) == K_FUNC && (rt.fns[rt.fn_of(f)].flags & FN_CTOR) != 0
-            if class && rt.has_own(f, A_name) == TRUE { return 0 }
+            // A static member called `name` wins.
+            if class { let old: u64 = rt.get(OBJ0 | f, A_name); if old != rt.empty_str { return 0 } }
             let s: u64 = rt.fn_name_of(k, if x == 1 { "get " } else { if x == 2 { "set " } else { "" } })
             rt.def(f, A_name, s, C)
         }
@@ -126,11 +128,12 @@ fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
             v = rt.code[pc]
             if v == 0 { v = rt.template_object(rt.code[pc + 1]); rt.code[pc] = v; rt.consts.push(v) }
         }
-        B_CALLEVAL => {
+        B_CALLEVAL | B_CALLEVALS => {
             words = 2
             let nb: u64 = a + 4
             let argc: u64 = (w >> 32) & 0xFFFF
-            v = if rt.stack[nb - 1] == rt.intrinsics[I_EVAL] { rt.direct_eval(if argc == 0 { UNDEF } else { rt.stack[nb + 1] }, rt.code[pc], rt.code[pc + 1], base) } else { rt.call_window(nb, argc, UNDEF) }
+            if (w & 0xFF) == B_CALLEVALS { argc = rt.spread_window(nb); if argc == std.u64.MAX { return NONE } }
+            v = if rt.is_kind(rt.stack[nb - 1], K_NATIVE) && rt.heap[ref_of(rt.stack[nb - 1]) + 2].to_u32() == rt.eval_native { rt.direct_eval(if argc == 0 { UNDEF } else { rt.stack[nb + 1] }, rt.code[pc], rt.code[pc + 1], base) } else { rt.call_window(nb, argc, UNDEF) }
             if v == EXC { return NONE }
             rt.stack[c] = v
             store = false
@@ -153,9 +156,9 @@ fn Rt.misc(mut rt: Rt, w: u64, pc: u64, base: u64) -> u32 {
         B_RETCTOR => {
             v = rt.stack[b]
             if !is_obj(v) {
-                if v != UNDEF { rt.throw_type("Derived constructors may only return object or undefined"); return NONE }
+                if v != UNDEF { rt.throw_type("Derived constructors may only return object or undefined"); rt.pc = OUTSIDE; return NONE }
                 v = if (w >> 48) == NOREG.to_u64() { rt.stack[base] } else { rt.heap[ref_of(rt.stack[c]) + 1] }
-                if v == TDZ { rt.throw_unbound_this(); return NONE }
+                if v == TDZ { rt.throw_unbound_this(); rt.pc = OUTSIDE; return NONE }
             }
         }
         B_DEFCTOR => {

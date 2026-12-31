@@ -64,8 +64,7 @@ fn stmt(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32) {
         }
         .Return => {
             if nd.a == 0 {
-                if c.is_async && c.is_gen { let r: u32 = tmp(mut c); load_undef(mut c, mut rt, r); emit(mut c, mut rt, B_AWAIT, r, 0, 0); gen_return(mut c, mut rt, r) }
-                else { gen_return(mut c, mut rt, NOREG) }
+                gen_return(mut c, mut rt, NOREG)
             } else {
                 let r: u32 = ex(mut c, mut rt, mut u, nd.a, NOREG)
                 if c.is_async && c.is_gen { r = move_to(mut c, mut rt, tmp(mut c), r); mark(mut rt, nd.pos); emit(mut c, mut rt, B_AWAIT, r, 0, 0) }
@@ -457,7 +456,7 @@ fn gen_try(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node) {
     // The clause's own value doesn't replace the statement's.
     let comp: u32 = c.comp
     let hold: u32 = NOREG
-    if comp != NOREG { hold = tmp(mut c); move_to(mut c, mut rt, hold, comp) }
+    if comp != NOREG { hold = tmp(mut c); move_to(mut c, mut rt, hold, comp); clear_comp(mut c, mut rt) }
     block(mut c, mut rt, mut u, node_of(u, nd.c))
     if comp != NOREG { move_to(mut c, mut rt, comp, hold) }
     // Returns: from this function's own code, or a generator told to return.

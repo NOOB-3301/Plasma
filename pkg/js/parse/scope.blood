@@ -972,6 +972,7 @@ priv fn visit_switch(mut w: Walker, n: u32) fails { Stop } {
 priv fn use_private(mut w: Walker, name: u32, at: u32) -> u32 fails { Stop } {
     let b = w.top[name]
     if b == 0 {
+        if w.opts.eval { return add_use(mut w, 0) } // the caller's scopes decide
         let text = w.ast.names[name].clone()
         fail halt(mut w, at, "Private field '$text' must be declared in an enclosing class")
     }
@@ -1033,6 +1034,13 @@ priv fn finish(mut w: Walker) {
     // What a script declares at its top, and a sloppy eval's `var`s, live outside this source.
     let script = !w.opts.module && !w.opts.eval
     let caller = w.opts.eval && !w.ast.fns[1].is_strict
+    let any: bool = false
+    for s in 1..w.ast.scopes.len() {
+        w.scopes[s].dynamics = w.scopes[w.ast.scopes[s].parent].dynamics + (if w.scopes[s].dynamic { 1 } else { 0 })
+        if w.scopes[s].dynamic { any = true }
+    }
+    // A name looked up at run time must be found in an environment.
+    if any { for u in w.uses { if u.bind != 0 && w.scopes[u.scope].dynamics > w.scopes[w.binds[u.bind].scope].dynamics { w.binds[u.bind].captured = true } } }
     for s in 1..w.ast.scopes.len() {
         let parent: u64 = w.ast.scopes[s].parent.to_u64()
         let f: u64 = w.ast.scopes[s].func.to_u64()
@@ -1067,7 +1075,6 @@ priv fn finish(mut w: Walker) {
         w.scopes[s].locals = local
         if local > w.ast.fns[f].locals { w.ast.fns[f].locals = local }
         w.scopes[s].envs = w.scopes[parent].envs + (if env > 0 { 1 } else { 0 })
-        w.scopes[s].dynamics = w.scopes[parent].dynamics + (if w.scopes[s].dynamic { 1 } else { 0 })
     }
     w.ast.refs.reserve(w.uses.len())
     w.ast.refs.push(.Global)

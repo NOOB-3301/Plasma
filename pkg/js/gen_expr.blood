@@ -420,7 +420,7 @@ fn gen_unary(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u
         .Void => { effect(mut c, mut rt, mut u, nd.b); load_undef(mut c, mut rt, d) }
         .TypeOf => { let r: u32 = typeof_operand(mut c, mut rt, mut u, nd.b); emit(mut c, mut rt, B_TYPEOF, d, r, 0) }
         .Delete => gen_delete(mut c, mut rt, mut u, nd.b, d)
-        .Neg if u.ast.nodes[nd.b].kind is .Num => load_const(mut c, mut rt, d, num(0.0 - u.ast.nums[u.ast.nodes[nd.b].a]))
+        .Neg if u.ast.nodes[nd.b].kind is .Num => load_const(mut c, mut rt, d, num(u.ast.nums[u.ast.nodes[nd.b].a] * -1.0))
         _ => {
             let r: u32 = ex(mut c, mut rt, mut u, nd.b, NOREG)
             mark(mut rt, nd.pos)
@@ -623,8 +623,8 @@ fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
         return d
     }
     if nd.c != 0 { short_circuit(mut c, mut rt, w + 3) }
-    if eval && !has_spread(u, nd.b) {
-        gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALLEVAL, B_CALLS, nd.pos)
+    if eval {
+        gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALLEVAL, B_CALLEVALS, nd.pos)
         word(mut rt, c.scopes[c.scopes.len() - 1].to_u64() | (env_reg(c).to_u64() << 32) | ((if c.strict { 1 } else { 0 }) << 48))
         word(mut rt, c.thiscell.to_u64() | ((if c.derived { 1 } else { 0 }) << 32))
     } else { gen_args(mut c, mut rt, mut u, nd.b, w, d, B_CALL, B_CALLS, nd.pos) }
@@ -881,6 +881,22 @@ fn writes_last(u: Unit, n: u32) -> bool {
     u.ast.nodes[n].kind is .Num | .Str | .True | .False | .Null | .Binary | .Call | .New | .Member | .Index | .Unary | .Function | .Ident | .Array | .Object | .Template | .This | .PrivateMember
 }
 
+/// Finds the object a name is in, before the value to assign is worked out. `with` can make that matter.
+fn dyn_find(mut c: Fc, mut rt: Rt, mut u: Unit, name: u32) -> u32 {
+    let at: u32 = tmp(mut c)
+    emit(mut c, mut rt, B_FINDDYN, at, env_reg(c), 0)
+    word(mut rt, dyn_word(mut c, mut rt, mut u, name))
+    at
+}
+fn dyn_load(mut c: Fc, mut rt: Rt, mut u: Unit, name: u32, at: u32, d: u32) {
+    emitx(mut c, mut rt, B_GETDYN, if c.strict { 12 } else { 4 }, d, env_reg(c), at)
+    word(mut rt, dyn_word(mut c, mut rt, mut u, name))
+}
+fn dyn_store(mut c: Fc, mut rt: Rt, mut u: Unit, name: u32, at: u32, v: u32) {
+    emitx(mut c, mut rt, B_SETDYN, if c.strict { 3 } else { 2 }, v, env_reg(c), at)
+    word(mut rt, dyn_word(mut c, mut rt, mut u, name))
+}
+
 fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> u32 {
     let t: js.ast.Node = node_of(u, nd.b)
     let op: js.ast.Op = op_of(nd.a)
@@ -895,6 +911,16 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
                         named(mut c, mut rt, mut u, nd.c, name, 1 + slot)
                         return move_to(mut c, mut rt, dst, 1 + slot)
                     }
+                }
+                if u.ast.refs[t.b] is .Dynamic {
+                    let d: u32 = dest(mut c, dst)
+                    let save: u32 = c.next
+                    let at: u32 = dyn_find(mut c, mut rt, mut u, t.a)
+                    named(mut c, mut rt, mut u, nd.c, name, d)
+                    mark(mut rt, nd.pos)
+                    dyn_store(mut c, mut rt, mut u, t.a, at, d)
+                    c.next = save
+                    return d
                 }
                 let r: u32 = named(mut c, mut rt, mut u, nd.c, name, dst)
                 mark(mut rt, nd.pos)
@@ -926,6 +952,25 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
     let logical: bool = op is .And | .Or | .Nullish
     let d: u32 = dest(mut c, dst)
     let save: u32 = c.next
+    if t.kind is .Ident && u.ast.refs[t.b] is .Dynamic {
+        let at: u32 = dyn_find(mut c, mut rt, mut u, t.a)
+        if logical {
+            dyn_load(mut c, mut rt, mut u, t.a, at, d)
+            let end: u64 = jump(mut rt, match op { .And => B_JF, .Or => B_JT, _ => B_JNNULLISH }, d)
+            let name: u32 = if t.d == 0 { atom_of(mut rt, mut u, t.a) } else { 0 }
+            named(mut c, mut rt, mut u, nd.c, name, d)
+            dyn_store(mut c, mut rt, mut u, t.a, at, d)
+            land(mut rt, end)
+        } else {
+            let a: u32 = tmp(mut c)
+            dyn_load(mut c, mut rt, mut u, t.a, at, a)
+            let b: u32 = if immediate(u, op, nd.c) { NOREG } else { ex(mut c, mut rt, mut u, nd.c, NOREG) }
+            emit_arith(mut c, mut rt, u, op, d, a, nd.c, b, nd.pos)
+            dyn_store(mut c, mut rt, mut u, t.a, at, d)
+        }
+        c.next = save
+        return d
+    }
     if t.kind is .Ident {
         if !logical {
             // `x += e` on a plain local works in place.
@@ -956,6 +1001,7 @@ fn gen_assign(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32) -> 
         return d
     }
     let p: Place = place(mut c, mut rt, mut u, nd.b, nd.c)
+    key_once(mut c, mut rt, mut p)
     let keep: u32 = c.next
     if logical {
         mark(mut rt, t.pos)
@@ -988,6 +1034,7 @@ struct Place {
     obj: u32
     key: u32         // a register, or for kind 0 the atom
     strict: bool
+    once: u32 = 0    // register for the converted key, when read and then written
 }
 
 fn place(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, later: u32) -> Place {
@@ -1016,12 +1063,19 @@ fn place(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, later: u32) -> Place {
     }
 }
 
+/// Has the first read of a place convert its key, so that the write uses the same one.
+fn key_once(mut c: Fc, mut rt: Rt, mut p: Place) {
+    if p.kind != 1 { return }
+    p.once = tmp(mut c)
+}
+
 fn get_place(mut c: Fc, mut rt: Rt, p: Place, d: u32) {
     match p.kind {
         0 => { emit(mut c, mut rt, if p.key == A_length { B_GETLEN } else { B_GETP }, d, p.obj, 0); word(mut rt, p.key.to_u64()); ic_site(mut rt, SITE_PROP); cache(mut rt, 2) }
         1 => {
-            // The key is converted once for both the read and the write.
-            emit(mut c, mut rt, B_GETI, d, p.obj, p.key)
+            if p.once != 0 && p.once < 256 { emitx(mut c, mut rt, B_GETIK, p.once, d, p.obj, p.key); return }
+            if p.once != 0 { emit(mut c, mut rt, B_TOKEY, p.once, p.key, 0) }
+            emit(mut c, mut rt, B_GETI, d, p.obj, if p.once != 0 { p.once } else { p.key })
         }
         2 => emit(mut c, mut rt, B_GETPRIV, d, p.obj, p.key)
         _ => emit(mut c, mut rt, B_GETSUPER, d, p.key, p.obj)
@@ -1032,7 +1086,7 @@ fn put_place(mut c: Fc, mut rt: Rt, p: Place, v: u32) {
     let x: u32 = if p.strict { 1 } else { 0 }
     match p.kind {
         0 => { emitx(mut c, mut rt, B_SETP, x, p.obj, v, 0); word(mut rt, p.key.to_u64()); ic_site(mut rt, SITE_PROP); cache(mut rt, 2) }
-        1 => emitx(mut c, mut rt, B_SETI, x, p.obj, p.key, v)
+        1 => emitx(mut c, mut rt, B_SETI, x, p.obj, if p.once != 0 { p.once } else { p.key }, v)
         2 => emit(mut c, mut rt, B_SETPRIV, p.obj, p.key, v)
         _ => emitx(mut c, mut rt, B_SETSUPER, x, p.key, v, p.obj)
     }
@@ -1045,6 +1099,17 @@ fn gen_update(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32, use
     let d: u32 = if used { dest(mut c, dst) } else { NOREG }
     let save: u32 = c.next
     mark(mut rt, nd.pos)
+    if t.kind is .Ident && u.ast.refs[t.b] is .Dynamic {
+        let at: u32 = dyn_find(mut c, mut rt, mut u, t.a)
+        let v: u32 = tmp(mut c)
+        dyn_load(mut c, mut rt, mut u, t.a, at, v)
+        if !prefix { emit(mut c, mut rt, B_TONUM, d, v, 0) }
+        emit(mut c, mut rt, B_INC, v, if prefix { v } else { d }, step)
+        dyn_store(mut c, mut rt, mut u, t.a, at, v)
+        if prefix && used { move_to(mut c, mut rt, d, v) }
+        c.next = save
+        return if used { d } else { v }
+    }
     if t.kind is .Ident {
         let r: u32 = load_ref(mut c, mut rt, mut u, t.b, t.a, NOREG, 0)
         let local: bool = false
@@ -1063,6 +1128,7 @@ fn gen_update(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, dst: u32, use
         return if used { d } else { v }
     }
     let p: Place = place(mut c, mut rt, mut u, nd.b, 0)
+    key_once(mut c, mut rt, mut p)
     let a: u32 = tmp(mut c)
     get_place(mut c, mut rt, p, a)
     if !prefix { emit(mut c, mut rt, B_TONUM, a, a, 0); if d != NOREG { emit(mut c, mut rt, B_MOV, d, a, 0) } }

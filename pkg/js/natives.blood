@@ -220,9 +220,8 @@ fn Rt.materialize_fn(mut rt: Rt, o: u64) {
     }
     let f: FnInfo = rt.fns[rt.fn_of(o)]
     rt.add_prop(o, A_length, uint(f.length.to_u64()), C)
-    // An anonymous class has no own name unless one was inferred.
     let s: u64 = rt.key_str(f.name)
-    if (f.flags & FN_CTOR) == 0 || f.name != 0 { rt.add_prop(o, A_name, s, C) }
+    rt.add_prop(o, A_name, s, C)
     if (f.flags & (FN_NOPROTO | FN_CTOR)) != 0 { return }
     if (f.flags & FN_GEN) != 0 {
         let pp: u64 = rt.intrinsic(if (f.flags & FN_ASYNC) != 0 { I_ASYNCGEN_PROTO } else { I_GEN_PROTO })
