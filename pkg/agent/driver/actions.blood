@@ -1,0 +1,277 @@
+/// What a user can do to an element, with the checks that make a click mean something: it is there, visible,
+/// enabled, in view, and nothing lies over it.
+namespace agent.driver
+
+/// How long an action waits for its target to be ready.
+const READY_MS: u64 = 3000
+
+/// Names an element for a message about something in the way.
+fn say(mut b: Browser, i: u64, n: u32) -> str {
+    let t = agent.ax.build(b.tabs[i].rt.page.doc, b.tabs[i].rt.page.styles)
+    let e = t.around(b.tabs[i].rt.page.doc, n)
+    // A plain wrapper says nothing: the dialog or region it belongs to does.
+    let k = e
+    while k != 0 && !(t.n[k].role is agent.role.DIALOG | agent.role.ALERTDIALOG | agent.role.MENU) { k = t.n[k].parent }
+    if k != 0 { return "${agent.role.name(t.n[k].role)} \"${t.n[k].name}\"" }
+    if e != 0 && t.n[e].name.len() > 0 { return agent.describe(mut b.tabs[i].refs, t, b.tabs[i].rt.page.doc, e) }
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    let out = "<${d.tag(n)}"
+    if d.attr(n, dom.names.ID) is .Some(v) { out.push(" id=\"$v\"") }
+    if d.attr(n, dom.names.CLASS) is .Some(v) { out.push(" class=\"${if v.len() > 40 { v[..v.floor_char_boundary(40)].clone() } else { v.to_owned() }}\"") }
+    out.push(">")
+    out
+}
+
+/// Scrolls every container around `n` so that it shows.
+pub fn reveal(mut rt: js.Rt, n: u32) {
+    rt.page.refresh()
+    let r = rt.page.rect_of(n)
+    let up = rt.page.scroll_parent(n)
+    let guard: u64 = 0
+    while up != 0 && guard < 20 {
+        guard += 1
+        let root = up == rt.page.doc.html() || up == rt.page.doc.body()
+        let view_ = if root { layout.Rect { x: 0.0, y: 0.0, w: rt.page.env.width, h: rt.page.env.height } } else { rt.page.rect_of(up) }
+        let dy = if r.y >= view_.y && r.y + r.h <= view_.y + view_.h { 0.0f32 } else { r.y + r.h / 2.0 - (view_.y + view_.h / 2.0) }
+        let dx = if r.x >= view_.x && r.x + r.w <= view_.x + view_.w { 0.0f32 } else { r.x + r.w / 2.0 - (view_.x + view_.w / 2.0) }
+        if dx != 0.0 || dy != 0.0 { scroll_by(mut rt, if root { 0 } else { up }, dx, dy); rt.page.refresh(); r = rt.page.rect_of(n) }
+        if root { return }
+        up = rt.page.scroll_parent(up)
+    }
+    let h = rt.page.env.height
+    let w = rt.page.env.width
+    if r.y < 0.0 || r.y + r.h > h || r.x < 0.0 || r.x + r.w > w {
+        let dy = if r.y >= 0.0 && r.y + r.h <= h { 0.0f32 } else { r.y + r.h / 2.0 - h / 2.0 }
+        let dx = if r.x >= 0.0 && r.x + r.w <= w { 0.0f32 } else { r.x + r.w / 2.0 - w / 2.0 }
+        scroll_by(mut rt, 0, dx, dy)
+        rt.page.refresh()
+    }
+}
+
+/// Moves a scroll container (0 = the page) and lets the page know.
+pub fn scroll_by(mut rt: js.Rt, n: u32, dx: f32, dy: f32) {
+    rt.page.refresh()
+    let e = if n == 0 { rt.page.doc.html() } else { n }
+    if e == 0 { return }
+    let (mx, my) = rt.page.max_scroll(e)
+    let q = rt.page.doc.nodes[e].data
+    let x0 = rt.page.doc.elems[q].scroll_x
+    let y0 = rt.page.doc.elems[q].scroll_y
+    let x = layout.fmax(0.0, layout.fmin(x0 + dx, mx))
+    let y = layout.fmax(0.0, layout.fmin(y0 + dy, my))
+    if x == x0 && y == y0 { return }
+    rt.page.doc.elems[q].scroll_x = x
+    rt.page.doc.elems[q].scroll_y = y
+    rt.page.web.scrolls += 1
+    if !rt.page.web.scrolled.contains(e) { rt.page.web.scrolled.push(e) }
+}
+
+/// Why `n` can't be clicked now, or the point to click.
+fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io } {
+    b.tabs[i].lay()
+    if !b.tabs[i].rt.page.doc.is_connected(n) { return .Err("it is gone from the page") }
+    let r = b.tabs[i].rt.page.rect_of(n)
+    if !b.tabs[i].rt.page.is_visible(n) || r.w <= 0.0 || r.h <= 0.0 { return .Err("it is not visible") }
+    if enabled && (b.tabs[i].rt.page.doc.is_disabled(n) || b.tabs[i].rt.page.doc.attr_is(n, dom.names.ARIA_DISABLED, "true")) { return .Err("it is disabled") }
+    reveal(mut b.tabs[i].rt, n)
+    let q = b.tabs[i].rt.page.rect_of(n)
+    // Something that runs over several lines has no middle of its own: take its first piece.
+    let parts = b.tabs[i].rt.page.rects_of(n)
+    if parts.len() > 1 { for p in parts { if p.w > 0.0 && p.h > 0.0 { q = p; break } } }
+    let (w, h) = (b.tabs[i].rt.page.env.width, b.tabs[i].rt.page.env.height)
+    let x0 = layout.fmax(q.x, 0.0)
+    let y0 = layout.fmax(q.y, 0.0)
+    let x = (x0 + layout.fmin(q.x + q.w, w)) / 2.0
+    let y = (y0 + layout.fmin(q.y + q.h, h)) / 2.0
+    if x < 0.0 || y < 0.0 || x >= w || y >= h || q.x >= w || q.y >= h || q.x + q.w <= 0.0 || q.y + q.h <= 0.0 { return .Err("it can't be scrolled into view") }
+    let hit = element_of(b.tabs[i].rt.page.doc, b.tabs[i].rt.page.hit(x, y))
+    if hit == 0 { return .Err("nothing can be clicked there (pointer-events: none?)") }
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    let ok = false
+    let p = hit
+    while p != 0 { if p == n { ok = true; break }; p = d.flat_parent(p) }
+    if !ok && d.is_labelable(n) {
+        for l in d.labels_of(n) { let p2 = hit; while p2 != 0 { if p2 == l { ok = true; break }; p2 = d.flat_parent(p2) } }
+    }
+    if !ok { let what = say(mut b, i, hit); return .Err("covered by $what") }
+    .Ok((x, y, hit))
+}
+
+/// Waits until `n` can be clicked.
+fn Browser.ready(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io } {
+    let start = now_ms()
+    while true {
+        let r = point_of(mut b, i, n, enabled)
+        if r is .Ok(_) { return r }
+        if now_ms() - start > READY_MS || (!b.tabs[i].rt.page.doc.is_connected(n)) { return r }
+        // Without anything under way nothing will change.
+        if b.busy_with(i, 0).is_empty() && now_ms() - start > 300 { return r }
+        b.turn(20)
+    }
+    .Err("")
+}
+
+pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32) -> Result<(), str> needs { Io } {
+    match b.ready(i, n, true) {
+        .Err(e) => .Err(e)
+        .Ok(p) => { web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), mods)
+            for c in 1..=count { web.mouse_down(mut b.tabs[i].rt, button, mods, c); web.mouse_up(mut b.tabs[i].rt, button, mods, c) }
+            b.after_script(i)
+            .Ok(()) }
+    }
+}
+
+pub fn Browser.hover(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } {
+    match b.ready(i, n, false) {
+        .Err(e) => .Err(e)
+        .Ok(p) => { web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), 0); b.after_script(i); .Ok(()) }
+    }
+}
+
+pub fn Browser.focus_on(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } {
+    b.tabs[i].lay()
+    let x = n
+    while x != 0 {
+        if b.tabs[i].rt.page.doc.is_element(x) && web.focus_node(mut b.tabs[i].rt, x, true) { b.after_script(i); return .Ok(()) }
+        x = b.tabs[i].rt.page.doc.flat_parent(x)
+    }
+    .Err("it can't take the focus")
+}
+
+fn is_editable(d: dom.Doc, n: u32) -> bool { d.has_attr(n, dom.names.CONTENTEDITABLE) && !d.attr_is(n, dom.names.CONTENTEDITABLE, "false") }
+
+/// Text field, or the field a label or wrapper stands for.
+fn field_of(d: dom.Doc, n: u32) -> u32 {
+    if d.is_text_control(n) || is_editable(d, n) || d.is_html(n, dom.names.INPUT) || d.is_html(n, dom.names.SELECT) { return n }
+    if d.is_html(n, dom.names.LABEL) { return d.labeled_control(n) }
+    let k = d.next_elem_in(n, n)
+    while k != 0 { if d.is_text_control(k) || is_editable(d, k) { return k }; k = d.next_elem_in(k, n) }
+    0
+}
+
+/// Replaces what a field holds.
+pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), str> needs { Io } {
+    let n = field_of(b.tabs[i].rt.page.doc, n0)
+    if n == 0 { return .Err("it is not a field to fill in") }
+    if b.tabs[i].rt.page.doc.is_html(n, dom.names.SELECT) { return b.choose(i, n, [text.clone()]) }
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    if d.is_html(n, dom.names.INPUT) && d.input_type(n) is .Checkbox | .Radio { return .Err("it is a checkbox: use check or uncheck") }
+    if d.is_input(n, .File) { return .Err("it takes a file: use upload") }
+    if b.tabs[i].rt.page.doc.is_disabled(n) { return .Err("it is disabled") }
+    if b.tabs[i].rt.page.doc.has_attr(n, dom.names.READONLY) && b.tabs[i].rt.page.doc.takes_readonly(n) { return .Err("it is read-only") }
+    match b.ready(i, n, true) { .Err(e) => { if !e.starts_with("covered") { return .Err(e) } }, .Ok(_) => {} }
+    let kind = b.tabs[i].rt.page.doc.input_type(n)
+    let whole = b.tabs[i].rt.page.doc.is_html(n, dom.names.INPUT) && !kind.is_text()
+    if !web.fill(mut b.tabs[i].rt, n, text) { return .Err("it refuses \"$text\"${if whole { " (a ${kind.name()} field)" } else { "" }}") }
+    if !is_editable(b.tabs[i].rt.page.doc, n) && b.tabs[i].rt.page.doc.is_connected(n) {
+        let got = b.tabs[i].rt.page.doc.value(n)
+        if got.is_empty() && !text.is_empty() && whole { return .Err("it refuses \"$text\" (a ${kind.name()} field)") }
+        if got.len() < text.len() && b.tabs[i].rt.page.doc.has_attr(n, dom.names.MAXLENGTH) { b.news.push("the field took only \"$got\" (maxlength)") }
+    }
+    b.after_script(i)
+    .Ok(())
+}
+
+/// Types key by key into the focused element.
+pub fn Browser.type_keys(mut b: Browser, i: u64, text: str) needs { Io } {
+    for c in text.chars() {
+        let s = std.text.from_char(c)
+        let name = if s == "\n" { "Enter" } else if s == "\t" { "Tab" } else { s }
+        if key_of(name) is .Some(k) { press(mut b.tabs[i].rt, k, if name.len() == 1 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { SHIFT } else { 0 }) }
+        b.after_script(i)
+    }
+}
+
+/// `Control+A`, `Shift+Tab`, `Enter`.
+pub fn Browser.press_combo(mut b: Browser, i: u64, combo: str) -> Result<(), str> needs { Io } {
+    let mods: u32 = 0
+    let last = ""
+    if combo == "+" { last = "+" } else {
+        let parts = combo.split("+")
+        for q in 0..parts.len() {
+            if q + 1 == parts.len() { last = if parts[q].is_empty() { "+" } else { parts[q].clone() }; break }
+            match parts[q] {
+                "Control" | "Ctrl" => { mods |= CTRL }, "Shift" => { mods |= SHIFT }, "Alt" => { mods |= ALT }, "Meta" | "Cmd" => { mods |= META }
+                "ControlOrMeta" => { mods |= if std.os.target() is .MacOs { META } else { CTRL } }
+                "" => {}
+                _ => return .Err("unknown modifier ${parts[q]}")
+            }
+        }
+    }
+    let .Some(k) = key_of(last) else { return .Err("unknown key $last") }
+    press(mut b.tabs[i].rt, k, mods)
+    b.after_script(i)
+    .Ok(())
+}
+
+/// Picks options of a `<select>` by label, value or `#n`.
+pub fn Browser.choose(mut b: Browser, i: u64, n: u32, wanted: Vec<str>) -> Result<(), str> needs { Io } {
+    if b.tabs[i].rt.page.doc.is_disabled(n) { return .Err("it is disabled") }
+    let many = b.tabs[i].rt.page.doc.has_attr(n, dom.names.MULTIPLE)
+    if wanted.len() > 1 && !many { return .Err("it takes only one option") }
+    let picks: Vec<u32> = []
+    for w in wanted {
+        let found: u32 = 0
+        let names: Vec<str> = []
+        for pass in 0..3u64 {
+            let o = b.tabs[i].rt.page.doc.next_option(n, 0)
+            while o != 0 && found == 0 {
+                let label = agent.names.squash(b.tabs[i].rt.page.doc.option_text(o))
+                if pass == 0 { names.push("\"$label\"") }
+                if (pass == 0 && label == w) || (pass == 1 && b.tabs[i].rt.page.doc.option_value(o) == w) || (pass == 2 && std.text.lower(label) == std.text.lower(w)) { found = o }
+                o = b.tabs[i].rt.page.doc.next_option(n, o)
+            }
+        }
+        if found == 0 { if names.len() > 12 { let more = names.len() - 12; names.truncate(12); names.push("and $more more") }; return .Err("it has no option \"$w\"; there is ${std.text.join(names, ", ")}") }
+        if b.tabs[i].rt.page.doc.is_disabled(found) { return .Err("the option \"$w\" is disabled") }
+        picks.push(found)
+    }
+    let _ = web.focus_node(mut b.tabs[i].rt, n, false)
+    web.choose_options(mut b.tabs[i].rt, n, picks)
+    b.after_script(i)
+    .Ok(())
+}
+
+/// Puts files into a file field.
+pub fn Browser.upload(mut b: Browser, i: u64, n0: u32, paths: Vec<str>) -> Result<(), str> needs { Io } {
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    let n = if d.is_html(n0, dom.names.LABEL) { d.labeled_control(n0) } else { n0 }
+    if n != 0 && !d.is_input(n, .File) { let k = d.next_elem_in(n, n); while k != 0 { if d.is_input(k, .File) { n = k; break }; k = d.next_elem_in(k, n) } }
+    if n == 0 || !d.is_input(n, .File) { return .Err("it is not a file field") }
+    if paths.len() > 1 && !d.has_attr(n, dom.names.MULTIPLE) { return .Err("it takes only one file") }
+    let files: Vec<dom.File> = []
+    for p in paths {
+        let bytes = std.sys.Fs.read(p) catch { _ => return .Err("can't read the file $p") }
+        files.push(dom.File { name: last_part(p), mime: std.mime.from_path(p) ?? "", bytes: bytes, modified_ms: b.tabs[i].rt.page.clock.origin_ms })
+    }
+    web.choose_files(mut b.tabs[i].rt, n, files)
+    b.after_script(i)
+    .Ok(())
+}
+
+/// Presses on `from`, moves to `to` and lets go, with the drag events of `draggable` elements.
+pub fn Browser.drag(mut b: Browser, i: u64, from: u32, to: u32) -> Result<(), str> needs { Io } {
+    let p = match b.ready(i, from, true) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), 0)
+    web.mouse_down(mut b.tabs[i].rt, 0, 0, 1)
+    let r = b.tabs[i].rt.page.rect_of(to)
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for step in 1..=5u64 {
+        let f = step.to_f32() / 5.0
+        web.mouse_move(mut b.tabs[i].rt, (p.0 + (x - p.0) * f).to_f64(), (p.1 + (y - p.1) * f).to_f64(), 0)
+        b.turn(0)
+    }
+    web.mouse_up(mut b.tabs[i].rt, 0, 0, 1)
+    b.after_script(i)
+    .Ok(())
+}
+
+/// Presses and releases one key, modifiers held.
+fn press(mut rt: js.Rt, k: Key, mods: u32) {
+    let held: Vec<(u32, str)> = [(CTRL, "Control"), (SHIFT, "Shift"), (ALT, "Alt"), (META, "Meta")]
+    let now: u32 = 0
+    for (bit, name) in held { if mods & bit != 0 { now |= bit; let _ = web.key_down(mut rt, name, "${name}Left", now, false) } }
+    let _ = web.key_down(mut rt, k.key, k.code, mods, false)
+    web.key_up(mut rt, k.key, k.code, mods)
+    for (bit, name) in held { if mods & bit != 0 { now &= ~bit; web.key_up(mut rt, name, "${name}Left", now) } }
+}

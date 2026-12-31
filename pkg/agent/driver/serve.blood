@@ -41,7 +41,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
             .Style { id, node, rule, req } => { let _ = (node, rule); let k = b.submit(i, move req, .Style { id: id }); b.ids.insert((tab, id), k) }
             .Image { id, node, req } => { let k = b.submit(i, move req, .Image { id: id, node: node }); b.ids.insert((tab, id), k) }
             .Font { id, face, req } => { let k = b.submit(i, move req, .Font { id: id, face: face }); b.ids.insert((tab, id), k) }
-            .Preload { id, node, req } => { let _ = (id, node); req.background = true; let _ = b.submit(i, move req, .Nothing) }
+            .Preload { id, node, req } => { let _ = node; req.background = true; let _ = b.submit(i, move req, .Preload { id: id }) }
             .Navigate { req, replace } => {
                 if net.url_parse(req.url) is .Some(u) { if !(u.scheme is "http" | "https" | "about" | "data" | "file") { b.news.push("the page asked to open ${req.url}, which only another program can"); continue } }
                 b.navigate(i, move req, replace, .None)
@@ -78,7 +78,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
                 let from = b.tabs[i].rt.page.url.clone()
                 for j in 0..b.tabs.len() {
                     if j == i || b.tabs[j].context != b.tabs[i].context || origin_of(b.tabs[j].rt.page.url) != o { continue }
-                    on_storage(mut b.tabs[j].rt, key.clone(), old.clone(), new.clone(), from)
+                    web.on_storage(mut b.tabs[j].rt, key.clone(), old.clone(), new.clone(), from)
                 }
             }
             .ChooseFiles { node } => { let _ = node; b.news.push("the page opened a file chooser: use `do upload <field> <file>`") }
@@ -165,16 +165,17 @@ fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
         .Style { id: pid } => {
             b.tabs[i].styles_due -= 1
             let t = if error.is_empty() { text_body(r.body, headers) } else { "" }
-            style_arrived(mut b.tabs[i].rt, pid, t, final_url, error)
+            if error.is_empty() { web.on_style(mut b.tabs[i].rt, pid, t, final_url) } else { web.on_load_failed(mut b.tabs[i].rt, pid, error) }
         }
-        .Script2 { id: pid } => { if error.len() > 0 { on_failed(mut b.tabs[i].rt, pid, 0, error) } else { let t = text_body(r.body, headers); classic_arrived(mut b.tabs[i].rt, pid, t, final_url) } }
+        .Script2 { id: pid } => { if error.len() > 0 { web.on_load_failed(mut b.tabs[i].rt, pid, error) } else { let t = text_body(r.body, headers); web.on_script_text(mut b.tabs[i].rt, pid, t, final_url) } }
         .Image { id: pid, node } => {
             if error.is_empty() {
-                if image_size(r.body) is .Some((w, h)) { on_image(mut b.tabs[i].rt, pid, node, w, h); b.tabs[i].images.insert(node, r.body.clone()) } else { error = "not an image Plasma can read" }
+                if image_size(r.body) is .Some((w, h)) { b.tabs[i].images.insert(node, r.body.clone()); web.on_image(mut b.tabs[i].rt, pid, w, h) } else { error = "not an image Plasma can read" }
             }
-            if error.len() > 0 { on_failed(mut b.tabs[i].rt, pid, node, error) }
+            if error.len() > 0 { web.on_load_failed(mut b.tabs[i].rt, pid, error) }
         }
-        .Font { id: pid, face } => font_arrived(mut b.tabs[i].rt, pid, face, r.body, error)
+        .Font { id: pid, face } => { let _ = face; if error.is_empty() { web.on_font(mut b.tabs[i].rt, pid, r.body) } else { web.on_load_failed(mut b.tabs[i].rt, pid, error) } }
+        .Preload { id: pid } => web.on_preload(mut b.tabs[i].rt, pid, error.is_empty())
         .Picture => { if error.is_empty() { b.tabs[i].pictures.insert(r.name, r.body) } }
         .Download => { if error.is_empty() { b.save_download(r.name, final_url, r.body) } else { b.news.push("the download of $final_url failed: $error") } }
         _ => {}

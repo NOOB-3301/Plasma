@@ -37,7 +37,7 @@ enum For {
     Page { id: u32 }                 // fetch, XHR, sockets
     Download
     Picture                          // a background, named in `Req.name`
-    Nothing
+    Preload { id: u32 }
 }
 
 struct Req {
@@ -192,8 +192,7 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
 /// Everything a tab can do right now without waiting.
 fn Browser.work(mut b: Browser, i: u64) needs { Io } {
     b.tabs[i].rt.max_steps = 0
-    let t = b.tabs[i].rt.page.now()
-    run_due(mut b.tabs[i].rt, t)
+    run_due(mut b.tabs[i].rt)
     b.after_script(i)
     b.load_fonts(i)
 }
@@ -215,14 +214,8 @@ pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io } {
     }
 }
 
-/// When a timer is due in ms from now, for those that count as work in progress.
-fn soonest(p: page.Page, now: f64) -> f64 {
-    let at = std.f64.INFINITY
-    for t in p.timers { if t.at < at { at = t.at } }
-    for e in p.endings { if e.at < at { at = e.at } }
-    if p.frames.len() > 0 && p.next_frame_ms < at { at = p.next_frame_ms }
-    at - now
-}
+/// Milliseconds until something of the page is due.
+fn soonest(rt: js.Rt) -> f64 { if web.next_due(rt) is .Some(t) { t - rt.page.now() } else { std.f64.INFINITY } }
 
 /// Why a tab isn't at rest, or `""`.
 fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
@@ -258,7 +251,7 @@ pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io } {
         if now_ms() - start >= limit_ms { return why }
         let nap = 50.0
         for i in 0..b.tabs.len() {
-            let left = soonest(b.tabs[i].rt.page, b.tabs[i].rt.page.now())
+            let left = soonest(b.tabs[i].rt)
             if left < nap { nap = left }
             if b.tabs[i].rt.page.frames.len() > 0 && b.tabs[i].rt.page.frames.len() != laid { frames += 1 }
         }

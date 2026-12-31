@@ -10,6 +10,13 @@ pub fn Browser.goto(mut b: Browser, i: u64, url: str) needs { Io } {
 fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, entry: Option<u32>) needs { Io } {
     if b.tabs[i].nav is .Some(old) { b.net.cancel(old.req); let _ = b.take_req(old.req); b.tabs[i].nav = .None }
     let url = r.url.clone()
+    if b.tabs[i].doc > 0 && b.tabs[i].loaded {
+        // The agent asked to go, so the page is told but not obeyed, unless the agent said what to answer.
+        if b.tabs[i].rt.page.dialog_answers.len() == 0 { b.tabs[i].rt.page.dialog_answers.push(page.DialogAnswer { accept: true }) }
+        let go = web.before_unload(mut b.tabs[i].rt)
+        b.tabs[i].rt.page.dialog_answers = []
+        if !go { return }
+    }
     r.dest = .Document
     r.mode = .Navigate
     r.context = b.tabs[i].context
@@ -37,7 +44,7 @@ pub fn origin_of(url: str) -> str { if net.url_parse(url) is .Some(u) { u.origin
 /// Leaves the old document and puts an empty one at `url` in its place.
 fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io } {
     b.cancel_requests(i)
-    if b.tabs[i].doc > 0 { fire_window(mut b.tabs[i].rt, "pagehide") }
+    if b.tabs[i].doc > 0 { web.on_unload(mut b.tabs[i].rt) }
     let old_origin = origin_of(b.tabs[i].rt.page.url)
     let context = b.tabs[i].context
     if old_origin != "null" {
@@ -277,6 +284,8 @@ fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io } {
         if b.tabs[i].scripts[k].source.is_some() && b.tabs[i].styles_due == 0 {
             b.run_script(i, k)
             b.tabs[i].blocked = NO_SCRIPT
+            let written = web.take_written(mut b.tabs[i].rt)
+            if written.len() > 0 && b.tabs[i].parsing { b.tabs[i].parser.write(written) }
             if b.tabs[i].parsing { b.tabs[i].parser.script_done() }
             let _ = b.parse(i)
             return true
@@ -324,11 +333,9 @@ fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io } {
     let external = b.tabs[i].rt.page.doc.has_attr(n, dom.names.SRC)
     if b.tabs[i].scripts[k].module { b.run_module(i, b.tabs[i].scripts[k].graph) }
     else if b.tabs[i].scripts[k].source is .Some(src) {
-        b.tabs[i].rt.page.web.current_script = n
         let code = src.clone()
         let at = b.tabs[i].scripts[k].url.clone()
-        if b.tabs[i].rt.run_script(code, at) == js.EXC { report(mut b.tabs[i].rt) }
-        b.tabs[i].rt.page.web.current_script = 0
+        web.run_classic(mut b.tabs[i].rt, n, code, at)
     }
     b.tabs[i].scripts[k].source = .Some("")
     b.tabs[i].rt.run_jobs()

@@ -135,7 +135,7 @@ fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io } {
             b.tabs[i].scripts[g.script].graph = root
             b.tabs[i].scripts[g.script].source = .Some("")
             if fail.len() > 0 { b.tabs[i].scripts[g.script].failed = true; b.tabs[i].rt.page.errors.push(page.PageError { text: fail, url: g.key.clone() }) }
-        } else if g.page_id != 0 { on_script(mut b.tabs[i].rt, g.page_id, root, fail) }
+        } else if g.page_id != 0 { if fail.is_empty() { b.run_module(i, root) }; web.on_module_done(mut b.tabs[i].rt, g.page_id, fail) }
     }
     some
 }
