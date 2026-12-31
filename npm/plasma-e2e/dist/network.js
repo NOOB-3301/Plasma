@@ -8,6 +8,42 @@ const object = (pairs = []) => { const out = {}; for (const [k, v] of pairs) {
 const bytes = (text) => new Uint8Array(Buffer.from(text, "base64"));
 const base64 = (body) => Buffer.from(body).toString("base64");
 const same = (a, b) => { const key = (p) => (typeof p === "string" || p instanceof RegExp ? String(p) : `${p.method.toUpperCase()} ${p.url}`); return key(a) === key(b); };
+/** `*` stays inside a path segment, `**` does not, `{a,b}` picks, `\\` escapes. A path is one of the app's. */
+export function glob(pattern, base) {
+    const full = pattern.startsWith("/") ? new URL(base).origin + pattern : pattern;
+    let out = "", deep = 0;
+    for (let i = 0; i < full.length; i++) {
+        const c = full[i];
+        if (c === "\\" && i + 1 < full.length)
+            out += full[++i].replace(/[^\w]/, "\\$&");
+        else if (c === "*") {
+            if (full[i + 1] === "*") {
+                i++;
+                if (full[i + 1] === "/" && (i === 1 || full[i - 2] === "/")) {
+                    i++;
+                    out += "(?:.*/)?";
+                }
+                else
+                    out += ".*";
+            }
+            else
+                out += "[^/]*";
+        }
+        else if (c === "{") {
+            deep++;
+            out += "(?:";
+        }
+        else if (c === "}" && deep) {
+            deep--;
+            out += ")";
+        }
+        else if (c === "," && deep)
+            out += "|";
+        else
+            out += c.replace(/[^\w]/, "\\$&");
+    }
+    return new RegExp(`^${out}$`);
+}
 function response(url, status, headers, body, statusText = "") {
     const text = new TextDecoder().decode(body);
     return { url, status, ok: status >= 200 && status < 300, statusText, headers, body: async () => body, text: async () => text, json: async () => JSON.parse(text) };
@@ -28,7 +64,7 @@ export class Network {
     }
     matches(pattern, url, method) {
         const p = typeof pattern === "string" || pattern instanceof RegExp ? { url: pattern, method: undefined } : pattern;
-        return (!p.method || p.method.toUpperCase() === method.toUpperCase()) && core.urlMatches(url, p.url, this.base);
+        return (!p.method || p.method.toUpperCase() === method.toUpperCase()) && (typeof p.url === "string" ? glob(p.url, this.base) : new RegExp(p.url.source, p.url.flags.replace(/[gy]/g, ""))).test(url);
     }
     async route(pattern, handler, times, call) {
         this.routes.unshift({ pattern, handler, left: times ?? Infinity });

@@ -15,6 +15,22 @@ const bytes = (text: string) => new Uint8Array(Buffer.from(text, "base64"));
 const base64 = (body: string | Uint8Array) => Buffer.from(body as Uint8Array).toString("base64");
 const same = (a: Pattern, b: Pattern) => { const key = (p: Pattern) => (typeof p === "string" || p instanceof RegExp ? String(p) : `${p.method.toUpperCase()} ${p.url}`); return key(a) === key(b); };
 
+/** `*` stays inside a path segment, `**` does not, `{a,b}` picks, `\\` escapes. A path is one of the app's. */
+export function glob(pattern: string, base: string): RegExp {
+  const full = pattern.startsWith("/") ? new URL(base).origin + pattern : pattern;
+  let out = "", deep = 0;
+  for (let i = 0; i < full.length; i++) {
+    const c = full[i]!;
+    if (c === "\\" && i + 1 < full.length) out += full[++i]!.replace(/[^\w]/, "\\$&");
+    else if (c === "*") { if (full[i + 1] === "*") { i++; if (full[i + 1] === "/" && (i === 1 || full[i - 2] === "/")) { i++; out += "(?:.*/)?"; } else out += ".*"; } else out += "[^/]*"; }
+    else if (c === "{") { deep++; out += "(?:"; }
+    else if (c === "}" && deep) { deep--; out += ")"; }
+    else if (c === "," && deep) out += "|";
+    else out += c.replace(/[^\w]/, "\\$&");
+  }
+  return new RegExp(`^${out}$`);
+}
+
 function response(url: string, status: number, headers: Record<string, string>, body: Uint8Array, statusText = ""): WebResponse {
   const text = new TextDecoder().decode(body);
   return { url, status, ok: status >= 200 && status < 300, statusText, headers, body: async () => body, text: async () => text, json: async () => JSON.parse(text) } as unknown as WebResponse;
@@ -30,7 +46,7 @@ export class Network {
 
   private matches(pattern: Pattern, url: string, method: string) {
     const p = typeof pattern === "string" || pattern instanceof RegExp ? { url: pattern, method: undefined } : pattern;
-    return (!p.method || p.method.toUpperCase() === method.toUpperCase()) && core.urlMatches(url, p.url, this.base);
+    return (!p.method || p.method.toUpperCase() === method.toUpperCase()) && (typeof p.url === "string" ? glob(p.url, this.base) : new RegExp(p.url.source, p.url.flags.replace(/[gy]/g, ""))).test(url);
   }
 
   async route(pattern: Pattern, handler: Handler, times: number | undefined, call: EngineCall) {

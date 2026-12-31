@@ -350,7 +350,7 @@ fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io } {
     else if b.tabs[i].scripts[k].source is .Some(src) {
         let code = src.clone()
         let at = b.tabs[i].scripts[k].url.clone()
-        web.run_classic(mut b.tabs[i].rt, n, code, at)
+        web.run_classic_turn(mut b.tabs[i].rt, n, code, at)
     }
     b.tabs[i].scripts[k].source = .Some("")
     b.tabs[i].rt.run_jobs()

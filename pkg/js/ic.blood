@@ -45,6 +45,8 @@ fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
         if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
     }
     let w: u64 = rt.heap[o]
+    // The text of a stack is made when first read: the next error of this shape still holds a note, not a string.
+    if k == A_stack && rt.kind(o) == K_ERROR { return rt.get_from(o, k, v) }
     if (w & F_EXOTIC) != 0 || (w & F_LAZYFN) != 0 && (k == A_length || k == A_name || k == A_prototype) { return rt.get_from(o, k, v) }
     let h: u64 = o
     while h != 0 {

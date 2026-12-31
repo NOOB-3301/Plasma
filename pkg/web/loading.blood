@@ -130,6 +130,13 @@ fn run_arrived(mut rt: js.Rt, id: u32) {
         run_load(mut rt, first)
     }
 }
+/// The same for a script that no other script is running: its microtasks follow while it is still the current one.
+pub fn run_classic_turn(mut rt: js.Rt, n: u32, text: str, url: str) {
+    let before: u32 = std.mem.replace(mut rt.page.web.current_script, n)
+    run_classic(mut rt, n, text, url)
+    rt.run_jobs()
+    rt.page.web.current_script = before
+}
 fn run_load(mut rt: js.Rt, i: u64) {
     let n: u32 = rt.page.web.loads[i].node
     let w: u64 = wrap(mut rt, n)
@@ -137,7 +144,7 @@ fn run_load(mut rt: js.Rt, i: u64) {
     rt.root(w)
     let l: page.Load = take_load(mut rt, i)
     if l.failed { fire(mut rt, w, "error") }
-    else if l.text is .Some(t) { run_classic(mut rt, n, t, l.url); rt.run_jobs(); fire(mut rt, w, "load") }
+    else if l.text is .Some(t) { run_classic_turn(mut rt, n, t, l.url); fire(mut rt, w, "load") }
     rt.unroot_to(mark)
 }
 /// The module of `Command.Script` with `module` set was run by the driver (`error` empty), or could not be.

@@ -10,6 +10,11 @@ test "strings" {
     assert ev("'a.b'.includes(/a/)") == "TypeError: First argument to String.prototype.includes must not be a regular expression"
 }
 
+test "one place in the code reads the stacks of several errors" {
+    assert ev("let f = () => new Error('a').stack.split(':')[0]; [f(), f(), f()].join()") == "Error,Error,Error"
+    assert ev("let g = () => { try { null.x } catch (e) { return typeof e.stack } }; [g(), g(), g()].join()") == "string,string,string"
+}
+
 test "numbers and Math" {
     assert ev("[(1.005).toFixed(2), (25).toString(36), (1e21).toFixed(2), (0.00001).toPrecision(1), (12345).toExponential(1), parseInt('0x1fz'), parseFloat('-.5e1x'), Number('0b11')].join()") == "1.00,p,1e+21,0.00001,1.2e+4,31,-5,3"
     assert ev("[Math.max(), Math.min(1, '0'), Math.round(-0.5) === 0, Math.round(2.5), Math.hypot(3, 4), Math.clz32(1), Math.imul(0xffffffff, 5), Math.sign(-3), Math.fround(5.5)].join()") == "-Infinity,0,true,3,5,31,-5,-1,5.5"

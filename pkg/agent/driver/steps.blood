@@ -288,9 +288,12 @@ pub fn Browser.stored(mut b: Browser, context: u32) -> Vec<(str, Vec<(str, str)>
 pub fn Browser.store(mut b: Browser, context: u32, origin: str, items: Vec<(str, str)>) {
     let s = page.Storage { version: 1 }
     for (k, v) in items { s.used += k.len() + v.len(); s.items.insert(k.clone(), v.clone()) }
+    // An open page keeps its own copy, which would win when it goes.
+    for i in 0..b.tabs.len() { if b.tabs[i].context == context && origin_of(b.tabs[i].rt.page.url) == origin { b.tabs[i].rt.page.local = page.Storage { items: s.items.clone(), version: b.tabs[i].rt.page.local.version + 1, used: s.used } } }
     b.local.insert((context, origin.clone()), s)
 }
 pub fn Browser.forget_storage(mut b: Browser, context: u32) {
+    for t in mut b.tabs { if t.context == context { t.rt.page.local = page.Storage { version: t.rt.page.local.version + 1 } } }
     let gone: Vec<str> = []
     for k in b.local.keys_view() { if k.0 == context { gone.push(k.1.clone()) } }
     for o in move gone { let _ = b.local.remove((context, move o)) }
