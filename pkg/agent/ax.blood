@@ -26,6 +26,7 @@ pub const LIVE: u32 = 0x2_0000
 pub const MULTI: u32 = 0x4_0000
 pub const SPACE: u32 = 0x8_0000      // white space lies between this and what comes before it on the line
 pub const PASSWORD: u32 = 0x10_0000
+pub const BEHIND: u32 = 0x20_0000    // can't be reached now: an open dialog or menu makes the rest of the page inert
 
 // Node.brk
 pub const FLOW: u8 = 0               // goes on in the same line of text
@@ -92,6 +93,9 @@ struct Build {
     space: bool = false
     lines: u32 = 0                   // hard breaks met, to tell a one-line item from a block of text
     emitted: u32 = 0
+    modal: u32 = 0                   // DOM node of the open modal dialog
+    behind: bool = false
+    overlay: bool = false            // a dialog, menu or list is open over the page
     mute: bool = false               // inside a label whose text is already the name of its control
 }
 
@@ -99,13 +103,22 @@ struct Build {
 pub fn build(d: dom.Doc, s: css.Styles) -> Tree {
     let b = Build {}
     b.t.n.push(Node { node: d.root, role: agent.role.DOCUMENT_ROOT })
-    let modal = open_modal(d, s)
+    b.modal = open_modal(d, s)
+    b.behind = b.modal != 0
     let body = d.body()
-    if modal != 0 {
-        walk(mut b, d, s, modal, 0, false, false)
-        b.t.modal = b.t.of.lookup(modal) ?? 0
-    } else if body != 0 { walk(mut b, d, s, body, 0, false, false) }
+    b.overlay = b.modal != 0 || has_overlay(d, s, body)
+    if body != 0 { walk(mut b, d, s, body, 0, false, false) }
+    if b.modal != 0 { b.t.modal = b.t.of.lookup(b.modal) ?? 0 }
     move b.t
+}
+
+fn has_overlay(d: dom.Doc, s: css.Styles, top: u32) -> bool {
+    let n = top
+    while n != 0 {
+        if d.attr(n, dom.names.ROLE) is .Some(r) { if r is "dialog" | "alertdialog" | "menu" | "listbox" && agent.names.shown(s, n) { return true } }
+        n = d.next_elem_in(n, top)
+    }
+    false
 }
 
 /// The `<dialog>` opened last with `showModal`.
@@ -115,7 +128,7 @@ pub fn open_modal(d: dom.Doc, s: css.Styles) -> u32 {
     if n == 0 { return 0 }
     let top = n
     while n != 0 {
-        if d.is_html(n, dom.names.DIALOG) && s.has(n) { if d.elem(n).form is .Some(f) { if f.view().modal { found = n } } }
+        if d.is_html(n, dom.names.DIALOG) && agent.names.shown(s, n) { if d.elem(n).form is .Some(f) { if f.view().modal { found = n } } }
         n = d.next_elem_in(n, top)
     }
     found
@@ -125,6 +138,7 @@ fn add(mut b: Build, d: dom.Doc, move x: Node, parent: u32) -> u32 {
     let i = b.t.n.len().to_u32()
     x.brk = b.pend
     if b.space { x.flags |= SPACE }
+    if b.behind { x.flags |= BEHIND }
     if b.pend == LINE { b.lines += 1 }
     b.pend = FLOW
     b.lead = false
@@ -182,13 +196,19 @@ fn generated(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, before: bool, pare
 fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool, in_click: bool) {
     if d.kind(n) == dom.Kind.Text {
         let p = d.flat_parent(n)
-        if s.has(p) && s.get(p).inh.visibility == css.Visibility.Visible { text(mut b, d, n, d.data(n), parent) }
+        if agent.names.shown(s, p) && s.get(p).inh.visibility == css.Visibility.Visible { text(mut b, d, n, d.data(n), parent) }
         return
     }
-    if !d.is_element(n) || !s.has(n) { return }
-    if d.attr_is(n, dom.names.ARIA_HIDDEN, "true") || d.has_attr(n, dom.names.INERT) { return }
+    if !d.is_element(n) || !agent.names.shown(s, n) { return }
+    let behind = b.behind
+    if n == b.modal { b.behind = false }
+    if d.attr_is(n, dom.names.ARIA_HIDDEN, "true") || d.has_attr(n, dom.names.INERT) {
+        // Dialog libraries hide the rest of the page this way. It is still there, and what changes in it matters.
+        if !b.overlay || d.flat_parent(n) != d.body() && d.attr_named(n, "data-aria-hidden").is_none() { return }
+        b.behind = true
+    }
     let c = s.get(n)
-    if d.is_html(n, dom.names.BR) { want(mut b, LINE); return }
+    if d.is_html(n, dom.names.BR) { want(mut b, LINE); b.behind = behind; return }
     let inline = is_inline(c)
     let rowish = is_rowish(c)
     if item { want(mut b, BESIDE); b.lead = true }
@@ -240,6 +260,7 @@ fn walk(mut b: Build, d: dom.Doc, s: css.Styles, n: u32, parent: u32, item: bool
         else if !inline { want(mut b, LINE) }
         else if c.display is .InlineBlock | .InlineFlex { b.space = true }
     }
+    b.behind = behind
 }
 
 fn options(mut b: Build, d: dom.Doc, select: u32, from: u32, at: u32) {
@@ -260,7 +281,7 @@ fn reacts(d: dom.Doc, s: css.Styles, n: u32) -> bool {
     let own = s.get(n).inh.cursor
     if own == 0 || s.pool.text(own) != "pointer" { return false }
     let p = d.flat_parent(n)
-    if p == 0 || !s.has(p) { return true }
+    if p == 0 || !agent.names.shown(s, p) { return true }
     let up = s.get(p).inh.cursor
     if d.is_html(p, dom.names.LABEL) { return false }
     up == 0 || s.pool.text(up) != "pointer"
@@ -269,7 +290,7 @@ fn reacts(d: dom.Doc, s: css.Styles, n: u32) -> bool {
 fn holds_controls(d: dom.Doc, s: css.Styles, n: u32) -> bool {
     let k = d.next_elem_in(n, n)
     while k != 0 {
-        if s.has(k) && agent.role.is_control(agent.names.role_of(d, s, k)) { return true }
+        if agent.names.shown(s, k) && agent.role.is_control(agent.names.role_of(d, s, k)) { return true }
         k = d.next_elem_in(k, n)
     }
     false
@@ -365,7 +386,7 @@ fn is_content_named(r: u8) -> bool { r is agent.role.CELL | agent.role.GRIDCELL 
 fn names_another(d: dom.Doc, s: css.Styles, n: u32) -> bool {
     if d.nodes[n].ns != dom.Ns.Html { return false }
     match d.nodes[n].name {
-        dom.names.LABEL => { let c = d.labeled_control(n); c != 0 && s.has(c) && !d.has_attr(c, dom.names.ARIA_LABEL) && !d.has_attr(c, dom.names.ARIA_LABELLEDBY) }
+        dom.names.LABEL => { let c = d.labeled_control(n); c != 0 && agent.names.shown(s, c) && !d.has_attr(c, dom.names.ARIA_LABEL) && !d.has_attr(c, dom.names.ARIA_LABELLEDBY) }
         dom.names.LEGEND => d.is_html(d.parent_elem(n), dom.names.FIELDSET)
         dom.names.CAPTION => true
         dom.names.FIGCAPTION => d.is_html(d.parent_elem(n), dom.names.FIGURE)

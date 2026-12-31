@@ -1,0 +1,102 @@
+/// The short view of small pages.
+namespace agent
+
+struct Shown { p: page.Page, refs: Refs }
+fn load(html: str) -> Shown {
+    let p = page.Page.new("http://x.test/")
+    p.doc.parse_document(p.doc.root, "<!doctype html>$html", true)
+    p.refresh_styles()
+    Shown { p: move p, refs: Refs {} }
+}
+fn Shown.text(mut s: Shown) -> str {
+    s.p.refresh_styles()
+    let t = agent.ax.build(s.p.doc, s.p.styles)
+    view(mut s.refs, t, s.p.doc, 0, ViewOptions {})
+}
+fn short(html: str) -> str { let s = load(html); s.text() }
+
+test "agent.view: a table names its columns once and says what is cut" {
+    let rows = ""
+    for i in 0..20u64 { rows.push("<tr><td><a href=/o/$i>#10$i</a></td><td>Ada</td><td>$$${i}</td><td><button>Actions</button></td></tr>") }
+    let got = short("<nav><ul><li><a href=/ aria-current=page>Orders</a></li><li><a href=/p>Products</a></li></ul><button>Sign out</button></nav><main><h1>Orders</h1><label>Search orders <input type=search></label><table><thead><tr><th></th><th>Customer</th><th>Total</th><th>Actions</th></tr></thead><tbody>$rows</tbody></table></main>")
+    assert got == "nav: link \"Orders\" (current) | link \"Products\" | button \"Sign out\"\nh1 Orders\nsearchbox \"Search orders\" [e1]\ntable 20 rows: link | Customer | Total | [Actions]\nr1 #100 | Ada | $$0\nr2 #101 | Ada | $$1\nr3 #102 | Ada | $$2\n(17 more rows: look table)\n"
+}
+test "agent.view: text flows, controls keep their place" {
+    assert short("<p>See the <a href=/d>docs</a>, or <b>ask</b>.</p><p>Total: <span>3</span></p>") == "See the link \"docs\", or ask.\nTotal: 3\n"
+    assert short("<div style='display:flex'><button>A</button><button disabled>B</button></div><p>x</p>") == "button \"A\" | button \"B\" (disabled)\nx\n"
+}
+test "agent.view: fields show value and state" {
+    assert short("<label for=e>Email</label><input id=e required value='a@b.c'><label><input type=checkbox checked> Remember me</label><select aria-label=Status><option>Paid<option selected>Open</select>")
+        == "textbox \"Email\" [e1] = \"a@b.c\" (required) checkbox \"Remember me\" (checked) combobox \"Status\" [e2] = \"Open\" {Paid | Open}\n"
+}
+test "agent.view: hidden things stay out" {
+    assert short("<p hidden>a</p><p style='visibility:hidden'>b<span style='visibility:visible'>c</span></p><div aria-hidden=true>d</div><p>e</p>") == "c\ne\n"
+}
+test "agent.view: a long list shows three items" {
+    let li = ""
+    for i in 0..9u64 { li.push("<li>Item number $i of a list with rather long lines</li>") }
+    assert short("<ul>$li</ul>") == "list 9 items:\n  - Item number 0 of a list with rather long lines\n  - Item number 1 of a list with rather long lines\n  - Item number 2 of a list with rather long lines\n  (6 more items: look list)\n"
+}
+fn Shown.tree(mut s: Shown) -> agent.ax.Tree { s.p.refresh_styles(); agent.ax.build(s.p.doc, s.p.styles) }
+fn Shown.id(mut s: Shown, id: str) -> u32 { let a = s.p.doc.atoms.intern(id); s.p.doc.by_id(a) }
+/// What a change to the document reads like.
+fn after(html: str, change: (mut Shown) -> ()) -> str {
+    let s = load(html)
+    let a = s.tree()
+    let _ = view(mut s.refs, a, s.p.doc, 0, ViewOptions {})
+    change(mut s)
+    let b = s.tree()
+    diff(mut s.refs, a, b, s.p.doc).text
+}
+const ORDERS: str = "<main><h1>Orders</h1><div role=status id=s></div><table><thead><tr><th>Order</th><th>Status</th></tr></thead><tbody id=b><tr id=r1><td>#1</td><td id=c1>Paid</td></tr><tr id=r2><td>#2</td><td><span id=c2>Open</span></td></tr></tbody></table></main>"
+
+test "agent.diff: a cell and a status" {
+    let got = after(ORDERS) { s =>
+        let c = s.id("c1"); s.p.doc.set_text_content(c, "Refunded")
+        let st = s.id("s"); s.p.doc.set_text_content(st, "Order refunded")
+    }
+    assert got == "~ r1 Status \"Paid\" -> \"Refunded\"\n+ status \"Order refunded\"\n"
+}
+test "agent.diff: rows keep their numbers" {
+    let got = after(ORDERS) { s => let r = s.id("r1"); s.p.doc.remove(r) }
+    assert got == "- r1\n"
+}
+test "agent.diff: a dialog opens and closes over changes behind it" {
+    let html = "<div id=app><p id=n>3 items</p><button>Delete</button></div>"
+    let s = load(html)
+    let a = s.tree()
+    let app = s.id("app")
+    let hid = s.p.doc.atoms.intern("aria-hidden")
+    s.p.doc.set_attr(app, hid, "true")
+    let body = s.p.doc.body()
+    let f = s.p.doc.parse_fragment(body, "<div role=dialog aria-modal=true aria-labelledby=t id=d><h2 id=t>Sure?</h2><p>This can't be undone.</p><button>Cancel</button><button>Delete</button></div>")
+    s.p.doc.append(body, f)
+    let b = s.tree()
+    assert diff(mut s.refs, a, b, s.p.doc).text == "+ dialog \"Sure?\" (modal):\n    This can't be undone.\n    button \"Cancel\" button \"Delete\"\n"
+    assert view(mut s.refs, b, s.p.doc, 0, ViewOptions {}) == "dialog \"Sure?\" (modal):\n  This can't be undone.\n  button \"Cancel\" button \"Delete\"\n(the rest of the page is inert while this dialog is open)\n"
+    let _ = s.p.doc.remove_attr(app, hid)
+    let dl = s.id("d"); s.p.doc.remove(dl)
+    let n = s.id("n"); s.p.doc.set_text_content(n, "2 items")
+    let c = s.tree()
+    assert diff(mut s.refs, b, c, s.p.doc).text == "~ \"3 items\" -> \"2 items\"\n- dialog \"Sure?\"\n"
+}
+fn found(html: str, words: Vec<str>, want: Want) -> str {
+    let s = load(html)
+    let t = s.tree()
+    let steps = parse_target(words)
+    let at: u32 = 0
+    for st in steps {
+        match find_step(mut s.refs, t, mut s.p.doc, at, st, want) { .Ok(x) => { at = x.entry }, .Err(e) => return e }
+    }
+    describe(mut s.refs, t, s.p.doc, at)
+}
+const FORM: str = "<form><label>Email<input id=i placeholder=you@x></label><button>Save</button><button>Save</button><button>Send now</button><p>Email us</p></form>"
+test "agent.find: names, roles, references, and what is said when it isn't clear" {
+    assert found(FORM, ["Email"], .Field) == "textbox \"Email\" [e1]"
+    assert found(FORM, ["textbox \"Email\""], .Any) == "textbox \"Email\" [e1]"
+    assert found(FORM, ["button", "send"], .Click) == "button \"Send now\" [e1]"
+    assert found(FORM, ["Save"], .Click) == "2 match \"Save\": button \"Save\" [e1], button \"Save\" [e2]"
+    assert found(FORM, ["Save", "#2"], .Click) == "button \"Save\" [e1]"
+    assert found(FORM, ["Sve"], .Click) == "no \"Sve\" here; there is textbox \"Email\", button \"Save\", button \"Save\", button \"Send now\""
+    assert found(FORM, ["e9"], .Click) == "there is no e9: look shows the references"
+}

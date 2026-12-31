@@ -1,0 +1,269 @@
+/// Finding the thing a command names: `e4`, `r3.Actions`, `button "Save"`, `Email`, `css=.card a`,
+/// `dialog "Edit" > button "OK"`. More than one match is an error that lists them, never a guess.
+namespace agent
+
+/// What a command is about to do with its target. It prefers things that can take it.
+@derive(Copy, Eq, Show)
+pub enum Want { Any, Click, Field, Check, Select }
+
+pub struct Step {
+    /// `e4`, `r3`, or empty.
+    pub ref: str = ""
+    pub column: str = ""
+    pub css: str = ""
+    pub role: Option<u8> = .None
+    pub level: u8 = 0
+    pub name: Option<str> = .None
+    pub nth: u64 = 0
+}
+
+enum Tok { Word(str), Text(str), Then }
+
+/// Splits what the shell passed into words, quoted texts and `>`. An argument without quotes of its own is one text,
+/// unless it is a role, a reference or `>`.
+fn lex(args: Vec<str>) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    for a in args {
+        if a == ">" { out.push(.Then); continue }
+        if a.starts_with("css=") || a.starts_with("text=") { 
+            let nth: u64 = 0
+            for part in a.split(" > text=") { if nth > 0 { out.push(.Then); out.push(.Word("text=$part")) } else { out.push(.Word(part.clone())) }; nth += 1 }
+            continue
+        }
+        if !a.contains("\"") && !a.contains(" > ") { out.push(if is_word(a) { .Word(a.clone()) } else { .Text(a.clone()) }); continue }
+        let i: u64 = 0
+        while i < a.len() {
+            let c = a.byte(i)
+            if c == ' ' { i += 1; continue }
+            if c == '>' { out.push(.Then); i += 1; continue }
+            if c == '"' {
+                let s = ""
+                i += 1
+                let from = i
+                while i < a.len() && a.byte(i) != '"' {
+                    if a.byte(i) == '\\' && i + 1 < a.len() { s.push(a[from..i]); from = i + 1; i += 1 }
+                    i += 1
+                }
+                s.push(a[from..i])
+                i += 1
+                out.push(.Text(s))
+                continue
+            }
+            // Bare words up to a quote or `>`: `r1.Due date`, `button`.
+            let from = i
+            while i < a.len() && a.byte(i) != '"' && !(a.byte(i) == '>' && a.byte(i - 1) == ' ') { i += 1 }
+            let w = a[from..i].trim().clone()
+            if w.ends_with(".") && i < a.len() && a.byte(i) == '"' {
+                let end = a.find_from("\"", i + 1) ?? a.len()
+                out.push(.Word("$w${a[i + 1..end]}"))
+                i = end + 1
+            } else { out.push(if is_word(w) { .Word(w) } else { .Text(w) }) }
+        }
+    }
+    out
+}
+
+fn is_ref(w: str) -> bool {
+    if w.len() < 2 || !(w.byte(0) is 'e' | 'r') { return false }
+    let i: u64 = 1
+    while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }
+    i > 1 && (i == w.len() || (w.byte(0) == 'r' && w.byte(i) == '.'))
+}
+/// Role words, with the short ones the view uses.
+pub fn role_word(w: str) -> Option<(u8, u8)> {
+    if w.len() == 2 && w.byte(0) == 'h' && w.byte(1) >= '1' && w.byte(1) <= '6' { return .Some((agent.role.HEADING, w.byte(1) - '0')) }
+    let r = match w { "nav" => agent.role.NAVIGATION, "footer" => agent.role.CONTENTINFO, "aside" => agent.role.COMPLEMENTARY, "item" => agent.role.LISTITEM, "select" => agent.role.COMBOBOX, "clickable" => agent.role.CLICKABLE, "text" => agent.role.TEXT, _ => agent.role.of(w) ?? 255 }
+    if r == 255 || r == agent.role.NONE { .None } else { .Some((r, 0u8)) }
+}
+fn is_word(w: str) -> bool { is_ref(w) || role_word(w).is_some() || (w.len() > 1 && w.byte(0) == '#' && (try std.num.parse_u64(w[1..])).ok().is_some()) }
+
+pub fn parse_target(args: Vec<str>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let cur = Step {}
+    let any = false
+    for t in lex(args) {
+        match t {
+            .Then => { if any { out.push(std.mem.replace(mut cur, Step {})) }; any = false }
+            .Word(w) => {
+                any = true
+                if w.starts_with("css=") { cur.css = w[4..].clone() }
+                else if w.starts_with("text=") { cur.role = .Some(agent.role.TEXT); cur.name = .Some(w[5..].clone()) }
+                else if is_ref(w) { let dot = w.find(".") ?? w.len(); cur.ref = w[..dot].clone(); if dot < w.len() { cur.column = w[dot + 1..].clone() } }
+                else if w.byte(0) == '#' { cur.nth = std.num.parse_u64(w[1..]) ?? 0 }
+                else if cur.role.is_some() && cur.name.is_none() { cur.name = .Some(w.clone()) }
+                else if role_word(w) is .Some((r, l)) { cur.role = .Some(r); cur.level = l }
+            }
+            .Text(s) => { any = true; if cur.name is .Some(n) { cur.name = .Some("$n $s") } else { cur.name = .Some(s.clone()) } }
+        }
+    }
+    if any { out.push(cur) }
+    out
+}
+
+fn step_text(s: Step) -> str {
+    let out = ""
+    if s.ref.len() > 0 { out.push(s.ref); if s.column.len() > 0 { out.push(".${s.column}") } }
+    if s.css.len() > 0 { out.push("css=${s.css}") }
+    if s.role is .Some(r) { if s.level > 0 { out.push("h${s.level}") } else { if out.len() > 0 { out.push(" ") }; out.push(agent.role.name(r)) } }
+    if s.name is .Some(n) { if out.len() > 0 { out.push(" ") }; out.push(quoted(n)) }
+    out
+}
+pub fn target_text(steps: Vec<Step>) -> str {
+    let l: Vec<str> = []
+    for s in steps { l.push(step_text(s)) }
+    std.text.join(l, " > ")
+}
+
+fn wanted(w: Want, r: u8) -> bool {
+    match w {
+        .Any => true
+        .Click => agent.role.is_control(r)
+        .Field => agent.role.is_field(r)
+        .Check => r is agent.role.CHECKBOX | agent.role.RADIO | agent.role.SWITCH | agent.role.MENUITEMCHECKBOX | agent.role.MENUITEMRADIO
+        .Select => r is agent.role.COMBOBOX | agent.role.LISTBOX
+    }
+}
+
+fn same(a: str, b: str) -> bool { a == b || std.text.lower(a) == std.text.lower(b) }
+
+/// Leaves out what only wraps another match: a heading and its text are one thing. A control stands for what is in it.
+fn reduce(t: agent.ax.Tree, found: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in found {
+        let drop = false
+        while out.len() > 0 {
+            let l = out[out.len() - 1]
+            let p = f
+            while p != 0 && p != l { p = t.n[p].parent }
+            if p == 0 || l == f { break }
+            if agent.role.is_control(t.n[l].role) { drop = true; break }
+            out.truncate(out.len() - 1)
+        }
+        if !drop { out.push(f) }
+    }
+    out
+}
+
+fn name_at(t: agent.ax.Tree, i: u32) -> str {
+    if t.n[i].name.len() > 0 { return t.n[i].name.clone() }
+    if agent.role.named_by_content(t.n[i].role) || t.n[i].role is agent.role.STATUS | agent.role.ALERT | agent.role.LISTITEM { t.text_of(i) } else { "" }
+}
+
+/// Entries inside `scope` that fit one step, best tier only.
+fn matches_of(t: agent.ax.Tree, d: dom.Doc, scope: u32, s: Step, want: Want) -> Vec<u32> {
+    let tiers: [Vec<u32>; 6] = [[], [], [], [], [], []]
+    let i = t.next_in(scope, scope)
+    let name = if s.name is .Some(n) { agent.names.squash(n) } else { "" }
+    let low = std.text.lower(name)
+    while i != 0 {
+        let r = t.n[i].role
+        let fits = if s.role is .Some(q) {
+            (r == q || (q == agent.role.COMBOBOX && r == agent.role.LISTBOX) || (q == agent.role.TEXTBOX && r is agent.role.SEARCHBOX | agent.role.SPINBUTTON | agent.role.COMBOBOX) || (q == agent.role.CELL && r is agent.role.GRIDCELL)) && (s.level == 0 || t.n[i].level == s.level)
+        } else { true }
+        if fits && r != agent.role.DOCUMENT_ROOT && !t.has(i, agent.ax.BEHIND) {
+            if s.name.is_none() { tiers[0].push(i) }
+            else {
+                let good = wanted(want, r)
+                let nm = name_at(t, i)
+                if nm.len() > 0 && nm == name { tiers[if good { 0u64 } else { 3u64 }].push(i) }
+                else if nm.len() > 0 && nm.len() >= name.len() {
+                    let l = std.text.lower(nm)
+                    if l == low { tiers[if good { 1u64 } else { 4u64 }].push(i) }
+                    else if low.len() > 0 && l.contains(low) { tiers[if good { 2u64 } else { 5u64 }].push(i) }
+                }
+                if good && nm != name && d.is_element(t.n[i].node) {
+                    if d.attr(t.n[i].node, dom.names.PLACEHOLDER) is .Some(p) { if same(p, name) { tiers[1].push(i) } }
+                    if d.attr(t.n[i].node, dom.names.DATA_TESTID) is .Some(p) { if p == name { tiers[1].push(i) } }
+                }
+            }
+        }
+        i = t.next_in(i, scope)
+    }
+    for x in tiers { if x.len() > 0 { return reduce(t, x) } }
+    []
+}
+
+fn others(t: agent.ax.Tree, scope: u32, s: Step, want: Want) -> str {
+    let l: Vec<str> = []
+    let more: u64 = 0
+    let i = t.next_in(scope, scope)
+    while i != 0 {
+        let r = t.n[i].role
+        let ok = if s.role is .Some(q) { r == q } else { wanted(if want is .Any { Want.Click } else { want }, r) }
+        if ok && r != agent.role.TEXT && r != agent.role.OPTION && !t.has(i, agent.ax.BEHIND) {
+            let nm = name_at(t, i)
+            if nm.len() > 0 { if l.len() < 8 { l.push("${agent.role.name(r)} ${quoted(cut(nm, 40).0)}") } else { more += 1 } }
+        }
+        i = t.next_in(i, scope)
+    }
+    if l.len() == 0 { return "" }
+    "; there is ${std.text.join(l, ", ")}${if more > 0 { " and $more more" } else { "" }}"
+}
+
+/// The entry (or, for `css=`, the DOM node outside the tree) one step names. Errors are ready to print.
+pub struct Spot { pub entry: u32 = 0, pub node: u32 = 0 }
+
+pub fn find_step(mut refs: Refs, t: agent.ax.Tree, mut d: dom.Doc, scope: u32, s: Step, want: Want) -> Result<Spot, str> {
+    if s.css.len() > 0 {
+        let .Some(sel) = css.parse_selectors(s.css, mut d.atoms) else { return .Err("bad selector ${quoted(s.css)}") }
+        let list: Vec<u32> = []
+        css.query_all(d, if scope == 0 { d.root } else { t.n[scope].node }, sel, mut list)
+        if list.len() == 0 { return .Err("nothing matches ${step_text(s)}") }
+        if s.nth > list.len() { return .Err("only ${list.len()} match ${step_text(s)}") }
+        if list.len() > 1 && s.nth == 0 { return .Err("${list.len()} elements match ${step_text(s)}; add #1 to #${list.len()} or a closer selector") }
+        let n = list[if s.nth > 0 { s.nth - 1 } else { 0u64 }]
+        return .Ok(Spot { entry: t.of.lookup(n) ?? 0, node: n })
+    }
+    if s.ref.len() > 0 {
+        let n = match refs.find(d, s.ref) { .Node(n) => n, .Gone => return .Err("${s.ref} is gone from the page: look again"), .Unknown => return .Err("there is no ${s.ref}: look shows the references") }
+        let e = t.of.lookup(n) ?? 0
+        if s.ref.starts_with("r") && (s.column.len() > 0 || s.role.is_some() || s.name.is_some()) {
+            if e == 0 { return .Err("${s.ref} is hidden") }
+            if s.column.len() > 0 { return in_row(mut refs, t, d, e, s, want) }
+            let m = matches_of(t, d, e, s, want)
+            return pick(mut refs, t, d, m, s, want, e)
+        }
+        return .Ok(Spot { entry: e, node: n })
+    }
+    let m = matches_of(t, d, scope, s, want)
+    pick(mut refs, t, d, m, s, want, scope)
+}
+
+fn pick(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, m: Vec<u32>, s: Step, want: Want, scope: u32) -> Result<Spot, str> {
+    if m.len() == 0 { return .Err("no ${step_text(s)} here${others(t, scope, s, want)}") }
+    if s.nth > m.len() { return .Err("only ${m.len()} match ${step_text(s)}") }
+    if m.len() > 1 && s.nth == 0 {
+        let l: Vec<str> = []
+        for k in m {
+            if l.len() == 6 { l.push("and ${m.len() - 6} more"); break }
+            let row = k
+            while row != 0 && t.n[row].role != agent.role.ROW { row = t.n[row].parent }
+            l.push("${describe(mut refs, t, d, k)}${if row != 0 && row != k { " in r${refs.row(d, t.n[row].node)}" } else { "" }}")
+        }
+        return .Err("${m.len()} match ${step_text(s)}: ${std.text.join(l, ", ")}")
+    }
+    let e = m[if s.nth > 0 { s.nth - 1 } else { 0u64 }]
+    let n = t.n[e].node
+    .Ok(Spot { entry: e, node: if d.is_element(n) { n } else { d.flat_parent(n) } })
+}
+
+/// `r3.Status`: the cell, or the one control in it.
+fn in_row(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, row: u32, s: Step, want: Want) -> Result<Spot, str> {
+    let (cols, _) = columns_of(t, table_of(t, row))
+    let cells = cells_of(t, row)
+    let at = cells.len()
+    for c in 0..cells.len() { if c < cols.len() && same(cols[c], s.column) { at = c } }
+    if at == cells.len() { if (try std.num.parse_u64(s.column)).ok() is .Some(n) { if n >= 1 && n <= cells.len() { at = n - 1 } } }
+    if at == cells.len() {
+        // Not a column: a control of that name in the row.
+        let m = matches_of(t, d, row, Step { name: .Some(s.column.clone()) }, .Click)
+        if m.len() == 1 { return .Ok(Spot { entry: m[0], node: t.n[m[0]].node }) }
+        return .Err("${s.ref} has no column ${quoted(s.column)}; there is ${std.text.join(cols, ", ")}")
+    }
+    let cell = cells[at]
+    if s.role.is_some() || s.name.is_some() { let m = matches_of(t, d, cell, s, want); return pick(mut refs, t, d, m, s, want, cell) }
+    let ks = cell_controls(t, cell)
+    if want is .Any || ks.len() == 0 { return .Ok(Spot { entry: cell, node: t.n[cell].node }) }
+    if ks.len() > 1 { return pick(mut refs, t, d, ks, s, want, cell) }
+    .Ok(Spot { entry: ks[0], node: t.n[ks[0]].node })
+}

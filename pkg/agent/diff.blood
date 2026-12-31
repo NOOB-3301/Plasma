@@ -1,0 +1,196 @@
+/// What changed between two looks at a page, in as few lines as it takes.
+namespace agent
+
+pub struct Changes {
+    pub text: str
+    /// So much is different that the whole page says it better.
+    pub all: bool = false
+}
+
+fn tkey(t: agent.ax.Tree, i: u32) -> u64 { t.n[i].gen.to_u64() << 32 | t.n[i].node.to_u64() }
+fn keyed(t: agent.ax.Tree) -> Map<u64, u32> {
+    let m: Map<u64, u32> = Map.new()
+    for i in 0..t.n.len() { m.insert(tkey(t, i.to_u32()), i.to_u32()) }
+    m
+}
+fn is_cell(r: u8) -> bool { r is agent.role.CELL | agent.role.GRIDCELL | agent.role.ROWHEADER | agent.role.COLUMNHEADER }
+
+const KEPT: u32 = ~(agent.ax.FOCUSED | agent.ax.SPACE | agent.ax.BEHIND)
+
+/// Where a thing stands, for changes that would mean little alone: `r3 Status`, `list "Cart"`.
+fn place(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let c = i
+    while c != 0 && !is_cell(t.n[c].role) { c = t.n[c].parent }
+    if c == 0 { return "" }
+    let row = t.n[c].parent
+    if t.n[row].role != agent.role.ROW { return "" }
+    let (cols, headed) = columns_of(t, table_of(t, c))
+    let at: u64 = 0
+    let cells = cells_of(t, row)
+    for j in 0..cells.len() { if cells[j] == c { at = j } }
+    let col = if headed && at < cols.len() && cols[at].len() > 0 { cols[at].clone() } else { "column ${at + 1}" }
+    if t.n[c].role == agent.role.COLUMNHEADER { return "header $col" }
+    "r${refs.row(d, t.n[row].node)} $col"
+}
+
+fn face(t: agent.ax.Tree, i: u32) -> str {
+    let s = t.n[i].name.clone()
+    if t.n[i].value.len() > 0 { s.push(" = ${t.n[i].value}") }
+    s
+}
+
+/// What to call entry `i` in a line about it.
+fn label(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
+    let r = t.n[i].role
+    if r == agent.role.TEXT { return "" }
+    if r == agent.role.ROW { return "r${refs.row(d, t.n[i].node)}" }
+    let p = if is_cell(r) { place(mut refs, t, d, i) } else { "" }
+    if p.len() > 0 { return p }
+    if t.n[i].name.is_empty() { return "${head_word(r)} e${refs.of(d, t.n[i].node)}" }
+    "${head_word(r)} ${quoted(cut(t.n[i].name, 60).0)}"
+}
+
+fn change_line(mut refs: Refs, a: agent.ax.Tree, i: u32, b: agent.ax.Tree, d: dom.Doc, j: u32) -> str {
+    let x = a.n[i]
+    let y = b.n[j]
+    if y.role == agent.role.TEXT || y.role == agent.role.HEADING { return "~ ${if y.role == agent.role.HEADING { "h${y.level} " } else { "" }}${quoted(cut(x.name, 80).0)} -> ${quoted(cut(y.name, 160).0)}" }
+    let out = "~ ${label(mut refs, b, d, j)}"
+    if x.name != y.name { out = "~ ${head_word(y.role)} ${quoted(cut(x.name, 60).0)} -> ${quoted(cut(y.name, 80).0)}" }
+    if x.value != y.value {
+        if y.flags & agent.ax.PASSWORD != 0 { out.push(" = (${dom.len16(y.value)} characters)") } else { out.push(" = ${quoted(cut(agent.names.squash(y.value), 120).0)}") }
+    }
+    let was = states_text(x.flags & KEPT, x.role)
+    let now = states_text(y.flags & KEPT, y.role)
+    if was != now { out.push(if now.is_empty() { " (no longer $was)" } else { " ($now)" }) }
+    out
+}
+
+/// Lines for the differences between `a` (before) and `b` (now).
+pub fn diff(mut refs: Refs, a: agent.ax.Tree, b: agent.ax.Tree, d: dom.Doc) -> Changes {
+    let old = keyed(a)
+    let new = keyed(b)
+    let lines: Vec<str> = []
+    let added: Vec<u32> = []
+    let gone: Vec<u32> = []
+    // Gone: the top of each part that isn't there any more.
+    let i = a.next_in(0, 0)
+    while i != 0 {
+        if new.contains(tkey(a, i)) { i = if is_cell(a.n[i].role) { a.skip_in(i, 0) } else { a.next_in(i, 0) } }
+        else { gone.push(i); i = a.skip_in(i, 0) }
+    }
+    let kept: u64 = 0
+    let total: u64 = 0
+    let j = b.next_in(0, 0)
+    while j != 0 {
+        total += 1
+        let .Some(o) = old.lookup(tkey(b, j)) else { added.push(j); j = b.skip_in(j, 0); continue }
+        kept += 1
+        let y = b.n[j]
+        let x = a.n[o]
+        if is_cell(y.role) && b.n[y.parent].role == agent.role.ROW {
+            let was = View.cell_text(a, o)
+            let now = View.cell_text(b, j)
+            if was != now { lines.push("~ ${place(mut refs, b, d, j)} ${quoted(cut(was, 80).0)} -> ${quoted(cut(now, 120).0)}") }
+            j = b.skip_in(j, 0)
+            continue
+        }
+        if x.role != y.role || x.name != y.name || x.value != y.value || (x.flags ^ y.flags) & KEPT != 0 {
+            // A dialog or region named by its heading changes with it: the heading's line says it.
+            if !(y.role is agent.role.DIALOG | agent.role.REGION | agent.role.GROUP && x.flags & KEPT == y.flags & KEPT) || y.first == 0 { lines.push(change_line(mut refs, a, o, b, d, j)) }
+        }
+        j = b.next_in(j, 0)
+    }
+    if kept * 3 < b.n.len() && b.n.len() > 12 && added.len() > 0 {
+        let fresh: u64 = 0
+        for x in added { let k = x; let end = b.skip_in(x, 0); let stop = if end == 0 { b.n.len() } else { end.to_u64() }; fresh += stop - k.to_u64() }
+        if fresh * 3 > b.n.len() * 2 && gone.len() > 0 { return Changes { text: "", all: true } }
+    }
+    // Something that went and something of the same kind that came in its place is one change.
+    let at: u64 = 0
+    while at < added.len() {
+        let y = added[at]
+        let hit = gone.len()
+        for g in 0..gone.len() {
+            let x = gone[g]
+            if a.n[x].role == b.n[y].role && b.n[y].role is agent.role.TEXT | agent.role.HEADING | agent.role.BUTTON | agent.role.LINK | agent.role.IMG && tkey(a, a.n[x].parent) == tkey(b, b.n[y].parent) { hit = g; break }
+        }
+        if hit < gone.len() {
+            if a.n[gone[hit]].name != b.n[y].name || (a.n[gone[hit]].flags ^ b.n[y].flags) & KEPT != 0 { lines.push(change_line(mut refs, a, gone[hit], b, d, y)) }
+            gone = without(gone, hit)
+            added = without(added, at)
+        } else { at += 1 }
+    }
+    let v = new_view(std.mem.replace(mut refs, Refs {}), b, ViewOptions {}, 0)
+    let k: u64 = 0
+    let last_live: u32 = 0
+    while k < added.len() {
+        let y = added[k]
+        if b.n[y].role == agent.role.ROW {
+            let table = table_of(b, y)
+            let n: u64 = 0
+            while k + n < added.len() && b.n[added[k + n]].role == agent.role.ROW { n += 1 }
+            let show = if n > 5 { 3u64 } else { n }
+            for q in 0..show { let s = v.row(b, d, added[k + q], []); lines.push("+ $s") }
+            if n > show { lines.push("+ (${n - show} more new rows: look ${v.address(b, d, table)})") }
+            k += n
+            continue
+        }
+        // Text put into a status or alert that was there already.
+        let p = b.n[y].parent
+        if b.n[p].role is agent.role.STATUS | agent.role.ALERT | agent.role.LOG {
+            if p != last_live { v.show(b, d, p, 0) }
+            last_live = p
+            k += 1
+        } else {
+            // Neighbours that came together read as one.
+            v.show(b, d, y, 0)
+            k += 1
+            while k < added.len() && b.n[added[k]].parent == p && b.n[added[k - 1]].next == added[k] && b.n[added[k]].role != agent.role.ROW { v.show(b, d, added[k], 0); k += 1 }
+        }
+        v.flush()
+        let got = std.mem.take(mut v.lines)
+        for q in 0..got.len() {
+            let l = got[q].clone()
+            if q == 30 && got.len() > 40 { lines.push("  (${got.len() - 30} more lines: look ${v.address(b, d, p)})"); break }
+            lines.push(if q == 0 { "+ $l" } else { "  $l" })
+        }
+    }
+    refs = std.mem.replace(mut v.refs, Refs {})
+    let rows_gone: Vec<str> = []
+    let more: u64 = 0
+    for x in gone {
+        if a.n[x].role == agent.role.ROW { if refs.row_num.lookup(tkey(a, x)) is .Some(r) { rows_gone.push("r$r") } else { more += 1 }; continue }
+        let t = cut(a.text_of(x), 60).0
+        let r = a.n[x].role
+        if t.is_empty() && a.n[x].name.is_empty() && !agent.role.is_control(r) { continue }
+        lines.push("- ${if r == agent.role.TEXT { quoted(t) } else if t.is_empty() { head_word(r) } else { "${head_word(r)} ${quoted(t)}" }}")
+    }
+    if rows_gone.len() + more > 0 {
+        let n = rows_gone.len() + more
+        if n <= 6 && more == 0 { lines.push("- ${std.text.join(rows_gone, " ")}") } else { lines.push("- $n rows") }
+    }
+    let out = ""
+    for q in 0..lines.len() {
+        let l = lines[q].clone()
+        if q == 40 && lines.len() > 45 { out.push("(${lines.len() - 40} more changes: look)\n"); break }
+        out.push(l)
+        out.push("\n")
+    }
+    Changes { text: out }
+}
+
+fn View.cell_text(t: agent.ax.Tree, c: u32) -> str {
+    let ks = cell_controls(t, c)
+    let s = t.text_of(c)
+    for k in ks {
+        let st = states_text(t.n[k].flags & KEPT & ~(agent.ax.COLLAPSED | agent.ax.UNCHECKED), t.n[k].role)
+        if st.len() > 0 { if s.len() > 0 { s.push(" ") }; s.push("($st)") }
+    }
+    s
+}
+
+fn without(v: Vec<u32>, at: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..v.len() { if i != at { out.push(v[i]) } }
+    out
+}

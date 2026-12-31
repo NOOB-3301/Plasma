@@ -31,6 +31,9 @@ fn is_blank3(a: u8, b: u8, c: u8) -> bool {
         || a == 0xEE || (a == 0xEF && b < 0xA4) || (a == 0xEF && b == 0xBB && c == 0xBF)
 }
 
+/// Whether an element makes a box, or is `display: contents`.
+pub fn shown(s: css.Styles, n: u32) -> bool { s.has(n) && s.get(n).display != css.Display.None }
+
 /// Text that `::before` or `::after` adds.
 pub fn generated(d: dom.Doc, s: css.Styles, n: u32, before: bool) -> str {
     let out = ""
@@ -191,7 +194,7 @@ fn by_ids(d: dom.Doc, s: css.Styles, n: u32, ids: str) -> str {
         let .Some(a) = d.atoms.lookup(w) else { continue }
         let t = d.id_in_tree(n, a)
         if t == 0 { continue }
-        let x = inner(d, s, t, true, !s.has(t), n)
+        let x = inner(d, s, t, true, !agent.names.shown(s, t), n)
         if x.len() > 0 { if out.len() > 0 { out.push(" ") }; out.push(x) }
     }
     out
@@ -271,7 +274,7 @@ fn named_child(d: dom.Doc, s: css.Styles, n: u32, tag: u32) -> str {
 /// One element as part of another's name. `skip` is the control being named, which doesn't name itself.
 fn inner(d: dom.Doc, s: css.Styles, n: u32, top: bool, hidden_ok: bool, skip: u32) -> str {
     if !hidden_ok {
-        if !s.has(n) || d.attr_is(n, dom.names.ARIA_HIDDEN, "true") { return "" }
+        if !agent.names.shown(s, n) || d.attr_is(n, dom.names.ARIA_HIDDEN, "true") { return "" }
     }
     if d.attr(n, dom.names.ARIA_LABEL) is .Some(v) { { let t = squash(v); if t.len() > 0 && !(n == skip && !top) { return t } } }
     if n == skip && !top { return "" }
@@ -298,7 +301,7 @@ pub fn content(d: dom.Doc, s: css.Styles, n: u32, hidden_ok: bool, skip: u32) ->
 fn gather(d: dom.Doc, s: css.Styles, n: u32, hidden_ok: bool, skip: u32, mut out: str) {
     if !hidden_ok { out.push(generated(d, s, n, true)) }
     let k = d.flat_first(n)
-    let shown = hidden_ok || (s.has(n) && s.get(n).inh.visibility == css.Visibility.Visible)
+    let shown = hidden_ok || (agent.names.shown(s, n) && s.get(n).inh.visibility == css.Visibility.Visible)
     while k != 0 {
         if d.kind(k) == dom.Kind.Text { if shown { out.push(d.data(k)) } }
         else if d.is_element(k) {
@@ -306,7 +309,7 @@ fn gather(d: dom.Doc, s: css.Styles, n: u32, hidden_ok: bool, skip: u32, mut out
             if block { out.push(" ") }
             let plain = d.nodes[k].ns == dom.Ns.Html && d.nodes[k].name is dom.names.SPAN | dom.names.DIV | dom.names.B | dom.names.STRONG | dom.names.EM | dom.names.I | dom.names.P
             if plain && !d.has_attr(k, dom.names.ARIA_LABEL) && !d.has_attr(k, dom.names.ROLE) && !d.has_attr(k, dom.names.TITLE) {
-                if hidden_ok || (s.has(k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true")) { gather(d, s, k, hidden_ok, skip, mut out) }
+                if hidden_ok || (agent.names.shown(s, k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true")) { gather(d, s, k, hidden_ok, skip, mut out) }
             } else if !(hidden_ok && d.nodes[k].name is dom.names.SCRIPT | dom.names.STYLE) { out.push(inner(d, s, k, false, hidden_ok, skip)) }
             if block { out.push(" ") }
         }

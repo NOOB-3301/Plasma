@@ -26,6 +26,8 @@ struct View {
     cur: str = ""
     indent: u64 = 0
     seen: Map<str, u32> = Map.new()  // role and name -> how many have it
+    behind: bool = false             // show what a dialog makes inert as well
+    inert: bool = false              // some was left out for that
     target: u32 = 0                  // the entry asked for, shown in full
 }
 
@@ -45,7 +47,7 @@ fn cut(s: str, most: u64) -> (str, u64) {
     if s.byte(sp) == ' ' { at = sp }
     let left: u64 = 0
     for i in at..s.len() { if s.byte(i) & 0xC0 != 0x80 { left += 1 } }
-    (s[..at].to_owned(), left)
+    (s[..at].clone(), left)
 }
 
 fn seen_key(t: agent.ax.Tree, i: u32) -> str { "${agent.role.name(t.n[i].role)} ${t.n[i].name}" }
@@ -53,7 +55,7 @@ fn seen_key(t: agent.ax.Tree, i: u32) -> str { "${agent.role.name(t.n[i].role)} 
 fn View.count(mut v: View, t: agent.ax.Tree) {
     let i = t.next_in(0, 0)
     while i != 0 {
-        if t.n[i].role != agent.role.TEXT && t.n[i].role != agent.role.OPTION {
+        if t.n[i].role != agent.role.TEXT && t.n[i].role != agent.role.OPTION && !t.has(i, agent.ax.BEHIND) {
             let k = seen_key(t, i)
             let c = v.seen.lookup(k) ?? 0
             v.seen.insert(k, c + 1)
@@ -218,6 +220,7 @@ fn View.show(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
     let x = t.n[i]
     let r = x.role
     let space = x.flags & agent.ax.SPACE != 0
+    if x.flags & agent.ax.BEHIND != 0 && !v.behind { v.inert = true; v.kids(t, d, i, depth); return }
     if is_simple(r) {
         let prev_control = v.cur.ends_with("]") || v.cur.ends_with("\"") || v.cur.ends_with(")") || v.cur.ends_with("}")
         let s = v.item(t, d, i)
@@ -369,7 +372,7 @@ enum Col { Plain, Links, Controls }
 fn View.table(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) {
     let rows = rows_of(t, i)
     let (cols, headed) = columns_of(t, i)
-    if headed { let _ = rows.remove(0) }
+    if headed { rows = rows.slice(1, rows.len()) }
     let head = agent.role.name(t.n[i].role)
     if t.n[i].name.len() > 0 { head.push(" ${quoted(t.n[i].name)}") }
     head.push(" ${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }}")
@@ -458,7 +461,7 @@ pub fn view(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, at: u32, o: ViewOption
     let v = new_view(std.mem.replace(mut refs, Refs {}), t, o, at)
     if at == 0 {
         v.kids(t, d, 0, 0)
-        if t.modal != 0 { v.line("(the rest of the page is inert while this dialog is open)") }
+        if v.inert { v.line("(the rest of the page is inert while this dialog is open)") }
     } else if t.n[at].role == agent.role.ROW {
         let tb = table_of(t, at)
         let (cols, _) = columns_of(t, tb)
@@ -468,7 +471,7 @@ pub fn view(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, at: u32, o: ViewOption
             let s = v.cell(t, d, cells[c])
             v.line("${if name.is_empty() { "${c + 1}" } else { name }}: $s")
         }
-    } else { v.show(t, d, at, 0) }
+    } else { v.behind = true; v.show(t, d, at, 0) }
     v.flush()
     refs = std.mem.replace(mut v.refs, Refs {})
     let out = ""
