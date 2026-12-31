@@ -175,9 +175,10 @@ pub fn Rt.to_object(mut rt: Rt, v: u64) -> u64 {
 fn Rt.same_prim(mut rt: Rt, a: u64, b: u64) -> bool {
     if (a >> 48) == TAG_STR && (b >> 48) == TAG_STR {
         let (i, j): (u64, u64) = (a & 0xFFFF_FFFF, b & 0xFFFF_FFFF)
-        // Lengths, then atoms: different ones never hold the same text.
+        // Lengths, then atoms when both have one.
         if ((rt.heap[i] ^ rt.heap[j]) & 0xFFFF_FFFF) != 0 { return false }
-        if (rt.heap[i + 2] & 0xFFFF_FFFF) != 0 && (rt.heap[j + 2] & 0xFFFF_FFFF) != 0 { return false }
+        let (p, q): (u32, u32) = (rt.heap[i + 2].to_u32(), rt.heap[j + 2].to_u32())
+        if p != 0 && q != 0 { return p == q }
     }
     rt.strict_eq(a, b)
 }
