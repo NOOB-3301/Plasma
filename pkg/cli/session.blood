@@ -24,6 +24,7 @@ pub struct Session {
     noted: Vec<str> = []             // unsupported features told already
     allow_unsupported: bool = false
     pub done: bool = false
+    shots: u64 = 0
     /// Where the last command was given: relative file names start there.
     pub folder: str = ""
 }
@@ -37,7 +38,7 @@ pub fn Session.open() -> Session needs { Io } fails { std.sys.IoError } {
 /// Options and words of a command line.
 struct Line { words: Vec<str>, opts: Map<str, str> }
 
-fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" }
+fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" | "scale" }
 
 fn read_line(args: Vec<str>) -> Line {
     let l = Line { words: [], opts: Map.new() }

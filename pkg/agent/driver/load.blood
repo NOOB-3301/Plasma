@@ -88,6 +88,7 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     b.tabs[i].scopes = []
     b.tabs[i].styles_due = 0
     b.tabs[i].images.clear()
+    b.tabs[i].pictures.clear()
     b.tabs[i].doc_done = false
     b.tabs[i].parsed = false
     b.tabs[i].ready_fired = false

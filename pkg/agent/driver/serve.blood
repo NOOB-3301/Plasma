@@ -175,6 +175,7 @@ fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
             if error.len() > 0 { on_failed(mut b.tabs[i].rt, pid, node, error) }
         }
         .Font { id: pid, face } => font_arrived(mut b.tabs[i].rt, pid, face, r.body, error)
+        .Picture => { if error.is_empty() { b.tabs[i].pictures.insert(r.name, r.body) } }
         .Download => { if error.is_empty() { b.save_download(r.name, final_url, r.body) } else { b.news.push("the download of $final_url failed: $error") } }
         _ => {}
     }

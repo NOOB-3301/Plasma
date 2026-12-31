@@ -1,0 +1,524 @@
+/// From boxes to a picture: turns the paint order of `layout` into a display list for `raster`.
+namespace agent.driver
+
+struct Draw {
+    l: raster.DisplayList = raster.DisplayList {}
+    images: Vec<raster.Pixels> = []
+    by_url: Map<str, u32> = Map.new()
+    clip: u32 = 0
+    xf: u32 = 0
+    open: Vec<bool> = []             // what to undo: true = a clip, false = a matrix
+    missing: Vec<str> = []
+    svgs: Vec<(str, raster.Rect, u32, u64)> = []  // SVG pictures and the place in `l.ops` they go to
+}
+const NO_IMAGE: u32 = 0xFFFF_FFFF
+
+fn rr(r: layout.Rect) -> raster.Rect { raster.Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+fn line_style(s: css.BorderStyle) -> raster.LineStyle {
+    match s { .Dashed => .Dashed, .Dotted => .Dotted, .Double => .Double, .Groove => .Groove, .Ridge => .Ridge, .Inset => .Inset, .Outset => .Outset, .Wavy => .Wavy, _ => .Solid }
+}
+fn Draw.close(mut w: Draw) {
+    while w.open.len() > 0 { let k = w.open[w.open.len() - 1]; w.open.truncate(w.open.len() - 1); w.l.ops.push(if k { raster.Op.PopClip } else { raster.Op.PopMat }) }
+    w.clip = 0
+    w.xf = 0
+}
+fn is_plain(m: raster.Mat) -> bool { m == raster.Mat {} }
+
+/// Makes clip `clip` and matrix `xf` the ones in force.
+fn Draw.place(mut w: Draw, e: layout.Env, t: layout.Tree, p: layout.Paint, clip: u32, xf: u32) {
+    if clip == w.clip && xf == w.xf { return }
+    w.close()
+    let chain: Vec<u32> = []
+    let c = clip
+    while c != 0 { chain.push(c); c = p.clips[c].parent }
+    for q in 0..chain.len() {
+        let k = p.clips[chain[chain.len() - 1 - q]]
+        let m = p.xfs[k.xf]
+        if !is_plain(m) { w.l.ops.push(.PushMat { m }) }
+        let radii = raster.SQUARE
+        if k.b != 0 {
+            let x = t.b[k.b]
+            let r = layout.radii(e, x)
+            for (i, d) in [(0u64, x.b.l), (1, x.b.t), (2, x.b.r), (3, x.b.t), (4, x.b.r), (5, x.b.b), (6, x.b.l), (7, x.b.b)] { r[i] = layout.fmax(0.0, r[i] - d) }
+            radii = w.l.round(k.r.w, k.r.h, r)
+        }
+        w.l.ops.push(.PushClip { r: rr(k.r), radii })
+        // The clip stays; only the matrix it was made under goes.
+        if !is_plain(m) { w.l.ops.push(.PopMat) }
+        w.open.push(true)
+    }
+    if !is_plain(p.xfs[xf]) { w.l.ops.push(.PushMat { m: p.xfs[xf] }); w.open.push(false) }
+    w.clip = clip
+    w.xf = xf
+}
+
+fn Draw.image(mut w: Draw, t: Tab, url: str, node: u32) -> u32 {
+    let key = if node != 0 { "#$node" } else { url.clone() }
+    if w.by_url.lookup(key) is .Some(i) { return i }
+    let bytes: Vec<u8> = if node != 0 { t.images.get_cloned(node) ?? [] } else { t.pictures.get_cloned(url) ?? [] }
+    let at = NO_IMAGE
+    if bytes.len() > 0 {
+        let px = raster.decode_image(bytes) catch { _ => raster.Pixels {} }
+        if px.w > 0 { w.images.push(px); at = (w.images.len() - 1).to_u32() }
+    }
+    w.by_url.insert(key, at)
+    at
+}
+/// An SVG picture's text, or `""` when the bytes are no SVG.
+fn svg_text(b: Vec<u8>) -> str {
+    if b.len() == 0 || raster.image_size(b).is_some() { return "" }
+    let s = std.text.from_utf8_lossy(b)
+    if s.contains("<svg") { s } else { "" }
+}
+
+fn stops_of(list: Vec<css.Stop>, pool: css.Pool, length: f32, turn: bool) -> Vec<raster.Stop> {
+    let out: Vec<(u32, Option<f32>)> = []
+    for s in list {
+        if s.hint { continue }
+        out.push((s.color, if s.at is .Some(l) { .Some(if turn { pool.px(l, 100.0) / 100.0 } else if length > 0.0 { pool.px(l, length) / length } else { 0.0 }) } else { .None }))
+    }
+    raster.place_stops(out)
+}
+
+/// A CSS image as something to paint a `w` by `h` tile with.
+fn Draw.paint_of(mut w: Draw, t: Tab, pool: css.Pool, im: css.Image, tw: f32, th: f32) -> Option<raster.Paint> {
+    match im {
+        .None => .None
+        .Url(u) => { let i = w.image(t, u, 0); if i == NO_IMAGE { .None } else { .Some(.Image(i)) } }
+        .Linear { angle, corner, repeating, stops, .. } => {
+            let a = angle
+            if corner != 0 && tw > 0.0 && th > 0.0 {
+                // "to top right" runs so that the other two corners get the middle color.
+                let tilt = (th.to_f64() / tw.to_f64()).atan().to_f32() * 57.29578
+                a = match corner { 3 => tilt, 6 => 180.0 - tilt, 12 => 180.0 + tilt, 9 => 360.0 - tilt, _ => angle }
+            }
+            let kind = raster.linear_line(a, tw, th)
+            let len = if kind is .Linear { x0, y0, x1, y1 } { ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt() } else { tw }
+            w.l.gradients.push(raster.Gradient { kind, stops: stops_of(stops, pool, len, false), repeating })
+            .Some(.Gradient((w.l.gradients.len() - 1).to_u32()))
+        }
+        .Radial { circle, size, rx, ry, x, y, repeating, stops, .. } => {
+            let cx = pool.px(x, tw)
+            let cy = pool.px(y, th)
+            let dx = if size is .ClosestSide | .ClosestCorner { layout.fmin(cx, tw - cx) } else { layout.fmax(cx, tw - cx) }
+            let dy = if size is .ClosestSide | .ClosestCorner { layout.fmin(cy, th - cy) } else { layout.fmax(cy, th - cy) }
+            let (ax, ay) = match size {
+                .Explicit => (pool.px(rx, tw), pool.px(ry, th))
+                .ClosestSide => if circle { let m = layout.fmin(dx, dy); (m, m) } else { (dx, dy) }
+                .FarthestSide => if circle { let m = layout.fmax(dx, dy); (m, m) } else { (dx, dy) }
+                _ => if circle { let m = (dx * dx + dy * dy).sqrt(); (m, m) } else { (dx * 1.41421356, dy * 1.41421356) }
+            }
+            w.l.gradients.push(raster.Gradient { kind: .Radial { cx, cy, rx: ax, ry: ay }, stops: stops_of(stops, pool, ax, false), repeating })
+            .Some(.Gradient((w.l.gradients.len() - 1).to_u32()))
+        }
+        .Conic { from_deg, x, y, repeating, stops, .. } => {
+            w.l.gradients.push(raster.Gradient { kind: .Conic { cx: pool.px(x, tw), cy: pool.px(y, th), from_deg }, stops: stops_of(stops, pool, 1.0, true), repeating })
+            .Some(.Gradient((w.l.gradients.len() - 1).to_u32()))
+        }
+    }
+}
+
+/// The border, padding or content box of a box whose border box is `r`.
+fn part_of(x: layout.Bx, r: layout.Rect, k: css.BgBox) -> layout.Rect {
+    if k is .BorderBox { return r }
+    let q = layout.Rect { x: r.x + x.b.l, y: r.y + x.b.t, w: r.w - x.b.l - x.b.r, h: r.h - x.b.t - x.b.b }
+    if k is .PaddingBox { return q }
+    layout.Rect { x: q.x + x.p.l, y: q.y + x.p.t, w: q.w - x.p.l - x.p.r, h: q.h - x.p.t - x.p.b }
+}
+
+/// Background color and images of a box at `r`.
+fn Draw.background(mut w: Draw, t: Tab, x: layout.Bx, s: css.Computed, r: layout.Rect, area: layout.Rect, radii: u32) {
+    let pool: view css.Pool = t.rt.page.styles.pool
+    let list = pool.backgrounds(s.backgrounds).clone()
+    if !(list.len() > 0 && list[0].clip is .Text) { w.l.fill(rr(area), radii, s.background_color) }
+    for q in 0..list.len() {
+        let b: view css.Background = list[list.len() - 1 - q]
+        if b.image is .None || b.clip is .Text { continue }
+        let o = part_of(x, r, b.origin)
+        let shown = if area != r { area } else { part_of(x, r, b.clip) }
+        let (iw, ih) = if b.image is .Url(u) { if image_size(t.pictures.get_cloned(u) ?? []) is .Some((a, c)) { (a.to_f32(), c.to_f32()) } else { (0.0f32, 0.0f32) } } else { (o.w, o.h) }
+        if iw <= 0.0 || ih <= 0.0 { continue }
+        let (tw, th) = match b.size {
+            .Auto => (iw, ih)
+            .Cover => { let k = layout.fmax(o.w / iw, o.h / ih); (iw * k, ih * k) }
+            .Contain => { let k = layout.fmin(o.w / iw, o.h / ih); (iw * k, ih * k) }
+            .Size => { let a = if b.w.kind is .Auto { std.f32.NAN } else { pool.px(b.w, o.w) }; let c = if b.h.kind is .Auto { std.f32.NAN } else { pool.px(b.h, o.h) }; (if layout.nan(a) { if layout.nan(c) { iw } else { c * iw / ih } } else { a }, if layout.nan(c) { if layout.nan(a) { ih } else { a * ih / iw } } else { c }) }
+        }
+        if tw <= 0.0 || th <= 0.0 { continue }
+        let px = o.x + pool.px(b.x, o.w - tw)
+        let py = o.y + pool.px(b.y, o.h - th)
+        if b.image is .Url(u) {
+            let sv = svg_text(t.pictures.get_cloned(u) ?? [])
+            if sv.len() > 0 { w.svg(t, sv, raster.Rect { x: px, y: py, w: tw, h: th }, s.inh.color); continue }
+        }
+        let .Some(paint) = w.paint_of(t, pool, b.image, tw, th) else { continue }
+        let rx = b.repeat is .Repeat | .RepeatX | .Round | .Space
+        let ry = b.repeat is .Repeat | .RepeatY | .Round | .Space
+        w.l.ops.push(.Tile { area: rr(shown), radii, paint, tile: raster.Rect { x: px, y: py, w: tw, h: th }, step_x: if rx { tw } else { 0.0 }, step_y: if ry { th } else { 0.0 }, smooth: true })
+    }
+}
+
+fn Draw.svg(mut w: Draw, t: Tab, s: str, r: raster.Rect, color: u32) {
+    let _ = t.id
+    w.svgs.push((s.clone(), r, color, w.l.ops.len()))
+}
+
+fn Draw.box(mut w: Draw, t: Tab, e: layout.Env, tr: layout.Tree, q: layout.PaintItem, skip_bg: bool) {
+    let x = tr.b[q.b]
+    if x.kind is .Text | .Viewport | .Free || (layout.has(x.flags, layout.ANON) && x.pseudo is .None) { return }
+    let s = layout.sty(e, x)
+    let r = layout.Rect { x: q.x, y: q.y, w: x.w, h: x.h }
+    w.frame(t, x, s, r, skip_bg, true, true)
+    if x.kind is .Table && s.inh.border_collapse {
+        for g in tr.table_edges(q.b) {
+            let flat = g.y0 == g.y1
+            let h = g.width / 2.0
+            let gy = q.y + (if x.extra < tr.tables.len() { tr.tables[x.extra].grid_y } else { 0.0 })
+            let rc = if flat { raster.Rect { x: q.x + g.x0 - h, y: gy + g.y0 - h, w: g.x1 - g.x0 + g.width, h: g.width } } else { raster.Rect { x: q.x + g.x0 - h, y: gy + g.y0 - h, w: g.width, h: g.y1 - g.y0 + g.width } }
+            w.l.fill(rc, raster.SQUARE, g.color)
+        }
+    }
+}
+
+/// Shadow, background and border around `r`. `start`, `end`: whether a piece of an inline box has its ends here.
+fn Draw.frame(mut w: Draw, t: Tab, x: layout.Bx, s: css.Computed, r: layout.Rect, skip_bg: bool, start: bool, end: bool) {
+    let rd: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..8 { rd[i] = t.rt.page.styles.pool.px(s.radius[i], if i % 2 == 0 { r.w } else { r.h }) }
+    if !start { rd[0] = 0.0; rd[1] = 0.0; rd[6] = 0.0; rd[7] = 0.0 }
+    if !end { rd[2] = 0.0; rd[3] = 0.0; rd[4] = 0.0; rd[5] = 0.0 }
+    let radii = w.l.round(r.w, r.h, rd)
+    let shadows = t.rt.page.styles.pool.shadows(s.box_shadow).clone()
+    for q in 0..shadows.len() { let h = shadows[shadows.len() - 1 - q]; if !h.inset && h.color & 255 != 0 { w.l.ops.push(.Shadow { r: rr(r), radii, dx: h.x, dy: h.y, blur: h.blur, spread: h.spread, color: h.color, inset: false }) } }
+    if !skip_bg { w.background(t, x, s, r, r, radii) }
+    for q in 0..shadows.len() { let h = shadows[shadows.len() - 1 - q]; if h.inset && h.color & 255 != 0 { w.l.ops.push(.Shadow { r: rr(r), radii, dx: h.x, dy: h.y, blur: h.blur, spread: h.spread, color: h.color, inset: true }) } }
+    let bw: [f32; 4] = [x.b.t, if end { x.b.r } else { 0.0 }, x.b.b, if start { x.b.l } else { 0.0 }]
+    if (bw[0] > 0.0 || bw[1] > 0.0 || bw[2] > 0.0 || bw[3] > 0.0) && !(s.inh.border_collapse && x.kind is .Table | .Cell | .Row) {
+        w.l.border(rr(r), radii, raster.Border { width: bw, color: [s.border_color.top, s.border_color.right, s.border_color.bottom, s.border_color.left], style: [line_style(s.border_style.top), line_style(s.border_style.right), line_style(s.border_style.bottom), line_style(s.border_style.left)] })
+    }
+}
+
+fn Draw.outline(mut w: Draw, e: layout.Env, tr: layout.Tree, q: layout.PaintItem) {
+    let x = tr.b[q.b]
+    let s = layout.sty(e, x)
+    if s.outline_width <= 0.0 || s.outline_style is .None { return }
+    let k = s.outline_width
+    let d = k + s.outline_offset
+    let r = raster.Rect { x: q.x - d, y: q.y - d, w: x.w + d * 2.0, h: x.h + d * 2.0 }
+    let rd = layout.radii(e, x)
+    for i in 0u64..8 { if rd[i] > 0.0 { rd[i] = rd[i] + d } }
+    let radii = w.l.round(r.w, r.h, rd)
+    let st = if s.outline_style is .Auto { raster.LineStyle.Solid } else { line_style(s.outline_style) }
+    w.l.border(r, radii, raster.Border { width: [k, k, k, k], color: [s.outline_color, s.outline_color, s.outline_color, s.outline_color], style: [st, st, st, st] })
+}
+
+fn Draw.frag(mut w: Draw, mut fonts: raster.Fonts, t: Tab, e: layout.Env, tr: layout.Tree, q: layout.PaintItem) {
+    let f = tr.ifcs[tr.b[q.b].ifc].frags[q.frag]
+    let x = tr.b[f.b]
+    if f.kind is .Atomic { return }
+    let s = layout.elem_style(e, x)
+    if f.kind is .Box {
+        w.frame(t, x, layout.sty(e, x), layout.Rect { x: q.x + f.x, y: q.y + f.y, w: f.w, h: f.h }, false, f.start, f.end)
+        return
+    }
+    if f.g1 <= f.g0 || s.inh.visibility != css.Visibility.Visible { return }
+    let from = w.l.glyphs.len().to_u32()
+    let ifc: view layout.Ifc = tr.ifcs[tr.b[q.b].ifc]
+    // The arrow of `<summary>`: drawn, because few fonts have it.
+    if x.pseudo is .None || f.g1 - f.g0 <= 2 {
+        let at = ifc.glyphs[f.g0].at
+        if at + 2 < ifc.text.len() && ifc.text[at] == 0xE2 && ifc.text[at + 1] == 0x96 && ifc.text[at + 2] is 0xB8 | 0xBE {
+            let k = s.inh.font_size * 0.4
+            let (cx, cy) = (q.x + f.x + 1.0, q.y + f.baseline - s.inh.font_size * 0.32)
+            let p = raster.Path {}
+            if ifc.text[at + 2] == 0xB8 { p.move_to(cx, cy - k * 0.75); p.line_to(cx + k, cy); p.line_to(cx, cy + k * 0.75) } else { p.move_to(cx, cy - k * 0.5); p.line_to(cx + k * 1.5, cy - k * 0.5); p.line_to(cx + k * 0.75, cy + k * 0.5) }
+            p.close()
+            w.l.path(p, .Color(s.inh.color), 1.0, false)
+            return
+        }
+    }
+    let base = ifc.glyphs[f.g0].x
+    let stop = ifc.lines[f.line].ellipsis
+    let shift: f32 = 0.0
+    let end = f.x
+    for g in f.g0..f.g1 {
+        let y = ifc.glyphs[g]
+        y.x = y.x - base + shift
+        if !layout.nan(stop) && f.x + y.x + y.adv > stop + 0.5 { break }
+        if f.just != 0.0 && y.at < ifc.text.len() && ifc.text[y.at] == ' ' { shift += f.just }
+        w.l.glyphs.push(y)
+        end = f.x + y.x + y.adv
+    }
+    let len = w.l.glyphs.len().to_u32() - from
+    let color = if s.inh.text_fill is .Some(c) { c } else { s.inh.color }
+    let bx = q.x + f.x
+    let by = q.y + f.baseline
+    // Lines under, over and through the text come from every box around it, each in its own color.
+    let font = tr.fonts[x.fm].font
+    let deco: Vec<(u32, u32, raster.LineStyle, f32)> = []
+    let k = f.b
+    while k != 0 {
+        let y = tr.b[k]
+        if !(y.kind is .Text) {
+            let z = layout.sty(e, y)
+            if z.text_decoration_line != 0 && !(layout.has(y.flags, layout.ANON) && y.pseudo is .None) { deco.push((z.text_decoration_line.to_u32(), z.text_decoration_color ?? z.inh.color, line_style(z.text_decoration_style), if z.text_decoration_thickness.kind is .Auto { 0.0 } else { t.rt.page.styles.pool.px(z.text_decoration_thickness, z.inh.font_size) })) }
+            if layout.has(y.flags, layout.OOF) || layout.has(y.flags, layout.FLOAT) || z.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable { break }
+        }
+        k = y.parent
+    }
+    let width = end - f.x
+    for (bits, c, st, thick) in deco { for which in [1u32, 2] { if bits & which != 0 { let ln = fonts.text_line(font, which, thick); w.l.ops.push(.Line { x: bx, y: by + ln.top, w: width, thick: ln.thick, style: st, color: c }) } } }
+    // Gradient text: the background shows through the letters.
+    let owner = x.parent
+    if owner != 0 && color & 255 == 0 {
+        let o = layout.sty(e, tr.b[owner])
+        let list = t.rt.page.styles.pool.backgrounds(o.backgrounds).clone()
+        if list.len() > 0 && list[0].clip is .Text {
+            let r = raster.Rect { x: bx, y: q.y + f.y, w: width, h: f.h }
+            if w.paint_of(t, t.rt.page.styles.pool, list[0].image, r.w, r.h) is .Some(p) {
+                w.l.ops.push(.PushClipGlyphs { from, len, x: bx, y: by })
+                w.l.ops.push(.Tile { area: r, radii: raster.SQUARE, paint: p, tile: r, step_x: 0.0, step_y: 0.0, smooth: true })
+                w.l.ops.push(.PopClip)
+            }
+        }
+    }
+    if color & 255 != 0 { w.l.ops.push(.Glyphs { from, len, x: bx, y: by, color }) }
+    if f.hyphen { w.l.text_run(font, "-", q.x + end, by, color) }
+    if !layout.nan(stop) && end <= stop + 0.5 && f.x + f.w > stop { w.l.text_run(font, "…", q.x + stop, by, color) }
+    for (bits, c, st, thick) in deco { if bits & 4 != 0 { let ln = fonts.text_line(font, 4, thick); w.l.ops.push(.Line { x: bx, y: by + ln.top, w: width, thick: ln.thick, style: st, color: c }) } }
+}
+
+fn Draw.content(mut w: Draw, t: Tab, e: layout.Env, tr: layout.Tree, q: layout.PaintItem) {
+    let x = tr.b[q.b]
+    let s = layout.sty(e, x)
+    let d: view dom.Doc = t.rt.page.doc
+    let r = raster.Rect { x: q.x + x.b.l + x.p.l, y: q.y + x.b.t + x.p.t, w: x.w - x.bph(), h: x.h - x.bpv() }
+    if d.nodes[x.node].ns == dom.Ns.Svg {
+        for sh in tr.svg_shapes(e, q.b) {
+            if !e.styles.has(sh.node) { continue }
+            let c = e.styles.get(sh.node)
+            if c.inh.visibility != css.Visibility.Visible { continue }
+            let m = raster.Mat.translate(q.x, q.y).mul(sh.mat)
+            w.l.ops.push(.PushMat { m })
+            if sh.text {
+                if tr.svg_texts.get_view(sh.node) is .Some(tx) {
+                    let from = w.l.glyphs.len().to_u32()
+                    for g in tx.glyphs { w.l.glyphs.push(g) }
+                    let (bx, _, _, _) = sh.path.bounds()
+                    let (_, y0, _, y1) = sh.path.bounds()
+                    let fl = tr.fonts[tx.fm]
+                    let by = y0 + (y1 - y0) * fl.ascent / layout.fmax(fl.ascent + fl.descent, 1.0)
+                    w.l.ops.push(.Glyphs { from, len: tx.glyphs.len().to_u32(), x: bx, y: by, color: c.inh.fill ?? 0 })
+                }
+            } else {
+                let pool: view css.Pool = t.rt.page.styles.pool
+                if c.inh.fill_ref != 0 || c.inh.stroke_ref != 0 { w.missing.push("SVG gradients in inline pictures") }
+                if c.inh.fill is .Some(col) { let p = raster.Path {}; p.append(sh.path, raster.Mat {}); w.l.path(p, .Color(col), c.opacity * c.inh.fill_opacity, c.inh.fill_evenodd) }
+                if c.inh.stroke is .Some(col) {
+                    if c.inh.stroke_width > 0.0 {
+                        let dash: Vec<f32> = if c.inh.stroke_dash != 0 { layout.numbers(pool.text(c.inh.stroke_dash).to_owned()) } else { [] }
+                        let pen = raster.Pencil { width: c.inh.stroke_width, cap: match c.inh.stroke_cap { 1 => .Round, 2 => .Square, _ => .Butt }, join: match c.inh.stroke_join { 1 => .Round, 2 => .Bevel, _ => .Miter }, miter: c.inh.stroke_miter, dashes: dash, offset: c.inh.stroke_dash_offset }
+                        w.l.path(raster.stroke(sh.path, pen, m.size()), .Color(col), c.opacity * c.inh.stroke_opacity, false)
+                    }
+                }
+            }
+            w.l.ops.push(.PopMat)
+        }
+        return
+    }
+    if d.is_html(x.node, dom.names.IMG) || d.is_input(x.node, .Image) {
+        let b = t.images.get_cloned(x.node) ?? []
+        let .Some((iw, ih)) = image_size(b) else { return }
+        let fit = match s.object_fit { .Contain => raster.Fit.Contain, .Cover => raster.Fit.Cover, .None => raster.Fit.None, .ScaleDown => raster.Fit.ScaleDown, _ => raster.Fit.Fill }
+        let pool: view css.Pool = t.rt.page.styles.pool
+        let tile = raster.fit_rect(fit, r, iw.to_f32(), ih.to_f32(), pool.px(s.object_x, 100.0) / 100.0, pool.px(s.object_y, 100.0) / 100.0)
+        let sv = svg_text(b)
+        if sv.len() > 0 { w.svg(t, sv, tile, s.inh.color); return }
+        let i = w.image(t, "", x.node)
+        if i != NO_IMAGE { let radii = w.l.round(r.w, r.h, layout.radii(e, x)); w.l.image(i, r, radii, tile) }
+        return
+    }
+    if d.is_html(x.node, dom.names.INPUT) { w.control(d, x.node, r, s) }
+    else if d.is_html(x.node, dom.names.PROGRESS) || d.is_html(x.node, dom.names.METER) {
+        let v = dom.parse_float(d.attr_or_empty(x.node, dom.names.VALUE)) ?? 0.0
+        let m = dom.parse_float(d.attr_or_empty(x.node, dom.names.MAX)) ?? 1.0
+        let radii = w.l.round(r.w, r.h, [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0])
+        w.l.fill(r, radii, 0xEFEFEFFF)
+        w.l.fill(raster.Rect { x: r.x, y: r.y, w: r.w * std.f64.clamp(v / m, 0.0, 1.0).to_f32(), h: r.h }, radii, if d.is_html(x.node, dom.names.METER) { 0x107C10FF } else { 0x0075FFFF })
+    }
+    else if d.is_html(x.node, dom.names.CANVAS) || d.is_html(x.node, dom.names.VIDEO) || d.is_html(x.node, dom.names.IFRAME) { w.missing.push("${d.tag(x.node)} in pictures") }
+}
+
+/// Check boxes, radio buttons, sliders and color fields the way Chromium draws them.
+fn Draw.control(mut w: Draw, d: dom.Doc, n: u32, r: raster.Rect, s: css.Computed) {
+    if s.appearance_none { return }
+    let off = d.is_disabled(n)
+    let blue: u32 = if off { 0xCBCBCBFF } else { 0x0075FFFF }
+    let gray: u32 = if off { 0xCBCBCBFF } else { 0x767676FF }
+    match d.input_type(n) {
+        .Checkbox | .Radio => {
+            let round = d.is_input(n, .Radio)
+            let k: f32 = if round { r.w / 2.0 } else { 2.0 }
+            let radii = w.l.round(r.w, r.h, [k, k, k, k, k, k, k, k])
+            let on = d.is_checked(n)
+            if on && !round {
+                w.l.fill(r, radii, blue)
+                let p = raster.Path {}
+                p.move_to(r.x + r.w * 0.22, r.y + r.h * 0.52)
+                p.line_to(r.x + r.w * 0.42, r.y + r.h * 0.72)
+                p.line_to(r.x + r.w * 0.79, r.y + r.h * 0.28)
+                w.l.path(raster.stroke(p, raster.Pencil { width: r.w * 0.14 }, 1.0), .Color(0xFFFFFFFF), 1.0, false)
+            } else {
+                w.l.fill(r, radii, 0xFFFFFFFF)
+                let c = if on { blue } else { gray }
+                w.l.border(r, radii, raster.Border { width: [1.0, 1.0, 1.0, 1.0], color: [c, c, c, c] })
+                if on { let g = r.w * 0.23; let q = raster.Rect { x: r.x + g, y: r.y + g, w: r.w - g * 2.0, h: r.h - g * 2.0 }; let rd = w.l.round(q.w, q.h, [k, k, k, k, k, k, k, k]); w.l.fill(q, rd, blue) }
+            }
+        }
+        .Range => {
+            let lim = d.limits(n, .Range)
+            let lo = lim.min ?? 0.0
+            let hi = lim.max ?? 100.0
+            let f = if hi > lo { ((dom.parse_float(d.value(n)) ?? lo) - lo) / (hi - lo) } else { 0.0 }
+            let y = r.y + r.h / 2.0
+            let c = [4.0f32, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+            let track = raster.Rect { x: r.x, y: y - 4.0, w: r.w, h: 8.0 }
+            let rd = w.l.round(track.w, track.h, c)
+            w.l.fill(track, rd, 0xEFEFEFFF)
+            w.l.border(track, rd, raster.Border { width: [1.0, 1.0, 1.0, 1.0], color: [0xB2B2B2FF, 0xB2B2B2FF, 0xB2B2B2FF, 0xB2B2B2FF] })
+            let at = r.x + 8.0 + (r.w - 16.0) * f.to_f32()
+            w.l.fill(raster.Rect { x: r.x, y: y - 4.0, w: at - r.x, h: 8.0 }, rd, blue)
+            let knob = raster.Rect { x: at - 8.0, y: y - 8.0, w: 16.0, h: 16.0 }
+            let kd = w.l.round(16.0, 16.0, [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0])
+            w.l.fill(knob, kd, blue)
+        }
+        .Color => { if raster.svg_color(d.value(n)) is .Some(c) { w.l.fill(raster.Rect { x: r.x + 4.0, y: r.y + 4.0, w: r.w - 8.0, h: r.h - 8.0 }, raster.SQUARE, c) } }
+        _ => {}
+    }
+}
+
+fn filters_of(s: str) -> Vec<raster.Filter> {
+    let out: Vec<raster.Filter> = []
+    for part in s.split(")") {
+        let at = part.find("(") ?? part.len()
+        if at == part.len() { continue }
+        let nums = layout.numbers(part[at + 1..].clone())
+        let v = if nums.len() > 0 { if part.ends_with("%") { nums[0] / 100.0 } else { nums[0] } } else { 1.0f32 }
+        match part[..at].trim() { "blur" => out.push(.Blur(if nums.len() > 0 { v } else { 0.0 })), "brightness" => out.push(.Brightness(v)), "contrast" => out.push(.Contrast(v)), "saturate" => out.push(.Saturate(v)), "grayscale" => out.push(.Grayscale(v)), "sepia" => out.push(.Sepia(v)), "invert" => out.push(.Invert(v)), "opacity" => out.push(.Opacity(v)), "hue-rotate" => out.push(.HueRotate(if nums.len() > 0 { v } else { 0.0 })), _ => {} }
+    }
+    out
+}
+
+/// Addresses of background pictures that aren't loaded yet.
+pub fn Browser.wanted_pictures(mut b: Browser, i: u64) -> Vec<str> {
+    b.tabs[i].rt.page.refresh_styles()
+    let out: Vec<str> = []
+    let t: view Tab = b.tabs[i]
+    for list in t.rt.page.styles.pool.bg_lists { for g in list { if g.image is .Url(u) { if !t.pictures.contains(u) && !out.contains(u) { out.push(u.clone()) } } } }
+    out
+}
+
+/// Loads background pictures; a page view has no use for them until someone looks.
+pub fn Browser.load_pictures(mut b: Browser, i: u64) needs { Io } {
+    let any = false
+    let list = b.wanted_pictures(i)
+    for u in list {
+        b.tabs[i].pictures.insert(u.clone(), [])
+        let .Some(full) = b.tabs[i].rt.page.resolve(u) else { continue }
+        let r = b.tabs[i].rt.page.request(full, .Image)
+        let id = b.submit(i, move r, .Picture)
+        let k = b.req_at(id)
+        b.reqs[k].name = u.clone()
+        any = true
+    }
+    if any { let _ = b.settle() }
+}
+
+/// Paints `area` of the page, in page coordinates counted from the top left of what shows now.
+pub fn Tab.picture(mut t: Tab, area: layout.Rect, scale: f32) -> raster.Surface needs { std.sys.Fs } {
+    t.lay()
+    t.rt.page.fonts.load_outlines()
+    let init = css.Computed.initial()
+    let tree = std.mem.replace(mut t.rt.page.tree, layout.Tree.new())
+    let fonts = std.mem.replace(mut t.rt.page.fonts, raster.Fonts.new(raster.Settings.host()))
+    let w = Draw {}
+    {
+        let e = layout.env(t.rt.page.doc, t.rt.page.styles, init)
+        let p = tree.paint(e)
+        // The root's background, or the body's when the root has none, covers everything.
+        let html = t.rt.page.doc.html()
+        let owner: u32 = 0
+        for n in [html, t.rt.page.doc.body()] { if owner == 0 && n != 0 && e.styles.has(n) { let s = e.styles.get(n); if s.background_color & 255 != 0 || s.backgrounds != 0 { owner = n } } }
+        w.l.fill(rr(area), raster.SQUARE, 0xFFFFFFFF)
+        if owner != 0 && tree.box_of(owner) != 0 { let b = tree.box_of(owner); let r = tree.bounding_rect(e, html); w.background(t, tree.b[b], e.styles.get(owner), r, area, raster.SQUARE) }
+        for q in p.items {
+            if q.kind is .Push | .Pop {
+                w.close()
+                if q.kind is .Pop { w.l.ops.push(.PopLayer); continue }
+                let s = layout.sty(e, tree.b[q.b])
+                let pool: view css.Pool = t.rt.page.styles.pool
+                let fl: Vec<raster.Filter> = if s.filter != 0 { filters_of(pool.text(s.filter).to_owned()) } else { [] }
+                w.l.push_layer(s.opacity, fl)
+                if s.clip_path != 0 || s.mask != 0 { w.missing.push("clip-path and mask in pictures") }
+                continue
+            }
+            w.place(e, tree, p, q.clip, q.xf)
+            match q.kind {
+                .Box => w.box(t, e, tree, q, tree.b[q.b].node == owner && tree.b[q.b].pseudo is .None)
+                .Frag => w.frag(mut fonts, t, e, tree, q)
+                .Outline => w.outline(e, tree, q)
+                .Content => w.content(t, e, tree, q)
+                .Marker => {
+                    if tree.marker(e, tree.b[q.b].node) is .Some(m) {
+                        let s = layout.sty(e, tree.b[q.b])
+                        let c = s.inh.color
+                        if m.shape.w > 0.0 {
+                            let r = raster.Rect { x: q.x + m.shape.x, y: q.y + m.shape.y, w: m.shape.w, h: m.shape.h }
+                            let k = r.w / 2.0
+                            let rd = if s.inh.list_style is .Square { raster.SQUARE } else { w.l.round(r.w, r.h, [k, k, k, k, k, k, k, k]) }
+                            if s.inh.list_style is .Circle { w.l.border(r, rd, raster.Border { width: [1.0, 1.0, 1.0, 1.0], color: [c, c, c, c] }) } else { w.l.fill(r, rd, c) }
+                        } else {
+                            let font = tree.fonts[tree.b[q.b].fm].font
+                            let wide = fonts.measure(font, std.bytes.of_str(m.text))
+                            w.l.text_run(font, std.bytes.of_str(m.text), q.x + m.x - (if m.x <= 0.0 { wide } else { 0.0 }), q.y + m.y, c)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        w.close()
+    }
+    let px = raster.Surface.new(layout.fmax((area.w * scale).ceil(), 1.0).to_u64(), layout.fmax((area.h * scale).ceil(), 1.0).to_u64())
+    let list = w.with_svgs(mut fonts)
+    let whole = px.area()
+    t.painter.paint(list, mut fonts, w.images, scale, -area.x, -area.y, whole, mut px)
+    t.rt.page.tree = tree
+    t.rt.page.fonts = fonts
+    for m in w.missing { t.rt.page.unsupported(m) }
+    px
+}
+
+/// Puts SVG pictures where they belong: they are drawn into the list, which needs the fonts for itself.
+fn Draw.with_svgs(mut w: Draw, mut fonts: raster.Fonts) -> raster.DisplayList {
+    let list = std.mem.replace(mut w.l, raster.DisplayList {})
+    if w.svgs.len() == 0 { return list }
+    let ops = std.mem.take(mut list.ops)
+    let at: u64 = 0
+    for (text, r, color, place) in w.svgs {
+        while at < place { list.ops.push(ops[at]); at += 1 }
+        let doc = raster.SvgDoc.parse(text) catch { _ => { continue } }
+        doc.draw(mut list, mut fonts, r, color)
+    }
+    while at < ops.len() { list.ops.push(ops[at]); at += 1 }
+    list
+}
+
+/// Brings layout up to date with the fonts it turns out to need.
+pub fn Tab.lay(mut t: Tab) needs { std.sys.Fs } {
+    for _ in 0..4u64 {
+        t.rt.page.refresh()
+        if !t.rt.page.fonts.needs_load() { break }
+        if !t.rt.page.fonts.load() { break }
+        t.rt.page.tree.fonts_changed()
+    }
+}

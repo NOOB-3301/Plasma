@@ -1,4 +1,38 @@
 /// Pictures of the page.
 namespace plasma
 
-fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io } { let _ = l.words.len(); let _ = s.done; Answer { text: "not yet\n", code: 2 } }
+fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io } {
+    let i = s.i()
+    let _ = s.b.settle()
+    s.b.load_pictures(i)
+    s.b.tabs[i].lay()
+    let (vw, vh) = (s.b.tabs[i].rt.page.env.width, s.b.tabs[i].rt.page.env.height)
+    let area = layout.Rect { x: 0.0, y: 0.0, w: vw, h: vh }
+    if l.words.len() > 0 {
+        let t = s.tree()
+        match s.resolve(t, l.words, .Any) {
+            .Err(e) => return Answer { text: "$e\n", code: 1 }
+            .Ok(x) => {
+                agent.driver.reveal(mut s.b.tabs[i].rt, x.node)
+                area = s.b.tabs[i].rt.page.rect_of(x.node)
+                if area.w <= 0.0 || area.h <= 0.0 { return Answer { text: "it is not visible\n", code: 1 } }
+            }
+        }
+    } else if l.opts.contains("full") {
+        let html = s.b.tabs[i].rt.page.doc.html()
+        let (w, h) = s.b.tabs[i].rt.page.scroll_size(html)
+        let r = s.b.tabs[i].rt.page.rect_of(html)
+        area = layout.Rect { x: r.x, y: r.y, w: layout.fmax(w, vw), h: layout.fmin(layout.fmax(h, vh), 16000.0) }
+    }
+    let k = l.num("scale", 1).to_f32()
+    let px = s.b.tabs[i].picture(area, k)
+    let bytes = px.png()
+    let path = l.opts.get_cloned("o") ?? ""
+    if path.is_empty() { s.shots += 1; path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-shot-${s.b.tabs[i].id}-${s.shots}.png") }
+    else if !path.starts_with("/") && s.folder.len() > 0 { path = std.path.join(s.folder, path) }
+    let n = bytes.len()
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return Answer { text: "can't write $path\n", code: 1 } }
+    let out = "$path ${px.w}x${px.h} ${n / 1024} KB\n"
+    out.push(s.report(false))
+    Answer { text: out }
+}

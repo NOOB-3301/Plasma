@@ -36,6 +36,7 @@ enum For {
     Script2 { id: u32 }              // a script that a script put in the page
     Page { id: u32 }                 // fetch, XHR, sockets
     Download
+    Picture                          // a background, named in `Req.name`
     Nothing
 }
 
@@ -114,6 +115,8 @@ pub struct Tab {
     pub mouse_y: f32 = -1.0
     pub refs: agent.Refs
     pub images: Map<u32, Vec<u8>> = Map.new()  // bytes of loaded pictures by element, decoded when painted
+    pub pictures: Map<str, Vec<u8>> = Map.new()  // background pictures by address as written
+    painter: raster.Painter
     cookies_seen: u64 = 0
     pub followed: bool = false       // the agent was taken to this tab
     pub closed: bool = false
@@ -153,7 +156,7 @@ pub fn Browser.new_tab(mut b: Browser, context: u32, opener: u32) -> u64 needs {
     rt.page.doc.parse_document(rt.page.doc.root, "<!doctype html><html><head></head><body></body></html>", true)
     rt.page.doc.events.clear()
     rt.page.ready = .Complete
-    b.tabs.push(Tab { id: id, rt: move rt, context: context, opener: opener, refs: agent.Refs.new(), parser: dom.Parser.new(0) })
+    b.tabs.push(Tab { id: id, rt: move rt, context: context, opener: opener, refs: agent.Refs.new(), parser: dom.Parser.new(0), painter: raster.Painter {} })
     b.tabs.len() - 1
 }
 
