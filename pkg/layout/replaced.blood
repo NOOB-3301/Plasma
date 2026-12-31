@@ -212,11 +212,11 @@ pub fn control_text(doc: dom.Doc, node: u32) -> (str, bool) {
             return (if o == 0 { "" } else { option_label(doc, o) }, false)
         }
         let out = ""
-        let o = doc.next_option(node, 0)
-        while o != 0 {
+        for q in list_rows(doc, node) {
             if out.len() > 0 { out.push("\n") }
-            out.push(option_label(doc, o))
-            o = doc.next_option(node, o)
+            let l = option_label(doc, q)
+            // Every row needs a line, also one without a label.
+            if l.len() == 0 { out.push("\u{200b}") } else { out.push(l) }
         }
         return (out, false)
     }
@@ -242,9 +242,33 @@ pub fn control_text(doc: dom.Doc, node: u32) -> (str, bool) {
     (doc.attr_or_empty(node, dom.names.PLACEHOLDER).to_owned(), true)
 }
 
+/// The rows of a select that shows a list: its options and the labels of its groups.
+pub fn list_rows(doc: dom.Doc, select: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = doc.next_elem_in(select, select)
+    while at != 0 {
+        if doc.is_html(at, dom.names.OPTION) {
+            out.push(at)
+            at = doc.skip_in(at, select)
+            continue
+        }
+        if doc.is_html(at, dom.names.OPTGROUP) { out.push(at) }
+        at = doc.next_elem_in(at, select)
+    }
+    out
+}
+
+/// Where a row's label starts: options in a group are indented.
+fn row_start(doc: dom.Doc, row: u32) -> f32 {
+    if doc.is_html(row, dom.names.OPTION) && doc.is_html(doc.nodes[row].parent, dom.names.OPTGROUP) { 20.0 } else { 2.0 }
+}
+
+/// Height of one row of a list.
+fn row_height(fl: FontLine) -> f32 { fmax(fl.size * 1.2, fl.line) + 1.0 }
+
 priv fn option_label(doc: dom.Doc, o: u32) -> str {
     let l = doc.attr_or_empty(o, dom.names.LABEL).to_owned()
-    if l.len() > 0 { l } else { doc.option_text(o) }
+    if l.len() > 0 { l } else if doc.is_html(o, dom.names.OPTGROUP) { "" } else { doc.option_text(o) }
 }
 
 /// Space the drop-down arrow and the padding inside a select take beside the widest option.
@@ -253,15 +277,17 @@ const SELECT_END: f32 = 19.0
 
 priv fn select_size<F: Shaper>(t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, node: u32, fm: u32) -> Natural {
     let widest: f32 = 0.0
+    if !doc.is_dropdown(node) {
+        for q in list_rows(doc, node) { widest = fmax(widest, width_in(t, mut f, fm, option_label(doc, q)) + row_start(doc, q) + 2.0) }
+        let rows = attr_count(doc, node, dom.names.SIZE, 4)
+        return Natural { w: std.f32.ceil(widest), h: row_height(t.fonts[fm]) * rows }
+    }
     let c = doc.next_option(node, 0)
     while c != 0 {
         widest = fmax(widest, width_in(t, mut f, fm, option_label(doc, c)))
         c = doc.next_option(node, c)
     }
     let m = t.fonts[fm]
-    let multiple = doc.has_attr(node, dom.names.MULTIPLE)
-    let rows = attr_count(doc, node, dom.names.SIZE, if multiple { 4 } else { 1 })
-    if multiple || rows > 1.0 { return Natural { w: std.f32.ceil(widest) + 4.0, h: (m.ascent + m.descent + 1.0) * rows } }
     let extra = if s.get(node).appearance_none { 0.0 } else { SELECT_START + SELECT_END }
     Natural { w: std.f32.ceil(widest) + extra, h: m.line }
 }

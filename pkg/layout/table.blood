@@ -104,6 +104,18 @@ priv fn build_table(mut t: Tree, e: Env, b: u32) {
     if sty(e, t.b[b]).inh.border_collapse || elem_style(e, t.b[b]).inh.border_collapse { collapse_borders(mut t, e, b) }
 }
 
+/// Gives a column box the rectangle of the columns [at, at + span).
+priv fn place_col(mut t: Tree, b: u32, cx: Vec<f32>, at: u32, span: u32, sx: f32, gx: f32, y: f32, room: f32, h: f32) {
+    let last = cx.len().to_u32() - 1
+    let from = std.num.min(at, last)
+    let to = std.num.min(at + span, last)
+    let w = fmax(cx[to] - cx[from] - sx, 0.0)
+    t.b[b].w = w
+    t.b[b].h = h
+    t.b[b].x = gx + if has(t.b[t.b[b].parent].flags, RTL) { sx + room - (cx[from] - sx) - w } else { cx[from] }
+    t.b[b].y = y
+}
+
 /// Columns a `<col>` or `<colgroup>` stands for.
 priv fn col_span(t: Tree, e: Env, c: u32) -> u32 {
     let n: u32 = 0
@@ -640,7 +652,8 @@ fn lay_table(mut t: Tree, e: Env, b: u32, c: Cons) {
         }
         r = z
     }
-    // Groups without rows.
+    // Groups without rows, and columns, which only have a rectangle to show for it.
+    let col: u32 = 0
     k = x.first
     while k != 0 {
         if t.b[k].kind == .RowGroup && !holds_row(t, k) {
@@ -650,8 +663,20 @@ fn lay_table(mut t: Tree, e: Env, b: u32, c: Cons) {
             t.b[k].y = gy
         }
         if t.b[k].kind == .Column {
-            t.b[k].x = gx + sx
-            t.b[k].y = gy + sy
+            let span = col_span(t, e, k)
+            let high = fmax(grid - 2.0 * sy, 0.0)
+            place_col(mut t, k, cx, col, span, sx, gx, gy + sy, row_w, high)
+            let j = t.b[k].first
+            let at = col
+            while j != 0 {
+                if t.b[j].kind == .Column {
+                    let one = col_span(t, e, j)
+                    place_col(mut t, j, cx, at, one, sx, gx - t.b[k].x, 0.0, row_w, high)
+                    at += one
+                }
+                j = t.b[j].next
+            }
+            col += span
         }
         if has(t.b[k].flags, OOF) {
             t.b[k].sx = gx

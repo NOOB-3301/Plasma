@@ -177,6 +177,12 @@ priv fn shape_item<F: Shaper>(mut t: Tree, mut f: F, mut i: Ifc, mut st: Before,
     let g = i.glyphs.len()
     let _ = f.shape(t.fonts[it.fm].font, i.text.view_of()[it.start.to_u64()..it.end.to_u64()], mut i.glyphs)
     let end = i.glyphs.len()
+    let room = t.b[it.b].n_w
+    if room > 0.0 && t.b[it.b].kind == .Text && g < end {
+        // A bullet: its room is given.
+        for k in g..end { i.glyphs[k].adv = 0.0 }
+        i.glyphs[g].adv = room
+    }
     let cur: u64 = std.u64.MAX       // the op being filled
     let in_space = false
     let last_at = std.u32.MAX

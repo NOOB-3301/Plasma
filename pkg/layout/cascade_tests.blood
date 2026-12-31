@@ -1,0 +1,93 @@
+/// Pages styled by the real cascade: the browser's default sheet, counters, list boxes, table columns.
+namespace layout
+
+priv struct Sheet { d: dom.Doc, s: css.Styles, t: Tree, f: Ahem }
+
+priv fn styled_page(html: str, rules: str) -> Sheet {
+    let d = dom.Doc.new()
+    d.parse_document(d.root, html.clone())
+    let s = css.Styles.new()
+    let id = s.add_sheet(mut d, "body { margin: 0; font: 10px/1 ahem } $rules", 0, "", "")
+    s.use_sheets(mut d, [id])
+    let p = Sheet { d, s, t: Tree.new(), f: Ahem {} }
+    p.up()
+    p
+}
+
+priv fn Sheet.up(mut p: Sheet) {
+    p.s.update(mut p.d, css.Env { width: 400.0, height: 300.0 })
+    p.t.restyled(mut p.d, p.s)
+    p.t.update(mut p.d, p.s, mut p.f, 400.0, 300.0)
+}
+
+priv fn Sheet.at(mut p: Sheet, id: str) -> str {
+    let n = p.d.peek_id(p.d.atoms.intern(id))
+    let init = css.Computed.initial()
+    let e = env(p.d, p.s, init)
+    let r = p.t.bounding_rect(e, n)
+    "${r.x},${r.y} ${r.w}x${r.h}".replace(".0", "")
+}
+
+priv fn Sheet.texts(p: Sheet) -> str {
+    let out = ""
+    for g in p.t.gen { if g.len() > 0 { out.push("[$g]") } }
+    out
+}
+
+test "counters: nesting, order and updates" {
+    let p = styled_page(
+        "<ol class=s><li id=a>x<ol class=s><li>y</li><li>z</li></ol></li><li id=b>w</li></ol>",
+        ".s { counter-reset: s; list-style: none } .s > li { counter-increment: s } .s > li::before { content: counters(s, '.') ' ' }"
+    )
+    assert p.texts() == "[1 ][1.1 ][1.2 ][2 ]"
+    let a = p.d.peek_id(p.d.atoms.intern("a"))
+    let li = p.d.new_element(dom.names.LI, .Html)
+    p.d.insert_before(p.d.nodes[a].parent, li, a)
+    p.up()
+    let t = p.texts()
+    assert t.contains("[1 ]") && t.contains("[2 ]") && t.contains("[2.1 ]") && t.contains("[2.2 ]") && t.contains("[3 ]") && !t.contains("[1.1 ]")
+    assert p.t.unsupported.len() == 0
+}
+
+test "counters: a sibling's reset starts over, sections count headings" {
+    let p = styled_page(
+        "<h1>a</h1><h2>b</h2><h2>c</h2><h1>d</h1><h2>e</h2>",
+        "body { counter-reset: h } h1 { counter-increment: h; counter-reset: k } h2 { counter-increment: k } h2::before { content: counter(h, upper-roman) '-' counter(k) }"
+    )
+    assert p.texts() == "[I-1][I-2][II-1]"
+}
+
+test "bullets inside the text take a fixed room, numbers their text" {
+    let p = styled_page(
+        "<ul style='padding:0'><li style='list-style:disc inside'><b id=a>x</b></li><li style='list-style:decimal inside'><b id=b>x</b></li></ul>", ""
+    )
+    // Ascent 8: a bullet of 3 with 1 before it, then one em.
+    assert p.at("a") == "14,10 10x10"
+    assert p.at("b") == "30,20 10x10"
+}
+
+test "options of a list box have rows" {
+    let p = styled_page(
+        "<select multiple id=s style='font:inherit;border:0;margin:0;display:block'><option id=a>aa<optgroup id=g label=gg><option id=b>bbb</optgroup></select>", ""
+    )
+    assert p.at("a") == "0,0 52x13"
+    assert p.at("g") == "0,13 52x13"
+    assert p.at("b") == "0,26 52x13"
+    assert p.at("s") == "0,0 52x52"
+    let b = p.d.peek_id(p.d.atoms.intern("b"))
+    let s = p.d.peek_id(p.d.atoms.intern("s"))
+    let init = css.Computed.initial()
+    let e = env(p.d, p.s, init)
+    assert p.t.hit(e, 5.0, 30.0) == b
+    assert p.t.hit(e, 5.0, 45.0) == s
+}
+
+test "columns have the rectangle of their cells" {
+    let p = styled_page(
+        "<table id=t style='border-spacing:2px'><colgroup id=g><col id=a><col id=b></colgroup><tr><td id=c style='padding:0'>aa</td><td style='padding:0'>b</td></tr></table>", ""
+    )
+    assert p.at("c") == "2,2 20x10"
+    assert p.at("a") == "2,2 20x10"
+    assert p.at("b") == "24,2 10x10"
+    assert p.at("g") == "2,2 32x10"
+}

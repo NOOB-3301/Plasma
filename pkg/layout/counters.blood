@@ -1,0 +1,164 @@
+/// CSS counters: `counter-reset`, `counter-increment`, `counter-set` and the text they give `::before` and
+/// `::after`. A counter's value depends on everything earlier in the document, so all texts that show one are
+/// worked out in a single walk after the boxes are in step, and only those that changed are built again.
+namespace layout
+
+/// One counter in sight. It lasts until the walk leaves `home`, the element whose children share it.
+priv struct Scope { name: str, value: i64, home: u32 }
+
+/// The key of a pseudo-element's text in `Tree.counted`.
+fn counted_key(node: u32, which: Pseudo) -> u64 { node.to_u64() * 2 + if which == .After { 1 } else { 0 } }
+
+/// Brings the texts with counters up to date and marks the elements whose text changed. True if any did.
+pub fn Tree.count(mut t: Tree, mut doc: dom.Doc, s: css.Styles) -> bool {
+    let scopes: Vec<Scope> = []
+    let html = doc.html()
+    if html == 0 { return false }
+    let changed: Vec<u32> = []
+    count_in(mut t, doc, s, mut scopes, doc.root, html, mut changed)
+    for n in changed { doc.mark_layout(n) }
+    changed.len() > 0
+}
+
+priv fn count_in(mut t: Tree, doc: dom.Doc, s: css.Styles, mut scopes: Vec<Scope>, home: u32, n: u32, mut changed: Vec<u32>) {
+    if !doc.is_element(n) || !s.has(n) || s.get(n).display == css.Display.None { return }
+    count_step(mut scopes, s.pool, s.get(n), home)
+    if s.has_before(n) { show(mut t, doc, s, mut scopes, n, .Before, mut changed) }
+    let c = doc.flat_first(n)
+    while c != 0 {
+        count_in(mut t, doc, s, mut scopes, n, c, mut changed)
+        c = doc.flat_next(c)
+    }
+    if s.has_after(n) { show(mut t, doc, s, mut scopes, n, .After, mut changed) }
+    while scopes.len() > 0 && scopes[scopes.len() - 1].home == n { let _ = scopes.try_pop() }
+}
+
+priv fn show(mut t: Tree, doc: dom.Doc, s: css.Styles, mut scopes: Vec<Scope>, n: u32, which: Pseudo, mut changed: Vec<u32>) {
+    let c = if which == .Before { s.get_before(n) } else { s.get_after(n) }
+    if c.display == css.Display.None { return }
+    count_step(mut scopes, s.pool, c, n)
+    let uses = false
+    let text = content_text(mut t, doc, s, c, n, scopes, mut uses)
+    if !uses { return }
+    let key = counted_key(n, which)
+    if t.counted.lookup(key) is .Some(old) && old == text { return }
+    t.counted.insert(key, text)
+    changed.push(n)
+}
+
+/// What the three properties of one element or pseudo-element do.
+priv fn count_step(mut scopes: Vec<Scope>, pool: css.Pool, c: css.Computed, home: u32) {
+    if c.counter_reset != 0 {
+        for q in pairs(pool.text(c.counter_reset).to_owned()) {
+            // A sibling's counter of that name ends here.
+            let at = find(scopes, q.0)
+            if at < scopes.len() && scopes[at].home == home { scopes[at].value = q.1 } else {
+                scopes.push(Scope { name: q.0.clone(), value: q.1, home })
+            }
+        }
+    }
+    if c.counter_increment != 0 {
+        for q in pairs(pool.text(c.counter_increment).to_owned()) {
+            let at = find_or_add(mut scopes, q.0, home)
+            scopes[at].value += q.1
+        }
+    }
+    if c.counter_set != 0 {
+        for q in pairs(pool.text(c.counter_set).to_owned()) {
+            let at = find_or_add(mut scopes, q.0, home)
+            scopes[at].value = q.1
+        }
+    }
+}
+
+priv fn find_or_add(mut scopes: Vec<Scope>, name: str, home: u32) -> u64 {
+    let at = find(scopes, name)
+    if at == scopes.len() { scopes.push(Scope { name: name.clone(), value: 0, home }) }
+    at
+}
+
+/// The innermost counter of that name, or the number of scopes.
+priv fn find(scopes: Vec<Scope>, name: str) -> u64 {
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if scopes[i].name == name { return i }
+    }
+    scopes.len()
+}
+
+/// "a 1 b 0" as pairs.
+priv fn pairs(text: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let name = ""
+    for part in text.split(" ") {
+        let p = part.clone()
+        if name.len() == 0 { name = p } else {
+            out.push((name, int_of(p) ?? 0))
+            name = ""
+        }
+    }
+    out
+}
+
+/// The text of a `content` value. `uses` tells whether a counter other than the list's own is in it.
+fn content_text(mut t: Tree, doc: dom.Doc, s: css.Styles, c: css.Computed, own: u32, scopes: Vec<Scope>, mut uses: bool) -> str {
+    let out = ""
+    for it in s.pool.content(c.content) {
+        match it {
+            .Text(v) => out.push(v)
+            .Attr(name) => { if doc.attr_named(own, name) is .Some(v) { out.push(v) } }
+            .Counter(name, style) => {
+                if name == "list-item" { out.push(ordinal_text(list_number(doc, s, own), style)) } else {
+                    uses = true
+                    let at = find(scopes, name)
+                    out.push(ordinal_text(if at < scopes.len() { scopes[at].value } else { 0 }, style))
+                }
+            }
+            .Counters(name, between, style) => {
+                if name == "list-item" { out.push(list_path(doc, s, own, between, style)) } else {
+                    uses = true
+                    let any = false
+                    for q in scopes {
+                        if q.name != name { continue }
+                        if any { out.push(between) }
+                        any = true
+                        out.push(ordinal_text(q.value, style))
+                    }
+                    if !any { out.push(ordinal_text(0, style)) }
+                }
+            }
+            .OpenQuote => out.push("\u{201c}")
+            .CloseQuote => out.push("\u{201d}")
+            .Image(_) => t.report("content: url()")
+        }
+    }
+    out
+}
+
+/// The number of the list item that `n` is or is in; 0 outside lists.
+priv fn list_number(doc: dom.Doc, s: css.Styles, n: u32) -> i64 {
+    let i = item_of(doc, s, n)
+    if i == 0 { 0 } else { ordinal(doc, s, i) }
+}
+
+priv fn item_of(doc: dom.Doc, s: css.Styles, n: u32) -> u32 {
+    let c = n
+    while c != 0 && doc.is_element(c) {
+        if s.has(c) && s.get(c).display == css.Display.ListItem { return c }
+        c = doc.nodes[c].parent
+    }
+    0
+}
+
+/// "2.1.3": the numbers of the list items around `n`, outermost first.
+priv fn list_path(doc: dom.Doc, s: css.Styles, n: u32, between: str, style: css.ListStyle) -> str {
+    let out = ""
+    let c = item_of(doc, s, n)
+    while c != 0 {
+        let one = ordinal_text(ordinal(doc, s, c), style)
+        out = if out.len() == 0 { one } else { "$one$between$out" }
+        c = item_of(doc, s, doc.nodes[c].parent)
+    }
+    out
+}

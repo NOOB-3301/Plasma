@@ -45,6 +45,16 @@ pub fn Tree.update<F: Shaper>(mut t: Tree, mut doc: dom.Doc, s: css.Styles, mut 
     }
     t.force = false
     t.sweep()
+    if t.counting && t.count(mut doc, s) {
+        t.epoch += 1
+        if sync(mut t, doc, s, mut f, html) {
+            drop_children(mut t, 1)
+            child(mut t, doc, s, mut f, 1, doc.root, html)
+            whole = true
+            t.relink = true
+        }
+        t.sweep()
+    }
     clear_flags(mut doc, doc.root)
     // An absolute box that is new, or belongs to another containing block than before, is placed from above.
     let moved = if t.relink { link_oofs(mut t) } else { false }

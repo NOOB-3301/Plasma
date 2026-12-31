@@ -355,6 +355,9 @@ priv fn children<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, 
             let m = marker_text(doc, s, node)
             m.push(" ")
             gen_text(mut t, mut f, s, p, node, .None, move m)
+            // Bullets are drawn shapes in browsers, with a room of their own whatever the font has.
+            let b = t.b[p].last
+            t.b[b].n_w = bullet_room(t.fonts[t.b[b].fm], c.inh.list_style)
         }
         if s.has_before(node) { pseudo(mut t, doc, s, mut f, p, node, .Before) }
     }
@@ -457,19 +460,11 @@ priv fn pseudo<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, p:
 priv fn generated<F: Shaper>(mut t: Tree, doc: dom.Doc, s: css.Styles, mut f: F, b: u32) {
     let x = t.b[b]
     let c = if x.pseudo == .Before { s.get_before(x.own) } else { s.get_after(x.own) }
-    let out = ""
-    for it in s.pool.content(c.content) {
-        match it {
-            .Text(v) => out.push(v)
-            .Attr(name) => { if doc.attr_named(x.own, name) is .Some(v) { out.push(v) } }
-            .Counter(name, style) => {
-                if name == "list-item" { out.push(ordinal_text(ordinal(doc, s, x.own), style)) } else { t.report("CSS counters") }
-            }
-            .Counters(_, _, _) => t.report("CSS counters")
-            .OpenQuote => out.push("\u{201c}")
-            .CloseQuote => out.push("\u{201d}")
-            .Image(_) => t.report("content: url()")
-        }
+    let uses = false
+    let out = content_text(mut t, doc, s, c, x.own, [], mut uses)
+    if uses {
+        t.counting = true
+        out = t.counted.lookup(counted_key(x.own, x.pseudo)) ?? ""
     }
     if out.len() > 0 { gen_text(mut t, mut f, s, b, x.own, x.pseudo, move out) }
 }
@@ -738,6 +733,33 @@ pub fn int_of(s: str) -> Option<i64> {
     }
     if !any { return .None }
     .Some(if neg { -n } else { n })
+}
+
+/// A bullet's square, relative to the start of the marker's room and its baseline. Zero for numbers.
+fn bullet(fl: FontLine, st: css.ListStyle) -> Rect {
+    match st {
+        .Disc | .Circle | .Square => {
+            let a = fl.ascent
+            let d = std.f32.floor(a * 2.0 / 3.0)
+            let size = std.f32.floor((d + 1.0) / 2.0)
+            Rect { x: 1.0, y: std.f32.floor(3.0 * (a - d) / 2.0) - a, w: size, h: size }
+        }
+        .DisclosureOpen | .DisclosureClosed => {
+            let size = fl.size * 0.66
+            Rect { y: -size, w: size, h: size }
+        }
+        _ => Rect {}
+    }
+}
+
+/// How far a bullet inside the text moves what follows it; 0 for numbers, which are plain text.
+fn bullet_room(fl: FontLine, st: css.ListStyle) -> f32 {
+    let r = bullet(fl, st)
+    match st {
+        .Disc | .Circle | .Square => r.w + 1.0 + fl.size
+        .DisclosureOpen | .DisclosureClosed => r.w + 0.4 * fl.size
+        _ => 0.0
+    }
 }
 
 /// What a list item's marker says: a bullet, or a number with its dot. Empty for `list-style: none`.

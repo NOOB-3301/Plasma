@@ -433,6 +433,15 @@ fn clipped_in(t: Tree, e: Env, p: Paint, clip: u32, x: f32, y: f32) -> bool {
 /// `elementFromPoint`: the frontmost element at a viewport point, 0 outside the viewport. Text and
 /// pseudo-elements answer with their element. Inside an svg it is the shape.
 pub fn Tree.hit(mut t: Tree, e: Env, x: f32, y: f32) -> u32 {
+    let n = hit_node(mut t, e, x, y)
+    if e.doc.is_html(n, dom.names.SELECT) && !e.doc.is_dropdown(n) && t.box_of(n) != 0 {
+        let m = t.content_matrix(e, t.box_of(n))
+        if unmap(m, x, y) is .Some((_, ly)) { return row_at(t, e, n, ly) }
+    }
+    n
+}
+
+priv fn hit_node(mut t: Tree, e: Env, x: f32, y: f32) -> u32 {
     if x < 0.0 || y < 0.0 || x >= t.vw || y >= t.vh { return 0 }
     if hit_item(mut t, e, x, y, false) is .Some(q) {
         if q.kind == .Frag { return t.b[t.ifcs[t.b[q.b].ifc].frags[q.frag].b].own }

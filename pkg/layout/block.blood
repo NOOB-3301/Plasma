@@ -161,6 +161,10 @@ priv fn place_control_text(mut t: Tree, e: Env, b: u32, c: Cons) {
     let text = x.auto_h - x.bpv()
     let auto_h = n.h + x.bpv()
     t.b[b].auto_h = auto_h
+    if e.doc.nodes[x.node].name == dom.names.SELECT && !e.doc.is_dropdown(x.node) {
+        place_rows(mut t, e, x)
+        return
+    }
     if !one_line(e, x) { return }
     let fl = t.fonts[x.fm]
     let inner = final_h(c, auto_h) - x.bpv()
@@ -170,6 +174,28 @@ priv fn place_control_text(mut t: Tree, e: Env, b: u32, c: Cons) {
 }
 
 /// A form control whose text is a single line: anything but a textarea or list box.
+/// Each line of a list's text goes to its option's row.
+priv fn place_rows(mut t: Tree, e: Env, x: Bx) {
+    let fl = t.fonts[x.fm]
+    let step = row_height(fl)
+    let rows = list_rows(e.doc, x.node)
+    let k = x.ifc
+    for i in 0..t.ifcs[k].lines.len() {
+        if i >= rows.len() { break }
+        let dy = i.to_f32() * (step - fl.line) + (step - 1.0 - fl.line) / 2.0
+        let dx = if has(x.flags, RTL) { -row_start(e.doc, rows[i]) } else { row_start(e.doc, rows[i]) }
+        let l = t.ifcs[k].lines[i]
+        t.ifcs[k].lines[i].y += dy
+        t.ifcs[k].lines[i].baseline += dy
+        t.ifcs[k].lines[i].x += dx
+        for q in l.f0..l.f1 {
+            t.ifcs[k].frags[q].y += dy
+            t.ifcs[k].frags[q].baseline += dy
+            t.ifcs[k].frags[q].x += dx
+        }
+    }
+}
+
 fn one_line(e: Env, x: Bx) -> bool {
     match e.doc.nodes[x.node].name {
         dom.names.TEXTAREA => false

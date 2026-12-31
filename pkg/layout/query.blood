@@ -173,6 +173,29 @@ pub fn Tree.box_matrix(mut t: Tree, e: Env, b: u32) -> raster.Mat {
     m.mul(raster.Mat { e: sx, f: sy })
 }
 
+/// The list box an option or option group is shown in, and its row there.
+priv fn row_of(t: Tree, e: Env, node: u32) -> Option<(u32, Rect)> {
+    if !e.doc.is_html(node, dom.names.OPTION) && !e.doc.is_html(node, dom.names.OPTGROUP) { return .None }
+    let up = e.doc.nodes[node].parent
+    while up != 0 && !e.doc.is_html(up, dom.names.SELECT) { up = e.doc.nodes[up].parent }
+    if up == 0 || t.box_of(up) == 0 || e.doc.is_dropdown(up) { return .None }
+    let x = t.b[t.box_of(up)]
+    let h = row_height(t.fonts[x.fm])
+    let rows = list_rows(e.doc, up)
+    for i in 0..rows.len() {
+        if rows[i] == node { return .Some((t.box_of(up), Rect { x: x.b.l + x.p.l, y: x.b.t + x.p.t + i.to_f32() * h, w: x.w - x.bph(), h })) }
+    }
+    .None
+}
+
+/// The option at a point of a list box; the select itself between and below them.
+fn row_at(t: Tree, e: Env, select: u32, y: f32) -> u32 {
+    let x = t.b[t.box_of(select)]
+    let at = (y - x.b.t - x.p.t) / row_height(t.fonts[x.fm])
+    let rows = list_rows(e.doc, select)
+    if at < 0.0 || at >= rows.len().to_f32() { select } else { rows[at.to_u64()] }
+}
+
 /// `getClientRects()`: one rectangle per line for inline elements, one otherwise.
 pub fn Tree.client_rects(mut t: Tree, e: Env, node: u32) -> Vec<Rect> {
     let out: Vec<Rect> = []
@@ -181,6 +204,10 @@ pub fn Tree.client_rects(mut t: Tree, e: Env, node: u32) -> Vec<Rect> {
         let q = t.svg_box(e, node)
         if q != 0 && svg_bounds(t, e, q, node) is .Some(r) {
             let m = t.box_matrix(e, q)
+            out.push(map_rect(m, r))
+        }
+        if row_of(t, e, node) is .Some((q, r)) {
+            let m = t.content_matrix(e, q)
             out.push(map_rect(m, r))
         }
         return out
@@ -558,7 +585,8 @@ pub fn Tree.is_visible(mut t: Tree, e: Env, node: u32) -> bool {
 
 /// A list item's marker outside the text: what it says and its baseline point, relative to the item's border
 /// box. `x` is where the marker ends (starts, in right-to-left text).
-pub struct Marker { pub text: str, pub x: f32, pub y: f32 }
+/// For bullets and disclosure triangles `shape` is the square they fill, in the same coordinates.
+pub struct Marker { pub text: str, pub x: f32, pub y: f32, pub shape: Rect = Rect {} }
 
 pub fn Tree.marker(t: Tree, e: Env, node: u32) -> Option<Marker> {
     let b = t.box_of(node)
@@ -568,6 +596,15 @@ pub fn Tree.marker(t: Tree, e: Env, node: u32) -> Option<Marker> {
     let x = t.b[b]
     let fl = t.fonts[x.fm]
     let base = if nan(x.base) { x.b.t + x.p.t + fl.up } else { x.base }
-    let gap = if s.inh.list_style is .Disc | .Circle | .Square { fl.size * 0.5 } else { fl.space }
+    let r = bullet(fl, s.inh.list_style)
+    if r.w > 0.0 {
+        let left = if s.inh.list_style is .Disc | .Circle | .Square { -(std.f32.floor(fl.ascent * 2.0 / 3.0) + 8.0) + 1.0 } else { -r.w }
+        if has(x.flags, RTL) { left = x.w - left - r.w }
+        return .Some(Marker {
+            text: marker_text(e.doc, e.styles, node), x: if has(x.flags, RTL) { left } else { left + r.w }, y: base,
+            shape: Rect { x: left, y: base + r.y, w: r.w, h: r.h }
+        })
+    }
+    let gap = fl.space
     .Some(Marker { text: marker_text(e.doc, e.styles, node), x: if has(x.flags, RTL) { x.w + gap } else { -gap }, y: base })
 }
