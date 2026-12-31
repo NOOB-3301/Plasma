@@ -1,32 +1,66 @@
-# What layout needs from fonts
+# Measuring text (for layout)
 
-Names are a proposal; keep the shapes. All lengths are CSS pixels as `f32`, no hinting, no rounding
-except where said (this is what Chromium does under `--font-render-hinting=none`).
+`raster.Fonts` holds every font. It is plain data, kept on the page or beside it. Text is UTF-8 bytes
+(`str` auto-borrows to `[u8]`). All results are CSS pixels as `f32`.
 
-```
-pub struct Fonts                       // owns every loaded face and the caches
-pub fn Fonts.font(mut f: Fonts, families: Vec<str>, size: f32, weight: u32, italic: bool) -> u32
-    // a handle for "this family list at this size"; equal arguments give the same handle; never 0
-@derive(Copy) pub struct Metrics {
-    ascent: f32, descent: f32          // rounded to whole pixels, both positive
-    line_gap: f32
-    x_height: f32, cap_height: f32
-    zero: f32                          // advance of "0" (`ch`)
-    space: f32                         // advance of " "
-    avg_char: f32, max_char: f32       // OS/2 xAvgCharWidth, and head xMax - xMin: widths of <input size> and <textarea cols>
-}
-pub fn Fonts.metrics(f: Fonts, font: u32) -> Metrics     // of the first available face
-@derive(Copy) pub struct Glyph {
-    id: u32
-    face: u32                          // which face it came from (fallback is per character)
-    at: u32                            // byte offset in the shaped text of the cluster it draws; several glyphs may share one
-    adv: f32                           // advance including kerning
-}
-pub fn Fonts.shape(mut f: Fonts, font: u32, text: [u8], mut out: Vec<Glyph>) -> f32
-    // valid UTF-8, one direction, one font; appends to `out`, returns the total advance.
-    // Kerning (GPOS or kern), ligatures (`liga`), marks on their base with advance 0, fallback per character.
+```blood
+let f = raster.Fonts.new(raster.Settings.host())
+f.open()                                   // needs Fs, Env: once per program
+
+// One number per distinct (families, size, weight, italic, spacings, features). Keep it with the
+// `Inherited` style; `font` itself does a text lookup, so don't call it per text node.
+let id: u32 = f.font(families, size, weight, italic)             // never 0
+let id = f.font_with(raster.FontDesc { families, size: 14.0, letter_spacing: 1.0, features: "'tnum'" })
+
+let m = f.metrics(id)                      // ascent, descent, line_gap, height (line-height: normal), x_height, cap_height, zero (ch), space, avg_char, max_char
+let w = f.measure(id, "Settings")          // one word or a whole line; cached, ~7 ns when seen before
+let w = f.shape(id, text, mut glyphs)      // adds Glyph { id, face, at, x, y, adv } in text order
+f.advances(id, text, mut xs)               // xs[i] = x before byte i, xs[len] = width: line breaking, carets, hit tests
 ```
 
-Layout shapes a run once and breaks lines by adding advances, so `at` must rise through a left-to-right run.
-`line-height: normal` is round(ascent) + round(descent) + round(line_gap).
-Letter spacing, word spacing and tabs are added by layout.
+- `families` are lower case, exactly `Inherited.font_family`. Generic names work.
+- `letter_spacing` and `word_spacing` may be part of the font, and then widths and `adv` include them
+  (letter spacing after every character, the last one too, as browsers do). If you add spacing yourself,
+  use `font_with(.. ligatures: false ..)` for spaced text, because browsers drop ligatures there.
+- Kerning is in `adv`. Marks have `adv` 0 and sit where `x`, `y` say. `at` never falls.
+- Advances are rounded to 1/64 px on Linux, not at all on macOS (`Settings.rounding`).
+- Kerning crosses spaces: `measure("a b")` can differ slightly from the sum of its words. Chromium shapes
+  whole lines. Measuring words and adding `metrics.space` is close enough to find break points; use
+  `measure` on the final line's text for its width when you can afford it.
+- Text comes as it will be shown: collapse white space, apply `text-transform`, and split at tabs and
+  newlines first. A control character measures like a space.
+- `line-height: normal` is `m.height`. Baseline in a line box: `(line_height - ascent - descent) / 2 + ascent`.
+- `raster.DEFAULT_MONO_SIZE`: `font-family: monospace` alone means 13px in browsers, not 16px. That is the
+  cascade's business.
+
+## Fonts that aren't loaded yet
+
+Nothing above does I/O. The first use of a font notes it and answers from the next usable font (or a
+guess of half an em per character). `f.needs_load()` then says the numbers were provisional:
+
+```blood
+loop {
+    layout(..)
+    if !f.load() { break }                 // needs Fs; false when nothing was missing
+}
+```
+
+Two rounds are the usual most: one for the page's fonts, one for characters they lack. To keep a script's
+forced layout right the first time, call `f.metrics(f.font(..))` and `f.load()` for new styles
+before scripts run.
+
+Provisional widths are never cached.
+
+## Web fonts
+
+`f.add_web(WebFace { family, weight, weight_max, italic, ranges })` per `@font-face` rule, giving a number.
+After layout, `f.take_wanted_web()` lists the ones some text needs; fetch them, then call
+`f.web_loaded(n, bytes)` (TTF, OTF, WOFF, WOFF2) or `f.web_failed(n)`, and lay out again.
+`f.web_local(n, name)` serves `src: local(name)`. `f.clear_web()` starts a new page.
+
+## Drawing
+
+The display list takes shaped glyphs (`Op.Glyphs`) or text to shape again (`Op.Text`), both with the
+baseline's position. Call `f.load_outlines()` once before painting.
+
+`f.unsupported` lists what text needed and this package can't draw, such as `color emoji`.

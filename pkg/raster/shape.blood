@@ -1,0 +1,699 @@
+/// Turning characters into placed glyphs with a font's GSUB, GPOS and `kern` tables: ligatures,
+/// contextual forms, kerning and marks, for scripts written left to right without reordering.
+namespace raster
+
+/// Glyphs being shaped, one entry each in every list. Positions are font units.
+pub struct Shaped {
+    pub gid: Vec<u32> = []
+    pub cluster: Vec<u32> = []   // byte offset of the first character behind the glyph
+    pub adv: Vec<f32> = []
+    pub dx: Vec<f32> = []
+    pub dy: Vec<f32> = []
+    kind: Vec<u8> = []           // GDEF class: 1 base, 2 ligature, 3 mark, 4 part; 16 = shows nothing
+    onto: Vec<u32> = []          // the glyph this mark sits on, NONE when it sits on none
+    pos: Vec<u64> = []           // scratch: where a context's glyphs are
+}
+
+const NONE: u32 = 0xFFFF_FFFF
+const HIDDEN: u8 = 16
+
+pub fn Shaped.clear(mut b: Shaped) {
+    b.gid.clear()
+    b.cluster.clear()
+    b.adv.clear()
+    b.dx.clear()
+    b.dy.clear()
+    b.kind.clear()
+    b.onto.clear()
+}
+
+@derive(Copy)
+struct Lookup {
+    index: u32
+    at: u64
+    tag: u32
+    value: u32 = 1
+    mask: u64            // bits of the glyph ids (mod 64) it can start at
+}
+
+struct ShapePlan {
+    subs: Vec<Lookup> = []
+    pos: Vec<Lookup> = []
+    has_kern: bool = false
+}
+
+const LIGA: u32 = 0x6C696761
+const CLIG: u32 = 0x636C6967
+const KERN: u32 = 0x6B65726E
+const SUB_TAGS: [u32; 7] = [0x63636D70, 0x6C6F636C, 0x726C6967, LIGA, CLIG, 0x63616C74, 0x72636C74] // ccmp locl rlig liga clig calt rclt
+const POS_TAGS: [u32; 5] = [KERN, 0x6D61726B, 0x6D6B6D6B, 0x63757273, 0x64697374] // kern mark mkmk curs dist
+
+pub fn ShapePlan.new(f: Face) -> ShapePlan {
+    let none: Vec<(u32, u32)> = []
+    ShapePlan.with(f, none)
+}
+
+/// `extra` turns features on (with a value) or off (0), as `font-feature-settings` does.
+pub fn ShapePlan.with(f: Face, extra: Vec<(u32, u32)>) -> ShapePlan {
+    let p = ShapePlan {
+        subs: find_lookups(f.gsub, SUB_TAGS, extra, false),
+        pos: find_lookups(f.gpos, POS_TAGS, extra, true),
+    }
+    for l in p.pos { if l.tag == KERN { p.has_kern = true } }
+    p
+}
+
+priv fn find_lookups(d: [u8], tags: [u32], extra: Vec<(u32, u32)>, pos: bool) -> Vec<Lookup> {
+    let out: Vec<Lookup> = []
+    if d.len() < 10 { return out }
+    let scripts = u16_at(d, 4)
+    let feats = u16_at(d, 6)
+    let looks = u16_at(d, 8)
+    let script: u64 = 0
+    for i in 0u64..u16_at(d, scripts) {
+        let r = scripts + 2 + i * 6
+        let t = u32_at(d, r)
+        if t == 0x6C61746E { script = scripts + u16_at(d, r + 4) } // latn
+        if script == 0 && (t == 0x44464C54 || i == 0) { script = scripts + u16_at(d, r + 4) } // DFLT
+    }
+    if script == 0 { return out }
+    let lang = script + u16_at(d, script)
+    if lang == script { return out }
+    let need = u16_at(d, lang + 2)
+    let n = u16_at(d, lang + 4)
+    for k in 0u64..n + 1 {
+        let fi = if k == n { need } else { u16_at(d, lang + 6 + k * 2) }
+        if fi >= u16_at(d, feats) { continue }
+        let r = feats + 2 + fi * 6
+        let tag = u32_at(d, r).to_u32()
+        let value: u32 = if k == n { 1 } else { 0 }
+        for t in tags { if t == tag { value = 1 } }
+        for (t, v) in extra { if t == tag { value = v } }
+        if value == 0 { continue }
+        let fa = feats + u16_at(d, r + 4)
+        for j in 0u64..u16_at(d, fa + 2) {
+            let li = u16_at(d, fa + 4 + j * 2)
+            if li >= u16_at(d, looks) { continue }
+            let at = looks + u16_at(d, looks + 2 + li * 2)
+            let seen = false
+            for l in out { if l.index == li { seen = true } }
+            if !seen { out.push(Lookup { index: li.to_u32(), at, tag, value, mask: lookup_mask(d, at, pos) }) }
+        }
+    }
+    out.sort_by { a, b => a.index.cmp(b.index) }
+    out
+}
+
+// A subtable's real type and place, looking through extension subtables.
+priv fn subtable(d: [u8], look: u64, i: u64, pos: bool) -> (u64, u64) {
+    let kind = u16_at(d, look)
+    let at = look + u16_at(d, look + 6 + i * 2)
+    if kind == (if pos { 9u64 } else { 7u64 }) { (u16_at(d, at + 2), at + u32_at(d, at + 4)) } else { (kind, at) }
+}
+
+priv fn lookup_mask(d: [u8], look: u64, pos: bool) -> u64 {
+    let m: u64 = 0
+    for i in 0u64..u16_at(d, look + 4) {
+        let (kind, at) = subtable(d, look, i, pos)
+        let form = u16_at(d, at)
+        let context = if pos { 7u64 } else { 5u64 }
+        let cov = at + u16_at(d, at + 2)
+        if kind == context && form == 3 { cov = at + u16_at(d, at + 6) }
+        if kind == context + 1 && form == 3 {
+            let back = u16_at(d, at + 2)
+            cov = at + u16_at(d, at + 6 + back * 2)
+        }
+        m |= coverage_mask(d, cov)
+    }
+    m
+}
+
+priv fn coverage_mask(d: [u8], at: u64) -> u64 {
+    let n = u16_at(d, at + 2)
+    let m: u64 = 0
+    if u16_at(d, at) == 1 {
+        for i in 0u64..n { m |= 1u64 << (u16_at(d, at + 4 + i * 2) & 63) }
+        return m
+    }
+    for i in 0u64..n {
+        let a = u16_at(d, at + 4 + i * 6)
+        let b = u16_at(d, at + 6 + i * 6)
+        if b >= a + 63 { return std.u64.MAX }
+        let g = a
+        while g <= b {
+            m |= 1u64 << (g & 63)
+            g += 1
+        }
+    }
+    m
+}
+
+const MISS: u64 = 0xFFFF_FFFF
+
+priv fn coverage(d: [u8], at: u64, g: u32) -> u64 {
+    let form = u16_at(d, at)
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    if form == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let v = u16_at(d, at + 4 + mid * 2)
+            if v == g { return mid }
+            if v < g { lo = mid + 1 } else { hi = mid }
+        }
+        return MISS
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if g < u16_at(d, r) { hi = mid } else if g > u16_at(d, r + 2) { lo = mid + 1 } else { return u16_at(d, r + 4) + g.to_u64() - u16_at(d, r) }
+    }
+    MISS
+}
+
+priv fn class_of(d: [u8], at: u64, g: u32) -> u64 {
+    if u16_at(d, at) == 1 {
+        let first = u16_at(d, at + 2)
+        return if g >= first && g.to_u64() - first < u16_at(d, at + 4) { u16_at(d, at + 6 + (g.to_u64() - first) * 2) } else { 0 }
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if g < u16_at(d, r) { hi = mid } else if g > u16_at(d, r + 2) { lo = mid + 1 } else { return u16_at(d, r + 4) }
+    }
+    0
+}
+
+priv fn glyph_kind(f: Face, g: u32) -> u8 {
+    let at = u16_at(f.gdef, 4)
+    if at == 0 { 0 } else { class_of(f.gdef, at, g).to_u8() }
+}
+
+/// Whether a lookup with these flags passes over glyph `i`.
+priv fn skips(f: Face, b: Shaped, i: u64, flag: u64, set: u64) -> bool {
+    let k = b.kind[i] & 15
+    if k == 1 { return (flag & 2) != 0 }
+    if k == 2 { return (flag & 4) != 0 }
+    if k != 3 { return false }
+    if (flag & 8) != 0 { return true }
+    if (flag & 16) != 0 {
+        let sets = u16_at(f.gdef, 12)
+        return sets == 0 || coverage(f.gdef, sets + u32_at(f.gdef, sets + 4 + set * 4), b.gid[i]) == MISS
+    }
+    if (flag & 0xFF00) != 0 {
+        let at = u16_at(f.gdef, 10)
+        return at == 0 || class_of(f.gdef, at, b.gid[i]) != flag >> 8
+    }
+    false
+}
+
+@derive(Copy)
+struct Rule {
+    look: u64
+    flag: u64
+    set: u64
+    value: u32
+    pos: bool
+}
+
+priv fn rule_at(d: [u8], look: u64, value: u32, pos: bool) -> Rule {
+    let flag = u16_at(d, look + 2)
+    Rule { look, flag, set: u16_at(d, look + 6 + u16_at(d, look + 4) * 2), value, pos }
+}
+
+/// Shapes `text[from..to]` with one face. Clusters are offsets into `text`. Advances are rounded to
+/// `1 / grid` font units (0 = exact), as the platform's font code does before kerning.
+pub fn Face.shape(f: Face, text: [u8], from: u64, to: u64, coords: [f32], grid: f32, plan: ShapePlan, ligatures: bool, kerning: bool, mut b: Shaped) {
+    b.clear()
+    let at = from
+    let prev: u32 = 0
+    while at < to {
+        let c = text[at].to_u32()
+        let len: u64 = 1
+        if c >= 128 {
+            let (cc, n) = decode(text, at)
+            c = cc
+            len = n
+            if c >= 0x300 && prev != 0 && b.gid.len() > 0 && std.text.compose(std.text.Char(prev), std.text.Char(c)) is .Some(one) {
+                let whole: u32 = one
+                let g = f.glyph(whole)
+                if g != 0 {
+                    let last = b.gid.len() - 1
+                    b.gid[last] = g
+                    b.kind[last] = glyph_kind(f, g)
+                    prev = whole
+                    at += len
+                    continue
+                }
+            }
+        }
+        if c < 32 { c = 32 }
+        let g = f.glyph(c)
+        if c == 0xA0 && g == 0 { g = f.glyph(32) }
+        let kind = glyph_kind(f, g)
+        if c >= 0x300 && kind == 0 && std.text.mark_kind(std.text.Char(c)) is .Some(.Nonspacing) { kind = 3 }
+        if ignorable(c) {
+            kind = HIDDEN
+            if g == 0 { g = f.glyph(32) }
+        }
+        b.gid.push(g)
+        b.cluster.push(at.to_u32())
+        b.kind.push(kind)
+        prev = c
+        at += len
+    }
+    for l in plan.subs {
+        if !ligatures && (l.tag == LIGA || l.tag == CLIG) { continue }
+        run_lookup(f, l, false, mut b)
+    }
+    let n = b.gid.len()
+    for i in 0u64..n {
+        let hide = (b.kind[i] & HIDDEN) != 0
+        let a: f32 = if hide { 0.0 } else { f.advance(b.gid[i], coords) }
+        b.adv.push(if grid > 0.0 { (a * grid + 0.5).floor() / grid } else { a })
+        b.dx.push(0.0)
+        b.dy.push(0.0)
+        b.onto.push(NONE)
+    }
+    for l in plan.pos {
+        if !kerning && l.tag == KERN { continue }
+        run_lookup(f, l, true, mut b)
+    }
+    if kerning && !plan.has_kern && f.kern.len() > 0 { old_kern(f.kern, mut b) }
+    let marks = false
+    for i in 0u64..n { if (b.kind[i] & 15) == 3 { marks = true } }
+    if marks { settle_marks(mut b) }
+}
+
+@inline(never)
+pub fn decode(text: [u8], at: u64) -> (u32, u64) {
+    let a = text[at].to_u32()
+    let left = text.len() - at
+    if a < 128 { return (a, 1) }
+    if a >= 0xC2 && a < 0xE0 && left >= 2 { return (((a & 31) << 6) | (text[at + 1].to_u32() & 63), 2) }
+    if a >= 0xE0 && a < 0xF0 && left >= 3 {
+        let c = ((a & 15) << 12) | ((text[at + 1].to_u32() & 63) << 6) | (text[at + 2].to_u32() & 63)
+        return (if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c }, 3)
+    }
+    if a >= 0xF0 && a < 0xF5 && left >= 4 {
+        let c = ((a & 7) << 18) | ((text[at + 1].to_u32() & 63) << 12) | ((text[at + 2].to_u32() & 63) << 6) | (text[at + 3].to_u32() & 63)
+        return (if c > 0x10FFFF { 0xFFFD } else { c }, 4)
+    }
+    (0xFFFD, 1)
+}
+
+/// Characters that show nothing of their own: joiners, direction marks, variation selectors.
+pub fn ignorable(c: u32) -> bool {
+    if c < 0xAD { return false }
+    c == 0xAD || c == 0x34F || c == 0x61C || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+priv fn run_lookup(f: Face, l: Lookup, pos: bool, mut b: Shaped) {
+    let hit = false
+    for g in b.gid { if (l.mask >> (g & 63)) & 1 == 1 { hit = true } }
+    if !hit { return }
+    let r = if pos { rule_at(f.gpos, l.at, l.value, true) } else { rule_at(f.gsub, l.at, l.value, false) }
+    let i: u64 = 0
+    while i < b.gid.len() {
+        if (l.mask >> (b.gid[i] & 63)) & 1 == 1 && !skips(f, b, i, r.flag, r.set) {
+            let next = apply_at(f, r, i, 0, mut b)
+            i = if next > i { next } else { i + 1 }
+        } else { i += 1 }
+    }
+}
+
+// Applies one lookup at glyph `i`: where to go on, or 0 when it didn't match.
+priv fn apply_at(f: Face, r: Rule, i: u64, depth: u64, mut b: Shaped) -> u64 {
+    let d: [u8] = if r.pos { f.gpos } else { f.gsub }
+    for s in 0u64..u16_at(d, r.look + 4) {
+        let (kind, at) = subtable(d, r.look, s, r.pos)
+        let next = if r.pos {
+            if kind == 1 { place_single(d, at, i, mut b) } else if kind == 2 { place_pair(f, d, at, r, i, mut b) } else if kind == 4 || kind == 5 || kind == 6 { place_mark(f, d, at, kind, r, i, mut b) } else if kind == 7 || kind == 8 { apply_context(f, d, at, kind == 8, r, i, depth, mut b) } else { 0 }
+        } else if kind == 1 { swap_single(f, d, at, i, mut b) } else if kind == 2 { swap_many(f, d, at, i, mut b) } else if kind == 3 { swap_choice(f, d, at, r.value, i, mut b) } else if kind == 4 { swap_ligature(f, d, at, r, i, mut b) } else if kind == 5 || kind == 6 { apply_context(f, d, at, kind == 6, r, i, depth, mut b) } else { 0 }
+        if next > 0 { return next }
+    }
+    0
+}
+
+priv fn set_glyph(f: Face, i: u64, g: u32, mut b: Shaped) {
+    b.gid[i] = g
+    b.kind[i] = glyph_kind(f, g)
+}
+
+priv fn swap_single(f: Face, d: [u8], at: u64, i: u64, mut b: Shaped) -> u64 {
+    let g = b.gid[i]
+    let k = coverage(d, at + u16_at(d, at + 2), g)
+    if k == MISS { return 0 }
+    let to = if u16_at(d, at) == 1 { (g.to_u64() + u16_at(d, at + 4)) & 0xFFFF } else { u16_at(d, at + 6 + k * 2) }
+    set_glyph(f, i, to.to_u32(), mut b)
+    i + 1
+}
+
+priv fn swap_many(f: Face, d: [u8], at: u64, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS { return 0 }
+    let seq = at + u16_at(d, at + 6 + k * 2)
+    let n = u16_at(d, seq)
+    if n == 0 || n > 64 || b.gid.len() > 100_000 { return 0 }
+    set_glyph(f, i, u16_at(d, seq + 2).to_u32(), mut b)
+    for j in 1u64..n {
+        let g = u16_at(d, seq + 2 + j * 2).to_u32()
+        let _ = try b.gid.insert(i + j, g)
+        let _ = try b.cluster.insert(i + j, b.cluster[i])
+        let _ = try b.kind.insert(i + j, glyph_kind(f, g))
+    }
+    i + n
+}
+
+priv fn swap_choice(f: Face, d: [u8], at: u64, value: u32, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS { return 0 }
+    let set = at + u16_at(d, at + 6 + k * 2)
+    if value == 0 || value > u16_at(d, set) { return 0 }
+    set_glyph(f, i, u16_at(d, set + value.to_u64() * 2).to_u32(), mut b)
+    i + 1
+}
+
+// The next glyph at or after `i` the rule doesn't pass over, or MISS.
+priv fn next_glyph(f: Face, b: Shaped, r: Rule, i: u64) -> u64 {
+    let k = i
+    while k < b.gid.len() {
+        if !skips(f, b, k, r.flag, r.set) && b.kind[k] != HIDDEN { return k }
+        k += 1
+    }
+    MISS
+}
+
+priv fn prev_glyph(f: Face, b: Shaped, r: Rule, i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if !skips(f, b, k, r.flag, r.set) && b.kind[k] != HIDDEN { return k }
+    }
+    MISS
+}
+
+priv fn swap_ligature(f: Face, d: [u8], at: u64, r: Rule, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS { return 0 }
+    let set = at + u16_at(d, at + 6 + k * 2)
+    for j in 0u64..u16_at(d, set) {
+        let lig = set + u16_at(d, set + 2 + j * 2)
+        let n = u16_at(d, lig + 2)
+        if n == 0 { continue }
+        let p = i
+        let ok = true
+        b.pos.clear()
+        for m in 1u64..n {
+            // Joiners inside an emoji sequence are part of the match, so don't pass over them.
+            let q = p + 1
+            while q < b.gid.len() && skips(f, b, q, r.flag, r.set) { q += 1 }
+            if q < b.gid.len() && b.kind[q] == HIDDEN && b.gid[q] != u16_at(d, lig + 4 + (m - 1) * 2) { q = next_glyph(f, b, r, q) }
+            if q >= b.gid.len() || b.gid[q] != u16_at(d, lig + 4 + (m - 1) * 2) {
+                ok = false
+                break
+            }
+            b.pos.push(q)
+            p = q
+        }
+        if !ok { continue }
+        set_glyph(f, i, u16_at(d, lig).to_u32(), mut b)
+        let m = b.pos.len()
+        while m > 0 {
+            m -= 1
+            let q = b.pos[m]
+            let _ = try b.gid.remove(q)
+            let _ = try b.cluster.remove(q)
+            let _ = try b.kind.remove(q)
+        }
+        return i + 1
+    }
+    0
+}
+
+// ---- Contexts: "do this to that glyph when these are around it" ----
+
+// Compares glyph `g` with entry `k` of a list: ids (kind 0), classes (1) or coverage offsets (2).
+priv fn fits(d: [u8], kind: u64, base: u64, list: u64, k: u64, g: u32) -> bool {
+    let v = u16_at(d, list + k * 2)
+    if kind == 0 { v == g } else if kind == 1 { class_of(d, base, g) == v } else { coverage(d, base + v, g) != MISS }
+}
+
+priv fn apply_context(f: Face, d: [u8], at: u64, chain: bool, r: Rule, i: u64, depth: u64, mut b: Shaped) -> u64 {
+    if depth > 6 { return 0 }
+    let form = u16_at(d, at)
+    let g = b.gid[i]
+    if form == 3 {
+        if !chain {
+            let n = u16_at(d, at + 2)
+            if n == 0 || !fits(d, 2, at, at + 6, 0, g) { return 0 }
+            return try_context(f, d, r, i, depth, [2, 2, 2], [at, at, at], 0, 0, n, at + 8, 0, 0, u16_at(d, at + 4), at + 6 + n * 2, mut b)
+        }
+        let bn = u16_at(d, at + 2)
+        let ins = at + 4 + bn * 2
+        let n = u16_at(d, ins)
+        if n == 0 || !fits(d, 2, at, ins + 2, 0, g) { return 0 }
+        let las = ins + 2 + n * 2
+        let ln = u16_at(d, las)
+        let recs = las + 2 + ln * 2
+        return try_context(f, d, r, i, depth, [2, 2, 2], [at, at, at], bn, at + 4, n, ins + 4, ln, las + 2, u16_at(d, recs), recs + 2, mut b)
+    }
+    let k = coverage(d, at + u16_at(d, at + 2), g)
+    if k == MISS { return 0 }
+    let kinds: [u64; 3] = [0, 0, 0]
+    let bases: [u64; 3] = [at, at, at]
+    let sets = at + 4
+    if form == 2 {
+        kinds = [1, 1, 1]
+        if chain {
+            bases = [at + u16_at(d, at + 4), at + u16_at(d, at + 6), at + u16_at(d, at + 8)]
+            sets = at + 10
+        } else {
+            let c = at + u16_at(d, at + 4)
+            bases = [c, c, c]
+            sets = at + 6
+        }
+        k = class_of(d, bases[1], g)
+    } else if form != 1 { return 0 }
+    if k >= u16_at(d, sets) { return 0 }
+    let off = u16_at(d, sets + 2 + k * 2)
+    if off == 0 { return 0 }
+    let set = at + off
+    for j in 0u64..u16_at(d, set) {
+        let q = set + u16_at(d, set + 2 + j * 2)
+        let next: u64 = 0
+        if chain {
+            let bn = u16_at(d, q)
+            let ins = q + 2 + bn * 2
+            let n = u16_at(d, ins)
+            if n == 0 { continue }
+            let las = ins + n * 2
+            let ln = u16_at(d, las)
+            let recs = las + 2 + ln * 2
+            next = try_context(f, d, r, i, depth, kinds, bases, bn, q + 2, n, ins + 2, ln, las + 2, u16_at(d, recs), recs + 2, mut b)
+        } else {
+            let n = u16_at(d, q)
+            if n == 0 { continue }
+            next = try_context(f, d, r, i, depth, kinds, bases, 0, 0, n, q + 4, 0, 0, u16_at(d, q + 2), q + 2 + n * 2, mut b)
+        }
+        if next > 0 { return next }
+    }
+    0
+}
+
+priv fn try_context(f: Face, d: [u8], r: Rule, i: u64, depth: u64, kinds: [u64; 3], bases: [u64; 3], back_n: u64, back: u64, n: u64, ins: u64, ahead_n: u64, ahead: u64, rec_n: u64, recs: u64, mut b: Shaped) -> u64 {
+    let where: Vec<u64> = []
+    let p = i
+    for k in 1u64..n {
+        p = next_glyph(f, b, r, p + 1)
+        if p == MISS || !fits(d, kinds[1], bases[1], ins, k - 1, b.gid[p]) { return 0 }
+        where.push(p)
+    }
+    let last = p
+    for k in 0u64..ahead_n {
+        p = next_glyph(f, b, r, p + 1)
+        if p == MISS || !fits(d, kinds[2], bases[2], ahead, k, b.gid[p]) { return 0 }
+    }
+    p = i
+    for k in 0u64..back_n {
+        p = prev_glyph(f, b, r, p)
+        if p == MISS || !fits(d, kinds[0], bases[0], back, k, b.gid[p]) { return 0 }
+    }
+    let end = last + 1
+    let looks = u16_at(d, 8)
+    for k in 0u64..rec_n {
+        let which = u16_at(d, recs + k * 4)
+        let li = u16_at(d, recs + k * 4 + 2)
+        if which > where.len() || li >= u16_at(d, looks) { continue }
+        let q = if which == 0 { i } else { where[which - 1] }
+        if q >= b.gid.len() { continue }
+        let before = b.gid.len()
+        let rule = rule_at(d, looks + u16_at(d, looks + 2 + li * 2), 1, r.pos)
+        if !skips(f, b, q, rule.flag, rule.set) { let _ = apply_at(f, rule, q, depth + 1, mut b) }
+        let after = b.gid.len()
+        // A ligature or a split moves the glyphs behind it.
+        if after != before {
+            for j in 0u64..where.len() {
+                if where[j] > q { where[j] = if after > before { where[j] + (after - before) } else if where[j] >= before - after { where[j] - (before - after) } else { 0 } }
+            }
+            end = if after > before { end + (after - before) } else if end > before - after { end - (before - after) } else { i + 1 }
+        }
+    }
+    if end > i { end } else { i + 1 }
+}
+
+// ---- Positions ----
+
+priv fn value_size(form: u64) -> u64 { form.to_u32().popcount().to_u64() * 2 }
+
+priv fn add_value(d: [u8], at: u64, form: u64, i: u64, mut b: Shaped) {
+    let p = at
+    if (form & 1) != 0 {
+        b.dx[i] += i16_at(d, p).to_f32()
+        p += 2
+    }
+    if (form & 2) != 0 {
+        b.dy[i] += i16_at(d, p).to_f32()
+        p += 2
+    }
+    if (form & 4) != 0 { b.adv[i] += i16_at(d, p).to_f32() }
+}
+
+priv fn place_single(d: [u8], at: u64, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS { return 0 }
+    let form = u16_at(d, at + 4)
+    let p = if u16_at(d, at) == 1 { at + 6 } else { at + 8 + k * value_size(form) }
+    add_value(d, p, form, i, mut b)
+    i + 1
+}
+
+priv fn place_pair(f: Face, d: [u8], at: u64, r: Rule, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS { return 0 }
+    let j = next_glyph(f, b, r, i + 1)
+    if j == MISS { return 0 }
+    let v1 = u16_at(d, at + 4)
+    let v2 = u16_at(d, at + 6)
+    let size1 = value_size(v1)
+    let size = size1 + value_size(v2)
+    let g = b.gid[j]
+    let p: u64 = 0
+    if u16_at(d, at) == 1 {
+        let set = at + u16_at(d, at + 10 + k * 2)
+        let lo: u64 = 0
+        let hi = u16_at(d, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = set + 2 + mid * (2 + size)
+            let v = u16_at(d, rec)
+            if v == g {
+                p = rec + 2
+                break
+            }
+            if v < g { lo = mid + 1 } else { hi = mid }
+        }
+    } else {
+        let c1 = class_of(d, at + u16_at(d, at + 8), b.gid[i])
+        let c2 = class_of(d, at + u16_at(d, at + 10), g)
+        let n2 = u16_at(d, at + 14)
+        if c1 < u16_at(d, at + 12) && c2 < n2 { p = at + 16 + (c1 * n2 + c2) * size }
+    }
+    if p == 0 { return 0 }
+    add_value(d, p, v1, i, mut b)
+    add_value(d, p + size1, v2, j, mut b)
+    if v2 != 0 { j + 1 } else { j }
+}
+
+priv fn anchor(d: [u8], at: u64) -> (f32, f32) { (i16_at(d, at + 2).to_f32(), i16_at(d, at + 4).to_f32()) }
+
+priv fn place_mark(f: Face, d: [u8], at: u64, kind: u64, r: Rule, i: u64, mut b: Shaped) -> u64 {
+    let k = coverage(d, at + u16_at(d, at + 2), b.gid[i])
+    if k == MISS || i == 0 { return 0 }
+    let j = i
+    if kind == 6 {
+        j = prev_glyph(f, b, r, i)
+        if j == MISS || (b.kind[j] & 15) != 3 { return 0 }
+    } else {
+        while j > 0 {
+            j -= 1
+            if (b.kind[j] & 15) != 3 { break }
+        }
+    }
+    let on = coverage(d, at + u16_at(d, at + 4), b.gid[j])
+    if on == MISS { return 0 }
+    let classes = u16_at(d, at + 6)
+    let marks = at + u16_at(d, at + 8)
+    let bases = at + u16_at(d, at + 10)
+    let class = u16_at(d, marks + 2 + k * 4)
+    if class >= classes { return 0 }
+    let (mx, my) = anchor(d, marks + u16_at(d, marks + 4 + k * 4))
+    let from = bases
+    let slot = bases + 2 + (on * classes + class) * 2
+    if kind == 5 {
+        from = bases + u16_at(d, bases + 2 + on * 2)
+        let parts = u16_at(d, from)
+        if parts == 0 { return 0 }
+        slot = from + 2 + ((parts - 1) * classes + class) * 2
+    }
+    if u16_at(d, slot) == 0 { return 0 }
+    let (bx, by) = anchor(d, from + u16_at(d, slot))
+    b.dx[i] = bx - mx
+    b.dy[i] = by - my
+    b.onto[i] = j.to_u32()
+    i + 1
+}
+
+// Marks take no room of their own and sit where their base was drawn.
+priv fn settle_marks(mut b: Shaped) {
+    let n = b.gid.len()
+    let pen: f32 = 0.0
+    let at: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if (b.kind[i] & 15) == 3 {
+            // With no anchor to go by, keep the mark over the glyph before it.
+            if b.onto[i] == NONE && i > 0 && b.adv[i] > 0.0 { b.dx[i] -= b.adv[i] }
+            b.adv[i] = 0.0
+        }
+        at.push(pen)
+        pen += b.adv[i]
+    }
+    for i in 0u64..n {
+        if b.onto[i] == NONE { continue }
+        let j = b.onto[i].to_u64()
+        b.dx[i] += at[j] + b.dx[j] - at[i]
+        b.dy[i] += b.dy[j]
+    }
+}
+
+priv fn old_kern(d: [u8], mut b: Shaped) {
+    if u16_at(d, 0) != 0 { return }
+    let at: u64 = 4
+    for _ in 0u64..u16_at(d, 2) {
+        let cover = u16_at(d, at + 4)
+        if (cover >> 8) == 0 && (cover & 1) == 1 && (cover & 6) == 0 {
+            let n = u16_at(d, at + 6)
+            if b.gid.len() > 1 {
+                for i in 0u64..b.gid.len() - 1 {
+                    let key = (b.gid[i].to_u64() << 16) | b.gid[i + 1].to_u64()
+                    let lo: u64 = 0
+                    let hi = n
+                    while lo < hi {
+                        let mid = (lo + hi) / 2
+                        let r = at + 14 + mid * 6
+                        let v = u32_at(d, r)
+                        if v == key {
+                            b.adv[i] += i16_at(d, r + 4).to_f32()
+                            break
+                        }
+                        if v < key { lo = mid + 1 } else { hi = mid }
+                    }
+                }
+            }
+        }
+        at += u16_at(d, at + 2)
+        if at >= d.len() { return }
+    }
+}

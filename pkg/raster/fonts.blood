@@ -1,0 +1,783 @@
+/// The fonts a page can use: matching CSS font lists to files and web fonts, choosing a font for
+/// each character, line metrics, and measuring text. See `font_api.md` for how layout uses it.
+///
+/// Nothing here does I/O. A font that isn't loaded yet is noted and the answer is provisional
+/// until `Fonts.load` (in `discover.blood`) has run; `needs_load` says so.
+namespace raster
+
+/// What CSS asks for. Families are lower case, in order of preference.
+pub struct FontDesc {
+    pub families: Vec<str> = []
+    pub size: f32 = 16.0
+    pub weight: u32 = 400
+    pub italic: bool = false
+    pub letter_spacing: f32 = 0.0
+    pub word_spacing: f32 = 0.0
+    pub features: str = ""       // the value of `font-feature-settings`
+    pub ligatures: bool = true   // off by itself when there is letter spacing
+}
+
+/// Everything in CSS pixels. Ascent and descent are whole numbers, as in Chromium.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub line_gap: f32 = 0.0
+    pub height: f32 = 0.0        // `line-height: normal`
+    pub x_height: f32 = 0.0      // the `ex` unit
+    pub cap_height: f32 = 0.0
+    pub zero: f32 = 0.0          // the `ch` unit
+    pub space: f32 = 0.0
+    pub avg_char: f32 = 0.0      // sets the width of `<input size>` and `<textarea cols>`
+    pub max_char: f32 = 0.0      // the widest a glyph's box may be
+}
+
+/// How the platform rounds advances: to 1/64 pixel (Linux), not at all (macOS), or to whole pixels
+/// (Linux with full hinting).
+@derive(Copy, Eq, Show)
+pub enum Rounding { Exact, Fine, Whole }
+
+pub struct Settings {
+    pub mac: bool = false
+    pub rounding: Rounding = .Fine
+    pub sans: str = "arial"
+    pub serif: str = "times new roman"
+    pub mono: str = "courier new"
+    pub standard: str = "times new roman"  // when no family in the list exists
+}
+
+pub fn Settings.host() -> Settings {
+    if std.os.target() is .MacOs { Settings { mac: true, rounding: .Exact, mono: "menlo" } } else { Settings {} }
+}
+
+/// One face in a font file on this computer.
+pub struct Entry {
+    pub family: str              // lower case
+    pub alt: str = ""            // a second family name, such as "inter extralight"
+    pub full: str = ""           // the full name, for `local()`
+    pub weight: u32 = 400
+    pub weight_max: u32 = 0      // set with `weight` as the lower end when the weight varies
+    pub width: u32 = 5           // 1..9, 5 is normal
+    pub italic: bool = false
+    pub file: u32 = 0
+    pub face: u32 = 0
+    pub cover: [u64; 2] = [0, 0] // the OS/2 Unicode range bits; both 0 when unknown
+}
+
+/// An `@font-face` rule. Its file is fetched when a character in range needs it.
+pub struct WebFace {
+    pub family: str              // lower case
+    pub weight: u32 = 400
+    pub weight_max: u32 = 400
+    pub italic: bool = false
+    pub ranges: Vec<(u32, u32)> = []   // `unicode-range`, ends included; empty means everything
+}
+
+@derive(Copy)
+struct Slot {
+    web: bool
+    id: u32
+    inst: u32 = NONE
+}
+
+// A face at a size: what a glyph is drawn with.
+struct Inst {
+    face: u32
+    size: f32
+    coords: Vec<f32>
+    bold: bool                   // thickened, because the family has no bold face
+    slant: bool                  // slanted, because it has no italic one
+    track: f32                   // extra advance in font units
+}
+
+struct Font {
+    desc: FontDesc
+    extra: Vec<(u32, u32)>
+    stack: Vec<Slot> = []
+    ready: bool = false
+    metrics: Option<Metrics> = .None
+}
+
+const FAILED: u32 = 0xFFFF_FFFE
+
+@derive(Copy)
+struct Fallback { c: u32, bold: bool, italic: bool }
+
+pub struct Fonts {
+    pub settings: Settings
+    pub entries: Vec<Entry> = []
+    pub files: Vec<str> = []
+    families: Map<str, Vec<u32>> = []
+    loaded: Vec<u32> = []        // the face of each entry, NONE or FAILED
+    pub faces: Vec<Face> = []
+    sources: Vec<u32> = []       // the entry each face came from, NONE for web fonts
+    web: Vec<WebFace> = []
+    web_state: Vec<u32> = []     // face, NONE or FAILED
+    fonts: Vec<Font> = []
+    by_key: Map<str, u32> = []
+    insts: Vec<Inst> = []
+    plans: Vec<(u32, u32, ShapePlan)> = []   // (font, face) with its own features
+    fallback: Map<u64, u32> = []             // character and style to entry, NONE when no font has it
+    wanted: Vec<u32> = []
+    wanted_web: Vec<u32> = []
+    wanted_chars: Vec<Fallback> = []
+    missed: bool = false
+    keys: Vec<u64> = []
+    widths: Vec<f32> = []
+    held: u64 = 0
+    buf: Shaped = Shaped {}
+    /// Things text asked for that this package can't draw, each named once.
+    pub unsupported: Vec<str> = []
+}
+
+pub fn Fonts.new(move settings: Settings) -> Fonts {
+    let f = Fonts { settings: move settings }
+    f.fonts.push(Font { desc: FontDesc {}, extra: [] })   // so that 0 is free to mean "none"
+    f
+}
+
+/// Adds the faces of the index. Called once by `Fonts.open`, and by tests.
+pub fn Fonts.add_entries(mut f: Fonts, move files: Vec<str>, move entries: Vec<Entry>) {
+    f.files = move files
+    f.entries = move entries
+    f.loaded = Vec.filled(f.entries.len(), NONE)
+    f.families = Map.new()
+    for i in 0u64..f.entries.len() {
+        f.families.push_entry(f.entries[i].family.clone(), i.to_u32())
+        if f.entries[i].alt.len() > 0 { f.families.push_entry(f.entries[i].alt.clone(), i.to_u32()) }
+    }
+    f.restack()
+}
+
+/// Registers an `@font-face` rule and answers its number.
+pub fn Fonts.add_web(mut f: Fonts, move w: WebFace) -> u32 {
+    f.web.push(move w)
+    f.web_state.push(NONE)
+    f.restack()
+    (f.web.len() - 1).to_u32()
+}
+
+/// Forgets every web font, for a new page.
+pub fn Fonts.clear_web(mut f: Fonts) {
+    f.web.clear()
+    f.web_state.clear()
+    f.wanted_web.clear()
+    f.restack()
+}
+
+/// The bytes of web font `id` arrived: TTF, OTF, WOFF or WOFF2.
+pub fn Fonts.web_loaded(mut f: Fonts, id: u32, bytes: [u8]) fails { BadFont } {
+    let face = Face.from_bytes(bytes, 0) catch { BadFont { why } => {
+        f.web_failed(id)
+        fail BadFont { why }
+    } }
+    f.faces.push(move face)
+    f.sources.push(NONE)
+    f.web_state[id.to_u64()] = (f.faces.len() - 1).to_u32()
+    f.fresh_metrics()
+}
+
+pub fn Fonts.web_failed(mut f: Fonts, id: u32) {
+    f.web_state[id.to_u64()] = FAILED
+    f.fresh_metrics()
+}
+
+/// Uses a font on this computer for web font `id` (`src: local(name)`). False when there's none.
+pub fn Fonts.web_local(mut f: Fonts, id: u32, name: str) -> bool {
+    let low = std.text.lower(name)
+    for i in 0u64..f.entries.len() {
+        if f.entries[i].full == low {
+            let face = f.loaded[i]
+            if face == FAILED { return false }
+            if face == NONE {
+                f.want(i.to_u32())
+                return true
+            }
+            f.web_state[id.to_u64()] = face
+            f.fresh_metrics()
+            return true
+        }
+    }
+    false
+}
+
+/// Web fonts some text needs now and that haven't been asked for before.
+pub fn Fonts.take_wanted_web(mut f: Fonts) -> Vec<u32> { std.mem.take(mut f.wanted_web) }
+
+/// Whether `Fonts.load` has something to do, so the last measurements were provisional.
+pub fn Fonts.needs_load(f: Fonts) -> bool { f.wanted.len() > 0 || f.wanted_chars.len() > 0 }
+
+/// Records something this package can't do, once.
+pub fn Fonts.note(mut f: Fonts, what: str) { if !f.unsupported.contains(what) { f.unsupported.push(what.clone()) } }
+
+priv fn Fonts.want(mut f: Fonts, entry: u32) {
+    f.missed = true
+    if !f.wanted.contains(entry) { f.wanted.push(entry) }
+}
+
+priv fn Fonts.restack(mut f: Fonts) {
+    for i in 0u64..f.fonts.len() { f.fonts[i].ready = false }
+    f.keys.clear()
+    f.widths.clear()
+    f.held = 0
+    f.fresh_metrics()
+}
+
+/// Forgets line metrics worked out before a font arrived.
+pub fn Fonts.fresh_metrics(mut f: Fonts) {
+    for i in 0u64..f.fonts.len() { f.fonts[i].metrics = .None }
+}
+
+/// The number for a font description. Equal descriptions share one, so callers can keep it with a
+/// computed style; asking costs a lookup by text. Never 0.
+pub fn Fonts.font_with(mut f: Fonts, d: FontDesc) -> u32 {
+    let key = "${d.size.to_bits()} ${d.weight} ${d.italic} ${d.ligatures} ${d.letter_spacing.to_bits()} ${d.word_spacing.to_bits()} "
+    key.push(d.features)
+    for n in d.families {
+        key.push("|")
+        key.push(n)
+    }
+    if f.by_key.get_view_str(key) is .Some(id) { return id }
+    let id = f.fonts.len().to_u32()
+    f.fonts.push(Font { desc: d.clone(), extra: read_features(d.features) })
+    f.by_key.insert(move key, id)
+    id
+}
+
+/// `font_with` for the common case.
+pub fn Fonts.font(mut f: Fonts, families: Vec<str>, size: f32, weight: u32, italic: bool) -> u32 {
+    f.font_with(FontDesc { families: families.clone(), size, weight, italic })
+}
+
+pub fn Fonts.desc(f: Fonts, id: u32) -> view FontDesc { f.fonts[id.to_u64()].desc }
+
+// `"tnum" 1, "kern" off` as tags and values.
+priv fn read_features(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if s.is_empty() || s == "normal" { return out }
+    for part in s.split(",") {
+        let p = part.trim()
+        if p.len() < 6 || (p.byte(0) != '"' && p.byte(0) != '\'') { continue }
+        let tag = tag_of(p[1..5])
+        let v = p[6..].trim()
+        out.push((tag, if v == "off" || v == "0" { 0 } else if v == "2" { 2 } else if v == "3" { 3 } else { 1 }))
+    }
+    out
+}
+
+// ---- Matching ----
+
+// Names Chromium treats as another family, because the two have the same widths.
+const TWINS: [(str, str); 14] = [
+    ("arial", "liberation sans"), ("arial", "arimo"), ("helvetica", "liberation sans"), ("helvetica", "arimo"),
+    ("times new roman", "liberation serif"), ("times new roman", "tinos"), ("times", "liberation serif"),
+    ("courier new", "liberation mono"), ("courier new", "cousine"), ("courier", "liberation mono"),
+    ("calibri", "carlito"), ("cambria", "caladea"), ("georgia", "gelasio"), ("arial narrow", "liberation sans narrow"),
+]
+
+pub fn Fonts.system_family(f: Fonts, name: str) -> str {
+    if f.families.contains_str(name) { return name.clone() }
+    if f.settings.mac && (name == "times" || name == "courier") { return "" }
+    for (a, b) in TWINS { if a == name && f.families.contains_str(b) { return b.clone() } }
+    ""
+}
+
+// The installed families a name in a CSS list stands for.
+priv fn Fonts.names_for(f: Fonts, name: str) -> Vec<str> {
+    let mac = f.settings.mac
+    match name {
+        "sans-serif" => [f.settings.sans.clone(), "helvetica", "dejavu sans", "noto sans", "freesans"],
+        "serif" => [f.settings.serif.clone(), "times", "dejavu serif", "noto serif", "freeserif"],
+        "monospace" | "ui-monospace" => {
+            if name == "ui-monospace" && !mac { return [] }
+            [if name == "ui-monospace" { ".sf ns mono" } else { f.settings.mono.clone() }, "menlo", "courier", "dejavu sans mono", "freemono"]
+        }
+        "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => {
+            // Elsewhere than on a Mac only `system-ui` means something.
+            if mac { [".sf ns", "system font", "helvetica neue", "helvetica"] } else if name == "system-ui" { [f.settings.sans.clone(), "dejavu sans", "noto sans"] } else { [] }
+        }
+        "ui-serif" => if mac { [".new york", "new york", "times"] } else { [] },
+        "ui-rounded" => if mac { [".sf ns rounded", ".sf ns"] } else { [] },
+        "cursive" => if mac { ["apple chancery"] } else { ["comic sans ms", f.settings.standard.clone()] },
+        "fantasy" => if mac { ["papyrus"] } else { ["impact", f.settings.standard.clone()] },
+        "emoji" => ["noto color emoji", "apple color emoji"],
+        _ => [name.clone()],
+    }
+}
+
+priv fn Fonts.stack_up(mut f: Fonts, id: u64) {
+    if f.fonts[id].ready { return }
+    let out: Vec<Slot> = []
+    let d = f.fonts[id].desc.clone()
+    for name in d.families { f.add_family(name, d.weight, d.italic, mut out) }
+    f.add_family(f.settings.standard.clone(), d.weight, d.italic, mut out)
+    if out.len() == 0 { f.add_family("sans-serif", d.weight, d.italic, mut out) }
+    if out.len() == 0 && f.entries.len() > 0 { out.push(Slot { web: false, id: 0 }) }
+    f.fonts[id].stack = move out
+    f.fonts[id].ready = true
+}
+
+priv fn Fonts.add_family(f: Fonts, name: str, weight: u32, italic: bool, mut out: Vec<Slot>) {
+    // Among a family's web fonts the best style and weight win; the later rule goes first.
+    let best: u64 = std.u64.MAX
+    for w in f.web { if w.family == name { best = std.num.min(best, mismatch(w.weight, w.weight_max, w.italic, 5, weight, italic)) } }
+    if best != std.u64.MAX {
+        let i = f.web.len()
+        while i > 0 {
+            i -= 1
+            let w: view WebFace = f.web[i]
+            if w.family == name && mismatch(w.weight, w.weight_max, w.italic, 5, weight, italic) == best { out.push(Slot { web: true, id: i.to_u32() }) }
+        }
+        return
+    }
+    for n in f.names_for(name) {
+        let real = f.system_family(n)
+        if real.is_empty() { continue }
+        if f.match_entry(real, weight, italic) is .Some(e) {
+            for s in out { if !s.web && s.id == e { return } }
+            out.push(Slot { web: false, id: e })
+            return
+        }
+    }
+}
+
+pub fn Fonts.match_entry(f: Fonts, family: str, weight: u32, italic: bool) -> Option<u32> {
+    let best: u64 = std.u64.MAX
+    let pick: u32 = 0
+    if f.families.get_view_str(family) is .Some(list) {
+        for i in list {
+            let e: view Entry = f.entries[i.to_u64()]
+            let m = mismatch(e.weight, e.weight_max, e.italic, e.width, weight, italic)
+            if m < best {
+                best = m
+                pick = i
+            }
+        }
+    }
+    if best == std.u64.MAX { .None } else { .Some(pick) }
+}
+
+// CSS font matching as one number: width first, then style, then weight.
+priv fn mismatch(lo: u32, hi: u32, slanted: bool, width: u32, weight: u32, italic: bool) -> u64 {
+    let w: u64 = if width > 5 { (width - 5).to_u64() * 2 } else { (5 - width).to_u64() * 2 + 1 }
+    let s: u64 = if slanted == italic { 0 } else { 1 }
+    let top = if hi > lo { hi } else { lo }
+    let d: u64 = 0
+    if weight < lo || weight > top {
+        let gap = (if weight < lo { lo - weight } else { weight - top }).to_u64()
+        let heavier = weight < lo
+        // 400 and 500 stand in for each other; else light looks lighter first and bold bolder.
+        d = if weight >= 400 && weight <= 500 { if heavier && lo <= 500 { gap } else if !heavier { 1000 + gap } else { 2000 + gap } } else if weight < 400 { if heavier { 2000 + gap } else { gap } } else if heavier { gap } else { 2000 + gap }
+    }
+    w * 100_000 + s * 10_000 + d
+}
+
+// ---- Which font draws which character ----
+
+priv fn Fonts.inst_for(mut f: Fonts, id: u64, face: u32) -> u32 {
+    let size = f.fonts[id].desc.size
+    let weight = f.fonts[id].desc.weight
+    let italic = f.fonts[id].desc.italic
+    let fc: view Face = f.faces[face.to_u64()]
+    let coords: Vec<f32> = []
+    let heavy = fc.weight >= 600
+    if fc.axes.len() > 0 {
+        let vals: Vec<f32> = []
+        for a in fc.axes {
+            if a.tag == 0x77676874 {
+                heavy = true
+                vals.push(weight.to_f32())
+            } else if a.tag == 0x6F70737A { vals.push(size) } else { vals.push(a.def) }
+        }
+        coords = fc.normalize(vals)
+        let moved = false
+        for c in coords { if c != 0.0 { moved = true } }
+        if !moved { coords.clear() }
+    }
+    let inst = Inst {
+        face,
+        size,
+        coords: move coords,
+        bold: weight >= 600 && !heavy && !fc.color,
+        slant: italic && !fc.italic && !fc.color,
+        track: fc.tracking(size),
+    }
+    for i in 0u64..f.insts.len() {
+        let o: view Inst = f.insts[i]
+        if o.face == face && o.size == size && o.bold == inst.bold && o.slant == inst.slant && same(o.coords, inst.coords) { return i.to_u32() }
+    }
+    f.insts.push(move inst)
+    (f.insts.len() - 1).to_u32()
+}
+
+priv fn same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// The loaded instance in slot `k`, or NONE while (or because) it can't be used.
+priv fn Fonts.slot_inst(mut f: Fonts, id: u64, k: u64) -> u32 {
+    let s = f.fonts[id].stack[k]
+    if s.inst != NONE { return s.inst }
+    let face = if s.web { f.web_state[s.id.to_u64()] } else { f.loaded[s.id.to_u64()] }
+    if face == FAILED { return NONE }
+    if face == NONE {
+        if s.web {
+            f.missed = true
+            if !f.wanted_web.contains(s.id) { f.wanted_web.push(s.id) }
+        } else { f.want(s.id) }
+        return NONE
+    }
+    let inst = f.inst_for(id, face)
+    f.fonts[id].stack[k].inst = inst
+    inst
+}
+
+priv fn in_ranges(r: Vec<(u32, u32)>, c: u32) -> bool {
+    if r.len() == 0 { return true }
+    for (a, b) in r { if c >= a && c <= b { return true } }
+    false
+}
+
+/// Characters shown as emoji unless a text form is asked for.
+pub fn is_emoji(c: u32) -> bool {
+    if c < 0x231A { return false }
+    if c >= 0x1F000 { return c >= 0x1F1E6 && c <= 0x1F1FF || c == 0x1F004 || c == 0x1F0CF || c == 0x1F18E || (c >= 0x1F191 && c <= 0x1F19A) || (c >= 0x1F300 && c <= 0x1F64F && !text_first(c)) || (c >= 0x1F680 && c <= 0x1F6FF && c != 0x1F6CB) || (c >= 0x1F7E0 && c <= 0x1F7EB) || (c >= 0x1F90C && c <= 0x1FAFF) }
+    match c {
+        0x231A | 0x231B | 0x23F0 | 0x23F3 | 0x25FD | 0x25FE | 0x2614 | 0x2615 | 0x267F | 0x2693 | 0x26A1 | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A | 0x270B | 0x2728 | 0x274C | 0x274E | 0x2757 | 0x27B0 | 0x27BF | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55 => true,
+        _ => (c >= 0x23E9 && c <= 0x23EC) || (c >= 0x2648 && c <= 0x2653) || (c >= 0x2753 && c <= 0x2755) || (c >= 0x2795 && c <= 0x2797),
+    }
+}
+
+priv fn text_first(c: u32) -> bool {
+    c == 0x1F321 || (c >= 0x1F324 && c <= 0x1F32C) || c == 0x1F336 || c == 0x1F37D || (c >= 0x1F396 && c <= 0x1F39F) || (c >= 0x1F3CB && c <= 0x1F3CE) || (c >= 0x1F3D4 && c <= 0x1F3DF) || c == 0x1F43F || c == 0x1F441 || c == 0x1F4FD || (c >= 0x1F549 && c <= 0x1F54A) || (c >= 0x1F56F && c <= 0x1F579) || (c >= 0x1F587 && c <= 0x1F58D) || (c >= 0x1F5A5 && c <= 0x1F5FA)
+}
+
+// The instance that draws `c` in font `id`, or NONE when no loaded font has it.
+priv fn Fonts.pick(mut f: Fonts, id: u64, c: u32, emoji: bool) -> u32 {
+    if emoji {
+        let i = f.fall_back(id, c, true)
+        if i != NONE { return i }
+    }
+    for k in 0u64..f.fonts[id].stack.len() {
+        let s = f.fonts[id].stack[k]
+        if s.web && !in_ranges(f.web[s.id.to_u64()].ranges, c) { continue }
+        let i = f.slot_inst(id, k)
+        if i != NONE && f.faces[f.insts[i.to_u64()].face.to_u64()].glyph(c) != 0 { return i }
+    }
+    if c < 32 || c == 0xA0 || ignorable(c) { return NONE }
+    f.fall_back(id, c, false)
+}
+
+priv fn Fonts.fall_back(mut f: Fonts, id: u64, c: u32, emoji: bool) -> u32 {
+    let bold = f.fonts[id].desc.weight >= 600 && !emoji
+    let italic = f.fonts[id].desc.italic && !emoji
+    let key = fallback_key(c, bold, italic)
+    let .Some(e) = f.fallback.get_cloned(key) else {
+        f.missed = true
+        f.wanted_chars.push(Fallback { c, bold, italic })
+        return NONE
+    }
+    if e == NONE { return NONE }
+    let face = f.loaded[e.to_u64()]
+    if face == NONE { f.want(e) }
+    if face == NONE || face == FAILED { return NONE }
+    f.inst_for(id, face)
+}
+
+priv fn fallback_key(c: u32, bold: bool, italic: bool) -> u64 {
+    c.to_u64() | (if bold { 1u64 << 32 } else { 0 }) | (if italic { 1u64 << 33 } else { 0 })
+}
+
+// The first font of the list that can draw a space: it sets the line's metrics.
+priv fn Fonts.primary(mut f: Fonts, id: u64) -> u32 {
+    f.stack_up(id)
+    for k in 0u64..f.fonts[id].stack.len() {
+        let s = f.fonts[id].stack[k]
+        if s.web && !in_ranges(f.web[s.id.to_u64()].ranges, 32) { continue }
+        let i = f.slot_inst(id, k)
+        if i != NONE { return i }
+        // A font still on its way: measure with the next one until it comes.
+    }
+    NONE
+}
+
+// The end of the stretch from `at` that one instance draws, and that instance.
+priv fn Fonts.stretch(mut f: Fonts, id: u64, text: [u8], at: u64) -> (u64, u32) {
+    let inst: u32 = NONE
+    let have = false
+    let p = at
+    let prev: u32 = 0
+    while p < text.len() {
+        let before = prev
+        let (c, n) = if text[p] < 128 { (text[p].to_u32(), 1u64) } else { decode(text, p) }
+        prev = c
+        let glue = c >= 0x300 && (ignorable(c) || (std.text.mark_kind(std.text.Char(c)) is .Some(_)) || (c >= 0x1F3FB && c <= 0x1F3FF))
+        // What follows a joiner belongs to the same picture.
+        let joined = p >= at + 3 && text[p - 1] == 0x8D && text[p - 2] == 0x80 && text[p - 3] == 0xE2
+        if have && (glue || joined) {
+            if inst == NONE || joined || ignorable(c) || c >= 0x1F3FB || has_mark(f.faces[f.insts[inst.to_u64()].face.to_u64()], before, c) {
+                p += n
+                continue
+            }
+        }
+        let emoji = is_emoji(c)
+        if c >= 0x23 && !emoji && p + n + 2 < text.len() && text[p + n] == 0xEF && text[p + n + 1] == 0xB8 && text[p + n + 2] == 0x8F { emoji = true }
+        let next: u32 = NONE
+        if have && inst != NONE && c <= 32 { next = inst } else { next = f.pick(id, c, emoji) }
+        if have && next != inst { return (p, inst) }
+        inst = next
+        have = true
+        p += n
+    }
+    (p, inst)
+}
+
+// Whether a face can put mark `c` on `base`: as its own glyph or as one with both.
+priv fn has_mark(f: Face, base: u32, c: u32) -> bool {
+    if f.glyph(c) != 0 { return true }
+    if std.text.compose(std.text.Char(base), std.text.Char(c)) is .Some(one) { f.glyph(one) != 0 } else { false }
+}
+
+// ---- Measuring ----
+
+/// Line metrics of the first font in the list that can be used.
+pub fn Fonts.metrics(mut f: Fonts, id: u32) -> Metrics {
+    let i = id.to_u64()
+    if f.fonts[i].metrics is .Some(m) { return m }
+    f.missed = false
+    let inst = f.primary(i)
+    let size = f.fonts[i].desc.size
+    if inst == NONE {
+        let a = (size * 0.9).round()
+        let d = (size * 0.22).round()
+        return Metrics { ascent: a, descent: d, height: a + d, x_height: size * 0.5, cap_height: size * 0.7, zero: size * 0.5, space: size * 0.25, avg_char: size * 0.5, max_char: size }
+    }
+    let n: view Inst = f.insts[inst.to_u64()]
+    let fc: view Face = f.faces[n.face.to_u64()]
+    let k = size / fc.upem
+    let asc = fc.ascent * k
+    let desc = fc.descent * k
+    if f.settings.mac && old_apple(f, n.face) { asc += ((asc + desc) * 0.15 + 0.5).floor() }
+    let m = Metrics {
+        ascent: asc.round(),
+        descent: desc.round(),
+        line_gap: fc.gap * k,
+        x_height: fc.x_height * k,
+        cap_height: fc.cap_height * k,
+        zero: round_advance(f.settings.rounding, fc.advance(fc.glyph(48), n.coords) * k) + n.track * k,
+        space: round_advance(f.settings.rounding, fc.advance(fc.glyph(32), n.coords) * k) + n.track * k,
+        avg_char: fc.avg_char * k,
+        max_char: fc.max_char * k,
+    }
+    if m.avg_char <= 0.0 { m.avg_char = fc.advance(fc.glyph(120), n.coords) * k }
+    if m.x_height <= 0.0 { m.x_height = asc * 0.56 }
+    if m.cap_height <= 0.0 { m.cap_height = asc * 0.7 }
+    m.height = m.ascent + m.descent + m.line_gap.round()
+    if !f.missed { f.fonts[i].metrics = .Some(m) }
+    m
+}
+
+// Chromium gives three old Mac fonts more room above, to match pages made for other systems.
+priv fn old_apple(f: Fonts, face: u32) -> bool {
+    let e = f.sources[face.to_u64()]
+    if e == NONE { return false }
+    let n: view str = f.entries[e.to_u64()].family
+    n == "times" || n == "helvetica" || n == "courier"
+}
+
+priv fn round_advance(r: Rounding, a: f32) -> f32 {
+    match r {
+        .Exact => a,
+        .Fine => (a * 64.0 + 0.5).floor() / 64.0,
+        .Whole => (a + 0.5).floor(),
+    }
+}
+
+/// The width of `text` (UTF-8) in CSS pixels, spacing included. Repeats come from a cache.
+pub fn Fonts.measure(mut f: Fonts, id: u32, text: [u8]) -> f32 {
+    if text.len() == 0 { return 0.0 }
+    let key = hash_text(text, id)
+    if f.keys.len() > 0 {
+        let mask = f.keys.len() - 1
+        let i = (key >> 20) & mask
+        while f.keys[i] != 0 {
+            if f.keys[i] == key { return f.widths[i] }
+            i = (i + 1) & mask
+        }
+    }
+    f.measure_new(id, text, key)
+}
+
+@inline(never)
+priv fn Fonts.measure_new(mut f: Fonts, id: u32, text: [u8], key: u64) -> f32 {
+    f.missed = false
+    let w = f.walk(id.to_u64(), text, mut WidthOnly {})
+    if f.missed { return w }
+    if (f.held + 1) * 2 > f.keys.len() {
+        // Grow, or start over when a page has shown a great many different words.
+        let old_keys = std.mem.take(mut f.keys)
+        let old_widths = std.mem.take(mut f.widths)
+        let cap = if old_keys.len() == 0 { 1024 } else { old_keys.len() * 2 }
+        let keep = cap <= 262_144
+        if !keep { cap = 1024 }
+        f.keys = Vec.filled(cap, 0)
+        f.widths = Vec.filled(cap, 0.0)
+        f.held = 0
+        if keep { for i in 0u64..old_keys.len() { if old_keys[i] != 0 { f.remember(old_keys[i], old_widths[i]) } } }
+    }
+    f.remember(key, w)
+    w
+}
+
+priv fn Fonts.remember(mut f: Fonts, key: u64, w: f32) {
+    let mask = f.keys.len() - 1
+    let i = (key >> 20) & mask
+    while f.keys[i] != 0 { i = (i + 1) & mask }
+    f.keys[i] = key
+    f.widths[i] = w
+    f.held += 1
+}
+
+@overflow(wrap)
+priv fn hash_text(t: [u8], id: u32) -> u64 {
+    let h: u64 = id.to_u64() * 0x9E3779B97F4A7C15 + t.len() + 1
+    let i: u64 = 0
+    while i + 8 <= t.len() {
+        h = (h ^ std.bytes.load_u64_le(t, i)) * 0xFF51AFD7ED558CCD
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let last: u64 = 0
+    while i < t.len() {
+        last = (last << 8) | t[i].to_u64()
+        i += 1
+    }
+    h = (h ^ last) * 0xC4CEB9FE1A85EC53
+    h = h ^ (h >> 29)
+    h = h * 0xFF51AFD7ED558CCD
+    h | 1
+}
+
+/// One placed glyph. `x` is from the start of the text, `y` up from the baseline.
+@derive(Copy)
+pub struct Glyph {
+    pub id: u32
+    pub face: u32                // which font, size and style it came from; NONE (all ones) draws a box
+    pub at: u32                  // byte offset of its first character; several glyphs may share one
+    pub x: f32
+    pub y: f32
+    pub adv: f32                 // kerning and spacing included
+}
+
+trait Sink {
+    fn glyph(mut s: Self, g: Glyph);
+}
+
+struct WidthOnly {}
+impl Sink for WidthOnly { fn glyph(mut _s: WidthOnly, _g: Glyph) {} }
+
+impl Sink for Vec<Glyph> { fn glyph(mut s: Vec<Glyph>, g: Glyph) { s.push(g) } }
+
+/// Shapes `text`, adds its glyphs to `out` in text order and answers the width.
+pub fn Fonts.shape(mut f: Fonts, id: u32, text: [u8], mut out: Vec<Glyph>) -> f32 {
+    f.missed = false
+    f.walk(id.to_u64(), text, mut out)
+}
+
+struct Edges {
+    to: Vec<f32> = []
+    marks: Vec<u32> = []
+}
+impl Sink for Edges {
+    fn glyph(mut s: Edges, g: Glyph) {
+        s.marks.push(g.at)
+        s.to.push(g.x)
+    }
+}
+
+/// Where each byte of `text` starts: `out[i]` is the x before byte `i`, and `out[text.len()]` the
+/// full width. A ligature is shared out evenly among its characters. For line breaking, selection
+/// and hit testing.
+pub fn Fonts.advances(mut f: Fonts, id: u32, text: [u8], mut out: Vec<f32>) {
+    out.clear()
+    let e = Edges {}
+    f.missed = false
+    let width = f.walk(id.to_u64(), text, mut e)
+    let n = text.len()
+    let k: u64 = 0
+    // Glyphs come in text order, since nothing here reorders them.
+    while k < e.marks.len() {
+        let from = e.marks[k].to_u64()
+        let x = e.to[k]
+        let j = k + 1
+        while j < e.marks.len() && e.marks[j].to_u64() <= from { j += 1 }
+        let to = if j < e.marks.len() { e.marks[j].to_u64() } else { n }
+        let x1 = if j < e.marks.len() { e.to[j] } else { width }
+        let chars: u64 = 0
+        for i in from..to { if (text[i] & 0xC0) != 0x80 { chars += 1 } }
+        let seen: u64 = 0
+        while out.len() < from { out.push(x) }
+        for i in from..to {
+            if (text[i] & 0xC0) != 0x80 { seen += 1 }
+            out.push(if chars > 1 { x + (x1 - x) * (seen - 1).to_f32() / chars.to_f32() } else { x })
+        }
+        k = j
+    }
+    while out.len() < n + 1 { out.push(width) }
+}
+
+// Shapes `text` stretch by stretch, hands every glyph to `sink` and answers the width.
+priv fn Fonts.walk<S: Sink>(mut f: Fonts, id: u64, text: [u8], mut sink: S) -> f32 {
+    f.stack_up(id)
+    let size = f.fonts[id].desc.size
+    let spacing = f.fonts[id].desc.letter_spacing
+    let words = f.fonts[id].desc.word_spacing
+    let ligs = spacing == 0.0 && f.fonts[id].desc.ligatures
+    let pen: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let (to, inst) = f.stretch(id, text, at)
+        if inst == NONE {
+            inst = f.primary(id)
+            if inst == NONE {
+                // Nothing is loaded at all: half an em a character until something is.
+                while at < to {
+                    let (_, n) = decode(text, at)
+                    sink.glyph(Glyph { face: NONE, id: 0, at: at.to_u32(), x: pen, y: 0.0, adv: size / 2.0 })
+                    pen += size / 2.0 + spacing
+                    at += n
+                }
+                continue
+            }
+        }
+        let n: view Inst = f.insts[inst.to_u64()]
+        let face: view Face = f.faces[n.face.to_u64()]
+        let k = size / face.upem
+        let grid: f32 = match f.settings.rounding { .Exact => 0.0, .Fine => k * 64.0, .Whole => k }
+        let own: Option<u64> = .None
+        if f.fonts[id].extra.len() > 0 {
+            for i in 0u64..f.plans.len() { if f.plans[i].0 == id && f.plans[i].1 == n.face { own = .Some(i) } }
+            if own is .None {
+                f.plans.push((id.to_u32(), n.face, ShapePlan.with(face, f.fonts[id].extra)))
+                own = .Some(f.plans.len() - 1)
+            }
+        }
+        if own is .Some(i) { face.shape(text, at, to, n.coords, grid, f.plans[i].2, ligs, true, mut f.buf) } else { face.shape(text, at, to, n.coords, grid, face.plan, ligs, true, mut f.buf) }
+        for i in 0u64..f.buf.gid.len() {
+            let cl = f.buf.cluster[i]
+            let full = f.buf.adv[i] * k
+            if f.buf.adv[i] != 0.0 { full += spacing + n.track * k }
+            if words != 0.0 && (text[cl.to_u64()] == 32 || (text[cl.to_u64()] == 0xC2 && cl + 1 < text.len() && text[cl.to_u64() + 1] == 0xA0)) { full += words }
+            sink.glyph(Glyph { face: inst, id: f.buf.gid[i], at: cl, x: pen + f.buf.dx[i] * k, y: f.buf.dy[i] * k, adv: full })
+            pen += full
+        }
+        if face.color { f.note("color emoji") }
+        at = to
+    }
+    pen
+}
+
+/// What `font-family: monospace` on its own makes of a 16px default size.
+pub const DEFAULT_MONO_SIZE: f32 = 13.0

@@ -1,0 +1,229 @@
+/// Web font containers. WOFF packs each table with zlib; WOFF2 packs them all with Brotli and
+/// stores glyphs in a layout of its own, which is turned back into `glyf` and `loca` here.
+namespace raster
+
+const MAX_FONT: u64 = 64 * 1024 * 1024
+
+/// Reads face `index` of a font in memory: TTF, OTF, TTC, WOFF or WOFF2.
+pub fn Face.from_bytes(d: [u8], index: u64) -> Face fails { BadFont } {
+    let sig = u32_at(d, 0)
+    let t = if sig == 0x774F4646 { woff1(d)? } else if sig == 0x774F4632 { woff2(d)? } else { plain_tables(d, index)? }
+    // Both halves come out of the same set.
+    let outlines = Tables {}
+    for name in OUTLINE_TABLES {
+        let tag = tag_of(name)
+        for i in 0u64..t.tags.len() { if t.tags[i] == tag { outlines.push(tag, std.mem.take(mut t.data[i])) } }
+    }
+    let f = Face.build(mut t)?
+    f.add_outlines(mut outlines)
+    f
+}
+
+priv fn plain_tables(d: [u8], index: u64) -> Tables fails { BadFont } {
+    let .Some(at) = face_offset(d, index) else { fail BadFont { why: "no such face" } }
+    if at >= d.len() { fail BadFont { why: "no such face" } }
+    let t = Tables {}
+    for r in table_dir(d[at..]) {
+        if r.at <= d.len() && r.len <= d.len() - r.at { t.push(r.tag, d[r.at..r.at + r.len].to_vec()) }
+    }
+    if t.tags.len() == 0 { fail BadFont { why: "not a font" } }
+    t
+}
+
+priv fn woff1(d: [u8]) -> Tables fails { BadFont } {
+    let t = Tables {}
+    for i in 0u64..u16_at(d, 12) {
+        let r = 44 + i * 20
+        let at = u32_at(d, r + 4)
+        let packed = u32_at(d, r + 8)
+        let full = u32_at(d, r + 12)
+        if at > d.len() || packed > d.len() - at || full > MAX_FONT { fail BadFont { why: "a table outside the file" } }
+        let body: [u8] = d[at..at + packed]
+        if packed >= full { t.push(u32_at(d, r).to_u32(), body.to_vec()) } else {
+            let plain = std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options { max_out: full }) catch { _ => fail BadFont { why: "bad WOFF data" } }
+            t.push(u32_at(d, r).to_u32(), move plain)
+        }
+    }
+    t
+}
+
+const TAGS2: [str; 63] = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT", "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar", "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop", "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"]
+
+priv fn woff2(d: [u8]) -> Tables fails { BadFont } {
+    if u32_at(d, 4) == 0x74746366 { fail BadFont { why: "a WOFF2 collection" } }
+    let at: u64 = 48
+    let recs: Vec<(u32, u64, bool)> = []     // tag, stored length, changed
+    let total: u64 = 0
+    for _ in 0u64..u16_at(d, 12) {
+        let flags = u8_at(d, at)
+        at += 1
+        let tag: u32 = 0
+        if (flags & 63) == 63 {
+            tag = u32_at(d, at).to_u32()
+            at += 4
+        } else { tag = tag_of(TAGS2[flags & 63]) }
+        let version = flags >> 6
+        let glyphs = tag == 0x676C7966 || tag == 0x6C6F6361
+        let changed = if glyphs { version != 3 } else { version != 0 }
+        let (len, next) = base128(d, at)
+        at = next
+        if changed {
+            let (l, n) = base128(d, at)
+            len = l
+            at = n
+        }
+        total += len
+        recs.push((tag, len, changed))
+    }
+    if total > MAX_FONT || at > d.len() { fail BadFont { why: "bad WOFF2 directory" } }
+    let packed = u32_at(d, 20)
+    if packed > d.len() - at { fail BadFont { why: "bad WOFF2 size" } }
+    let plain = brotli.decompress(d[at..at + packed], total) catch { _ => fail BadFont { why: "bad WOFF2 data" } }
+    let t = Tables {}
+    let p: u64 = 0
+    let hmtx: Vec<u8> = []
+    let hm_count: u64 = 0
+    for (tag, len, changed) in recs {
+        if p > plain.len() || len > plain.len() - p { fail BadFont { why: "short WOFF2 data" } }
+        let body: [u8] = plain.view_of()[p..p + len]
+        p += len
+        if tag == 0x68686561 { hm_count = u16_at(body, 34) }
+        if !changed { t.push(tag, body.to_vec()) } else if tag == 0x676C7966 {
+            let (glyf, loca) = unpack_glyf(body)
+            t.push(tag, move glyf)
+            t.push(0x6C6F6361, move loca)
+        } else if tag == 0x686D7478 { hmtx = body.to_vec() }
+    }
+    if hmtx.len() > 0 {
+        // Only side bearings are left out of the packed form, and nothing here reads them.
+        let out: Vec<u8> = []
+        for i in 0u64..hm_count {
+            out.push(u8_at(hmtx, 1 + i * 2).to_u8())
+            out.push(u8_at(hmtx, 2 + i * 2).to_u8())
+            out.push(0)
+            out.push(0)
+        }
+        t.push(0x686D7478, move out)
+    }
+    // `loca` was rebuilt with long offsets.
+    for i in 0u64..t.tags.len() { if t.tags[i] == 0x68656164 && t.data[i].len() >= 54 && recs_changed(recs) { t.data[i][51] = 1 } }
+    t
+}
+
+priv fn recs_changed(recs: Vec<(u32, u64, bool)>) -> bool {
+    for (tag, _, changed) in recs { if tag == 0x676C7966 { return changed } }
+    false
+}
+
+priv fn base128(d: [u8], from: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let at = from
+    for _ in 0u64..5 {
+        let b = u8_at(d, at)
+        at += 1
+        v = (v << 7) | (b & 127)
+        if (b & 128) == 0 { break }
+    }
+    (v, at)
+}
+
+priv fn short255(d: [u8], at: u64) -> (u64, u64) {
+    let b = u8_at(d, at)
+    if b == 253 { return (u16_at(d, at + 1), at + 3) }
+    if b == 255 { return (u8_at(d, at + 1) + 253, at + 2) }
+    if b == 254 { return (u8_at(d, at + 1) + 506, at + 2) }
+    (b, at + 1)
+}
+
+priv fn put16(mut out: Vec<u8>, v: i64) {
+    let u = v.to_u64()
+    out.push((u >> 8).to_u8())
+    out.push(u.to_u8())
+}
+
+priv fn unpack_glyf(d: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let n = u16_at(d, 4)
+    let contours: u64 = 36
+    let points = contours + u32_at(d, 8)
+    let flags = points + u32_at(d, 12)
+    let coords = flags + u32_at(d, 16)
+    let parts = coords + u32_at(d, 20)
+    let glyf: Vec<u8> = Vec.with_capacity(d.len() * 2)
+    let loca: Vec<u8> = Vec.with_capacity(n * 4 + 4)
+    for g in 0u64..n + 1 {
+        let at = glyf.len()
+        for s in [24u64, 16, 8, 0] { loca.push((at >> s).to_u8()) }
+        if g == n || at > MAX_FONT { continue }
+        let c = i16_at(d, contours + g * 2)
+        if c == 0 { continue }
+        put16(mut glyf, c)
+        for _ in 0u64..8 { glyf.push(0) }
+        if c < 0 {
+            loop {
+                let f = u16_at(d, parts)
+                let len: u64 = 6 + (if (f & 1) != 0 { 2 } else { 0 }) + (if (f & 8) != 0 { 2 } else if (f & 0x40) != 0 { 4 } else if (f & 0x80) != 0 { 8 } else { 0 })
+                for k in 0u64..len { glyf.push(u8_at(d, parts + k).to_u8()) }
+                parts += len
+                if (f & 0x100) != 0 && (f & 0x20) == 0 {
+                    let (size, next) = short255(d, coords)
+                    let _ = size
+                    coords = next
+                }
+                if (f & 0x20) == 0 || parts >= d.len() { break }
+            }
+        } else {
+            let total: u64 = 0
+            for _ in 0u64..c.to_u64() {
+                let (k, next) = short255(d, points)
+                points = next
+                total += k
+                put16(mut glyf, total.to_i64() - 1)
+            }
+            if total > d.len() { continue }
+            put16(mut glyf, 0)
+            let xs: Vec<i64> = Vec.with_capacity(total)
+            let ys: Vec<i64> = Vec.with_capacity(total)
+            for k in 0u64..total {
+                let f = u8_at(d, flags + k)
+                glyf.push(if (f & 128) == 0 { 1 } else { 0 })
+                let (x, y, len) = triplet(d, f & 127, coords)
+                coords += len
+                xs.push(x)
+                ys.push(y)
+            }
+            flags += total
+            for x in xs { put16(mut glyf, x) }
+            for y in ys { put16(mut glyf, y) }
+            let (_, next) = short255(d, coords)
+            coords = next
+        }
+    }
+    (move glyf, move loca)
+}
+
+// One point's step: x, y and how many bytes it took.
+priv fn triplet(d: [u8], f: u64, at: u64) -> (i64, i64, u64) {
+    let b = u8_at(d, at).to_i64()
+    let k = f.to_i64()
+    let x: i64 = 0
+    let y: i64 = 0
+    let len: u64 = 1
+    if f < 10 { y = b + ((k & 14) << 7) } else if f < 20 { x = b + (((k - 10) & 14) << 7) } else if f < 84 {
+        x = 1 + ((k - 20) & 0x30) + (b >> 4)
+        y = 1 + (((k - 20) & 0x0C) << 2) + (b & 15)
+    } else if f < 120 {
+        x = 1 + (((k - 84) / 12) << 8) + b
+        y = 1 + ((((k - 84) % 12) >> 2) << 8) + u8_at(d, at + 1).to_i64()
+        len = 2
+    } else if f < 124 {
+        x = (b << 4) + (u8_at(d, at + 1) >> 4).to_i64()
+        y = ((u8_at(d, at + 1) & 15) << 8).to_i64() + u8_at(d, at + 2).to_i64()
+        len = 3
+    } else {
+        x = u16_at(d, at).to_i64()
+        y = u16_at(d, at + 2).to_i64()
+        len = 4
+    }
+    let sy = if f < 20 { f & 1 } else { (f >> 1) & 1 }
+    (if (f & 1) == 1 { x } else { 0 - x }, if sy == 1 { y } else { 0 - y }, len)
+}

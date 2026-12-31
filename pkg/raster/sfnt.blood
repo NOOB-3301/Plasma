@@ -1,0 +1,490 @@
+/// TrueType and OpenType files: the table directory, metrics, character map, advances and the
+/// variation data that changes advances. Outlines are in `outline.blood`, shaping in `shape.blood`.
+///
+/// Fonts come from web pages, so nothing here trusts an offset: a read outside its table gives 0.
+namespace raster
+
+@inline
+pub fn u8_at(d: [u8], at: u64) -> u64 {
+    if at < d.len() { d[at].to_u64() } else { 0 }
+}
+
+@inline
+pub fn u16_at(d: [u8], at: u64) -> u64 {
+    if at < d.len() && d.len() - at >= 2 { (d[at].to_u64() << 8) | d[at + 1].to_u64() } else { 0 }
+}
+
+@inline
+pub fn i16_at(d: [u8], at: u64) -> i64 { u16_at(d, at).to_i16().to_i64() }
+
+@inline
+pub fn i8_at(d: [u8], at: u64) -> i64 { u8_at(d, at).to_i8().to_i64() }
+
+@inline
+pub fn u24_at(d: [u8], at: u64) -> u64 { (u8_at(d, at) << 16) | u16_at(d, at + 1) }
+
+@inline
+pub fn u32_at(d: [u8], at: u64) -> u64 { (u16_at(d, at) << 16) | u16_at(d, at + 2) }
+
+@inline
+priv fn f2dot14(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() / 16384.0 }
+
+/// "glyf" as the number a table directory holds.
+pub fn tag_of(s: str) -> u32 {
+    let b: [u8] = s
+    let t: u32 = 0
+    for i in 0u64..4 { t = (t << 8) | (if i < b.len() { b[i].to_u32() } else { 32 }) }
+    t
+}
+
+@derive(Copy)
+pub struct TableRec {
+    pub tag: u32
+    pub at: u64
+    pub len: u64
+}
+
+/// What measuring needs. The rest (outlines) loads when something is painted.
+const MEASURE_TABLES: [str; 17] = ["head", "hhea", "maxp", "hmtx", "cmap", "OS/2", "post", "kern", "GSUB", "GPOS", "GDEF", "fvar", "avar", "HVAR", "trak", "COLR", "CBLC"]
+const OUTLINE_TABLES: [str; 5] = ["glyf", "loca", "CFF ", "gvar", "CFF2"]
+
+/// Where face `index` of a file starts, given the file's first bytes. Collections list theirs.
+pub fn face_offset(head: [u8], index: u64) -> Option<u64> {
+    if u32_at(head, 0) == 0x74746366 {
+        if index >= u32_at(head, 8) { return .None }
+        return .Some(u32_at(head, 12 + index * 4))
+    }
+    if index == 0 { .Some(0) } else { .None }
+}
+
+/// The table directory at the start of `d`; offsets are from the start of the file.
+pub fn table_dir(d: [u8]) -> Vec<TableRec> {
+    let out: Vec<TableRec> = []
+    let v = u32_at(d, 0)
+    if v != 0x00010000 && v != 0x4F54544F && v != 0x74727565 { return out }
+    let n = u16_at(d, 4)
+    for i in 0u64..n {
+        let r = 12 + i * 16
+        if r + 16 > d.len() { break }
+        out.push(TableRec { tag: u32_at(d, r).to_u32(), at: u32_at(d, r + 8), len: u32_at(d, r + 12) })
+    }
+    out
+}
+
+/// Tables on their way into a `Face`.
+pub struct Tables {
+    pub tags: Vec<u32> = []
+    pub data: Vec<Vec<u8>> = []
+}
+
+pub fn Tables.push(mut t: Tables, tag: u32, move data: Vec<u8>) {
+    t.tags.push(tag)
+    t.data.push(move data)
+}
+
+priv fn Tables.take(mut t: Tables, name: str) -> Vec<u8> {
+    let tag = tag_of(name)
+    for i in 0u64..t.tags.len() {
+        if t.tags[i] == tag { return std.mem.take(mut t.data[i]) }
+    }
+    []
+}
+
+@derive(Copy)
+pub struct Axis {
+    pub tag: u32
+    pub lo: f32
+    pub def: f32
+    pub hi: f32
+}
+
+/// One face, ready to measure. Lengths are in font units unless they say otherwise.
+pub struct Face {
+    pub upem: f32
+    pub glyphs: u64
+    pub ascent: f32
+    pub descent: f32          // positive below the baseline
+    pub gap: f32
+    pub x_height: f32
+    pub cap_height: f32
+    pub avg_char: f32
+    pub max_char: f32         // the width of the box that holds every glyph
+    pub underline_at: f32     // from the baseline up to the line's middle, usually negative
+    pub underline_size: f32
+    pub strike_at: f32
+    pub strike_size: f32
+    pub weight: u32
+    pub italic: bool
+    pub color: bool           // its glyphs are pictures this package can't draw
+    pub axes: Vec<Axis>
+    ascii: Vec<u16>
+    hmtx: Vec<u8>
+    hm_count: u64
+    cmap: Vec<u8>
+    cmap_at: u64
+    cmap_symbol: bool
+    kern: Vec<u8>
+    gsub: Vec<u8>
+    gpos: Vec<u8>
+    gdef: Vec<u8>
+    avar: Vec<u8>
+    hvar: Vec<u8>
+    trak: Vec<u8>
+    loca_long: bool
+    glyf: Vec<u8> = []
+    loca: Vec<u8> = []
+    cff: Vec<u8> = []
+    gvar: Vec<u8> = []
+    cff_info: CffInfo = CffInfo {}
+    pub outlines: bool = false
+    plan: ShapePlan = ShapePlan {}
+}
+
+pub struct BadFont { pub why: str }
+
+pub fn Face.build(mut t: Tables) -> Face fails { BadFont } {
+    let head = t.take("head")
+    let hhea = t.take("hhea")
+    let maxp = t.take("maxp")
+    let os2 = t.take("OS/2")
+    let post = t.take("post")
+    let cmap = t.take("cmap")
+    let hmtx = t.take("hmtx")
+    if head.len() < 54 || hhea.len() < 36 || maxp.len() < 6 { fail BadFont { why: "a needed table is missing" } }
+    let upem = u16_at(head, 18)
+    if upem < 16 { fail BadFont { why: "units per em" } }
+    let v = if os2.len() >= 78 { u16_at(os2, 0) } else { 0xFFFF }
+    let has_os2 = v != 0xFFFF
+    let sel = if has_os2 { u16_at(os2, 62) } else { 0 }
+    let asc = i16_at(hhea, 4)
+    let desc = 0 - i16_at(hhea, 6)
+    let gap = i16_at(hhea, 8)
+    if has_os2 && ((sel & 128) != 0 || (asc == 0 && desc == 0)) {
+        asc = i16_at(os2, 68)
+        desc = 0 - i16_at(os2, 70)
+        gap = i16_at(os2, 72)
+        if asc == 0 && desc == 0 {
+            asc = u16_at(os2, 74).to_i64()
+            desc = u16_at(os2, 76).to_i64()
+            gap = 0
+        }
+    }
+    let (cmap_at, symbol) = cmap_pick(cmap)
+    let f = Face {
+        upem: upem.to_f32(),
+        glyphs: u16_at(maxp, 4),
+        ascent: asc.to_f32(),
+        descent: desc.to_f32(),
+        gap: gap.to_f32(),
+        x_height: if has_os2 && v >= 2 { i16_at(os2, 86).to_f32() } else { 0.0 },
+        cap_height: if has_os2 && v >= 2 { i16_at(os2, 88).to_f32() } else { 0.0 },
+        avg_char: if has_os2 { i16_at(os2, 2).to_f32() } else { 0.0 },
+        max_char: (i16_at(head, 40) - i16_at(head, 36)).to_f32(),
+        underline_at: i16_at(post, 8).to_f32(),
+        underline_size: i16_at(post, 10).to_f32(),
+        strike_at: if has_os2 { i16_at(os2, 28).to_f32() } else { 0.0 },
+        strike_size: if has_os2 { i16_at(os2, 26).to_f32() } else { 0.0 },
+        weight: if has_os2 { u16_at(os2, 4).to_u32() } else if (u16_at(head, 44) & 1) != 0 { 700 } else { 400 },
+        italic: (sel & 1) != 0 || (u16_at(head, 44) & 2) != 0,
+        color: t.take("COLR").len() + t.take("CBLC").len() > 0,
+        axes: read_axes(t.take("fvar")),
+        ascii: [],
+        hmtx: move hmtx,
+        hm_count: u16_at(hhea, 34),
+        cmap: move cmap,
+        cmap_at,
+        cmap_symbol: symbol,
+        kern: t.take("kern"),
+        gsub: t.take("GSUB"),
+        gpos: t.take("GPOS"),
+        gdef: t.take("GDEF"),
+        avar: t.take("avar"),
+        hvar: t.take("HVAR"),
+        trak: t.take("trak"),
+        loca_long: i16_at(head, 50) != 0,
+    }
+    for c in 0u32..128 {
+        let g = cmap_find(f, c)
+        f.ascii.push(g.to_u16())
+    }
+    f.plan = ShapePlan.new(f)
+    f
+}
+
+/// Adds the tables outlines come from.
+pub fn Face.add_outlines(mut f: Face, mut t: Tables) {
+    f.glyf = t.take("glyf")
+    f.loca = t.take("loca")
+    f.cff = t.take("CFF ")
+    f.gvar = t.take("gvar")
+    f.cff_info = CffInfo.read(f.cff)
+    f.outlines = true
+}
+
+priv fn read_axes(fvar: Vec<u8>) -> Vec<Axis> {
+    let out: Vec<Axis> = []
+    let at = u16_at(fvar, 4)
+    let size = u16_at(fvar, 10)
+    for i in 0u64..u16_at(fvar, 8) {
+        let r = at + i * size
+        if r + 20 > fvar.len() { break }
+        out.push(Axis {
+            tag: u32_at(fvar, r).to_u32(),
+            lo: fixed_at(fvar, r + 4),
+            def: fixed_at(fvar, r + 8),
+            hi: fixed_at(fvar, r + 12),
+        })
+    }
+    out
+}
+
+priv fn fixed_at(d: [u8], at: u64) -> f32 { u32_at(d, at).to_i32().to_f32() / 65536.0 }
+
+// The best Unicode subtable, or a symbol one, whose letters live at U+F000.
+priv fn cmap_pick(d: Vec<u8>) -> (u64, bool) {
+    let best: u64 = 0
+    let best_at: u64 = 0
+    for i in 0u64..u16_at(d, 2) {
+        let r = 4 + i * 8
+        if r + 8 > d.len() { break }
+        let p = u16_at(d, r)
+        let e = u16_at(d, r + 2)
+        let at = u32_at(d, r + 4)
+        let form = u16_at(d, at)
+        let good = form == 0 || form == 4 || form == 6 || form == 10 || form == 12 || form == 13
+        if !good { continue }
+        let score: u64 = if p == 3 && e == 10 { 6 } else if p == 0 && e >= 4 && e != 5 { 5 } else if p == 3 && e == 1 { 4 } else if p == 0 && e != 5 { 3 } else if p == 3 && e == 0 { 2 } else if p == 1 && e == 0 { 1 } else { 0 }
+        if score > best {
+            best = score
+            best_at = at
+        }
+    }
+    (best_at, best == 2)
+}
+
+priv fn cmap_find(f: Face, c: u32) -> u64 {
+    if f.cmap_at == 0 { return 0 }
+    let g = cmap_lookup(f.cmap, f.cmap_at, c.to_u64())
+    if g == 0 && f.cmap_symbol && c < 256 { return cmap_lookup(f.cmap, f.cmap_at, 0xF000 + c.to_u64()) }
+    if g < f.glyphs { g } else { 0 }
+}
+
+priv fn cmap_lookup(d: [u8], at: u64, c: u64) -> u64 {
+    let form = u16_at(d, at)
+    if form == 4 {
+        if c > 0xFFFF { return 0 }
+        let segs = u16_at(d, at + 6) / 2
+        let lo: u64 = 0
+        let hi = segs
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if u16_at(d, at + 14 + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= segs { return 0 }
+        let start = u16_at(d, at + 16 + segs * 2 + lo * 2)
+        if c < start { return 0 }
+        let delta = u16_at(d, at + 16 + segs * 4 + lo * 2)
+        let ro_at = at + 16 + segs * 6 + lo * 2
+        let ro = u16_at(d, ro_at)
+        if ro == 0 { return (c + delta) & 0xFFFF }
+        let g = u16_at(d, ro_at + ro + (c - start) * 2)
+        return if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+    }
+    if form == 12 || form == 13 {
+        let lo: u64 = 0
+        let hi = u32_at(d, at + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = at + 16 + mid * 12
+            if c < u32_at(d, r) { hi = mid } else if c > u32_at(d, r + 4) { lo = mid + 1 } else {
+                let g = u32_at(d, r + 8)
+                return if form == 12 { g + (c - u32_at(d, r)) } else { g }
+            }
+        }
+        return 0
+    }
+    if form == 6 {
+        let first = u16_at(d, at + 6)
+        return if c >= first && c - first < u16_at(d, at + 8) { u16_at(d, at + 10 + (c - first) * 2) } else { 0 }
+    }
+    if form == 10 {
+        let first = u32_at(d, at + 12)
+        return if c >= first && c - first < u32_at(d, at + 16) { u16_at(d, at + 20 + (c - first) * 2) } else { 0 }
+    }
+    if form == 0 { return if c < 256 { u8_at(d, at + 6 + c) } else { 0 } }
+    0
+}
+
+/// The glyph for a character, or 0.
+@inline
+pub fn Face.glyph(f: Face, c: u32) -> u32 {
+    if c < 128 { f.ascii[c.to_u64()].to_u32() } else { cmap_find(f, c).to_u32() }
+}
+
+/// The advance in font units, at the given variation position (empty for the default one).
+pub fn Face.advance(f: Face, g: u32, coords: [f32]) -> f32 {
+    if f.hm_count == 0 { return f.upem }
+    let i = if g < f.hm_count { g.to_u64() } else { f.hm_count - 1 }
+    let a = u16_at(f.hmtx, i * 4).to_f32()
+    if coords.len() == 0 || f.hvar.len() == 0 { return a }
+    a + hvar_delta(f.hvar, g.to_u64(), coords)
+}
+
+priv fn hvar_delta(d: [u8], g: u64, coords: [f32]) -> f32 {
+    let store = u32_at(d, 4)
+    let map = u32_at(d, 8)
+    let outer: u64 = 0
+    let inner = g
+    if map != 0 {
+        let (o, i) = delta_index(d, map, g)
+        outer = o
+        inner = i
+    }
+    store_delta(d, store, outer, inner, coords)
+}
+
+priv fn delta_index(d: [u8], at: u64, i: u64) -> (u64, u64) {
+    let long = u8_at(d, at) == 1
+    let form = u8_at(d, at + 1)
+    let n = if long { u32_at(d, at + 2) } else { u16_at(d, at + 2) }
+    if n == 0 { return (0, i) }
+    let k = if i < n { i } else { n - 1 }
+    let size = ((form >> 4) & 3) + 1
+    let from = at + (if long { 6 } else { 4 }) + k * size
+    let e: u64 = 0
+    for b in 0u64..size { e = (e << 8) | u8_at(d, from + b) }
+    let bits = (form & 15) + 1
+    (e >> bits, e & ((1u64 << bits) - 1))
+}
+
+// An item variation store's value for one item.
+priv fn store_delta(d: [u8], store: u64, outer: u64, inner: u64, coords: [f32]) -> f32 {
+    if outer >= u16_at(d, store + 6) { return 0.0 }
+    let data = store + u32_at(d, store + 8 + outer * 4)
+    let regions = store + u32_at(d, store + 2)
+    let axes = u16_at(d, regions)
+    if inner >= u16_at(d, data) { return 0.0 }
+    let word = u16_at(d, data + 2)
+    let long = (word & 0x8000) != 0
+    let words = word & 0x7FFF
+    let n = u16_at(d, data + 4)
+    if words > n { return 0.0 }
+    let big: u64 = if long { 4 } else { 2 }
+    let small: u64 = if long { 2 } else { 1 }
+    let row = data + 6 + n * 2 + inner * (words * big + (n - words) * small)
+    let sum: f32 = 0.0
+    for i in 0u64..n {
+        let v: f32 = if i < words {
+            if long { u32_at(d, row + i * 4).to_i32().to_f32() } else { i16_at(d, row + i * 2).to_f32() }
+        } else {
+            let at = row + words * big + (i - words) * small
+            if long { i16_at(d, at).to_f32() } else { i8_at(d, at).to_f32() }
+        }
+        if v == 0.0 { continue }
+        let r = regions + 4 + u16_at(d, data + 6 + i * 2) * axes * 6
+        let s: f32 = 1.0
+        for a in 0u64..axes {
+            let c: f32 = if a < coords.len() { coords[a] } else { 0.0 }
+            s *= axis_scale(f2dot14(d, r + a * 6), f2dot14(d, r + a * 6 + 2), f2dot14(d, r + a * 6 + 4), c)
+        }
+        sum += v * s
+    }
+    sum
+}
+
+// How strongly a variation region applies at coordinate `c` on one axis.
+priv fn axis_scale(lo: f32, peak: f32, hi: f32, c: f32) -> f32 {
+    if peak == 0.0 || lo > peak || peak > hi || (lo < 0.0 && hi > 0.0) { return 1.0 }
+    if c == peak { return 1.0 }
+    if c <= lo || c >= hi { return 0.0 }
+    if c < peak { (c - lo) / (peak - lo) } else { (hi - c) / (hi - peak) }
+}
+
+/// Turns axis values (in `f.axes` order) into the -1..1 scale the variation tables use.
+pub fn Face.normalize(f: Face, values: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 8
+    for i in 0u64..f.axes.len() {
+        let a = f.axes[i]
+        let v = if i < values.len() { values[i] } else { a.def }
+        let v = if v < a.lo { a.lo } else if v > a.hi { a.hi } else { v }
+        let n: f32 = if v < a.def && a.def > a.lo { (v - a.def) / (a.def - a.lo) } else if v > a.def && a.hi > a.def { (v - a.def) / (a.hi - a.def) } else { 0.0 }
+        if f.avar.len() > 8 {
+            let count = u16_at(f.avar, at)
+            for k in 1u64..count {
+                let x1 = f2dot14(f.avar, at + 2 + k * 4)
+                if n <= x1 {
+                    let x0 = f2dot14(f.avar, at + k * 4 - 2)
+                    let y0 = f2dot14(f.avar, at + k * 4)
+                    let y1 = f2dot14(f.avar, at + 4 + k * 4)
+                    if x1 > x0 { n = y0 + (y1 - y0) * (n - x0) / (x1 - x0) }
+                    break
+                }
+            }
+            at += 2 + count * 4
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// Apple's per-size letter spacing in font units, from the `trak` table's normal track.
+pub fn Face.tracking(f: Face, size: f32) -> f32 {
+    let d: [u8] = f.trak
+    if d.len() < 12 { return 0.0 }
+    let h = u16_at(d, 6)
+    if h == 0 { return 0.0 }
+    let tracks = u16_at(d, h)
+    let sizes = u16_at(d, h + 2)
+    let size_at = u32_at(d, h + 4)
+    for t in 0u64..tracks {
+        let r = h + 8 + t * 8
+        if u32_at(d, r) != 0 || sizes == 0 { continue }
+        let vals = u16_at(d, r + 6)
+        let k: u64 = 0
+        while k < sizes && fixed_at(d, size_at + k * 4) < size { k += 1 }
+        if k == 0 { return i16_at(d, vals).to_f32() }
+        if k == sizes { return i16_at(d, vals + (sizes - 1) * 2).to_f32() }
+        let s0 = fixed_at(d, size_at + (k - 1) * 4)
+        let s1 = fixed_at(d, size_at + k * 4)
+        let v0 = i16_at(d, vals + (k - 1) * 2).to_f32()
+        let v1 = i16_at(d, vals + k * 2).to_f32()
+        return if s1 > s0 { v0 + (v1 - v0) * (size - s0) / (s1 - s0) } else { v0 }
+    }
+    0.0
+}
+
+/// A name from the `name` table: 1 family, 4 full name, 6 PostScript name, 16 the family as people
+/// say it ("Inter" rather than "Inter ExtraLight").
+pub fn font_name(d: [u8], id: u64) -> str {
+    let store = u16_at(d, 4)
+    let best: u64 = 0
+    let at: u64 = 0
+    let len: u64 = 0
+    for i in 0u64..u16_at(d, 2) {
+        let r = 6 + i * 12
+        if r + 12 > d.len() { break }
+        if u16_at(d, r + 6) != id { continue }
+        let p = u16_at(d, r)
+        let lang = u16_at(d, r + 4)
+        let score: u64 = if p == 3 && lang == 0x409 { 4 } else if p == 0 { 3 } else if p == 1 && lang == 0 { 2 } else if p == 3 { 1 } else { 0 }
+        if score > best {
+            best = score
+            len = u16_at(d, r + 8)
+            at = store + u16_at(d, r + 10)
+        }
+    }
+    let out = ""
+    if best == 0 || at + len > d.len() { return out }
+    if best == 2 {
+        for i in 0u64..len { if d[at + i] >= 32 && d[at + i] < 127 { std.text.push_char(mut out, std.text.Char(d[at + i].to_u32())) } }
+    } else {
+        let i: u64 = 0
+        while i + 1 < len {
+            let c = u16_at(d, at + i)
+            if c >= 32 && (c < 0xD800 || c > 0xDFFF) { std.text.push_char(mut out, std.text.Char(c.to_u32())) }
+            i += 2
+        }
+    }
+    out
+}

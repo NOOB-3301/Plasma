@@ -1,0 +1,280 @@
+/// Finding the fonts on this computer and reading them. The list is kept in a small file in the
+/// user's cache directory and rebuilt when a font directory changes.
+namespace raster
+
+const CACHE_HEAD: str = "plasma fonts 1"
+
+priv fn roots(mac: bool) -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if mac { return ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
+    ["/usr/share/fonts", "/usr/local/share/fonts", "$home/.fonts", "$home/.local/share/fonts"]
+}
+
+/// Learns which fonts there are. Reading the kept list takes well under a millisecond; the first
+/// run looks into every font file, a few milliseconds per hundred files.
+pub fn Fonts.open(mut f: Fonts) needs { std.sys.Fs, std.sys.Env } {
+    let path = if std.sys.cache_dir() is .Some(dir) { "$dir/plasma/fonts" } else { "" }
+    if !path.is_empty() && read_cache(path) is .Some((files, entries)) {
+        f.add_entries(files.clone(), entries.clone())
+        return
+    }
+    let dirs: Vec<(str, i64)> = []
+    let files: Vec<str> = []
+    for r in roots(f.settings.mac) { scan_dir(r, 0, mut dirs, mut files) }
+    files.sort()
+    let entries: Vec<Entry> = []
+    let good: Vec<str> = []
+    for p in files {
+        let before = entries.len()
+        try { index_file(p, good.len().to_u32(), mut entries)? } catch { std.sys.IoError { .. } => {} }
+        if entries.len() > before { good.push(p.clone()) }
+    }
+    if !path.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+            std.sys.Fs.write_atomic(path, write_cache(roots(f.settings.mac), dirs, good, entries))?
+        } catch { std.sys.IoError { .. } => {} }   // without the file, the next start scans again
+    }
+    f.add_entries(move good, move entries)
+}
+
+priv fn scan_dir(dir: str, depth: u64, mut dirs: Vec<(str, i64)>, mut files: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let list = std.sys.Fs.list(dir) catch { _ => return }
+    dirs.push((dir.clone(), mtime(dir)))
+    for e in list {
+        let p = "$dir/${e.name}"
+        let kind = e.kind
+        if kind is .Symlink {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { _ => continue }
+            kind = st.kind
+        }
+        if kind is .Dir { scan_dir(p, depth + 1, mut dirs, mut files) } else {
+            let low = std.text.ascii_lower_str(e.name)
+            if low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".ttc") || low.ends_with(".otc") { files.push(p) }
+        }
+    }
+}
+
+priv fn mtime(dir: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { _ => return 0 }
+    st.modified.ns
+}
+
+priv fn read_part(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let _ = std.sys.Fs.read_at(fd, at, len, mut b)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn index_file(path: str, file: u32, mut out: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_part(fd, 0, 4096)?
+    let faces: u64 = if u32_at(head, 0) == 0x74746366 { std.num.min(u32_at(head, 8), 64) } else { 1 }
+    for i in 0u64..faces {
+        let .Some(at) = face_offset(head, i) else { continue }
+        let far: Vec<u8> = []
+        if at + 12 + 64 * 16 > head.len() { far = read_part(fd, at, 12 + 64 * 16)? }
+        let dir = if far.len() > 0 { table_dir(far) } else { table_dir(head.view_of()[at..]) }
+        let names: Vec<u8> = []
+        let os2: Vec<u8> = []
+        let fvar: Vec<u8> = []
+        let mac_style: u64 = 0
+        for r in dir {
+            if r.len > 1_000_000 { continue }
+            if r.tag == 0x6E616D65 { names = read_part(fd, r.at, r.len)? }
+            if r.tag == 0x4F532F32 { os2 = read_part(fd, r.at, r.len)? }
+            if r.tag == 0x66766172 { fvar = read_part(fd, r.at, r.len)? }
+            if r.tag == 0x68656164 && os2.len() == 0 { mac_style = u16_at(read_part(fd, r.at, 54)?, 44) }
+        }
+        let short = std.text.lower(font_name(names, 1))
+        let long = std.text.lower(font_name(names, 16))
+        if long.is_empty() { long = short.clone() }
+        if long.is_empty() { continue }
+        let weight = if os2.len() >= 64 { u16_at(os2, 4).to_u32() } else if (mac_style & 1) != 0 { 700 } else { 400 }
+        if weight < 10 { weight *= 100 }
+        let e = Entry {
+            alt: if short == long { "" } else { move short },
+            family: move long,
+            full: std.text.lower(font_name(names, 4)),
+            weight,
+            width: if os2.len() >= 64 && u16_at(os2, 6) > 0 { u16_at(os2, 6).to_u32() } else { 5 },
+            italic: if os2.len() >= 64 { (u16_at(os2, 62) & 0x201) != 0 } else { (mac_style & 2) != 0 },
+            file,
+            face: i.to_u32(),
+            cover: [(u32_at(os2, 46) << 32) | u32_at(os2, 42), (u32_at(os2, 54) << 32) | u32_at(os2, 50)],
+        }
+        for a in read_axes(fvar) {
+            if a.tag == 0x77676874 {
+                e.weight = a.lo.to_u32()
+                e.weight_max = a.hi.to_u32()
+            }
+        }
+        out.push(move e)
+    }
+}
+
+priv fn write_cache(tops: Vec<str>, dirs: Vec<(str, i64)>, files: Vec<str>, entries: Vec<Entry>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("$CACHE_HEAD\n")
+    // Roots that don't exist are listed with 0, so a new ~/.fonts is noticed.
+    for t in tops {
+        let there = false
+        for (d, _) in dirs { if d == t { there = true } }
+        if !there { b.push_str("d\t0\t$t\n") }
+    }
+    for (d, m) in dirs { b.push_str("d\t$m\t$d\n") }
+    for p in files { b.push_str("f\t$p\n") }
+    for e in entries {
+        b.push_str("e\t${e.family}\t${e.alt}\t${e.full}\t${e.weight}\t${e.weight_max}\t${e.width}\t${if e.italic { 1u64 } else { 0 }}\t${e.file}\t${e.face}\t${e.cover[0]}\t${e.cover[1]}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_cache(path: str) -> Option<(Vec<str>, Vec<Entry>)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let files: Vec<str> = []
+    let entries: Vec<Entry> = []
+    let first = true
+    for line in text.lines() {
+        if first {
+            if line != CACHE_HEAD { return .None }
+            first = false
+            continue
+        }
+        let p = line.split("\t")
+        if p.len() == 3 && p[0] == "d" {
+            if "${mtime(p[2])}" != p[1] { return .None }
+        } else if p.len() == 2 && p[0] == "f" { files.push(p[1].clone()) } else if p.len() == 12 && p[0] == "e" {
+            let n: Vec<u64> = []
+            for i in 4u64..12 { n.push(std.num.parse_u64(p[i]) ?? 0) }
+            if n[4] >= files.len() { return .None }
+            entries.push(Entry {
+                family: p[1].clone(), alt: p[2].clone(), full: p[3].clone(),
+                weight: n[0].to_u32(), weight_max: n[1].to_u32(), width: n[2].to_u32(), italic: n[3] == 1,
+                file: n[4].to_u32(), face: n[5].to_u32(), cover: [n[6], n[7]],
+            })
+        } else { return .None }
+    }
+    if entries.len() == 0 { .None } else { .Some((move files, move entries)) }
+}
+
+priv fn read_tables(path: str, face: u64, names: [str]) -> Tables needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tables {}
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_part(fd, 0, 4096)?
+    let .Some(at) = face_offset(head, face) else { return t }
+    let dir = table_dir(read_part(fd, at, 12 + 64 * 16)?)
+    for name in names {
+        let tag = tag_of(name)
+        for r in dir {
+            if r.tag != tag || r.len > MAX_TABLE { continue }
+            // Of a picture font only its presence matters.
+            let want = if tag == 0x434F4C52 || tag == 0x43424C43 { 4 } else { r.len }
+            t.push(tag, read_part(fd, r.at, want)?)
+        }
+    }
+    t
+}
+
+const MAX_TABLE: u64 = 256 * 1024 * 1024
+
+priv fn Fonts.load_entry(mut f: Fonts, e: u32) needs { std.sys.Fs } {
+    let i = e.to_u64()
+    if f.loaded[i] != NONE { return }
+    f.loaded[i] = FAILED
+    let file = f.files[f.entries[i].file.to_u64()].clone()
+    try {
+        let t = read_tables(file, f.entries[i].face.to_u64(), MEASURE_TABLES)?
+        let face = Face.build(mut t)?
+        if face.weight < 10 { face.weight *= 100 }
+        f.faces.push(move face)
+        f.sources.push(e)
+        f.loaded[i] = (f.faces.len() - 1).to_u32()
+    } catch {
+        std.sys.IoError { .. } => f.note("font file $file"),
+        BadFont { why } => f.note("font file $file ($why)"),
+    }
+}
+
+/// Loads what measuring found missing. True when it did something: measure again.
+/// Call it in a loop with layout until it answers false; two rounds are the usual most.
+pub fn Fonts.load(mut f: Fonts) -> bool needs { std.sys.Fs } {
+    if !f.needs_load() { return false }
+    let list = std.mem.take(mut f.wanted)
+    for e in list { f.load_entry(e) }
+    let chars = std.mem.take(mut f.wanted_chars)
+    for w in chars {
+        let key = fallback_key(w.c, w.bold, w.italic)
+        if f.fallback.contains(key) { continue }
+        let found = f.find_char(w)
+        f.fallback.insert(key, found)
+    }
+    f.missed = false
+    f.fresh_metrics()
+    true
+}
+
+/// Loads the outlines of every font in use. Call before painting.
+pub fn Fonts.load_outlines(mut f: Fonts) needs { std.sys.Fs } {
+    for i in 0u64..f.faces.len() {
+        if f.faces[i].outlines { continue }
+        let e: view Entry = f.entries[f.sources[i].to_u64()]
+        let t = read_tables(f.files[e.file.to_u64()], e.face.to_u64(), OUTLINE_TABLES) catch { _ => Tables {} }
+        f.faces[i].add_outlines(mut t)
+    }
+}
+
+// Where to look for a character no listed font has, best first. The rest follow, bitmap-like
+// last resorts at the very end.
+const SPARES: [str; 26] = ["dejavu sans", "loma", "wenquanyi zen hei", "noto sans", "noto sans cjk sc", "noto sans cjk jp", "ipagothic", "helvetica neue", "helvetica", "pingfang sc", "hiragino sans", "apple sd gothic neo", "arial unicode ms", "apple symbols", "stixgeneral", "freesans", "freeserif", "freemono", "opensymbol", "dejavu serif", "liberation sans", "liberation serif", "geeza pro", "arial hebrew", "thonburi", "lucida grande"]
+
+priv fn Fonts.find_char(mut f: Fonts, w: Fallback) -> u32 needs { std.sys.Fs } {
+    let tried: Vec<str> = []
+    if is_emoji(w.c) {
+        for n in ["noto color emoji", "apple color emoji"] {
+            if f.try_family(n, w) is .Some(e) { return e }
+        }
+    }
+    for n in SPARES {
+        if f.try_family(n, w) is .Some(e) { return e }
+        tried.push(n.clone())
+    }
+    for last in [false, true] {
+        for i in 0u64..f.entries.len() {
+            let n = f.entries[i].family.clone()
+            let rough = n.starts_with("unifont") || n.starts_with("lastresort") || n.starts_with(".lastresort") || n.contains("emoji")
+            if rough != last || tried.contains(n) { continue }
+            if f.try_family(n, w) is .Some(e) { return e }
+            tried.push(move n)
+        }
+    }
+    NONE
+}
+
+priv fn Fonts.try_family(mut f: Fonts, family: str, w: Fallback) -> Option<u32> needs { std.sys.Fs } {
+    let .Some(e) = f.match_entry(family, if w.bold { 700 } else { 400 }, w.italic) else { return .None }
+    let bit = range_bit(w.c)
+    let cover = f.entries[e.to_u64()].cover
+    // The OS/2 bits save reading a font that says it hasn't the script. Not every font sets them.
+    if bit < 128 && (cover[0] | cover[1]) != 0 && (cover[bit / 64] >> (bit % 64)) & 1 == 0 { return .None }
+    let was = f.loaded[e.to_u64()]
+    f.load_entry(e)
+    let face = f.loaded[e.to_u64()]
+    if face == FAILED { return .None }
+    if f.faces[face.to_u64()].glyph(w.c) != 0 { return .Some(e) }
+    if was == NONE && face.to_u64() == f.faces.len() - 1 {
+        // Don't keep a font nobody uses.
+        let _ = try f.faces.pop()
+        let _ = try f.sources.pop()
+        f.loaded[e.to_u64()] = NONE
+    }
+    .None
+}
+
+// The OS/2 Unicode range bit for the scripts where asking first pays, or 128 for "just look".
+priv fn range_bit(c: u32) -> u64 {
+    if c >= 0x0590 && c < 0x0600 { 11 } else if c >= 0x0600 && c < 0x0700 { 13 } else if c >= 0x0900 && c < 0x0980 { 15 } else if c >= 0x0E00 && c < 0x0E80 { 24 } else if c >= 0x1100 && c < 0x1200 { 28 } else if c >= 0x3040 && c < 0x30A0 { 49 } else if c >= 0x30A0 && c < 0x3100 { 50 } else if c >= 0x4E00 && c < 0xA000 { 59 } else if c >= 0xAC00 && c < 0xD7B0 { 56 } else { 128 }
+}

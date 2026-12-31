@@ -1,0 +1,29 @@
+/// `blood bench -k raster` numbers for the hot paths.
+namespace raster
+
+const WORDS: [str; 12] = ["Dashboard", "settings", "the", "account", "Invite", "members", "of", "workspace", "to", "Upgrade", "$24.00", "2024-06-01"]
+
+pub fn time_measure() -> str needs { std.sys.Fs, std.sys.Env } {
+    let t0 = std.perf.now_ns()
+    let f = Fonts.new(Settings.host())
+    f.open()
+    let t1 = std.perf.now_ns()
+    let id = f.font_with(FontDesc { families: ["system-ui", "sans-serif"] })
+    let _ = f.metrics(id)
+    let _ = f.load()
+    let _ = f.metrics(id)
+    let t2 = std.perf.now_ns()
+    let sum: f32 = 0.0
+    let n: u64 = 0
+    for size in 10u64..60 {
+        let i = f.font_with(FontDesc { families: ["sans-serif"], size: size.to_f32() })
+        for w in WORDS {
+            sum += f.measure(i, w)
+            n += 1
+        }
+    }
+    let t3 = std.perf.now_ns()
+    for _ in 0u64..10_000 { for w in WORDS { sum += f.measure(id, w) } }
+    let t4 = std.perf.now_ns()
+    "open ${(t1 - t0) / 1000}us, load ${(t2 - t1) / 1000}us, new word ${(t3 - t2) / n}ns, known word ${(t4 - t3) / 120_000}ns (${sum > 0.0})"
+}
