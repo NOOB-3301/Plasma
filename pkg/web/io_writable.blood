@@ -198,7 +198,7 @@ priv fn wc_advance(mut rt: js.Rt, c: u64) {
 }
 pub fn drop_first(mut rt: js.Rt, l: u64) {
     let n: u64 = len_of(rt, l)
-    for i in 1..n { let x: u64 = at(rt, l, i); put_at(mut rt, l, i - 1, x) }
+    for i in 1..n { let x: u64 = at(rt, l, i); at_put(mut rt, l, i - 1, x) }
     let _r: u64 = rt.set(l, js.A_length, js.uint(n - 1), false)
 }
 priv fn write_done(mut rt: js.Rt, a: js.Args) -> u64 {
@@ -464,7 +464,7 @@ pub fn pipe(mut rt: js.Rt, s: u64, d: u64, o: [u64; 4]) -> u64 {
     rt.root(out)
     if o[3] != js.UNDEF {
         let f: u64 = rt.closure("%pipe.signal", 0, pipe_aborted, t, js.UNDEF)
-        put_at(mut rt, t, PI_LISTENER, f)
+        at_put(mut rt, t, PI_LISTENER, f)
         if signal_aborted(rt, o[3]) { pipe_end(mut rt, t, ACT_BOTH, .Some(signal_reason(rt, o[3]))); return out }
         signal_add(mut rt, o[3], f)
     }
@@ -491,7 +491,7 @@ priv fn pipe_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
     if io_get(rt, at(rt, t, PI_WRITER), WR_STREAM) == js.UNDEF { return js.UNDEF }
     let p: u64 = writer_write(mut rt, at(rt, t, PI_WRITER), rt.arg(a, 0))
     quiet(mut rt, p)
-    put_at(mut rt, t, PI_LAST, p)
+    at_put(mut rt, t, PI_LAST, p)
     pipe_step(mut rt, t)
     js.UNDEF
 }
@@ -520,9 +520,9 @@ priv fn pipe_dest_gone(mut rt: js.Rt, t: u64) {
 priv fn pipe_aborted(mut rt: js.Rt, a: js.Args) -> u64 { let t: u64 = rt.data(a, 0); pipe_end(mut rt, t, ACT_BOTH, .Some(signal_reason(rt, at(rt, t, PI_SIGNAL)))); js.UNDEF }
 priv fn pipe_end(mut rt: js.Rt, t: u64, action: i32, err: Option<u64>) {
     if at(rt, t, PI_ENDING) == js.TRUE { return }
-    put_at(mut rt, t, PI_ENDING, js.TRUE)
-    put_at(mut rt, t, PI_ACTION, js.int(action))
-    if err is .Some(e) { put_at(mut rt, t, PI_ERR, e); put_at(mut rt, t, PI_HAS_ERR, js.TRUE) }
+    at_put(mut rt, t, PI_ENDING, js.TRUE)
+    at_put(mut rt, t, PI_ACTION, js.int(action))
+    if err is .Some(e) { at_put(mut rt, t, PI_ERR, e); at_put(mut rt, t, PI_HAS_ERR, js.TRUE) }
     // What was read is written before anything else happens.
     let d: u64 = at(rt, t, PI_DEST)
     if io_get(rt, d, WS_STATE) == WRITABLE && !close_queued(rt, d) { rt.on_settled(at(rt, t, PI_LAST), "pipe.flushed", pipe_act, pipe_act, t) } else { pipe_do(mut rt, t) }

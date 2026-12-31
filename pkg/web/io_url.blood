@@ -52,7 +52,7 @@ priv fn url_of(mut rt: js.Rt, v: u64) -> Option<std.url.Url> {
     let h: str = rt.to_utf8(io_get(rt, v, URL_HREF))
     net.url_parse(h)
 }
-priv fn url_part(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
+priv fn url_piece(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
     if !is_this(mut rt, a, TAG_URL) { return js.EXC }
     if i == 0 { return io_get(rt, a.this, URL_HREF) }
     if len_of(rt, rt.host_value(a.this)) <= URL_PARTS {
@@ -85,17 +85,17 @@ priv fn url_change(mut rt: js.Rt, a: js.Args, i: u64) -> u64 {
     }
     js.UNDEF
 }
-priv fn url_href(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 0) }
-priv fn url_origin(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 1) }
-priv fn url_protocol(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 2) }
-priv fn url_username(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 3) }
-priv fn url_password(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 4) }
-priv fn url_host(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 5) }
-priv fn url_hostname(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 6) }
-priv fn url_port(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 7) }
-priv fn url_pathname(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 8) }
-priv fn url_search(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 9) }
-priv fn url_hash(mut rt: js.Rt, a: js.Args) -> u64 { url_part(mut rt, a, 10) }
+priv fn url_href(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 0) }
+priv fn url_origin(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 1) }
+priv fn url_protocol(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 2) }
+priv fn url_username(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 3) }
+priv fn url_password(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 4) }
+priv fn url_host(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 5) }
+priv fn url_hostname(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 6) }
+priv fn url_port(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 7) }
+priv fn url_pathname(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 8) }
+priv fn url_search(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 9) }
+priv fn url_hash(mut rt: js.Rt, a: js.Args) -> u64 { url_piece(mut rt, a, 10) }
 priv fn url_set_href(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 0) }
 priv fn url_set_protocol(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 2) }
 priv fn url_set_username(mut rt: js.Rt, a: js.Args) -> u64 { url_change(mut rt, a, 3) }
@@ -230,7 +230,7 @@ pub fn remove_pairs(mut rt: js.Rt, l: u64, n: u64, v: u64, from: u64) {
     while i + 1 < len {
         let gone: bool = rt.str_eq(at(rt, l, i), n) && (v == js.ABSENT || rt.str_eq(at(rt, l, i + 1), v))
         if !gone {
-            if kept != i { let x: (u64, u64) = (at(rt, l, i), at(rt, l, i + 1)); put_at(mut rt, l, kept, x.0); put_at(mut rt, l, kept + 1, x.1) }
+            if kept != i { let x: (u64, u64) = (at(rt, l, i), at(rt, l, i + 1)); at_put(mut rt, l, kept, x.0); at_put(mut rt, l, kept + 1, x.1) }
             kept += 2
         }
         i += 2
@@ -283,7 +283,7 @@ priv fn params_has(mut rt: js.Rt, a: js.Args) -> u64 {
 pub fn set_pair(mut rt: js.Rt, l: u64, n: u64, v: u64) {
     let i: u64 = find_pair(mut rt, l, n)
     if i == js.NULL { rt.array_push(l, n); rt.array_push(l, v); return }
-    put_at(mut rt, l, i + 1, v)
+    at_put(mut rt, l, i + 1, v)
     remove_pairs(mut rt, l, n, js.ABSENT, i + 2)
 }
 priv fn params_set(mut rt: js.Rt, a: js.Args) -> u64 {
@@ -310,7 +310,7 @@ pub fn sort_pairs(mut rt: js.Rt, l: u64) {
             j -= 1
         }
     }
-    for k in 0..all.len() { let x: (u64, u64) = all[k]; put_at(mut rt, l, 2 * k, x.0); put_at(mut rt, l, 2 * k + 1, x.1) }
+    for k in 0..all.len() { let x: (u64, u64) = all[k]; at_put(mut rt, l, 2 * k, x.0); at_put(mut rt, l, 2 * k + 1, x.1) }
 }
 priv fn params_sort(mut rt: js.Rt, a: js.Args) -> u64 {
     if !is_this(mut rt, a, TAG_PARAMS) { return js.EXC }

@@ -96,7 +96,7 @@ pub fn io_put(mut rt: js.Rt, v: u64, i: u64, x: u64) { let o: u64 = js.ref_of(rt
 @inline
 pub fn at(rt: js.Rt, list: u64, i: u64) -> u64 { rt.elem_raw(js.ref_of(list), i) }
 @inline
-pub fn put_at(mut rt: js.Rt, list: u64, i: u64, x: u64) { rt.put_elem(js.ref_of(list), i, x) }
+pub fn at_put(mut rt: js.Rt, list: u64, i: u64, x: u64) { rt.put_elem(js.ref_of(list), i, x) }
 @inline
 pub fn len_of(rt: js.Rt, list: u64) -> u64 { rt.array_len(js.ref_of(list)) }
 
@@ -319,6 +319,7 @@ pub fn install_io(mut rt: js.Rt) {
         rt.page.io.iter_protos.push(h)
     }
     io_classes(mut rt)
+    io_shim(mut rt)
 }
 
 // ---- Later
@@ -328,7 +329,9 @@ pub fn io_later(mut rt: js.Rt, f: u64, ms: f64) -> u32 {
     let id: u32 = rt.page.next_id()
     let h: u32 = rt.persist(f)
     let at_ms: f64 = rt.page.now() + ms
-    rt.page.timers.push(page.Timer { id, at: at_ms, seq: id, kind: .Task, callback: h })
+    let seq: u32 = 0
+    for t in rt.page.timers { seq = std.num.max(seq, t.seq) }
+    rt.page.timers.push(page.Timer { id, at: at_ms, seq: seq + 1, kind: if ms > 0.0 { .Script } else { .Task }, callback: h })
     id
 }
 pub fn io_not_later(mut rt: js.Rt, id: u32) {

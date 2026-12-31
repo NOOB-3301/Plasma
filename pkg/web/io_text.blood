@@ -163,12 +163,12 @@ priv fn encoder_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
     let s: u64 = rt.to_str(rt.arg(a, 0))
     if s == js.EXC { return s }
     let st: u64 = rt.data(a, 0)
-    if at(rt, st, 0) != js.UNDEF { s = rt.concat(at(rt, st, 0), s); put_at(mut rt, st, 0, js.UNDEF) }
+    if at(rt, st, 0) != js.UNDEF { s = rt.concat(at(rt, st, 0), s); at_put(mut rt, st, 0, js.UNDEF) }
     let n: u64 = rt.str_len(s)
     if n == 0 { return js.UNDEF }
     let t: js.Text = rt.text(s)
     let u: u32 = rt.unit(t, n - 1)
-    if u >= 0xD800 && u < 0xDC00 { let h: u64 = rt.substring(s, n - 1, n); put_at(mut rt, st, 0, h); s = rt.substring(s, 0, n - 1) }
+    if u >= 0xD800 && u < 0xDC00 { let h: u64 = rt.substring(s, n - 1, n); at_put(mut rt, st, 0, h); s = rt.substring(s, 0, n - 1) }
     let b: Vec<u8> = utf8_bytes(mut rt, s)
     if b.len() == 0 { return js.UNDEF }
     let v: u64 = u8_array(mut rt, move b)

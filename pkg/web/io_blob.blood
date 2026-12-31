@@ -186,9 +186,9 @@ pub fn file_init(mut rt: js.Rt, c: u64, p: u64) {
 
 // ---- FileList: slot 0 is an array of File objects
 
-pub fn file_list(mut rt: js.Rt, files: u64) -> u64 { io_new(mut rt, IO_FILELIST, TAG_FILELIST, [files]) }
+pub fn filelist_object(mut rt: js.Rt, files: u64) -> u64 { io_new(mut rt, IO_FILELIST, TAG_FILELIST, [files]) }
 /// The array of File objects behind a FileList.
-pub fn file_list_items(rt: js.Rt, v: u64) -> u64 { io_get(rt, v, 0) }
+pub fn filelist_items(rt: js.Rt, v: u64) -> u64 { io_get(rt, v, 0) }
 priv fn filelist_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
     if js.is_index(k) { let x: u64 = at(rt, io_get(rt, js.OBJ0 | o, 0), js.index_of(k)); if x != js.HOLE { return js.data_desc(x, js.E | js.C) } }
     let _: u64 = rt.top

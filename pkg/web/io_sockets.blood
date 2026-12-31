@@ -352,6 +352,14 @@ priv fn channel_post(mut rt: js.Rt, a: js.Args) -> u64 {
     }
     js.UNDEF
 }
+/// A structured clone, by the page's own `structuredClone`; simple values are their own clones.
+priv fn clone_value(mut rt: js.Rt, v: u64) -> u64 {
+    if !js.is_obj(v) && !js.is_sym(v) { return v }
+    let f: u64 = rt.get_named(js.OBJ0 | rt.global, "structuredClone")
+    if f == js.EXC { return f }
+    if !rt.is_callable(f) { return rt.throw_type("unsupported: structuredClone") }
+    rt.call(f, js.UNDEF, [v])
+}
 priv fn channel_deliver(mut rt: js.Rt, a: js.Args) -> u64 {
     let c: u64 = rt.data(a, 0)
     if io_get(rt, c, 1) == js.int(0) { return js.UNDEF }

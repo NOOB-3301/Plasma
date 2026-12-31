@@ -69,7 +69,7 @@ pub fn fetch(mut rt: js.Rt, a: js.Args) -> u64 {
     if sig != js.UNDEF && signal_aborted(rt, sig) { rt.reject_promise(out, signal_reason(rt, sig)); return out }
     let f: u64 = rt.new_array([out, sig, js.UNDEF, js.UNDEF, js.int(0), io_get(rt, r, RQ_URL)])
     rt.root(f)
-    if sig != js.UNDEF { let g: u64 = rt.closure("%fetch.abort", 0, fetch_aborted, f, js.UNDEF); put_at(mut rt, f, 2, g); signal_add(mut rt, sig, g) }
+    if sig != js.UNDEF { let g: u64 = rt.closure("%fetch.abort", 0, fetch_aborted, f, js.UNDEF); at_put(mut rt, f, 2, g); signal_add(mut rt, sig, g) }
     let b: u64 = io_get(rt, r, 0)
     if at(rt, b, BD_STREAM) != js.UNDEF {
         // A streamed body is collected first: the request goes out when it's whole.
@@ -104,7 +104,7 @@ priv fn fetch_send(mut rt: js.Rt, f: u64, r: u64, body: u64) {
     else { if net.referrer_policy_parse(rt.to_utf8(io_get(rt, r, RQ_POLICY))) is .Some(p) { q.referrer_policy = p } }
     if rt.str_len(io_get(rt, r, RQ_INTEGRITY)) > 0 { rt.page.unsupported("fetch integrity") }
     let id: u32 = rt.page.next_id()
-    put_at(mut rt, f, 4, js.uint(id.to_u64()))
+    at_put(mut rt, f, 4, js.uint(id.to_u64()))
     wait_for(mut rt, id, WAIT_FETCH, f, false)
     rt.page.out.push(.Fetch { id, req: move q })
 }
@@ -137,7 +137,7 @@ priv fn fetch_event(mut rt: js.Rt, id: u32, f: u64, move ev: net.Event) {
             let null_body: bool = h.status == 204 || h.status == 205 || h.status == 304 || h.kind is .OpaqueRedirect || h.kind is .Opaque
             let b: u64 = if null_body { body_null(mut rt) } else { body_arriving(mut rt, id) }
             rt.root(b)
-            if !null_body { put_at(mut rt, f, 3, b) }
+            if !null_body { at_put(mut rt, f, 3, b) }
             let opaque: bool = h.kind is .Opaque || h.kind is .OpaqueRedirect
             let hv: u64 = headers_object(mut rt, if opaque { net.Headers.new() } else { h.headers }, GUARD_IMMUTABLE)
             let kind: str = match h.kind { .Basic => "basic", .Cors => "cors", .Opaque => "opaque", .OpaqueRedirect => "opaqueredirect" }

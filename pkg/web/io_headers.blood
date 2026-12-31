@@ -43,7 +43,7 @@ pub fn header_put(mut rt: js.Rt, h: u64, name: u64, value: u64, replace: bool, w
     let nv: u64 = rt.str(n)
     let vv: u64 = if v.len() == raw.len() { value } else { rt.str(v) }
     let l: u64 = io_get(rt, h, 0)
-    if replace { let i: u64 = header_at(mut rt, l, n, 0); if i != js.NULL { put_at(mut rt, l, i + 1, vv); header_drop(mut rt, l, n, i + 2); return js.UNDEF } }
+    if replace { let i: u64 = header_at(mut rt, l, n, 0); if i != js.NULL { at_put(mut rt, l, i + 1, vv); header_drop(mut rt, l, n, i + 2); return js.UNDEF } }
     rt.array_push(l, nv)
     rt.array_push(l, vv)
     js.UNDEF
@@ -67,7 +67,7 @@ priv fn header_at(mut rt: js.Rt, l: u64, name: str, from: u64) -> u64 {
 priv fn header_drop(mut rt: js.Rt, l: u64, name: str, from: u64) {
     let i: u64 = header_at(mut rt, l, name, from)
     while i != js.NULL {
-        for k in i..len_of(rt, l) - 2 { let x: u64 = at(rt, l, k + 2); put_at(mut rt, l, k, x) }
+        for k in i..len_of(rt, l) - 2 { let x: u64 = at(rt, l, k + 2); at_put(mut rt, l, k, x) }
         let n: u64 = len_of(rt, l) - 2
         let _r: u64 = rt.set(l, js.A_length, js.uint(n), false)
         i = header_at(mut rt, l, name, i)

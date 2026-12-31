@@ -89,7 +89,7 @@ pub fn body_data(mut rt: js.Rt, body: u64, move data: Vec<u8>) {
 }
 priv fn body_append(mut rt: js.Rt, b: u64, move data: Vec<u8>) {
     let had: u64 = at(rt, b, BD_BUF)
-    if had == js.UNDEF { let v: u64 = rt.new_buffer(move data); put_at(mut rt, b, BD_BUF, v); return }
+    if had == js.UNDEF { let v: u64 = rt.new_buffer(move data); at_put(mut rt, b, BD_BUF, v); return }
     let i: u64 = rt.heap[js.ref_of(had) + 2]
     rt.buffer_bytes += data.len()
     rt.buffers[i].append_copy(data)
@@ -100,12 +100,12 @@ pub fn body_end(mut rt: js.Rt, body: u64, err: Option<u64>) {
     while b != js.UNDEF {
         let next: u64 = at(rt, b, BD_NEXT)
         if at(rt, b, BD_STATE) == BD_ARRIVING {
-            put_at(mut rt, b, BD_STATE, if err.is_some() { BD_FAILED } else { BD_WHOLE })
-            if err is .Some(e) { put_at(mut rt, b, BD_ERR, e) }
+            at_put(mut rt, b, BD_STATE, if err.is_some() { BD_FAILED } else { BD_WHOLE })
+            if err is .Some(e) { at_put(mut rt, b, BD_ERR, e) }
             let s: u64 = at(rt, b, BD_STREAM)
             if s != js.UNDEF { if err is .Some(e) { rc_error(mut rt, rs_ctrl(rt, s), e) } else { rc_close(mut rt, rs_ctrl(rt, s)) } }
             let w: u64 = at(rt, b, BD_WAIT)
-            if w != js.UNDEF { rt.root(w); put_at(mut rt, b, BD_WAIT, js.UNDEF); if rt.call(w, js.UNDEF, []) == js.EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) } }
+            if w != js.UNDEF { rt.root(w); at_put(mut rt, b, BD_WAIT, js.UNDEF); if rt.call(w, js.UNDEF, []) == js.EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) } }
         }
         b = next
     }
@@ -118,13 +118,13 @@ pub fn body_stream(mut rt: js.Rt, b: u64) -> u64 {
     if had != js.UNDEF { return had }
     let f: u64 = rt.closure("%body.cancel", 1, body_cancelled, b, js.UNDEF)
     let s: u64 = rs_make(mut rt, 0.0, js.UNDEF, f, js.UNDEF)
-    put_at(mut rt, b, BD_STREAM, s)
+    at_put(mut rt, b, BD_STREAM, s)
     let c: u64 = rs_ctrl(rt, s)
     let buf: u64 = at(rt, b, BD_BUF)
     let used: bool = at(rt, b, BD_USED) == js.TRUE
     if used { io_put(mut rt, s, RS_DISTURBED, js.TRUE) }
     if buf != js.UNDEF && !used {
-        put_at(mut rt, b, BD_BUF, js.UNDEF)
+        at_put(mut rt, b, BD_BUF, js.UNDEF)
         let w: (u64, u64, u64) = bytes_in(rt, buf) ?? (0, 0, 0)
         if w.2 > 0 {
             let v: u64 = if at(rt, b, BD_SHARED) == js.TRUE { u8_array(mut rt, copy_bytes(rt, w)) } else { u8_view(mut rt, buf, 0, w.2) }
@@ -138,7 +138,7 @@ priv fn body_cancelled(mut rt: js.Rt, a: js.Args) -> u64 {
     let b: u64 = rt.data(a, 0)
     // With a clone still reading, the network goes on.
     if at(rt, b, BD_STATE) == BD_ARRIVING && at(rt, b, BD_NEXT) == js.UNDEF && at(rt, b, BD_SHARED) == js.FALSE {
-        put_at(mut rt, b, BD_STATE, BD_WHOLE)
+        at_put(mut rt, b, BD_STATE, BD_WHOLE)
         drop_pending(mut rt, js.f64_of(at(rt, b, BD_ID)).to_u32(), true)
     }
     js.UNDEF
@@ -151,18 +151,18 @@ pub fn body_clone(mut rt: js.Rt, b: u64) -> u64 {
         let t: (u64, u64) = rs_tee(mut rt, at(rt, b, BD_STREAM))
         // The first branch takes the place of the stream; what still arrives keeps going to the old one.
         let old: u64 = rt.new_array(body_slots(rt, b))
-        for i in 0u64..10 { put_at(mut rt, b, i, js.UNDEF) }
-        for x in [(BD_STATE, BD_WHOLE), (BD_STREAM, t.0), (BD_USED, js.FALSE), (BD_NULL, js.FALSE), (BD_SHARED, js.FALSE)] { put_at(mut rt, b, x.0, x.1) }
-        if at(rt, old, BD_STATE) == BD_ARRIVING { put_at(mut rt, b, BD_NEXT, old) }
+        for i in 0u64..10 { at_put(mut rt, b, i, js.UNDEF) }
+        for x in [(BD_STATE, BD_WHOLE), (BD_STREAM, t.0), (BD_USED, js.FALSE), (BD_NULL, js.FALSE), (BD_SHARED, js.FALSE)] { at_put(mut rt, b, x.0, x.1) }
+        if at(rt, old, BD_STATE) == BD_ARRIVING { at_put(mut rt, b, BD_NEXT, old) }
         return body_of_stream(mut rt, t.1)
     }
     let c: u64 = rt.new_array(body_slots(rt, b))
-    put_at(mut rt, b, BD_SHARED, js.TRUE)
-    put_at(mut rt, c, BD_SHARED, js.TRUE)
+    at_put(mut rt, b, BD_SHARED, js.TRUE)
+    at_put(mut rt, c, BD_SHARED, js.TRUE)
     if at(rt, b, BD_STATE) == BD_ARRIVING {
         // Each collects its own copy from here on.
-        if at(rt, b, BD_BUF) != js.UNDEF { let n: u64 = rt.new_buffer(copy_bytes(rt, bytes_in(rt, at(rt, b, BD_BUF)) ?? (0, 0, 0))); put_at(mut rt, c, BD_BUF, n) }
-        put_at(mut rt, b, BD_NEXT, c)
+        if at(rt, b, BD_BUF) != js.UNDEF { let n: u64 = rt.new_buffer(copy_bytes(rt, bytes_in(rt, at(rt, b, BD_BUF)) ?? (0, 0, 0))); at_put(mut rt, c, BD_BUF, n) }
+        at_put(mut rt, b, BD_NEXT, c)
     }
     c
 }
@@ -179,20 +179,20 @@ pub fn body_read(mut rt: js.Rt, b: u64, kind: i32, mime: u64, what: str) -> u64 
     // out, kind, mime, body, reader, bytes read so far
     let d: u64 = rt.new_array([out, js.int(kind), mime, b, js.UNDEF, at(rt, b, BD_BUF)])
     rt.root(d)
-    put_at(mut rt, b, BD_USED, js.TRUE)
+    at_put(mut rt, b, BD_USED, js.TRUE)
     if at(rt, b, BD_STREAM) != js.UNDEF {
         let r: u64 = rs_reader(mut rt, at(rt, b, BD_STREAM))
-        put_at(mut rt, d, 4, r)
+        at_put(mut rt, d, 4, r)
         read_on(mut rt, d)
         return out
     }
-    if at(rt, b, BD_STATE) == BD_ARRIVING { let f: u64 = rt.closure("%body.whole", 0, body_whole, d, js.UNDEF); put_at(mut rt, b, BD_WAIT, f) }
+    if at(rt, b, BD_STATE) == BD_ARRIVING { let f: u64 = rt.closure("%body.whole", 0, body_whole, d, js.UNDEF); at_put(mut rt, b, BD_WAIT, f) }
     else { body_finish(mut rt, d) }
     out
 }
 priv fn body_whole(mut rt: js.Rt, a: js.Args) -> u64 {
     let d: u64 = rt.data(a, 0)
-    put_at(mut rt, d, 5, at(rt, at(rt, d, 3), BD_BUF))
+    at_put(mut rt, d, 5, at(rt, at(rt, d, 3), BD_BUF))
     body_finish(mut rt, d)
     js.UNDEF
 }
@@ -211,7 +211,7 @@ priv fn body_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
         return js.UNDEF
     }
     let more: Vec<u8> = copy_bytes(rt, w)
-    if at(rt, d, 5) == js.UNDEF { let n: u64 = rt.new_buffer(move more); put_at(mut rt, d, 5, n) }
+    if at(rt, d, 5) == js.UNDEF { let n: u64 = rt.new_buffer(move more); at_put(mut rt, d, 5, n) }
     else { let i: u64 = rt.heap[js.ref_of(at(rt, d, 5)) + 2]; rt.buffer_bytes += more.len(); rt.buffers[i].append_copy(more) }
     // A job of its own, so that a long queue doesn't nest.
     let f: u64 = rt.closure("%body.on", 1, body_on, d, js.UNDEF)

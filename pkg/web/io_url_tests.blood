@@ -2,7 +2,7 @@ namespace web
 
 fn io_rt() -> js.Rt {
     let rt: js.Rt = js.Rt.new(page.Page.new("https://app.test/dir/page"))
-    shim_install(mut rt)
+    install(mut rt)
     rt
 }
 /// The value of a script as text once its promise jobs are done, or the first line of its error. A script that waits

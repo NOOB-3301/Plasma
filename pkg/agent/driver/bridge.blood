@@ -38,7 +38,7 @@ fn fire_node(mut rt: js.Rt, n: u32, ty: str) {}
 fn on_script(mut rt: js.Rt, id: u32, module: u32, error: str) {}
 fn on_image(mut rt: js.Rt, id: u32, node: u32, w: u32, h: u32) { let _ = id; rt.page.tree.set_natural(node, w.to_f32(), h.to_f32()) }
 fn on_failed(mut rt: js.Rt, id: u32, node: u32, why: str) {}
-fn on_page_net(mut rt: js.Rt, id: u32, move e: net.Event) {}
+fn on_page_net(mut rt: js.Rt, id: u32, move e: net.Event) { web.on_net(mut rt, id, move e) }
 fn report_events(mut rt: js.Rt) { for e in move std.mem.take(mut rt.events) { match move e { .Unhandled { reason, .. } => { let t = rt.error_text(reason); rt.page.errors.push(page.PageError { text: t, in_promise: true }) }, .Uncaught(x) => { let t = rt.error_text(x); rt.page.errors.push(page.PageError { text: t }) }, _ => {} } } }
 fn on_traverse(mut rt: js.Rt, at: u32) { rt.page.history.at = at }
 fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) {}

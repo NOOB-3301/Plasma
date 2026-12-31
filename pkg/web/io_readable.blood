@@ -63,7 +63,7 @@ pub fn queue_take(mut rt: js.Rt, c: u64) -> (u64, u64) {
     let h: u64 = js.as_int(io_get(rt, c, RC_HEAD)).to_u64()
     let x: (u64, u64) = (at(rt, q, h), at(rt, q, h + 1))
     if h + 2 >= len_of(rt, q) { let n: u64 = rt.new_array([]); io_put(mut rt, c, RC_QUEUE, n); io_put(mut rt, c, RC_HEAD, js.int(0)) }
-    else { put_at(mut rt, q, h, js.UNDEF); io_put(mut rt, c, RC_HEAD, js.uint(h + 2)) }
+    else { at_put(mut rt, q, h, js.UNDEF); io_put(mut rt, c, RC_HEAD, js.uint(h + 2)) }
     if x.1 != js.NULL { let t: f64 = js.f64_of(io_get(rt, c, RC_TOTAL)) - js.f64_of(x.1); io_put(mut rt, c, RC_TOTAL, js.num(if t < 0.0 { 0.0 } else { t })) }
     x
 }
@@ -169,7 +169,7 @@ priv fn next_request(mut rt: js.Rt, r: u64) -> u64 {
     let h: u64 = js.as_int(io_get(rt, r, RD_HEAD)).to_u64()
     let x: u64 = at(rt, q, h)
     if h + 1 >= len_of(rt, q) { let n: u64 = rt.new_array([]); io_put(mut rt, r, RD_REQS, n); io_put(mut rt, r, RD_HEAD, js.int(0)) }
-    else { put_at(mut rt, q, h, js.UNDEF); io_put(mut rt, r, RD_HEAD, js.uint(h + 1)) }
+    else { at_put(mut rt, q, h, js.UNDEF); io_put(mut rt, r, RD_HEAD, js.uint(h + 1)) }
     x
 }
 priv fn answer(mut rt: js.Rt, req: u64, v: u64, how: u64) {
@@ -376,15 +376,15 @@ pub fn rs_tee(mut rt: js.Rt, s: u64) -> (u64, u64) {
     let c2: u64 = rt.closure("%tee.cancel", 1, tee_cancel, t, js.int(1))
     let s1: u64 = rs_make(mut rt, 1.0, pull, c1, js.UNDEF)
     let s2: u64 = rs_make(mut rt, 1.0, pull, c2, js.UNDEF)
-    put_at(mut rt, t, TEE_S1, s1)
-    put_at(mut rt, t, TEE_S2, s2)
+    at_put(mut rt, t, TEE_S1, s1)
+    at_put(mut rt, t, TEE_S2, s2)
     rt.on_settled(io_get(rt, r, RD_CLOSED), "tee.closed", ignore_value, tee_error, t)
     (s1, s2)
 }
 priv fn tee_pull(mut rt: js.Rt, a: js.Args) -> u64 {
     let t: u64 = rt.data(a, 0)
-    if at(rt, t, TEE_READING) == js.TRUE { put_at(mut rt, t, TEE_AGAIN, js.TRUE); return js.UNDEF }
-    put_at(mut rt, t, TEE_READING, js.TRUE)
+    if at(rt, t, TEE_READING) == js.TRUE { at_put(mut rt, t, TEE_AGAIN, js.TRUE); return js.UNDEF }
+    at_put(mut rt, t, TEE_READING, js.TRUE)
     let f: u64 = rt.closure("%tee.chunk", 2, tee_chunk, t, js.UNDEF)
     rs_read(mut rt, at(rt, t, TEE_READER), f)
     js.UNDEF
@@ -392,16 +392,16 @@ priv fn tee_pull(mut rt: js.Rt, a: js.Args) -> u64 {
 priv fn tee_chunk(mut rt: js.Rt, a: js.Args) -> u64 {
     let t: u64 = rt.data(a, 0)
     let how: u64 = rt.arg(a, 1)
-    put_at(mut rt, t, TEE_READING, js.FALSE)
+    at_put(mut rt, t, TEE_READING, js.FALSE)
     if how == GOT_ERROR { return js.UNDEF }
-    put_at(mut rt, t, TEE_AGAIN, js.FALSE)
+    at_put(mut rt, t, TEE_AGAIN, js.FALSE)
     for k in 0u64..2 {
         if at(rt, t, TEE_GONE1 + k) == js.TRUE { continue }
         let c: u64 = rs_ctrl(rt, at(rt, t, TEE_S1 + k))
         if how == GOT_END { rc_close(mut rt, c) } else { if rc_open(rt, c) && rc_enqueue(mut rt, c, rt.arg(a, 0)) == js.EXC { return js.EXC } }
     }
     if how == GOT_END { if at(rt, t, TEE_GONE1) == js.FALSE || at(rt, t, TEE_GONE2) == js.FALSE { rt.resolve_promise(at(rt, t, TEE_CANCEL), js.UNDEF) }; return js.UNDEF }
-    if at(rt, t, TEE_AGAIN) == js.TRUE && at(rt, t, TEE_READING) == js.FALSE { put_at(mut rt, t, TEE_AGAIN, js.FALSE); return tee_pull(mut rt, a) }
+    if at(rt, t, TEE_AGAIN) == js.TRUE && at(rt, t, TEE_READING) == js.FALSE { at_put(mut rt, t, TEE_AGAIN, js.FALSE); return tee_pull(mut rt, a) }
     js.UNDEF
 }
 priv fn tee_error(mut rt: js.Rt, a: js.Args) -> u64 {
@@ -414,8 +414,8 @@ priv fn tee_error(mut rt: js.Rt, a: js.Args) -> u64 {
 priv fn tee_cancel(mut rt: js.Rt, a: js.Args) -> u64 {
     let t: u64 = rt.data(a, 0)
     let k: u64 = js.as_int(rt.data(a, 1)).to_u64()
-    put_at(mut rt, t, TEE_GONE1 + k, js.TRUE)
-    put_at(mut rt, t, TEE_WHY1 + k, rt.arg(a, 0))
+    at_put(mut rt, t, TEE_GONE1 + k, js.TRUE)
+    at_put(mut rt, t, TEE_WHY1 + k, rt.arg(a, 0))
     if at(rt, t, TEE_GONE2 - k) == js.TRUE {
         let why: u64 = rt.new_array([at(rt, t, TEE_WHY1), at(rt, t, TEE_WHY2)])
         rt.root(why)

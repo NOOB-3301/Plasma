@@ -1,7 +1,7 @@
-/// SHIM: stands in for webcore's core.blood, events.blood and install.blood until they land.
+/// Stands in for core.blood and events.blood: just enough of EventTarget and DOMException for the `io_*` files and
+/// their tests. DELETE this file, and the call of `io_shim` in io_core.blood, when those two land.
 namespace web
-pub fn shim_install(mut rt: js.Rt) {
-    install(mut rt)
+fn io_shim(mut rt: js.Rt) {
     let tp: u64 = rt.proto(W_EVENT_TARGET)
     target_init(mut rt, 0, tp)
 }
@@ -50,4 +50,3 @@ pub fn dom_error(mut rt: js.Rt, name: str, message: str) -> u64 {
 pub fn throw_dom(mut rt: js.Rt, name: str, message: str) -> u64 { let e: u64 = dom_error(mut rt, name, message); rt.throw(e) }
 pub fn node_of(rt: js.Rt, v: u64) -> u32 { let _: u64 = v + rt.top; 0 }
 pub const EV_BUBBLES: u32 = 1
-pub fn clone_value(mut rt: js.Rt, v: u64) -> u64 { if js.is_obj(v) { rt.throw_type("shim") } else { v } }

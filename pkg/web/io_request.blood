@@ -112,7 +112,7 @@ pub fn request_build(mut rt: js.Rt, p: u64, input: u64, init: u64, what: str) ->
     if js.is_nullish(bi) && old != js.UNDEF {
         if !body_is_null(rt, old) && (body_used(rt, old) || body_locked(rt, old)) { return rt.throw_type("Failed to $what: Cannot construct a Request with a Request object that has already been used.") }
         let moved: u64 = rt.new_array(body_slots(rt, old))
-        if !body_is_null(rt, old) { put_at(mut rt, old, BD_USED, js.TRUE); put_at(mut rt, old, BD_STREAM, js.UNDEF) }
+        if !body_is_null(rt, old) { at_put(mut rt, old, BD_USED, js.TRUE); at_put(mut rt, old, BD_STREAM, js.UNDEF) }
         io_put(mut rt, r, 0, moved)
         return r
     }
