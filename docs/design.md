@@ -64,3 +64,16 @@ screenshot, the agent's view), bring style and layout up to date from the dirty 
 
 "Settled" means: no pending navigation, script, fetch or due timer (under 500 ms), and no animation frame
 request beyond a few; long polls and WebSockets don't count. `do` returns after the page settles.
+
+## Joining the parts
+
+- `page.Page` owns everything one tab knows: `doc: dom.Doc`, `styles: css.Styles`, `tree: layout.Tree`, `fonts: raster.Fonts`,
+  the media `env`, URL and history entries, timers and animation frames, observers, storage, console and page errors, dialogs,
+  images, the clock, the list of unsupported features met, and two queues: `out: Vec<Command>` (what scripts asked of the
+  outside: fetch, abort, socket, navigate, load script/style/image/font, download, ...) and replies the driver hands back by calling
+  `web` functions with the command's id. `page` depends on dom, css, layout, raster and net (for its types).
+- `web` is pure (no `needs`): `web.install(mut rt)` registers every class; `web.run_due(mut rt, now_ms)` runs due timers, frames,
+  observers; `web.on_*` functions take replies. Files are one topic each and register through one list in `web/install.blood`.
+- `agent/driver` holds `Tab { rt: js.Rt, ... }` and `Browser` (tabs, contexts, the one `net.Loop`): it does all I/O, feeds the
+  parser, runs scripts in order, moves commands and replies, decides when the page has settled, and offers the user-level actions.
+  `agent` turns a tab into text; `cli` is only commands, the background process, MCP and output.
