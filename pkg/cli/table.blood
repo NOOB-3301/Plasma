@@ -1,0 +1,60 @@
+/// Every command, once: help, the MCP tools and argument checks come from here.
+namespace plasma
+
+pub struct Command {
+    pub name: str
+    pub args: str
+    /// One line, for the overview.
+    pub what: str
+    /// Shown by `help <command>` and in the MCP tool's description.
+    pub more: str = ""
+}
+
+pub fn commands() -> Vec<Command> {
+    [
+        .{ name: "open", args: "<url>", what: "load a page and show it", more: "Waits until the page is at rest. A bare host or path gets http://. Options: --wait <ms> longest wait (10000)." }
+        .{ name: "look", args: "[target]", what: "show the page, or one part of it in full", more: "Options: --all nothing left out, --depth <n>, --from <n> start at line, row or item n. References in brackets (e4) and rows (r3) can be used in any command and stay valid until the element goes." }
+        .{ name: "do", args: "<action> <target> [value]", what: "act like a user, then show what changed", more: "click, dblclick, rightclick, hover, focus, type <text>, fill <text>, clear, press <key>, select <option>, check, uncheck, scroll [up|down|top|bottom|<px>], upload <file>.., drag <from> to <to>, back, forward, reload, wait <text|ms>.\nSeveral in one call: do fill \"Email\" a@b.c --then click \"Save\". Stops at the first that fails.\nA target is e4, r3.Actions, button \"Save\", a label, visible text, css=.x, or a > b (b inside a; if a is a button, it is clicked first). More than one match is an error that lists them; add #2 to pick.\nOptions: --accept or --dismiss answer dialogs, --answer <text> for prompts." }
+        .{ name: "check", args: "<statement>", what: "test something, exit code 0 or 1", more: "text \"Saved\" | no text \"Error\" | text \"Paid\" in r1 | button \"Save\" disabled | dialog \"Edit\" | no dialog | value \"Email\" \"a@b.c\" | count row 20 | url /orders | title \"Orders\" | request POST /api/orders 201 | no errors.\nStates: visible, hidden, enabled, disabled, checked, unchecked, expanded, collapsed, selected, focused, required, invalid, readonly, empty. Waits for it to become true: --timeout <ms> (5000)." }
+        .{ name: "log", args: "[console|net|errors] [n]", what: "console, requests and errors, one line each", more: "With a number: everything about that entry, bodies included. --last <n> shows more lines (20)." }
+        .{ name: "shot", args: "[target]", what: "write a PNG and print its path", more: "Options: -o <file>, --full the whole page." }
+        .{ name: "eval", args: "<javascript>", what: "run JavaScript in the page and print the result" }
+        .{ name: "tabs", args: "[n|new <url>|close n]", what: "list tabs, or go to one" }
+        .{ name: "mock", args: "<method|*> <url> <status> [body]", what: "answer matching requests yourself", more: "The url may hold * and **; a path matches any host. mock clear removes all. Status abort makes the request fail." }
+        .{ name: "set", args: "<name> <value>", what: "viewport 390x844, dark on, offline on, motion reduced, header <name> <value>, timeout <ms>, downloads <folder>" }
+        .{ name: "cookies", args: "[clear]", what: "cookies of this session" }
+        .{ name: "reset", args: "", what: "start over: no tabs, cookies, storage or mocks" }
+        .{ name: "close", args: "", what: "end the session" }
+    ]
+}
+
+/// Commands that never reach a session.
+pub fn outer_commands() -> Vec<Command> {
+    [
+        .{ name: "run", args: "<file|->", what: "run commands from a file, one a line, in one process", more: "Stops at the first that fails, unless --keep-going. Lines starting with # are skipped." }
+        .{ name: "mcp", args: "", what: "serve the same commands as MCP tools on standard input and output" }
+        .{ name: "debug", args: "dump <url>", what: "a page's elements, styles and roles as JSON" }
+        .{ name: "help", args: "[command]", what: "more about a command" }
+        .{ name: "version", args: "", what: "print the version" }
+    ]
+}
+
+pub const VERSION: str = "0.1.0"
+
+pub fn help(topic: str) -> str {
+    let all = commands()
+    for c in outer_commands() { all.push(Command { name: c.name.clone(), args: c.args.clone(), what: c.what.clone(), more: c.more.clone() }) }
+    let out = ""
+    if topic.len() > 0 {
+        for c in all { if c.name == topic { return "plasma ${c.name} ${c.args}\n${c.what}\n${c.more}${if c.more.len() > 0 { "\n" } else { "" }}" } }
+        return "there is no command $topic; plasma help lists them\n"
+    }
+    out.push("plasma $VERSION: a small headless browser for agents and tests\n")
+    for c in all {
+        out.push("  ${c.name} ${c.args}")
+        for _ in (c.name.len() + c.args.len())..30 { out.push(" ") }
+        out.push(" ${c.what}\n")
+    }
+    out.push("Options for all: --session <name>, --json, --allow-unsupported. Exit codes: 0 ok, 1 failed, 2 usage, 3 unsupported feature.\n")
+    out
+}

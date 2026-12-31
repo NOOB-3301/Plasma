@@ -1,0 +1,388 @@
+/// One browser session and the commands it understands. Used directly by `plasma run`, and behind a socket
+/// by the background process.
+namespace plasma
+
+pub layer Io = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+    std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+pub struct Session {
+    pub b: agent.driver.Browser
+    /// What the agent last saw of the current tab.
+    seen: agent.ax.Tree
+    seen_tab: u32 = 0
+    seen_doc: u32 = 0
+    seen_url: str = ""
+    seen_title: str = ""
+    seen_focus: u32 = 0
+    // How far reports have come, so that nothing is told twice and nothing is missed.
+    told_console: u64 = 0
+    told_errors: u64 = 0
+    told_dialogs: u64 = 0
+    net_from: u64 = 0
+    noted: Vec<str> = []             // unsupported features told already
+    allow_unsupported: bool = false
+    pub done: bool = false
+    /// Where the last command was given: relative file names start there.
+    pub folder: str = ""
+}
+
+pub struct Answer { pub text: str, pub code: u8 = 0 }
+
+pub fn Session.open() -> Session needs { Io } fails { std.sys.IoError } {
+    Session { b: agent.driver.Browser.open(agent.driver.Settings {})?, seen: agent.ax.Tree {} }
+}
+
+/// Options and words of a command line.
+struct Line { words: Vec<str>, opts: Map<str, str> }
+
+fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" }
+
+fn read_line(args: Vec<str>) -> Line {
+    let l = Line { words: [], opts: Map.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { while i < args.len() { l.words.push(args[i].clone()); i += 1 }; break }
+        let name = if a.starts_with("--") && a.len() > 2 { a[2..].clone() } else if a == "-o" { "o" } else { "" }
+        if name.is_empty() { l.words.push(a); continue }
+        if takes_value(name) && i < args.len() { l.opts.insert(name, args[i].clone()); i += 1 } else { l.opts.insert(name, "") }
+    }
+    l
+}
+fn Line.num(l: Line, name: str, other: u64) -> u64 { if l.opts.get_view(name) is .Some(v) { std.num.parse_u64(v) ?? other } else { other } }
+
+fn usage(name: str) -> Answer { Answer { text: "usage: ${help(name)}", code: 2 } }
+
+/// Runs one command. `args[0]` is its name.
+pub fn Session.exec(mut s: Session, args: Vec<str>) -> Answer needs { Io } {
+    if args.len() == 0 { return Answer { text: help(""), code: 2 } }
+    let name = args[0].clone()
+    let rest = args.slice(1, args.len())
+    if name == "do" { return s.actions(rest) }
+    let l = read_line(rest)
+    if l.opts.contains("allow-unsupported") { s.allow_unsupported = true }
+    let a = match name {
+        "open" => s.open_url(l)
+        "look" => s.look(l)
+        "check" => s.check(l)
+        "log" => s.log(l)
+        "shot" => s.shot(l)
+        "eval" => s.eval(l)
+        "tabs" => s.tabs(l)
+        "mock" => s.mock(l)
+        "set" => s.set(l)
+        "cookies" => s.cookies(l)
+        "reset" => s.reset()
+        "close" => { s.done = true; Answer { text: "closed\n" } }
+        "help" => Answer { text: help(if l.words.len() > 0 { l.words[0].clone() } else { "" }) }
+        _ => Answer { text: "there is no command $name; plasma help lists them\n", code: 2 }
+    }
+    if a.code == 0 && !s.allow_unsupported && name is "open" | "do" | "check" && s.page_missing().len() > 0 && a.text.contains("\nunsupported: ") { a.code = 3 }
+    a
+}
+
+fn Session.i(s: Session) -> u64 { s.b.at }
+
+/// The address with nothing an agent has no use for.
+fn short_url(u: str) -> str { u.clone() }
+
+fn title_of(p: page.Page) -> str {
+    let n = p.doc.html()
+    let x = n
+    while x != 0 {
+        if p.doc.is_html(x, dom.names.TITLE) { return agent.names.squash(p.doc.child_text(x)) }
+        x = p.doc.next_elem_in(x, n)
+    }
+    ""
+}
+
+/// The accessibility tree of the current tab, brought up to date.
+fn Session.tree(mut s: Session) -> agent.ax.Tree {
+    let i = s.i()
+    s.b.tabs[i].tree()
+}
+
+fn Session.header(s: Session) -> str {
+    let i = s.i()
+    let t = title_of(s.b.tabs[i].rt.page)
+    let st = s.b.tabs[i].status
+    "${if t.is_empty() { "(no title)" } else { t }} ${short_url(s.b.tabs[i].rt.page.url)}${if st >= 400 { " (status $st)" } else { "" }}\n"
+}
+
+/// Takes the page as it is now for what the agent has seen.
+fn Session.remember(mut s: Session, move t: agent.ax.Tree) {
+    let i = s.i()
+    s.seen = move t
+    s.seen_tab = s.b.tabs[i].id
+    s.seen_doc = s.b.tabs[i].doc
+    s.seen_url = s.b.tabs[i].rt.page.url.clone()
+    s.seen_title = title_of(s.b.tabs[i].rt.page)
+    s.seen_focus = s.b.tabs[i].rt.page.doc.focus
+}
+
+fn Session.whole(mut s: Session, o: agent.ViewOptions) -> str {
+    let i = s.i()
+    let t = s.tree()
+    let out = s.header()
+    out.push(s.b.tabs[i].view(t, 0, o))
+    s.remember(move t)
+    out
+}
+
+fn Session.open_url(mut s: Session, l: Line) -> Answer needs { Io } {
+    if l.words.len() != 1 { return usage("open") }
+    let i = s.i()
+    let url = l.words[0].clone()
+    if url.starts_with("/") && s.b.tabs[i].rt.page.url.starts_with("http") { url = s.b.tabs[i].rt.page.resolve(url) ?? url }
+    else if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("data:") { url = "http://$url" }
+    s.start_report()
+    s.b.goto(i, url)
+    let left = s.b.settle_for(l.num("wait", s.b.settings.settle_ms))
+    if s.b.tabs[i].failed.len() > 0 { let why = s.b.tabs[i].failed.clone(); let t = s.tree(); s.remember(move t); return Answer { text: "failed: $url: $why\n", code: 1 } }
+    let out = s.whole(agent.ViewOptions {})
+    out.push(s.report(false))
+    if left.len() > 0 { out.push("still busy with $left\n") }
+    Answer { text: out }
+}
+
+fn Session.look(mut s: Session, l: Line) -> Answer needs { Io } {
+    let o = agent.ViewOptions { all: l.opts.contains("all"), depth: l.num("depth", 0), from: l.num("from", 1) }
+    let i = s.i()
+    s.b.turn(0)
+    if l.words.len() == 0 { let out = s.whole(o); out.push(s.report(false)); return Answer { text: out } }
+    let t = s.tree()
+    match s.resolve(t, l.words, .Any) {
+        .Err(e) => Answer { text: "$e\n", code: 1 }
+        .Ok(x) => {
+            if x.entry == 0 { return Answer { text: "${agent.names.squash(s.b.tabs[i].rt.page.doc.text_content(x.node))}\n(not in the accessibility tree: hidden or without meaning)\n" } }
+            let out = s.b.tabs[i].view(t, x.entry, o)
+            Answer { text: if out.is_empty() { "${s.b.tabs[i].describe(t, x.entry)}\n" } else { out } }
+        }
+    }
+}
+
+/// Finds a target without acting on it: `a > b` means b inside a.
+fn Session.resolve(mut s: Session, t: agent.ax.Tree, words: Vec<str>, want: agent.Want) -> Result<agent.Spot, str> {
+    let i = s.i()
+    let steps = agent.parse_target(words)
+    if steps.len() == 0 { return .Err("name a target: e4, r3, button \"Save\", a label or visible text") }
+    let at = agent.Spot {}
+    for k in 0..steps.len() {
+        match s.b.tabs[i].find(t, at.entry, steps[k], if k + 1 == steps.len() { want } else { agent.Want.Any }) {
+            .Ok(x) => { at = x }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(at)
+}
+
+fn Session.page_missing(s: Session) -> Vec<str> { s.b.tabs[s.i()].rt.page.missing.clone() }
+
+/// Marks where the next report begins.
+fn Session.start_report(mut s: Session) { s.net_from = s.b.net.log.next_seq() }
+
+fn level_name(l: page.Level) -> str { match l { .Debug => "debug", .Log => "log", .Info => "info", .Warn => "warn", .Error => "error" } }
+fn one_line(s: str, most: u64) -> str {
+    let t = agent.names.squash(s)
+    if t.len() <= most { t } else { "${t[..t.floor_char_boundary(most)]}..." }
+}
+fn path_of(url: str, page_url: str) -> str {
+    let o = agent.driver.origin_of(page_url)
+    if o != "null" && url.starts_with(o) { url[o.len()..].clone() } else { url.clone() }
+}
+
+/// What went on besides the page itself: requests (`calls`: also the ones that went well), errors, dialogs,
+/// downloads, new tabs, and features the page asked for that Plasma lacks.
+fn Session.report(mut s: Session, calls: bool) -> str needs { Io } {
+    let i = s.i()
+    let out = ""
+    let here = s.b.tabs[i].rt.page.url.clone()
+    let seq = s.net_from
+    let good: u64 = 0
+    while s.b.net.log.at(seq) is .Some(e) {
+        seq += 1
+        let bad = e.state is .Failed || e.status >= 400
+        let call = e.dest is .Fetch | .Xhr | .WebSocket | .EventSource || (e.dest is .Document && e.method != "GET")
+        if e.preflight && !bad { continue }
+        if !bad && (!calls || !call) { continue }
+        if !bad { good += 1; if good > 8 { continue } }
+        let st = match e.state { .Failed => "failed: ${e.error}", .Pending => "pending", _ => "${e.status}" }
+        out.push("net #${e.seq} ${e.method} ${one_line(path_of(e.url, here), 100)} $st${if bad && e.response_body.len() > 0 && e.mime.contains("json") { " ${one_line(std.text.from_utf8_lossy(e.response_body), 160)}" } else { "" }}\n")
+    }
+    if good > 8 { out.push("(${good - 8} more requests: log net)\n") }
+    s.net_from = seq
+    let p: view page.Page = s.b.tabs[i].rt.page
+    if s.told_console > p.console.len() { s.told_console = 0 }
+    if s.told_errors > p.errors.len() { s.told_errors = 0 }
+    if s.told_dialogs > p.dialogs.len() { s.told_dialogs = 0 }
+    for k in s.told_dialogs..p.dialogs.len() {
+        let d: view page.Dialog = p.dialogs[k]
+        let kind = match d.kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .BeforeUnload => "beforeunload" }
+        out.push("dialog $kind \"${one_line(d.message, 200)}\"${if d.kind is .Alert { "" } else if d.accepted { " accepted" } else { " dismissed (--accept to accept)" }}\n")
+    }
+    s.told_dialogs = p.dialogs.len()
+    for k in s.told_errors..p.errors.len() { out.push("error ${one_line(p.errors[k].text, 300)}\n") }
+    s.told_errors = p.errors.len()
+    let shown: u64 = 0
+    for k in s.told_console..p.console.len() {
+        let c: view page.ConsoleLine = p.console[k]
+        if !(c.level is .Error | .Warn) { continue }
+        shown += 1
+        if shown > 6 { continue }
+        out.push("console ${level_name(c.level)}: ${one_line(c.text, 240)}${if c.repeats > 1 { " (x${c.repeats})" } else { "" }}\n")
+    }
+    if shown > 6 { out.push("(${shown - 6} more console lines: log console)\n") }
+    s.told_console = p.console.len()
+    if !s.allow_unsupported { for m in p.missing { out.push("unsupported: $m\n") } }
+    for n in std.mem.take(mut s.b.news) { out.push("$n\n") }
+    out
+}
+
+fn Session.log(mut s: Session, l: Line) -> Answer needs { Io } {
+    let what = if l.words.len() > 0 { l.words[0].clone() } else { "" }
+    let last = l.num("last", 20)
+    let i = s.i()
+    let here = s.b.tabs[i].rt.page.url.clone()
+    let pick = if l.words.len() > 1 { (try std.num.parse_u64(l.words[1].replace("#", ""))).ok() } else { Option<u64>.None }
+    s.b.turn(0)
+    let out = ""
+    let p: view page.Page = s.b.tabs[i].rt.page
+    if what is "" | "errors" {
+        for k in 0..p.errors.len() {
+            if pick is .Some(n) { if n == k { out.push("${p.errors[k].text}\n${p.errors[k].stack}\n${p.errors[k].url}:${p.errors[k].line}:${p.errors[k].col}\n") }; continue }
+            out.push("error #$k ${one_line(p.errors[k].text, 300)}\n")
+        }
+    }
+    if what is "" | "console" {
+        let from = if p.console.len() > last && pick.is_none() { p.console.len() - last } else { 0 }
+        if from > 0 { out.push("($from earlier console lines: log console --last ${p.console.len()})\n") }
+        for k in from..p.console.len() {
+            let c: view page.ConsoleLine = p.console[k]
+            if pick is .Some(n) { if n == k { out.push("${level_name(c.level)} at ${c.url}:${c.line}:${c.col}\n${c.text}\n") }; continue }
+            out.push("console #$k ${level_name(c.level)}: ${one_line(c.text, 240)}${if c.repeats > 1 { " (x${c.repeats})" } else { "" }}\n")
+        }
+    }
+    if what is "" | "net" {
+        if pick is .Some(n) {
+            let .Some(e) = s.b.net.log.at(n) else { return Answer { text: "there is no request #$n\n", code: 1 } }
+            out.push("${e.method} ${e.url}\n${e.status} ${e.error} ${e.source} ${e.end_ms} ms, ${e.size} bytes\n")
+            out.push("request headers:\n${header_lines(e.request_headers)}")
+            if e.request_body.len() > 0 { out.push("request body:\n${std.text.from_utf8_lossy(e.request_body)}\n") }
+            out.push("response headers:\n${header_lines(e.response_headers)}")
+            if e.response_body.len() > 0 { out.push("response body:\n${std.text.from_utf8_lossy(e.response_body)}\n") }
+            if e.cut { out.push("(a body was cut or not kept)\n") }
+        } else {
+            let end = s.b.net.log.next_seq()
+            let from = if end > last { end - last } else { 0 }
+            if from > 0 { out.push("($from earlier requests: log net --last $end)\n") }
+            for q in from..end {
+                let .Some(e) = s.b.net.log.at(q) else { continue }
+                let st = match e.state { .Failed => "failed: ${e.error}", .Pending => "pending", _ => "${e.status}" }
+                out.push("net #${e.seq} ${e.method} ${one_line(path_of(e.url, here), 140)} $st ${e.end_ms} ms ${e.size} B\n")
+            }
+        }
+    }
+    if out.is_empty() { out = "nothing\n" }
+    Answer { text: out }
+}
+fn header_lines(h: net.Headers) -> str {
+    let out = ""
+    for (k, v) in h.list { out.push("  $k: $v\n") }
+    out
+}
+
+fn Session.eval(mut s: Session, l: Line) -> Answer needs { Io } {
+    if l.words.len() == 0 { return usage("eval") }
+    let i = s.i()
+    s.start_report()
+    let r = s.b.eval(i, std.text.join(l.words, " "))
+    let _ = s.b.settle()
+    let out = match r { .Ok(t) => "$t\n", .Err(e) => "error: $e\n" }
+    out.push(s.report(true))
+    Answer { text: out, code: if r is .Err(_) { 1 } else { 0 } }
+}
+
+fn Session.tabs(mut s: Session, l: Line) -> Answer needs { Io } {
+    if l.words.len() > 0 && l.words[0] == "new" {
+        let i = s.b.new_tab(0, 0)
+        s.b.at = i
+        if l.words.len() > 1 { return s.open_url(Line { words: [l.words[1].clone()], opts: Map.new() }) }
+    } else if l.words.len() > 0 {
+        let closing = l.words[0] == "close"
+        let id = std.num.parse_u64(l.words[l.words.len() - 1]) ?? 0
+        let hit = false
+        for i in 0..s.b.tabs.len() { if s.b.tabs[i].id == id { hit = true; if closing { s.b.tabs[i].closed = true } else { s.b.at = i } } }
+        if !hit { return Answer { text: "there is no tab ${l.words[l.words.len() - 1]}\n", code: 1 } }
+        if closing { s.b.drop_closed() } else { return Answer { text: s.whole(agent.ViewOptions {}) } }
+    }
+    let out = ""
+    for i in 0..s.b.tabs.len() {
+        let t = title_of(s.b.tabs[i].rt.page)
+        out.push("${if i == s.b.at { "*" } else { " " }} tab ${s.b.tabs[i].id} ${if t.is_empty() { "(no title)" } else { t }} ${s.b.tabs[i].rt.page.url}\n")
+    }
+    Answer { text: out }
+}
+
+fn Session.mock(mut s: Session, l: Line) -> Answer {
+    let c = s.b.tabs[s.i()].context
+    if l.words.len() == 1 && l.words[0] == "clear" { s.b.net.contexts[c].rules.clear(); return Answer { text: "ok\n" } }
+    if l.words.len() < 3 { return usage("mock") }
+    let method = if l.words[0] == "*" { "" } else { std.text.upper(l.words[0]) }
+    let url = if l.words[1].starts_with("/") { "**${l.words[1]}" } else { l.words[1].clone() }
+    if l.words[2] == "abort" { let _ = s.b.net.contexts[c].rules.add(url, method, 0, .Abort(.Connect)); return Answer { text: "ok\n" } }
+    let .Some(st) = (try std.num.parse_u64(l.words[2])).ok() else { return usage("mock") }
+    let body = if l.words.len() > 3 { l.words[3].clone() } else { "" }
+    let h = net.Headers.new()
+    let first = body.trim()
+    h.set("content-type", if first.starts_with("{") || first.starts_with("[") { "application/json" } else if first.starts_with("<") { "text/html" } else { "text/plain" })
+    h.set("access-control-allow-origin", "*")
+    let _ = s.b.net.contexts[c].rules.add(url, method, 0, .Fulfill { status: st.to_u16(), headers: h, body: std.bytes.of_str(body), delay_ms: 0 })
+    Answer { text: "ok\n" }
+}
+
+fn Session.set(mut s: Session, l: Line) -> Answer needs { Io } {
+    if l.words.len() < 2 { return usage("set") }
+    let v = l.words[1].clone()
+    let on = v is "on" | "true" | "1" | "yes" | "dark"
+    match l.words[0] {
+        "viewport" => {
+            let p = v.split("x")
+            if p.len() != 2 { return usage("set") }
+            s.b.settings.width = (std.num.parse_f64(p[0]) ?? 1280.0).to_f32()
+            s.b.settings.height = (std.num.parse_f64(p[1]) ?? 720.0).to_f32()
+        }
+        "dark" => { s.b.settings.dark = on }
+        "motion" => { s.b.settings.reduced_motion = v == "reduced" }
+        "timeout" => { s.b.settings.settle_ms = std.num.parse_u64(v) ?? 10_000 }
+        "downloads" => { s.b.settings.downloads = v }
+        "offline" => { for c in mut s.b.net.contexts { c.offline = on } }
+        "header" => { if l.words.len() < 3 { return usage("set") }; for c in mut s.b.net.contexts { c.extra_headers.set(v, l.words[2]) } }
+        _ => return usage("set")
+    }
+    s.b.apply_settings()
+    let _ = s.b.settle()
+    Answer { text: "ok\n" }
+}
+
+fn Session.cookies(mut s: Session, l: Line) -> Answer needs { Io } {
+    let c = s.b.tabs[s.i()].context
+    if l.words.len() > 0 && l.words[0] == "clear" { s.b.net.contexts[c].jar.clear(); return Answer { text: "ok\n" } }
+    Answer { text: "${s.b.net.contexts[c].jar.to_json()}\n" }
+}
+
+fn Session.reset(mut s: Session) -> Answer needs { Io } {
+    s.b.reset()
+    let i = s.i()
+    s.seen = agent.ax.Tree {}
+    s.seen_doc = s.b.tabs[i].doc
+    s.told_console = 0
+    s.told_errors = 0
+    s.told_dialogs = 0
+    s.allow_unsupported = false
+    Answer { text: "ok\n" }
+}
+
+pub fn Session.close(move s: Session) needs { Io } { let Session { b, .. } = move s; agent.driver.Browser.close(move b) }

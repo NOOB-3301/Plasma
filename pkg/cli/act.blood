@@ -1,0 +1,215 @@
+/// `do`: actions, one after another, and what they changed.
+namespace plasma
+
+fn Session.actions(mut s: Session, args: Vec<str>) -> Answer needs { Io } {
+    let groups: Vec<Vec<str>> = [[]]
+    for a in args { if a == "--then" { groups.push([]) } else { let k = groups.len() - 1; groups[k].push(a.clone()) } }
+    if groups[0].len() == 0 { return usage("do") }
+    s.start_report()
+    // What the page did by itself since the last look counts as seen from here on only if it is told below.
+    if s.seen.n.len() == 0 { let t = s.tree(); s.remember(move t) }
+    let out = ""
+    let code: u8 = 0
+    let acted: u32 = 0
+    for g in groups {
+        let l = read_line(g)
+        if l.words.len() == 0 { return usage("do") }
+        if l.opts.contains("accept") || l.opts.contains("answer") { let i = s.i(); s.b.tabs[i].rt.page.dialog_default = page.DialogAnswer { accept: true, text: l.opts.get_cloned("answer") } }
+        let what = "${l.words[0]}${if l.words.len() > 1 { " ${shown_target(l)}" } else { "" }}"
+        let r = s.act(l, mut acted)
+        let left = s.b.settle()
+        s.follow_tabs()
+        let i = s.i()
+        s.b.tabs[i].rt.page.dialog_default = page.DialogAnswer {}
+        match r {
+            .Ok(note) => out.push("$what: ok${if note.is_empty() { "" } else { " ($note)" }}\n")
+            .Err(e) => { out.push("$what: failed: $e\n"); code = if e.starts_with("usage") { 2 } else { 1 } }
+        }
+        if left.len() > 0 { out.push("still busy with $left\n") }
+        if code != 0 { if groups.len() > 1 { out.push("(stopped there)\n") }; break }
+    }
+    out.push(s.changes(acted))
+    out.push(s.report(true))
+    if code == 0 && !s.allow_unsupported && out.contains("\nunsupported: ") { code = 3 }
+    Answer { text: out, code: code }
+}
+
+fn shown_target(l: Line) -> str {
+    let w = l.words.slice(1, l.words.len())
+    if l.words[0] is "fill" | "type" | "select" | "upload" && w.len() > 1 { w.truncate(w.len() - 1) }
+    if l.words[0] == "type" && w.len() == 1 && l.words.len() == 2 { return "" }
+    let steps = agent.parse_target(w)
+    if steps.len() == 0 { std.text.join(w, " ") } else { agent.target_text(steps) }
+}
+
+/// Goes to a tab that the last action opened.
+fn Session.follow_tabs(mut s: Session) needs { Io } {
+    let here = s.b.tabs[s.b.at].id
+    let any = false
+    for t in s.b.tabs { if t.closed { any = true } }
+    if any { s.b.drop_closed() }
+    for k in 0..s.b.tabs.len() { if s.b.tabs[k].opener == here && !s.b.tabs[k].followed { s.b.tabs[k].followed = true; s.b.at = k } }
+}
+
+/// Text for what differs from the last look, which this look replaces.
+fn Session.changes(mut s: Session, acted: u32) -> str {
+    let i = s.i()
+    let t = s.tree()
+    let url = s.b.tabs[i].rt.page.url.clone()
+    let moved = url != s.seen_url
+    if s.seen_tab != s.b.tabs[i].id || s.seen_doc != s.b.tabs[i].doc {
+        let why = s.b.tabs[i].failed.clone()
+        if why.len() > 0 { s.remember(move t); return "the page can't be opened: $url: $why\n" }
+        return s.whole(agent.ViewOptions {})
+    }
+    let old = std.mem.replace(mut s.seen, agent.ax.Tree {})
+    let d = s.b.tabs[i].diff(old, t)
+    let out = ""
+    if d.all || (moved && d.text.len() > 1500) {
+        let full = s.whole(agent.ViewOptions {})
+        if d.all || full.len() < d.text.len() { return full }
+    }
+    if moved { out.push("url ${path_of(s.seen_url, url)} -> ${path_of(url, url)}\n") }
+    else { let title = title_of(s.b.tabs[i].rt.page); if title != s.seen_title { out.push("title \"${s.seen_title}\" -> \"$title\"\n") } }
+    out.push(d.text)
+    let f = s.b.tabs[i].rt.page.doc.focus
+    if f != s.seen_focus && f != acted && f != 0 {
+        let e = t.of.lookup(f) ?? 0
+        if e != 0 && t.n[e].role != agent.role.DIALOG { out.push("focus ${s.b.tabs[i].describe(t, e)}\n") }
+    }
+    if out.is_empty() { out = "(nothing changed on the page)\n" }
+    s.remember(move t)
+    out
+}
+
+/// Finds the target of an action. On the way through `a > b`, a control `a` is clicked first.
+fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32, str> needs { Io } {
+    let steps = agent.parse_target(words)
+    if steps.len() == 0 { return .Err("usage: name a target: e4, r3.Actions, button \"Save\", a label or visible text") }
+    let scope: u32 = 0
+    let node: u32 = 0
+    for k in 0..steps.len() {
+        let last = k + 1 == steps.len()
+        let i = s.i()
+        let t = s.tree()
+        let r = s.b.tabs[i].find(t, scope, steps[k], if last { want } else { agent.Want.Click })
+        // What isn't there yet may be on its way.
+        if r is .Err(_) && scope == 0 {
+            let start = std.perf.now_ns()
+            while r is .Err(e) && !e.contains(" match ") && std.perf.now_ns() - start < 1_500_000_000 && s.b.is_busy() {
+                s.b.turn(20)
+                t = s.tree()
+                r = s.b.tabs[i].find(t, scope, steps[k], if last { want } else { agent.Want.Click })
+            }
+        }
+        match r {
+            .Err(e) => return .Err(e)
+            .Ok(x) => {
+                node = x.node
+                if last { break }
+                let role = if x.entry != 0 { t.n[x.entry].role } else { agent.role.NONE }
+                if agent.role.is_control(role) || (role is agent.role.CELL | agent.role.GRIDCELL) {
+                    match s.b.click(i, node, 0, 1, 0) { .Err(e) => return .Err("on the way: $e"), .Ok(_) => {} }
+                    let _ = s.b.settle()
+                    scope = 0
+                } else { scope = x.entry }
+            }
+        }
+    }
+    .Ok(node)
+}
+
+fn no_note(r: Result<(), str>) -> Result<str, str> { match r { .Ok(_) => .Ok(""), .Err(e) => .Err(e.clone()) } }
+
+/// One action. The text of `.Ok` is a remark.
+fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> needs { Io } {
+    let w = l.words
+    let rest = w.slice(1, w.len())
+    let i = s.i()
+    let body = rest.slice(0, if rest.len() > 1 { rest.len() - 1 } else { rest.len() })
+    let value = if rest.len() > 1 { rest[rest.len() - 1].clone() } else { "" }
+    let mods: u8 = 0
+    if l.opts.contains("ctrl") { mods |= agent.driver.CTRL }
+    if l.opts.contains("shift") { mods |= agent.driver.SHIFT }
+    if l.opts.contains("meta") { mods |= agent.driver.META }
+    if l.opts.contains("alt") { mods |= agent.driver.ALT }
+    match w[0] {
+        "click" | "dblclick" | "rightclick" => { let n = s.aim(rest, .Click)?; acted = n; no_note(s.b.click(s.i(), n, if w[0] == "rightclick" { 2 } else { 0 }, if w[0] == "dblclick" { 2 } else { 1 }, mods)) }
+        "hover" => { let n = s.aim(rest, .Any)?; no_note(s.b.hover(s.i(), n)) }
+        "focus" => { let n = s.aim(rest, .Click)?; acted = n; no_note(s.b.focus_on(s.i(), n)) }
+        "fill" => { if rest.len() < 2 { return .Err("usage: do fill <field> <text>") }; let n = s.aim(body, .Field)?; acted = n; no_note(s.b.fill(s.i(), n, value)) }
+        "clear" => { let n = s.aim(rest, .Field)?; acted = n; no_note(s.b.fill(s.i(), n, "")) }
+        "type" => {
+            if rest.len() == 0 { return .Err("usage: do type [field] <text>") }
+            if rest.len() > 1 { let n = s.aim(body, .Field)?; acted = n; match s.b.click(s.i(), n, 0, 1, 0) { .Err(e) => return .Err(e), .Ok(_) => {} } }
+            else { let f = s.b.tabs[i].rt.page.doc.focus; if f == 0 { return .Err("nothing has the focus: do type <field> <text>") }; acted = f }
+            s.b.type_keys(s.i(), rest[rest.len() - 1])
+            .Ok("")
+        }
+        "press" => {
+            if rest.len() == 0 { return .Err("usage: do press [target] <key>") }
+            if rest.len() > 1 { let n = s.aim(body, .Click)?; acted = n; match s.b.focus_on(s.i(), n) { .Err(e) => return .Err(e), .Ok(_) => {} } }
+            no_note(s.b.press_combo(s.i(), rest[rest.len() - 1]))
+        }
+        "select" => {
+            if rest.len() < 2 { return .Err("usage: do select <field> <option>") }
+            let n = s.aim(body, .Select)?
+            acted = n
+            let d: view dom.Doc = s.b.tabs[s.i()].rt.page.doc
+            if d.is_html(n, dom.names.SELECT) { return no_note(s.b.choose(s.i(), n, if d.has_attr(n, dom.names.MULTIPLE) { value.split(",") } else { [value.clone()] })) }
+            // A list the page draws itself: open it, then click the option.
+            match s.b.click(s.i(), n, 0, 1, 0) { .Err(e) => return .Err(e), .Ok(_) => {} }
+            let _ = s.b.settle()
+            let o = s.aim(["option", value], .Any)?
+            no_note(s.b.click(s.i(), o, 0, 1, 0))
+        }
+        "check" | "uncheck" => {
+            let n = s.aim(rest, .Check)?
+            acted = n
+            let t = s.tree()
+            let e = t.of.lookup(n) ?? 0
+            if e == 0 { return .Err("it is hidden") }
+            let on = t.has(e, agent.ax.CHECKED)
+            if !t.has(e, agent.ax.CHECKED) && !t.has(e, agent.ax.UNCHECKED) && !t.has(e, agent.ax.MIXED) { return .Err("it is not a checkbox, radio button or switch") }
+            if on == (w[0] == "check") { return .Ok("it was already") }
+            match s.b.click(s.i(), n, 0, 1, 0) { .Err(x) => return .Err(x), .Ok(_) => {} }
+            let _ = s.b.settle()
+            let t2 = s.tree()
+            let e2 = t2.of.lookup(n) ?? 0
+            if e2 != 0 && t2.has(e2, agent.ax.CHECKED) == on { return .Err("the click didn't change it") }
+            .Ok("")
+        }
+        "scroll" => {
+            let h = s.b.tabs[i].rt.page.env.height
+            let where_ = if rest.len() > 0 { rest[rest.len() - 1].clone() } else { "down" }
+            let dy: Option<f32> = match where_ { "down" => .Some(h * 0.8), "up" => .Some(-h * 0.8), "bottom" => .Some(1.0e9), "top" => .Some(-1.0e9), _ => if (try std.num.parse_i64(where_)).ok() is .Some(v) { .Some(v.to_f32()) } else { .None } }
+            if dy is .Some(v) {
+                let n = if rest.len() > 1 { s.aim(body, .Any)? } else { 0u32 }
+                s.b.scroll(s.i(), n, v)
+                return .Ok("")
+            }
+            let n = s.aim(rest, .Any)?
+            agent.driver.reveal(mut s.b.tabs[s.i()].rt, n)
+            .Ok("")
+        }
+        "upload" => { if rest.len() < 2 { return .Err("usage: do upload <field> <file>") }; let n = s.aim([rest[0].clone()], .Any)?; acted = n; no_note(s.b.upload(s.i(), n, rest.slice(1, rest.len()))) }
+        "drag" => {
+            let at = rest.len()
+            for k in 0..rest.len() { if rest[k] == "to" { at = k } }
+            if at == rest.len() { if rest.len() == 2 { let a = s.aim([rest[0].clone()], .Any)?; let z = s.aim([rest[1].clone()], .Any)?; return no_note(s.b.drag(s.i(), a, z)) }; return .Err("usage: do drag <from> to <to>") }
+            let a = s.aim(rest.slice(0, at), .Any)?
+            let z = s.aim(rest.slice(at + 1, rest.len()), .Any)?
+            no_note(s.b.drag(s.i(), a, z))
+        }
+        "back" => if s.b.traverse(i, -1) { .Ok("") } else { .Err("there is no earlier page") }
+        "forward" => if s.b.traverse(i, 1) { .Ok("") } else { .Err("there is no later page") }
+        "reload" => { s.b.reload(i); .Ok("") }
+        "wait" => {
+            if rest.len() == 0 { return .Err("usage: do wait <text or ms>") }
+            if (try std.num.parse_u64(rest[0])).ok() is .Some(ms) { s.b.sleep(ms); return .Ok("") }
+            let a = s.check(Line { words: if rest.len() == 1 { ["text", rest[0].clone()] } else { rest }, opts: Map.new() })
+            if a.code == 0 { .Ok("") } else { .Err(a.text.trim().clone()) }
+        }
+        _ => .Err("usage: there is no action ${w[0]}; plasma help do lists them")
+    }
+}

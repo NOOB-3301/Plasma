@@ -124,7 +124,7 @@ fn View.item(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     let st = states_text(x.flags, x.role)
     if st.len() > 0 { out.push(" ($st)") }
     if x.role is agent.role.COMBOBOX | agent.role.LISTBOX && x.first != 0 { out.push(v.options(t, d, i)) }
-    if x.desc.len() > 0 && (x.flags & agent.ax.INVALID != 0 || !d.has_attr(x.node, dom.names.ARIA_DESCRIBEDBY)) && x.role != agent.role.IMG { out.push(" - ${quoted(cut(x.desc, 160).0)}") }
+    if x.desc.len() > 0 && (!d.has_attr(x.node, dom.names.ARIA_DESCRIBEDBY)) && x.role != agent.role.IMG { out.push(" - ${quoted(cut(x.desc, 160).0)}") }
     out
 }
 

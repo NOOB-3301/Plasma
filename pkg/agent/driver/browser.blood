@@ -1,0 +1,317 @@
+/// Tabs, the network loop they share, and the turns that move everything forward.
+///
+/// `Browser.turn` is one round: take what the network has, run what is due in each tab, send what scripts asked
+/// for. `settle` takes turns until nothing is going on. All of it runs on one thread.
+namespace agent.driver
+
+/// What the driver touches outside itself.
+pub layer Io = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+    std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+pub struct Settings {
+    width: f32 = 1280.0
+    height: f32 = 720.0
+    scale: f32 = 1.0
+    dark: bool = false
+    reduced_motion: bool = false
+    /// Longest wait for a page to come to rest.
+    settle_ms: u64 = 10_000
+    /// Longest a script may run without a pause.
+    script_ms: u64 = 20_000
+    downloads: str = ""
+    insecure: bool = false
+}
+
+/// What a request in flight is for.
+@derive(Copy)
+enum For {
+    Document
+    Script(u32)                      // index into Tab.scripts
+    Module                           // see Tab.module_loads
+    Style { id: u32 }                // a page command, answered by number
+    Image { id: u32, node: u32 }
+    Font { id: u32, face: u32 }
+    Script2 { id: u32 }              // a script that a script put in the page
+    Page { id: u32 }                 // fetch, XHR, sockets
+    Download
+    Nothing
+}
+
+struct Req {
+    id: u64
+    what: For
+    tab: u32
+    doc: u32
+    url: str = ""
+    head: Option<net.Head> = .None
+    body: Vec<u8> = []
+    background: bool = false
+    name: str = ""                   // file name of a download
+    socket: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Mode { Blocking, Defer, Async }
+
+/// A `<script>` the parser met.
+struct Script {
+    node: u32
+    module: bool
+    mode: Mode
+    url: str
+    source: Option<str> = .None      // there when loaded
+    graph: u32 = 0                   // module whose graph is loading
+    failed: bool = false
+    done: bool = false
+}
+
+/// A module graph someone waits for.
+struct Graph { key: str = "", module: u32 = 0, script: u32 = NO_SCRIPT, ticket: u32 = NO_SCRIPT, page_id: u32 = 0 }
+const NO_SCRIPT: u32 = 0xFFFF_FFFF
+
+struct Nav {
+    req: u64
+    replace: bool
+    /// Entry of the history to land on, for back and forward.
+    entry: Option<u32> = .None
+    url: str
+    post: bool = false
+}
+
+pub struct Tab {
+    pub id: u32
+    pub name: str = ""
+    pub rt: js.Rt
+    pub context: u32 = 0
+    pub opener: u32 = 0
+    /// Counts documents; answers for an earlier one are dropped.
+    pub doc: u32 = 0
+    /// Why the last navigation showed no page, `""` when it did.
+    pub failed: str = ""
+    pub status: u16 = 0
+    nav: Option<Nav> = .None
+    parser: dom.Parser
+    parsing: bool = false
+    raw: Vec<u8> = []                // page bytes held back until their encoding is known
+    charset: Option<dom.Charset> = .None
+    ctype: str = ""
+    doc_done: bool = true            // every byte of the document is here
+    parsed: bool = true
+    ready_fired: bool = true         // DOMContentLoaded was fired
+    loaded: bool = true              // the load event was fired
+    scripts: Vec<Script> = []
+    blocked: u32 = NO_SCRIPT         // the script the parser waits for
+    graphs: Vec<Graph> = []
+    module_loads: Map<u64, str> = Map.new()  // request -> module address
+    module_fails: Map<str, str> = Map.new()
+    imports: Vec<(str, str)> = []    // import map
+    scopes: Vec<(str, str, str)> = []
+    session: Map<str, page.Storage> = Map.new()  // by origin
+    styles_due: u64 = 0              // stylesheets that hold up scripts
+    pub mouse_x: f32 = -1.0
+    pub mouse_y: f32 = -1.0
+    pub refs: agent.Refs
+    pub images: Map<u32, Vec<u8>> = Map.new()  // bytes of loaded pictures by element, decoded when painted
+    cookies_seen: u64 = 0
+    pub followed: bool = false       // the agent was taken to this tab
+    pub closed: bool = false
+    pub scroll_to: str = ""          // fragment to scroll to once there is layout
+}
+
+pub struct Browser {
+    pub tabs: Vec<Tab> = []
+    /// Index of the tab commands go to.
+    pub at: u64 = 0
+    pub net: net.Loop
+    pub settings: Settings
+    reqs: Vec<Req> = []
+    ids: Map<(u32, u32), u64> = Map.new()   // (tab, page id) -> request
+    local: Map<(u32, str), page.Storage> = Map.new()  // by context and origin
+    next_tab: u32 = 1
+    /// Things to tell the agent: downloads, tabs that opened, files a page asks for.
+    pub news: Vec<str> = []
+    pub downloads: Vec<str> = []
+    fonts: Option<raster.Fonts> = .None     // of a closed document, to save reading them again
+}
+
+pub fn Browser.open(move settings: Settings) -> Browser needs { Io } fails { std.sys.IoError } {
+    let loop_ = net.Loop.open(net.Options { ignore_tls_errors: settings.insecure })?
+    let b = Browser { net: move loop_, settings: move settings }
+    b.new_tab(0, 0)
+    b
+}
+
+pub fn Browser.tab(mut b: Browser) -> u64 { b.at }
+
+/// Adds an empty tab and answers its index.
+pub fn Browser.new_tab(mut b: Browser, context: u32, opener: u32) -> u64 needs { Io } {
+    let id = b.next_tab
+    b.next_tab += 1
+    let rt = b.new_rt(context, "about:blank")
+    rt.page.doc.parse_document(rt.page.doc.root, "<!doctype html><html><head></head><body></body></html>", true)
+    rt.page.doc.events.clear()
+    rt.page.ready = .Complete
+    b.tabs.push(Tab { id: id, rt: move rt, context: context, opener: opener, refs: agent.Refs.new(), parser: dom.Parser.new(0) })
+    b.tabs.len() - 1
+}
+
+/// An engine with an empty document at `url`.
+fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io } {
+    let p = page.Page.new(url.clone())
+    p.env.width = b.settings.width
+    p.env.height = b.settings.height
+    p.env.dpr = b.settings.scale
+    p.env.dark = b.settings.dark
+    p.env.reduced_motion = b.settings.reduced_motion
+    p.user_agent = if b.net.contexts[context].user_agent.len() > 0 { b.net.contexts[context].user_agent.clone() } else { net.user_agent() }
+    p.clock.origin_ms = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    if b.fonts.take() is .Some(f) { p.fonts = f; p.fonts.clear_web() } else { p.fonts.open() }
+    let rt = js.Rt.new(move p)
+    web.install(mut rt)
+    rt
+}
+
+fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// One round. Waits up to `wait_ms` for the network when there is nothing else to do.
+pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
+    for e in move b.net.poll(wait_ms) { b.on_net(move e) }
+    let i: u64 = 0
+    while i < b.tabs.len() { b.work(i); i += 1 }
+}
+
+/// Everything a tab can do right now without waiting.
+fn Browser.work(mut b: Browser, i: u64) needs { Io } {
+    b.tabs[i].rt.max_steps = 0
+    let t = b.tabs[i].rt.page.now()
+    run_due(mut b.tabs[i].rt, t)
+    b.after_script(i)
+    b.load_fonts(i)
+}
+
+/// Web fonts that text on the page turned out to need.
+fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io } {
+    if b.tabs[i].rt.page.fonts.needs_load() { let _ = b.tabs[i].rt.page.fonts.load(); b.tabs[i].rt.page.tree.fonts_changed() }
+}
+
+/// After any script: errors, imports, new elements, and the requests they lead to.
+pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io } {
+    for _ in 0..50u64 {
+        b.tabs[i].rt.run_jobs()
+        dom_changed(mut b.tabs[i].rt)
+        let some = b.take_imports(i)
+        if b.serve(i) { some = true }
+        if b.advance(i) { some = true }
+        if !some { break }
+    }
+}
+
+/// When a timer is due in ms from now, for those that count as work in progress.
+fn soonest(p: page.Page, now: f64) -> f64 {
+    let at = std.f64.INFINITY
+    for t in p.timers { if t.at < at { at = t.at } }
+    for e in p.endings { if e.at < at { at = e.at } }
+    if p.frames.len() > 0 && p.next_frame_ms < at { at = p.next_frame_ms }
+    at - now
+}
+
+/// Why a tab isn't at rest, or `""`.
+fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
+    let t = b.tabs[i]
+    if t.nav is .Some(n) { return "a navigation to ${n.url}" }
+    if !t.loaded { 
+        for s in t.scripts { if !s.done && s.source.is_none() && s.url.len() > 0 { return "the script ${s.url}" } }
+        return "the page to load"
+    }
+    let r: str = ""
+    for q in b.reqs { if q.tab == t.id && q.doc == t.doc && !q.background && !q.socket && r.is_empty() { r = "a request to ${q.url}" } }
+    if r.len() > 0 { return r }
+    let now = t.rt.page.now()
+    for x in t.rt.page.timers { if x.at - now < 500.0 && x.level < 5 && x.every < 0.0 && !(x.kind is .Idle) { return "a timer" } }
+    for x in t.rt.page.endings { if x.at - now < 500.0 { return "a transition" } }
+    if t.rt.page.frames.len() > 0 && frames < 12 { return "an animation" }
+    ""
+}
+
+/// Runs until the current tab (and any tab it opened) is at rest. Answers what was still going on when time ran out.
+pub fn Browser.settle(mut b: Browser) -> str needs { Io } { let ms = b.settings.settle_ms; b.settle_for(ms) }
+
+pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io } {
+    let start = now_ms()
+    let frames: u64 = 0
+    let laid = 0u64
+    while true {
+        b.turn(0)
+        // Observers look at layout; bring it up to date once per round so that they get their say.
+        let why = ""
+        for i in 0..b.tabs.len() { if !b.tabs[i].closed && why.is_empty() { why = b.busy_with(i, frames) } }
+        if why.is_empty() { return "" }
+        if now_ms() - start >= limit_ms { return why }
+        let nap = 50.0
+        for i in 0..b.tabs.len() {
+            let left = soonest(b.tabs[i].rt.page, b.tabs[i].rt.page.now())
+            if left < nap { nap = left }
+            if b.tabs[i].rt.page.frames.len() > 0 && b.tabs[i].rt.page.frames.len() != laid { frames += 1 }
+        }
+        if nap > 0.0 { for e in move b.net.poll(std.num.max(nap.ceil().to_u64(), 1)) { b.on_net(move e) } }
+    }
+    ""
+}
+
+/// Drops closed tabs; the one before takes over.
+pub fn Browser.drop_closed(mut b: Browser) needs { Io } {
+    let i: u64 = 0
+    while i < b.tabs.len() {
+        if !b.tabs[i].closed { i += 1; continue }
+        b.cancel_requests(i)
+        let _ = try b.tabs.swap_remove(i)
+        b.tabs.sort_by { x, y => x.id.cmp(y.id) }
+        if b.at >= i && b.at > 0 { b.at -= 1 }
+    }
+    if b.tabs.len() == 0 { b.new_tab(0, 0); b.at = 0 }
+}
+
+fn Browser.index_of(b: Browser, tab: u32) -> Option<u64> {
+    for i in 0..b.tabs.len() { if b.tabs[i].id == tab { return .Some(i) } }
+    .None
+}
+
+fn Browser.cancel_requests(mut b: Browser, i: u64) needs { Io } {
+    let t = b.tabs[i].id
+    let mine: Vec<u64> = []
+    for q in b.reqs { if q.tab == t && !(q.what is .Download) { mine.push(q.id) } }
+    for k in mine {
+        if b.tabs[i].nav is .Some(n) { if n.req == k { continue } }
+        b.net.cancel(k)
+        let _ = b.take_req(k)
+    }
+}
+
+fn Browser.req_at(b: Browser, id: u64) -> u64 { for k in 0..b.reqs.len() { if b.reqs[k].id == id { return k } }; b.reqs.len() }
+fn Browser.take_req(mut b: Browser, id: u64) -> Option<Req> {
+    let k = b.req_at(id)
+    if k < b.reqs.len() { (try b.reqs.swap_remove(k)).ok() } else { .None }
+}
+
+/// Whether anything is under way in the current tab.
+pub fn Browser.is_busy(b: Browser) -> bool { !b.busy_with(b.at, 0).is_empty() }
+/// Whether a timer or animation could still change the page.
+pub fn Browser.has_timers(b: Browser) -> bool { let p: view page.Page = b.tabs[b.at].rt.page; p.timers.len() > 0 || p.frames.len() > 0 || p.endings.len() > 0 }
+
+pub fn Browser.sleep(mut b: Browser, ms: u64) needs { Io } {
+    let end = now_ms() + ms
+    while now_ms() < end { b.turn(std.num.min(end - now_ms() + 1, 10)) }
+}
+pub fn Browser.scroll(mut b: Browser, i: u64, n: u32, dy: f32) needs { Io } { scroll_by(mut b.tabs[i].rt, n, 0.0, dy); b.after_script(i) }
+
+/// Waits up to `ms` while pages go on. True when a watched descriptor can be read.
+pub fn Browser.idle(mut b: Browser, ms: u64) -> bool needs { Io } {
+    let hit = false
+    for e in move b.net.poll(ms) { if e is .Watched { .. } { hit = true } else { b.on_net(move e) } }
+    for i in 0..b.tabs.len() { b.work(i) }
+    hit
+}
+
+pub fn Browser.close(move b: Browser) needs { Io } { let Browser { net: l, .. } = move b; net.Loop.close(move l) }

@@ -1,0 +1,98 @@
+/// The `plasma` program.
+namespace plasma
+
+/// Exit codes: 0 ok, 1 a check or action failed, 2 wrong usage, 3 the page needs something unsupported.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 0 { say(help("")); return 2 }
+    let json = false
+    let name = ""
+    let rest: Vec<str> = []
+    // --session and --json may stand anywhere before a `--`.
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        if args[i] == "--" { plain = true }
+        if !plain && args[i] == "--json" { json = true }
+        else if !plain && args[i] == "--session" && i + 1 < args.len() { name = args[i + 1].clone(); i += 1 }
+        else { rest.push(args[i].clone()) }
+        i += 1
+    }
+    if rest.len() == 0 { say(help("")); return 2 }
+    if name.is_empty() { name = std.sys.Env.var("PLASMA_SESSION") ?? "default" }
+    let a = match rest[0] {
+        "help" | "--help" | "-h" => Answer { text: help(if rest.len() > 1 { rest[1].clone() } else { "" }) }
+        "version" | "--version" => Answer { text: "plasma $VERSION\n" }
+        "run" => run_file(rest, json)
+        "debug" => debug(rest)
+        "serve" => { serve(name); return 0 }
+        _ => { if known(rest[0]) { ask(name, rest) } else { Answer { text: "there is no command ${rest[0]}; plasma help lists them\n", code: 2 } } }
+    }
+    say(if json { in_json(a) } else { a.text.clone() })
+    a.code
+}
+
+fn known(c: str) -> bool { for x in commands() { if x.name == c { return true } }; false }
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(s)) catch { _ => {} } }
+
+pub fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+fn in_json(a: Answer) -> str { "{\"ok\":${a.code == 0},\"code\":${a.code},\"text\":${json_str(a.text)}}\n" }
+
+/// Splits a line into words as a shell would: quotes group, a backslash escapes.
+pub fn split_line(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let any = false
+    let q: u8 = 0
+    let i: u64 = 0
+    while i < l.len() {
+        let c = l.byte(i)
+        i += 1
+        if q != 0 {
+            if c == q { q = 0 } else if c == '\\' && q == '"' && i < l.len() && l.byte(i) is '"' | '\\' { cur.push_byte(l.byte(i)); i += 1 } else { cur.push_byte(c) }
+        }
+        else if c is '"' | '\'' { q = c; any = true }
+        else if c == '\\' && i < l.len() { cur.push_byte(l.byte(i)); i += 1; any = true }
+        else if c is ' ' | '\t' | '\r' { if any { out.push(cur.to_str() ?? ""); cur.clear(); any = false } }
+        else { cur.push_byte(c); any = true }
+    }
+    if any { out.push(cur.to_str() ?? "") }
+    out
+}
+
+fn run_file(args: Vec<str>, json: bool) -> Answer needs { std.sys.Host } {
+    let keep = args.contains("--keep-going")
+    let timed = args.contains("--time")
+    let file = ""
+    for a in args.slice(1, args.len()) { if !a.starts_with("--") { file = a.clone() } }
+    if file.is_empty() { return Answer { text: "usage: plasma run <file|->\n", code: 2 } }
+    let bad = false
+    let text = if file == "-" { read_stdin() } else { std.sys.Fs.read_text(file) catch { _ => { bad = true; "" } } }
+    if bad { return Answer { text: "can't read $file\n", code: 2 } }
+    let s = Session.open() catch { std.sys.IoError { .. } => return Answer { text: "can't start\n", code: 1 } }
+    let code: u8 = 0
+    for l in text.lines() {
+        let words = split_line(l)
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        if words[0] == "plasma" { words = words.slice(1, words.len()) }
+        let t0 = std.perf.now_ns()
+        let a = s.exec(words)
+        if json { say(in_json(a)) } else { say("> ${l.trim()}\n${a.text}") }
+        if timed { say("(${(std.perf.now_ns() - t0) / 10_000} x 10 us)\n") }
+        if a.code != 0 { code = a.code; if !keep { break } }
+        if s.done { break }
+    }
+    Session.close(move s)
+    Answer { text: "", code: code }
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    while true { let n = std.sys.Stdio.read_in(mut b) catch { _ => 0 }; if n == 0 { break } }
+    std.text.from_utf8_lossy(b)
+}
+fn debug(args: Vec<str>) -> Answer needs { std.sys.Host } { let _ = args.len(); Answer { text: "not yet\n", code: 2 } }

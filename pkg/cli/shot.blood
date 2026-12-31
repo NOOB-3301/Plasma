@@ -1,0 +1,4 @@
+/// Pictures of the page.
+namespace plasma
+
+fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io } { let _ = l.words.len(); let _ = s.done; Answer { text: "not yet\n", code: 2 } }

@@ -1,4 +1,9 @@
+/// Turns a page into text for an agent, and drives tabs on its behalf.
 Package {
     name: "agent"
-    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "page" }]
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "page" }
+        Dep { name: "netbase" }, Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Random] }, Dep { name: "js" }, Dep { name: "web" }
+    ]
 }

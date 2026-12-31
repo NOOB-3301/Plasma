@@ -1,0 +1,169 @@
+/// Module graphs: resolving names, loading what is missing, and running a graph once it is whole.
+namespace agent.driver
+
+fn Browser.read_import_map(mut b: Browser, i: u64, text: str) {
+    let base = b.tabs[i].rt.page.base_url()
+    let bad = false
+    let map: std.json.Value = std.json.Value.parse(text) catch { _ => { bad = true; std.json.Value.Null } }
+    if bad { b.tabs[i].rt.page.errors.push(page.PageError { text: "TypeError: Failed to parse import map: invalid JSON", url: base }); return }
+    let at = b.tabs[i].rt.page.base_url()
+    if map.get_view("imports") is .Some(m) { for (k, v) in entries(m) { b.tabs[i].imports.push((map_key(b.tabs[i].rt.page, k), b.tabs[i].rt.page.resolve(v) ?? "")) } }
+    if map.get_view("scopes") is .Some(m) {
+        if m is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let scope = b.tabs[i].rt.page.resolve(keys[j]) ?? at.clone()
+                for (k, v) in entries(values[j]) { b.tabs[i].scopes.push((scope.clone(), map_key(b.tabs[i].rt.page, k), b.tabs[i].rt.page.resolve(v) ?? "")) }
+            }
+        }
+    }
+}
+/// The members of an object that are strings.
+fn entries(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for j in 0..keys.len() { if values[j].as_str() is .Some(s) { out.push((keys[j].clone(), s)) } } }
+    out
+}
+fn is_path(s: str) -> bool { s.starts_with("./") || s.starts_with("../") || s.starts_with("/") }
+fn map_key(p: page.Page, k: str) -> str { if is_path(k) { p.resolve(k) ?? k.clone() } else { k.clone() } }
+
+fn mapped(list: Vec<(str, str)>, name: str) -> Option<str> {
+    let best: Option<str> = .None
+    let long: u64 = 0
+    for (k, v) in list {
+        if k == name { return .Some(v.clone()) }
+        if k.ends_with("/") && name.starts_with(k) && k.len() > long { long = k.len(); best = .Some("$v${name[k.len()..]}") }
+    }
+    best
+}
+
+/// The address a module specifier means in `from`.
+fn resolve_module(t: Tab, from: str, spec: str) -> Option<str> {
+    let abs = if is_path(spec) { if net.url_parse(from) is .Some(f) { if net.url_resolve(f, spec) is .Some(u) { u.text.clone() } else { "" } } else { "" } } else if net.url_parse(spec) is .Some(u) { u.text.clone() } else { "" }
+    let name = if abs.len() > 0 { abs.clone() } else { spec.clone() }
+    let scoped: Vec<(str, str)> = []
+    for (s, k, v) in t.scopes { if from == s || (s.ends_with("/") && from.starts_with(s)) { scoped.push((k.clone(), v.clone())) } }
+    if mapped(scoped, name) is .Some(u) { return .Some(u) }
+    if mapped(t.imports, name) is .Some(u) { return .Some(u) }
+    if abs.len() > 0 { .Some(abs) } else { .None }
+}
+
+/// Asks for a module unless it is there or on its way.
+fn Browser.want_module(mut b: Browser, i: u64, url: str, kind: str) needs { Io } {
+    let key = if kind.is_empty() { url.clone() } else { "$url#$kind" }
+    if b.tabs[i].rt.find_module(key) != 0 || b.tabs[i].module_fails.contains(key) { return }
+    let on_way = false
+    b.tabs[i].module_loads.for_each { _, u => if u == key { on_way = true } }
+    if on_way { return }
+    if !(kind is "" | "json") { b.tabs[i].rt.page.unsupported("import with type $kind"); b.tabs[i].module_fails.insert(key, "unsupported: import with type $kind"); return }
+    let r = b.tabs[i].rt.page.request(url.clone(), .Script)
+    r.mode = .Cors
+    r.credentials = .SameOrigin
+    let id = b.submit(i, move r, .Module)
+    b.tabs[i].module_loads.insert(id, key)
+}
+
+/// Loads the module at `url` and all it needs, for `g`, whose `key` is that address.
+fn Browser.start_graph(mut b: Browser, i: u64, url: str, move g: Graph) needs { Io } {
+    b.want_module(i, url, "")
+    b.tabs[i].graphs.push(g)
+}
+
+/// A module's bytes arrived (or not).
+fn Browser.on_module(mut b: Browser, i: u64, id: u64, body: Vec<u8>, error: str, mime: str) needs { Io } {
+    let .Some(key) = b.tabs[i].module_loads.remove(id) else { return }
+    let bare = if key.ends_with("#json") { key[..key.len() - 5].clone() } else { key.clone() }
+    if error.len() > 0 { b.tabs[i].module_fails.insert(key, error.clone()); return }
+    let src = std.text.from_utf8_lossy(body)
+        if key.ends_with("#json") {
+        let g: u64 = js.OBJ0 | b.tabs[i].rt.global
+        let j = b.tabs[i].rt.get_named(g, "JSON")
+        let f = b.tabs[i].rt.get_named(j, "parse")
+        let s = b.tabs[i].rt.str(src)
+        let v = b.tabs[i].rt.call(f, j, [s])
+        if v == js.EXC { let e = b.tabs[i].rt.take_exc(); let t = b.tabs[i].rt.error_text(e); b.tabs[i].module_fails.insert(key, t) } else { let _ = b.tabs[i].rt.add_value_module(key, v) }
+        return
+    }
+    if !(mime is "" | "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript") {
+        b.tabs[i].module_fails.insert(key, "Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of \"$mime\". Strict MIME type checking is enforced for module scripts per HTML spec.")
+        return
+    }
+    if b.tabs[i].rt.add_module(bare, src) == 0 {
+        let e = b.tabs[i].rt.take_exc()
+        let t = b.tabs[i].rt.error_text(e)
+        b.tabs[i].module_fails.insert(key, t)
+    }
+}
+
+/// Links what has arrived, asks for what is missing, and finishes graphs that are whole.
+fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io } {
+    let some = false
+    let j: u64 = 0
+    while j < b.tabs[i].graphs.len() {
+        let g = b.tabs[i].graphs[j].clone()
+        let root = g.module
+        let fail = ""
+        if root == 0 {
+            root = b.tabs[i].rt.find_module(g.key)
+            if b.tabs[i].module_fails.lookup(g.key) is .Some(e) { fail = e }
+            else if root == 0 { j += 1; continue }
+            b.tabs[i].graphs[j].module = root
+        }
+        let missing = if fail.is_empty() { b.tabs[i].rt.missing_requests(root) } else { [] }
+        while missing.len() > 0 && fail.is_empty() {
+            let linked = false
+            for (m, r, spec) in missing {
+                let kind = b.tabs[i].rt.request_type(m, r)
+                let from = b.tabs[i].rt.modules[m].url.clone()
+                let .Some(url) = resolve_module(b.tabs[i], from, spec) else { fail = "TypeError: Failed to resolve module specifier \"$spec\". Relative references must start with either \"/\", \"./\", or \"../\"."; break }
+                let key = if kind.is_empty() { url.clone() } else { "$url#$kind" }
+                let t = b.tabs[i].rt.find_module(key)
+                if t != 0 { b.tabs[i].rt.link_request(m, r, t); linked = true }
+                else if b.tabs[i].module_fails.lookup(key) is .Some(e) { fail = "$e ($url)"; break }
+                else { b.want_module(i, url, kind) }
+            }
+            if !linked { break }
+            missing = b.tabs[i].rt.missing_requests(root)
+        }
+        if missing.len() > 0 && fail.is_empty() { j += 1; continue }
+        some = true
+        let _ = try b.tabs[i].graphs.swap_remove(j)
+        if g.ticket != NO_SCRIPT {
+            if fail.is_empty() { b.tabs[i].rt.finish_import(g.ticket, root) }
+            else { let e = b.tabs[i].rt.new_error(js.C_TYPE_ERROR, "Failed to fetch dynamically imported module: $fail"); b.tabs[i].rt.fail_import(g.ticket, e) }
+            b.tabs[i].rt.run_jobs()
+        } else if g.script != NO_SCRIPT {
+            b.tabs[i].scripts[g.script].graph = root
+            b.tabs[i].scripts[g.script].source = .Some("")
+            if fail.len() > 0 { b.tabs[i].scripts[g.script].failed = true; b.tabs[i].rt.page.errors.push(page.PageError { text: fail, url: g.key.clone() }) }
+        } else if g.page_id != 0 { on_script(mut b.tabs[i].rt, g.page_id, root, fail) }
+    }
+    some
+}
+
+fn Browser.run_module(mut b: Browser, i: u64, m: u32) {
+    if b.tabs[i].rt.evaluate_module(m) == js.EXC { report(mut b.tabs[i].rt) }
+}
+
+/// Takes `import()` calls and errors that the engine collected.
+fn Browser.take_imports(mut b: Browser, i: u64) -> bool needs { Io } {
+    if b.tabs[i].rt.events.len() == 0 { return false }
+    let rest: Vec<js.HostEvent> = []
+    let some = false
+    for e in move std.mem.take(mut b.tabs[i].rt.events) {
+        if e is .Import { specifier, referrer, kind, ticket } {
+            some = true
+            let base = if referrer.is_empty() { b.tabs[i].rt.page.base_url() } else { referrer.clone() }
+            let .Some(url) = resolve_module(b.tabs[i], base, specifier) else {
+                let x = b.tabs[i].rt.new_error(js.C_TYPE_ERROR, "Failed to resolve module specifier '$specifier'")
+                b.tabs[i].rt.fail_import(ticket, x)
+                continue
+            }
+            let key = if kind.is_empty() { url.clone() } else { "$url#$kind" }
+            b.want_module(i, url, kind)
+            b.tabs[i].graphs.push(Graph { key: key, ticket: ticket })
+        } else { rest.push(e) }
+    }
+    b.tabs[i].rt.events = rest
+    report_events(mut b.tabs[i].rt)
+    some
+}

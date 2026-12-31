@@ -1,0 +1,340 @@
+/// Documents: from an address to a parsed page with its scripts run in order.
+namespace agent.driver
+
+/// Starts loading `url` in tab `i`. The old page stays until the answer's head is there.
+pub fn Browser.goto(mut b: Browser, i: u64, url: str) needs { Io } {
+    let r = net.Request.new(url.clone())
+    b.navigate(i, move r, false, .None)
+}
+
+fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, entry: Option<u32>) needs { Io } {
+    if b.tabs[i].nav is .Some(old) { b.net.cancel(old.req); let _ = b.take_req(old.req); b.tabs[i].nav = .None }
+    let url = r.url.clone()
+    r.dest = .Document
+    r.mode = .Navigate
+    r.context = b.tabs[i].context
+    if url == "about:blank" || url.starts_with("file:") {
+        b.commit(i, url, replace, entry)
+        b.tabs[i].status = 200
+        if url.starts_with("file:") {
+            let path = if net.url_parse(url) is .Some(u) { std.text.from_utf8(net.percent_decode(std.bytes.of_str(u.path))) ?? "" } else { "" }
+            let bytes = std.sys.Fs.read(path) catch { _ => { b.fail_page(i, "can't read the file $path"); return } }
+            b.tabs[i].ctype = if path.ends_with(".html") || path.ends_with(".htm") { "text/html" } else { std.mime.from_path(path) ?? "text/plain" }
+            b.begin(i)
+            b.feed(i, bytes)
+        } else { b.tabs[i].ctype = "text/html"; b.begin(i) }
+        b.end_document(i)
+        return
+    }
+    let post = r.method != "GET"
+    let id = b.net.submit(move r)
+    b.reqs.push(Req { id: id, what: .Document, tab: b.tabs[i].id, doc: b.tabs[i].doc, url: url.clone() })
+    b.tabs[i].nav = .Some(Nav { req: id, replace: replace, entry: entry, url: url, post: post })
+}
+
+pub fn origin_of(url: str) -> str { if net.url_parse(url) is .Some(u) { u.origin() } else { "null" } }
+
+/// Leaves the old document and puts an empty one at `url` in its place.
+fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io } {
+    b.cancel_requests(i)
+    if b.tabs[i].doc > 0 { fire_window(mut b.tabs[i].rt, "pagehide") }
+    let old_origin = origin_of(b.tabs[i].rt.page.url)
+    let context = b.tabs[i].context
+    if old_origin != "null" {
+        b.local.insert((context, old_origin.clone()), std.mem.replace(mut b.tabs[i].rt.page.local, page.Storage {}))
+        b.tabs[i].session.insert(old_origin, std.mem.replace(mut b.tabs[i].rt.page.session, page.Storage {}))
+    }
+    b.fonts = .Some(std.mem.replace(mut b.tabs[i].rt.page.fonts, raster.Fonts.new(raster.Settings.host())))
+    let rt = b.new_rt(context, url)
+    let o = origin_of(url)
+    if b.local.remove((context, o.clone())) is .Some(s) { rt.page.local = s }
+    if b.tabs[i].session.remove(o) is .Some(s) { rt.page.session = s }
+    // History goes on across documents.
+    let old = std.mem.replace(mut b.tabs[i].rt.page.history, page.History {})
+    let referrer = b.tabs[i].rt.page.url.clone()
+    b.tabs[i].doc += 1
+    let h = old
+    h.document = b.tabs[i].doc
+    h.manual_scroll = false
+    let first = b.tabs[i].doc == 1
+    if entry is .Some(e) { h.at = e } else if replace || first { if h.entries.len() == 0 { h.entries.push(page.HistoryEntry { url: url.clone() }) } }
+    else {
+        h.entries.truncate(h.at.to_u64() + 1)
+        h.entries.push(page.HistoryEntry { url: url.clone() })
+        h.at = (h.entries.len() - 1).to_u32()
+    }
+    let at = h.at
+    if entry.is_none() { h.entries[at].state = []; h.entries[at].title = "" }
+    h.entries[at].url = url.clone()
+    h.entries[at].document = b.tabs[i].doc
+    rt.page.history = h
+    if referrer != "about:blank" && entry.is_none() { rt.page.referrer = referrer }
+    rt.page.dialog_answers = std.mem.take(mut b.tabs[i].rt.page.dialog_answers)
+    rt.page.dialog_default = page.DialogAnswer { accept: b.tabs[i].rt.page.dialog_default.accept, text: b.tabs[i].rt.page.dialog_default.text.clone() }
+    // What went wrong on the way out still wants telling.
+    b.tabs[i].rt = move rt
+    b.refresh_cookies(i)
+    b.tabs[i].failed = ""
+    b.tabs[i].nav = .None
+    b.tabs[i].parsing = false
+    b.tabs[i].raw = []
+    b.tabs[i].charset = .None
+    b.tabs[i].scripts = []
+    b.tabs[i].blocked = NO_SCRIPT
+    b.tabs[i].graphs = []
+    b.tabs[i].module_loads.clear()
+    b.tabs[i].module_fails.clear()
+    b.tabs[i].imports = []
+    b.tabs[i].scopes = []
+    b.tabs[i].styles_due = 0
+    b.tabs[i].images.clear()
+    b.tabs[i].doc_done = false
+    b.tabs[i].parsed = false
+    b.tabs[i].ready_fired = false
+    b.tabs[i].loaded = false
+    b.tabs[i].refs.new_document()
+    b.tabs[i].scroll_to = if net.url_parse(url) is .Some(u) { u.fragment ?? "" } else { "" }
+}
+
+fn Browser.refresh_cookies(mut b: Browser, i: u64) needs { Io } {
+    let c = b.tabs[i].context
+    b.tabs[i].rt.page.cookies = b.net.contexts[c].jar.clone()
+}
+
+/// The head of a document's answer: a page to show, a file to keep, or nothing (204).
+fn Browser.on_document(mut b: Browser, i: u64, id: u64, head: net.Head) needs { Io } {
+    let .Some(nav) = b.tabs[i].nav.take() else { return }
+    let mime = net.mime_of(head.headers, [])
+    let kind = std.text.lower(net.Mime.text(mime))
+    let disposition = head.headers.get_or("content-disposition", "")
+    let shown = kind.is_empty() || kind.starts_with("text/") || kind.starts_with("image/") || kind.contains("json") || kind.contains("xml") || kind.contains("javascript")
+    if std.text.lower(disposition).starts_with("attachment") || (!shown && head.status < 400) {
+        if b.take_req(id) is .Some(q) { b.reqs.push(Req { id: id, what: .Download, tab: b.tabs[i].id, doc: 0, url: q.url, name: file_name(disposition, head.url) }) }
+        return
+    }
+    if head.status == 204 || head.status == 205 { b.net.cancel(id); let _ = b.take_req(id); return }
+    let _ = b.take_req(id)
+    b.commit(i, head.url, nav.replace, nav.entry)
+    b.reqs.push(Req { id: id, what: .Document, tab: b.tabs[i].id, doc: b.tabs[i].doc, url: head.url.clone() })
+    b.tabs[i].status = head.status
+    b.tabs[i].ctype = head.headers.get_or("content-type", "")
+    b.begin(i)
+}
+
+fn file_name(disposition: str, url: str) -> str {
+    let at = disposition.find("filename=") ?? disposition.len()
+    let name = if at < disposition.len() { let v = disposition[at + 9..]; let end = v.find(";") ?? v.len(); v[..end].trim().replace("\"", "") } else { "" }
+    if name.is_empty() { if net.url_parse(url) is .Some(u) { name = last_part(u.path) } }
+    // Only the last part, so that a page can't choose the folder.
+    let safe = last_part(name.replace("\\", "/"))
+    if safe.is_empty() || safe == "." || safe == ".." || safe == "/" { "download" } else { safe }
+}
+
+/// Makes the parser. Things that aren't HTML get a small page around them.
+fn Browser.begin(mut b: Browser, i: u64) {
+    let p = dom.Parser.new(b.tabs[i].rt.page.doc.root)
+    let kind = std.text.lower(b.tabs[i].ctype.split(";")[0].trim())
+    if !(kind is "" | "text/html" | "application/xhtml+xml") {
+        if kind.starts_with("image/") { p.feed_str("<!doctype html><img src=\"${b.tabs[i].rt.page.url.replace("\"", "%22")}\">") }
+        else { p.feed_str("<!doctype html><html><head></head><body><pre>") }
+    }
+    b.tabs[i].parser = move p
+    b.tabs[i].parsing = true
+}
+
+/// A page that says why there is none.
+fn Browser.fail_page(mut b: Browser, i: u64, why: str) needs { Io } {
+    b.tabs[i].failed = why.clone()
+    b.tabs[i].ctype = "text/html"
+    b.begin(i)
+    b.feed(i, std.bytes.of_str("<!doctype html><title>Can't open this page</title><h1>Can't open this page</h1><p>${why.replace("&", "&amp;").replace("<", "&lt;")}</p>"))
+    b.end_document(i)
+}
+
+fn Browser.feed(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
+    let kind = std.text.lower(b.tabs[i].ctype)
+    if kind.starts_with("image/") { return }
+    if b.tabs[i].charset.is_none() {
+        for x in bytes { b.tabs[i].raw.push(x) }
+        if b.tabs[i].raw.len() < 1024 && !b.tabs[i].doc_done { return }
+        b.pick_charset(i)
+        return
+    }
+    b.feed_known(i, bytes)
+}
+
+fn Browser.pick_charset(mut b: Browser, i: u64) needs { Io } {
+    match dom.detect_charset(b.tabs[i].raw, b.tabs[i].ctype, b.tabs[i].doc_done) {
+        .Ok(c) => { b.tabs[i].charset = .Some(c) }
+        .Err(name) => { b.tabs[i].rt.page.unsupported("text encoding $name"); b.tabs[i].charset = dom.charset_of("utf-8") }
+    }
+    let all = std.mem.take(mut b.tabs[i].raw)
+    b.feed_known(i, all)
+}
+
+fn Browser.feed_known(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
+    let plain = !std.text.lower(b.tabs[i].ctype).contains("html") && b.tabs[i].ctype.len() > 0
+    let utf8 = b.tabs[i].charset is .Some(c) && c is .Utf8
+    if utf8 && !plain { if b.tabs[i].parsing { b.tabs[i].parser.feed(bytes) } }
+    else if utf8 { let s = std.text.from_utf8_lossy(bytes); if b.tabs[i].parsing { b.tabs[i].parser.feed_str(s.replace("&", "&amp;").replace("<", "&lt;")) } }
+    else {
+        // Other encodings are decoded in one go at the end.
+        for x in bytes { b.tabs[i].raw.push(x) }
+        return
+    }
+    let _ = b.parse(i)
+}
+
+/// No more bytes come.
+fn Browser.end_document(mut b: Browser, i: u64) needs { Io } {
+    b.tabs[i].doc_done = true
+    if b.tabs[i].charset.is_none() { b.pick_charset(i) }
+    if b.tabs[i].raw.len() > 0 {
+        let all = std.mem.take(mut b.tabs[i].raw)
+        if b.tabs[i].charset is .Some(c) { let s = dom.decode_text(all, c); if b.tabs[i].parsing { b.tabs[i].parser.feed_str(s) } }
+    }
+    if b.tabs[i].parsing { b.tabs[i].parser.finish() }
+    b.after_script(i)
+}
+
+/// Parses as far as it goes. True when it got anywhere.
+fn Browser.parse(mut b: Browser, i: u64) -> bool needs { Io } {
+    let some = false
+    while b.tabs[i].blocked == NO_SCRIPT && !b.tabs[i].parsed {
+        let step = dom.Step.NeedMore
+        if !b.tabs[i].parsing { return some }
+        step = b.tabs[i].parser.next(mut b.tabs[i].rt.page.doc)
+        match step {
+            .NeedMore => { dom_changed(mut b.tabs[i].rt); return some }
+            .Done => {
+                some = true
+                b.tabs[i].parsed = true
+                b.tabs[i].parsing = false
+                dom_changed(mut b.tabs[i].rt)
+                b.tabs[i].rt.page.ready = .Interactive
+                fire_document(mut b.tabs[i].rt, "readystatechange")
+            }
+            .Script(n) => {
+                some = true
+                dom_changed(mut b.tabs[i].rt)
+                let _ = b.serve(i)
+                b.meet_script(i, n)
+            }
+        }
+    }
+    some
+}
+
+fn is_js_type(t: str) -> bool {
+    t is "" | "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "text/livescript" | "text/x-javascript" | "text/x-ecmascript"
+}
+
+/// The parser came to a `<script>`: run it, load it, or put it off.
+fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io } {
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    let ty = std.text.ascii_lower_str(d.attr_or_empty(n, dom.names.TYPE).trim())
+    let module = ty == "module"
+    let src = if d.has_attr(n, dom.names.SRC) { Option<str>.Some(d.attr_or_empty(n, dom.names.SRC).to_owned()) } else { Option<str>.None }
+    let text = d.child_text(n)
+    let is_async = d.has_attr(n, dom.names.ASYNC)
+    let is_defer = d.has_attr(n, dom.names.DEFER)
+    let nomodule = d.has_attr(n, dom.names.NOMODULE)
+    let skip = !(module || is_js_type(ty)) || (nomodule && !module) || (src.is_none() && text.trim().is_empty())
+    if ty == "importmap" { b.read_import_map(i, text) }
+    if ty == "speculationrules" || skip { if b.tabs[i].parsing { b.tabs[i].parser.script_done() }; return }
+    let mode = if is_async && (module || src.is_some()) { Mode.Async } else if module || (is_defer && src.is_some()) { Mode.Defer } else { Mode.Blocking }
+    let k = b.tabs[i].scripts.len().to_u32()
+    let base = b.tabs[i].rt.page.url.clone()
+    if src is .Some(s) {
+        let url = b.tabs[i].rt.page.resolve(s) ?? ""
+        b.tabs[i].scripts.push(Script { node: n, module: module, mode: mode, url: url.clone() })
+        if url.is_empty() { b.tabs[i].scripts[k].failed = true; b.tabs[i].scripts[k].source = .Some("") }
+        else if module { b.start_graph(i, url, Graph { key: url.clone(), script: k }) }
+        else {
+            let r = b.tabs[i].rt.page.request(url, .Script)
+            r.initiator = "parser"
+            if b.tabs[i].rt.page.doc.has_attr(n, dom.names.CROSSORIGIN) { r.mode = .Cors; r.credentials = .SameOrigin }
+            b.submit(i, move r, .Script(k))
+        }
+    } else {
+        b.tabs[i].scripts.push(Script { node: n, module: module, mode: mode, url: base.clone(), source: .Some(text.clone()) })
+        if module {
+            let m = b.tabs[i].rt.add_module("$base#inline-$k", text)
+            if m == 0 { report(mut b.tabs[i].rt); b.tabs[i].scripts[k].failed = true } else { b.tabs[i].scripts[k].graph = m; b.tabs[i].graphs.push(Graph { module: m, script: k }); b.tabs[i].scripts[k].source = .None }
+        }
+    }
+    if mode is .Blocking { b.tabs[i].blocked = k } else if b.tabs[i].parsing { b.tabs[i].parser.script_done() }
+    let _ = b.advance(i)
+}
+
+/// Runs scripts whose turn has come and moves the document through its states. True when something happened.
+fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io } {
+    if b.tabs[i].loaded { return false }
+    let some = b.link_graphs(i)
+    let k = b.tabs[i].blocked
+    if k != NO_SCRIPT {
+        if b.tabs[i].scripts[k].source.is_some() && b.tabs[i].styles_due == 0 {
+            b.run_script(i, k)
+            b.tabs[i].blocked = NO_SCRIPT
+            if b.tabs[i].parsing { b.tabs[i].parser.script_done() }
+            let _ = b.parse(i)
+            return true
+        }
+    } else if !b.tabs[i].parsed { if b.parse(i) { return true } }
+    for j in 0..b.tabs[i].scripts.len() {
+        let s: view Script = b.tabs[i].scripts[j]
+        if s.done || !(s.mode is .Async) || s.source.is_none() { continue }
+        b.run_script(i, j.to_u32())
+        return true
+    }
+    if !b.tabs[i].parsed { return some }
+    if b.tabs[i].rt.page.ready is .Interactive {
+        for j in 0..b.tabs[i].scripts.len() {
+            let s: view Script = b.tabs[i].scripts[j]
+            if s.done || !(s.mode is .Defer) { continue }
+            if s.source.is_none() || b.tabs[i].styles_due > 0 { return some }
+            b.run_script(i, j.to_u32())
+            return true
+        }
+        if !b.tabs[i].ready_fired {
+            b.tabs[i].ready_fired = true
+            fire_document(mut b.tabs[i].rt, "DOMContentLoaded")
+            return true
+        }
+    }
+    // The load event waits for everything the document itself asked for.
+    let waiting = false
+    let (id, doc) = (b.tabs[i].id, b.tabs[i].doc)
+    for q in b.reqs { if q.tab == id && q.doc == doc && (q.what is .Style { .. } | .Image { .. } | .Script(_) | .Script2 { .. } | .Module | .Document) { waiting = true } }
+    for s in b.tabs[i].scripts { if !s.done { waiting = true } }
+    if waiting { return some }
+    b.tabs[i].rt.page.ready = .Complete
+    b.tabs[i].loaded = true
+    fire_document(mut b.tabs[i].rt, "readystatechange")
+    fire_window(mut b.tabs[i].rt, "load")
+    fire_window(mut b.tabs[i].rt, "pageshow")
+    true
+}
+
+fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io } {
+    b.tabs[i].scripts[k].done = true
+    let n = b.tabs[i].scripts[k].node
+    if b.tabs[i].scripts[k].failed { fire_node(mut b.tabs[i].rt, n, "error"); return }
+    let external = b.tabs[i].rt.page.doc.has_attr(n, dom.names.SRC)
+    if b.tabs[i].scripts[k].module { b.run_module(i, b.tabs[i].scripts[k].graph) }
+    else if b.tabs[i].scripts[k].source is .Some(src) {
+        b.tabs[i].rt.page.web.current_script = n
+        let code = src.clone()
+        let at = b.tabs[i].scripts[k].url.clone()
+        if b.tabs[i].rt.run_script(code, at) == js.EXC { report(mut b.tabs[i].rt) }
+        b.tabs[i].rt.page.web.current_script = 0
+    }
+    b.tabs[i].scripts[k].source = .Some("")
+    b.tabs[i].rt.run_jobs()
+    if external { fire_node(mut b.tabs[i].rt, n, "load") }
+}
+
+fn last_part(p: str) -> str {
+    let l = p.split("/")
+    if l.len() == 0 { "" } else { l[l.len() - 1].clone() }
+}

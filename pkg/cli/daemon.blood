@@ -1,0 +1,145 @@
+/// The background process that keeps a session between commands, and talking to it.
+///
+/// A message is a 4-byte length (little endian) and that many bytes. A request is one JSON array of strings: the version,
+/// the folder the command was given in, then the words. An answer is the exit code as one byte, then the text.
+namespace plasma
+
+const IDLE_MS: u64 = 1_800_000
+
+/// Private folder for sockets: under XDG_RUNTIME_DIR or TMPDIR (which is per user on a Mac), else /tmp.
+fn socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let who = std.sys.Env.var("USER") ?? "me"
+    let safe = ""
+    for c in who.split("/") { safe.push(c) }
+    let d = std.path.join(if base.is_empty() || !(std.sys.Fs.exists(base) ?? false) { "/tmp" } else { base }, "plasma-$safe")
+    try { std.sys.Fs.create_dir_mode(d, 0o700)? } catch { _ => {} }
+    d
+}
+fn socket_path(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let safe = std.bytes.Bytes.new()
+    for i in 0..name.len() { let c = name.byte(i); if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.' { safe.push_byte(c) } else { safe.push_byte('_') } }
+    std.path.join(socket_dir(), "${safe.to_str() ?? "default"}.sock")
+}
+
+/// Only a folder of our own, closed to others, may hold the socket.
+fn is_private(d: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(d) catch { _ => return false }
+    st.mode & 0o077 == 0
+}
+
+fn send(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 4)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+    let at: u64 = 0
+    while at < b.len() { at += std.sys.Net.send_from(fd, b, at)? }
+}
+fn receive(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let need: u64 = 4
+    while b.len() < need {
+        let n = std.sys.Net.recv(fd, mut b)?
+        if n == 0 { break }
+        if need == 4 && b.len() >= 4 { need = 4 + (b.view_of()[0].to_u64() | b.view_of()[1].to_u64() << 8 | b.view_of()[2].to_u64() << 16 | b.view_of()[3].to_u64() << 24) }
+    }
+    if b.len() < need || need < 4 { b.clear(); return b }
+    std.bytes.Bytes.from_vec(b.view_of()[4..need].to_vec())
+}
+
+/// Sends a command to the session, starting it when there is none.
+fn ask(name: str, words: Vec<str>) -> Answer needs { std.sys.Host } {
+    let path = socket_path(name)
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let msg = "[${json_str(VERSION)},${json_str(cwd)}"
+    for w in words { msg.push(","); msg.push(json_str(w)) }
+    msg.push("]")
+    for round in 0..3u64 {
+        let got = std.bytes.Bytes.new()
+        let up = true
+        try {
+            let fd = std.sys.Unix.connect(path)?
+            try { send(fd, std.bytes.of_str(msg))?; got = receive(fd)? } catch { std.sys.IoError { .. } => {} }
+            std.sys.Net.close_quiet(move fd)
+        } catch { std.sys.IoError { .. } => { up = false } }
+        if got.len() > 0 {
+            let code = got.view_of()[0]
+            // 255: another version answered and has gone; start our own.
+            if code != 255 { return Answer { text: std.text.from_utf8_lossy(got.view_of()[1..got.len()]), code: code } }
+        }
+        else if up && round > 0 { return Answer { text: "the session ended without an answer; its page is lost\n", code: 1 } }
+        if words[0] == "close" && !up { return Answer { text: "no session is running\n" } }
+        if !is_private(socket_dir()) { return Answer { text: "the folder ${socket_dir()} is open to others; remove it or set TMPDIR\n", code: 1 } }
+        // A file without a listener is left over from a process that died.
+        if !up || got.len() > 0 { try { std.sys.Fs.remove(path)? } catch { _ => {} } }
+        if start_background(name) is .Err(e) { return Answer { text: "can't start the background session: $e\n", code: 1 } }
+        for _ in 0..2000u64 {
+            let ok = true
+            try { let fd = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move fd) } catch { std.sys.IoError { .. } => { ok = false } }
+            if ok { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 300_000 })
+        }
+    }
+    Answer { text: "the background session doesn't answer\n", code: 1 }
+}
+
+fn start_background(name: str) -> Result<(), str> needs { std.sys.Host } {
+    let me = std.sys.Process.self_path() catch { _ => return .Err("own path unknown") }
+    let cmd = std.sys.command(me)
+    cmd.args = ["serve", "--session", name.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let o = std.sys.SpawnOptions.piped()
+        o.stdin = .Null
+        o.stdout = .Null
+        o.stderr = .Null
+        o.detached = true
+        let c = std.sys.spawn_io(cmd, o)?
+        match move std.sys.IoChild.detach(move c) { .Ok(_) => .Ok(()), .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child); .Err("could not detach") } }
+    } catch { std.sys.IoError { .. } => .Err("could not run $me") }
+}
+
+/// The background process: one session, one request at a time, until told to close or left alone too long.
+fn serve(name: str) needs { std.sys.Host } {
+    let path = socket_path(name)
+    let l = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { std.sys.IoError { .. } => return }
+    let s = Session.open() catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move l); return } }
+    s.b.net.watch(l.borrow(), 1) catch { std.sys.IoError { .. } => {} }
+    let last = std.perf.now_ns() / 1_000_000
+    let wrong = false
+    while !s.done && !wrong && std.perf.now_ns() / 1_000_000 - last < IDLE_MS {
+        // Timers and sockets of the page go on between commands.
+        if !s.b.idle(if s.b.has_timers() { 50 } else { 1000 }) { continue }
+        last = std.perf.now_ns() / 1_000_000
+        try {
+            let c = std.sys.Unix.accept(l)?
+            try {
+                let m = receive(c)?
+                if m.len() > 0 {
+                    let words = parse_words(m)
+                    let out = std.bytes.Bytes.new()
+                    if words.len() < 3 || words[0] != VERSION { out.push_byte(255); wrong = words.len() > 0 }
+                    else {
+                        s.folder = words[1].clone()
+                        let a = s.exec(words.slice(2, words.len()))
+                        out.push_byte(a.code)
+                        out.push_str(a.text)
+                    }
+                    send(c, out)?
+                }
+            } catch { std.sys.IoError { .. } => {} }
+            std.sys.Net.close_quiet(move c)
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    Session.close(move s)
+    std.sys.Net.close_quiet(move l)
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+}
+
+fn parse_words(m: [u8]) -> Vec<str> {
+    let v = std.json.Value.parse_bytes(m) catch { _ => return [] }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}

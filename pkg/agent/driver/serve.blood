@@ -1,0 +1,221 @@
+/// What scripts ask of the outside, and the answers.
+namespace agent.driver
+
+fn Browser.submit(mut b: Browser, i: u64, move r: net.Request, what: For) -> u64 needs { Io } {
+    r.context = b.tabs[i].context
+    let url = r.url.clone()
+    let background = r.background
+    let id = b.net.submit(move r)
+    if what is .Style { .. } { b.tabs[i].styles_due += 1 }
+    b.reqs.push(Req { id: id, what: what, tab: b.tabs[i].id, doc: b.tabs[i].doc, url: url, background: background })
+    id
+}
+
+/// Carries out what the page queued. True when there was anything.
+fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
+    if b.tabs[i].rt.page.out.len() == 0 { return false }
+    for c in move std.mem.take(mut b.tabs[i].rt.page.out) {
+        let tab = b.tabs[i].id
+        match move c {
+            .Fetch { id, req } => { let k = b.submit(i, move req, .Page { id: id }); b.ids.insert((tab, id), k) }
+            .Abort { id } => { if b.ids.remove((tab, id)) is .Some(k) { b.net.cancel(k); let _ = b.take_req(k) } }
+            .WsOpen { id, url, protocols } => {
+                let r = b.tabs[i].rt.page.request(url.clone(), .WebSocket)
+                r.context = b.tabs[i].context
+                let k = b.net.ws_open(move r, protocols)
+                b.reqs.push(Req { id: k, what: .Page { id: id }, tab: tab, doc: b.tabs[i].doc, url: url, socket: true })
+                b.ids.insert((tab, id), k)
+            }
+            .WsSend { id, text, bytes } => { if b.ids.lookup((tab, id)) is .Some(k) { b.net.ws_send(k, text, bytes) } }
+            .WsClose { id, code, reason } => { if b.ids.lookup((tab, id)) is .Some(k) { b.net.ws_close(k, code, reason) } }
+            .Script { id, node, req, module, ordered, source } => {
+                let _ = (node, ordered)
+                if module {
+                    if source is .Some(src) {
+                        let key = "${b.tabs[i].rt.page.url}#inline-s$id"
+                        let m = b.tabs[i].rt.add_module(key, src)
+                        if m == 0 { report(mut b.tabs[i].rt) } else { b.tabs[i].graphs.push(Graph { module: m, page_id: id }) }
+                    } else { let u = req.url.clone(); b.start_graph(i, u, Graph { key: u.clone(), page_id: id }) }
+                } else { let k = b.submit(i, move req, .Script2 { id: id }); b.ids.insert((tab, id), k) }
+            }
+            .Style { id, node, rule, req } => { let _ = (node, rule); let k = b.submit(i, move req, .Style { id: id }); b.ids.insert((tab, id), k) }
+            .Image { id, node, req } => { let k = b.submit(i, move req, .Image { id: id, node: node }); b.ids.insert((tab, id), k) }
+            .Font { id, face, req } => { let k = b.submit(i, move req, .Font { id: id, face: face }); b.ids.insert((tab, id), k) }
+            .Preload { id, node, req } => { let _ = (id, node); req.background = true; let _ = b.submit(i, move req, .Nothing) }
+            .Navigate { req, replace } => {
+                if net.url_parse(req.url) is .Some(u) { if !(u.scheme is "http" | "https" | "about" | "data" | "file") { b.news.push("the page asked to open ${req.url}, which only another program can"); continue } }
+                b.navigate(i, move req, replace, .None)
+            }
+            .Reload => b.reload(i)
+            .Traverse(d) => { let _ = b.traverse(i, d) }
+            .OpenTab { req, name, opener } => {
+                let at = b.tabs.len()
+                if name.len() > 0 && name != "_blank" { for j in 0..b.tabs.len() { if b.tabs[j].name == name { at = j } } }
+                if at == b.tabs.len() {
+                    let ctx = b.tabs[i].context
+                    let _ = b.new_tab(ctx, if opener { tab } else { 0 })
+                    b.tabs[at].name = name
+                    b.news.push("tab ${b.tabs[at].id} opened: ${req.url}")
+                }
+                b.navigate(at, move req, false, .None)
+            }
+            .CloseTab => { b.tabs[i].closed = true; b.news.push("tab $tab closed itself") }
+            .Download { req, name, bytes } => {
+                if bytes is .Some(data) { b.save_download(name, req.url, data) }
+                else {
+                    req.context = b.tabs[i].context
+                    let u = req.url.clone()
+                    let k = b.net.submit(move req)
+                    b.reqs.push(Req { id: k, what: .Download, tab: tab, doc: 0, url: u, name: name })
+                }
+            }
+            .SetCookie { url, text } => {
+                let ctx = b.tabs[i].context
+                if net.url_parse(url) is .Some(u) { let _ = b.net.contexts[ctx].set_document_cookie(u, text, std.sys.Clock.wall().ns / 1_000_000) }
+            }
+            .StorageChanged { key, old, new } => {
+                let o = origin_of(b.tabs[i].rt.page.url)
+                let from = b.tabs[i].rt.page.url.clone()
+                for j in 0..b.tabs.len() {
+                    if j == i || b.tabs[j].context != b.tabs[i].context || origin_of(b.tabs[j].rt.page.url) != o { continue }
+                    on_storage(mut b.tabs[j].rt, key.clone(), old.clone(), new.clone(), from)
+                }
+            }
+            .ChooseFiles { node } => { let _ = node; b.news.push("the page opened a file chooser: use `do upload <field> <file>`") }
+        }
+    }
+    true
+}
+
+/// Goes `delta` steps in the tab's history. False when there is no such entry.
+pub fn Browser.traverse(mut b: Browser, i: u64, delta: i32) -> bool needs { Io } {
+    let h: view page.History = b.tabs[i].rt.page.history
+    if delta == 0 { b.reload(i); return true }
+    let to = h.at.to_i32() + delta
+    if to < 0 || to >= h.entries.len().to_i32() { return false }
+    let e = to.to_u32()
+    if h.entries[e].document == h.document { on_traverse(mut b.tabs[i].rt, e); return true }
+    let url = h.entries[e].url.clone()
+    b.navigate(i, net.Request.new(url), true, .Some(e))
+    true
+}
+
+pub fn Browser.reload(mut b: Browser, i: u64) needs { Io } {
+    let r = net.Request.new(b.tabs[i].rt.page.url.clone())
+    r.cache = .NoCache
+    let at = b.tabs[i].rt.page.history.at
+    b.navigate(i, move r, true, .Some(at))
+}
+
+fn Browser.save_download(mut b: Browser, name: str, url: str, move bytes: Vec<u8>) needs { Io } {
+    let dir = b.settings.downloads.clone()
+    if dir.is_empty() { dir = "plasma-downloads" }
+    let clean = file_name(if name.is_empty() { "" } else { "filename=$name" }, url)
+    let path = std.path.join(dir, clean)
+    let n = bytes.len()
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(path, bytes)?; b.downloads.push(path.clone()); b.news.push("downloaded $path ($n bytes)") }
+    catch { std.sys.IoError { .. } => b.news.push("could not save the download $path") }
+}
+
+fn kind_name(k: net.FailKind, text: str) -> str { if text.len() > 0 { text.clone() } else { "$k" } }
+
+fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
+    let id: u64 = match e {
+        .Head { head } => head.id, .Data { id, .. } => id, .Done { id } => id, .Failed { id, .. } => id, .Asked { id, .. } => id
+        .WsOpen { id, .. } => id, .WsMessage { id, .. } => id, .WsClose { id, .. } => id, .Watched { .. } => 0
+    }
+    let k = b.req_at(id)
+    if k == b.reqs.len() { return }
+    let what = b.reqs[k].what
+    let doc = b.reqs[k].doc
+    let url = b.reqs[k].url.clone()
+    let ends = e is .Done { .. } | .Failed { .. } | .WsClose { .. }
+    let .Some(i) = b.index_of(b.reqs[k].tab) else { if ends { let _ = b.take_req(id) }; return }
+    if what is .Document { b.on_document_event(i, id, move e); return }
+    if doc != b.tabs[i].doc && !(what is .Download) { if ends { let _ = b.take_req(id) }; return }
+    if what is .Page { id: pid } {
+        if ends { let _ = b.take_req(id); let _ = b.ids.remove((b.tabs[i].id, pid)) }
+        on_page_net(mut b.tabs[i].rt, pid, move e)
+        b.sync_cookies(i)
+        b.after_script(i)
+        return
+    }
+    let error = ""
+    match move e {
+        .Head { head } => { b.reqs[k].head = .Some(head); return }
+        .Data { bytes, .. } => { for x in bytes { b.reqs[k].body.push(x) }; return }
+        .Failed { kind, text, .. } => { error = kind_name(kind, text) }
+        .Done { .. } => {}
+        _ => return
+    }
+    let .Some(r) = b.take_req(id) else { return }
+    let status: u16 = 0
+    let headers = net.Headers.new()
+    let final_url = url
+    if r.head is .Some(h) { status = h.status; headers = h.headers.clone(); final_url = h.url.clone() }
+    let opaque_ok = status >= 200 && status < 300
+    if error.is_empty() && !opaque_ok && status != 0 { error = "status $status" }
+    let _ = b.ids.len()
+    match what {
+        .Script(k) => {
+            if error.len() > 0 { b.tabs[i].scripts[k].failed = true; b.tabs[i].scripts[k].source = .Some("") }
+            else { b.tabs[i].scripts[k].source = .Some(text_body(r.body, headers)) }
+        }
+        .Module => { let m = std.text.lower(headers.get_or("content-type", "").split(";")[0].trim()); b.on_module(i, id, r.body, error, m) }
+        .Style { id: pid } => {
+            b.tabs[i].styles_due -= 1
+            let t = if error.is_empty() { text_body(r.body, headers) } else { "" }
+            style_arrived(mut b.tabs[i].rt, pid, t, final_url, error)
+        }
+        .Script2 { id: pid } => { if error.len() > 0 { on_failed(mut b.tabs[i].rt, pid, 0, error) } else { let t = text_body(r.body, headers); classic_arrived(mut b.tabs[i].rt, pid, t, final_url) } }
+        .Image { id: pid, node } => {
+            if error.is_empty() {
+                if image_size(r.body) is .Some((w, h)) { on_image(mut b.tabs[i].rt, pid, node, w, h); b.tabs[i].images.insert(node, r.body.clone()) } else { error = "not an image Plasma can read" }
+            }
+            if error.len() > 0 { on_failed(mut b.tabs[i].rt, pid, node, error) }
+        }
+        .Font { id: pid, face } => font_arrived(mut b.tabs[i].rt, pid, face, r.body, error)
+        .Download => { if error.is_empty() { b.save_download(r.name, final_url, r.body) } else { b.news.push("the download of $final_url failed: $error") } }
+        _ => {}
+    }
+    b.after_script(i)
+}
+
+fn text_body(body: Vec<u8>, h: net.Headers) -> str {
+    let cs = net.charset_of(h, body)
+    if cs.is_empty() || std.text.lower(cs) is "utf-8" | "utf8" { let s = std.text.from_utf8_lossy(body); return if s.starts_with("\u{feff}") { s[3..].clone() } else { s } }
+    net.decode_text(body, cs) ?? std.text.from_utf8_lossy(body)
+}
+
+/// Natural size of a picture, SVG included.
+fn image_size(b: Vec<u8>) -> Option<(u32, u32)> {
+    if raster.image_size(b) is .Some(s) { return .Some(s) }
+    let doc = raster.SvgDoc.parse(std.text.from_utf8_lossy(b)) catch { _ => return .None }
+    let (w, h, _) = doc.size()
+    .Some(((w ?? 300.0f32).to_u32(), (h ?? 150.0f32).to_u32()))
+}
+
+/// Cookies that answers set, for `document.cookie`.
+fn Browser.sync_cookies(mut b: Browser, i: u64) needs { Io } {
+    let c = b.tabs[i].context
+    if b.tabs[i].cookies_seen != b.net.contexts[c].jar_version { b.tabs[i].cookies_seen = b.net.contexts[c].jar_version; b.refresh_cookies(i) }
+}
+
+fn Browser.on_document_event(mut b: Browser, i: u64, id: u64, move e: net.Event) needs { Io } {
+    match move e {
+        .Head { head } => { b.on_document(i, id, head); b.sync_cookies(i) }
+        .Data { bytes, .. } => b.feed(i, bytes)
+        .Done { .. } => { let _ = b.take_req(id); b.end_document(i) }
+        .Failed { kind, text, .. } => {
+            let _ = b.take_req(id)
+            let why = kind_name(kind, text)
+            if b.tabs[i].nav.take() is .Some(n) {
+                if n.req != id { b.tabs[i].nav = .Some(n); return }
+                b.commit(i, n.url, n.replace, n.entry)
+                b.tabs[i].status = 0
+                b.fail_page(i, why)
+            } else { b.tabs[i].failed = "the page broke off: $why"; b.end_document(i) }
+        }
+        _ => {}
+    }
+}

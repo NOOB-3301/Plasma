@@ -1,3 +1,10 @@
 Package {
     name: "cli"
+    entry: "plasma.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty]
+    deps: [
+        Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "netbase" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "layout" }, Dep { name: "raster" }, Dep { name: "js" }, Dep { name: "web" }
+    ]
 }

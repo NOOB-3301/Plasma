@@ -1,0 +1,58 @@
+/// Running a script for the agent, and starting over.
+namespace agent.driver
+
+/// Runs a script and answers its result in words, promises awaited.
+pub fn Browser.eval(mut b: Browser, i: u64, code: str) -> Result<str, str> needs { Io } {
+    let rt_v = b.tabs[i].rt.run_script(code, "eval")
+    if rt_v == js.EXC { let e = b.tabs[i].rt.take_exc(); return .Err(b.tabs[i].rt.error_text(e)) }
+    let h = b.tabs[i].rt.persist(rt_v)
+    b.after_script(i)
+    if b.tabs[i].rt.is_kind(rt_v, js.K_PROMISE) {
+        let start = now_ms()
+        while b.tabs[i].rt.promise_state(rt_v) == 0 && now_ms() - start < b.settings.settle_ms { b.turn(10) }
+        let st = b.tabs[i].rt.promise_state(rt_v)
+        if st == 0 { b.tabs[i].rt.release(h); return .Err("the promise is still pending") }
+        let v = b.tabs[i].rt.promise_value(rt_v)
+        b.tabs[i].rt.release(h)
+        return if st == 2 { .Err(b.tabs[i].rt.error_text(v)) } else { .Ok(show_value(mut b.tabs[i].rt, v)) }
+    }
+    let s = show_value(mut b.tabs[i].rt, rt_v)
+    b.tabs[i].rt.release(h)
+    .Ok(s)
+}
+
+/// JSON where it can be, else the engine's own description.
+fn show_value(mut rt: js.Rt, v: u64) -> str {
+    if js.is_str(v) { return rt.to_utf8(v) }
+    if !js.is_obj(v) { return rt.error_text(v) }
+    if rt.is_kind(v, js.K_ERROR) { return rt.error_text(v) }
+    let g: u64 = js.OBJ0 | rt.global
+    let j = rt.get_named(g, "JSON")
+    let f = rt.get_named(j, "stringify")
+    let s = rt.call(f, j, [v])
+    if s == js.EXC { let _ = rt.take_exc(); return rt.describe(v) }
+    if js.is_str(s) { rt.to_utf8(s) } else { rt.describe(v) }
+}
+
+pub fn Browser.apply_settings(mut b: Browser) needs { Io } {
+    for i in 0..b.tabs.len() {
+        b.tabs[i].rt.page.env.width = b.settings.width
+        b.tabs[i].rt.page.env.height = b.settings.height
+        b.tabs[i].rt.page.env.dark = b.settings.dark
+        b.tabs[i].rt.page.env.reduced_motion = b.settings.reduced_motion
+        viewport_changed(mut b.tabs[i].rt)
+        b.after_script(i)
+    }
+}
+
+/// Everything back to how a new browser is.
+pub fn Browser.reset(mut b: Browser) needs { Io } {
+    for i in 0..b.tabs.len() { b.tabs[i].closed = true }
+    b.at = 0
+    b.drop_closed()
+    b.local.clear()
+    b.news.clear()
+    for c in mut b.net.contexts { c.jar.clear(); c.rules.clear(); c.cache.clear(); c.offline = false }
+    b.settings = Settings { downloads: b.settings.downloads.clone(), insecure: b.settings.insecure }
+    b.apply_settings()
+}

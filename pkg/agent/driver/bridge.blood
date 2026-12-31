@@ -1,0 +1,64 @@
+/// The few places where the driver leans on `web`, in one file.
+namespace agent.driver
+
+fn run_due(mut rt: js.Rt, now: f64) {}
+
+/// Lets elements that came, went or changed do their part: load an image, apply a style sheet, run a script.
+fn dom_changed(mut rt: js.Rt) {
+    if rt.page.doc.events.len() == 0 { return }
+    for e in std.mem.take(mut rt.page.doc.events) {
+        let n = e.node
+        if !(e.kind is .Connected) || !rt.page.doc.is_element(n) { continue }
+        if rt.page.doc.is_html(n, dom.names.STYLE) {
+            let text = rt.page.doc.text_content(n)
+            let base = rt.page.base_url()
+            rt.page.set_sheet(n, text, base)
+        } else if rt.page.doc.is_html(n, dom.names.LINK) {
+            if !rt.page.doc.attr_is(n, dom.names.REL, "stylesheet") { continue }
+            let .Some(u) = rt.page.resolve(rt.page.doc.attr_or_empty(n, dom.names.HREF)) else { continue }
+            let id = rt.page.next_id()
+            let r = rt.page.request(u, .Style)
+            rt.page.out.push(.Style { id: id, node: n, rule: 0, req: r })
+        }
+    }
+}
+
+fn on_style(mut rt: js.Rt, id: u32, node: u32, text: str, url: str) {
+    let _ = (id, rt.page.set_sheet(node, text.clone(), url.clone()))
+}
+
+fn fire_window(mut rt: js.Rt, ty: str) {}
+fn fire_document(mut rt: js.Rt, ty: str) {}
+fn report(mut rt: js.Rt) {
+    let e = rt.take_exc()
+    let t = rt.error_text(e)
+    rt.page.errors.push(page.PageError { text: t })
+}
+fn fire_node(mut rt: js.Rt, n: u32, ty: str) {}
+fn on_script(mut rt: js.Rt, id: u32, module: u32, error: str) {}
+fn on_image(mut rt: js.Rt, id: u32, node: u32, w: u32, h: u32) { let _ = id; rt.page.tree.set_natural(node, w.to_f32(), h.to_f32()) }
+fn on_failed(mut rt: js.Rt, id: u32, node: u32, why: str) {}
+fn on_page_net(mut rt: js.Rt, id: u32, move e: net.Event) {}
+fn report_events(mut rt: js.Rt) { for e in move std.mem.take(mut rt.events) { match move e { .Unhandled { reason, .. } => { let t = rt.error_text(reason); rt.page.errors.push(page.PageError { text: t, in_promise: true }) }, .Uncaught(x) => { let t = rt.error_text(x); rt.page.errors.push(page.PageError { text: t }) }, _ => {} } } }
+fn on_traverse(mut rt: js.Rt, at: u32) { rt.page.history.at = at }
+fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) {}
+fn style_arrived(mut rt: js.Rt, id: u32, text: str, url: str, error: str) {
+        for n in 1..rt.page.doc.nodes.len() {
+        let k = n.to_u32()
+        if rt.page.doc.is_html(k, dom.names.LINK) && rt.page.sheet_of(k) == 0 { on_style(mut rt, id, k, text, url); return }
+    }
+}
+fn classic_arrived(mut rt: js.Rt, id: u32, text: str, url: str) { let _ = id; if rt.run_script(text, url) == js.EXC { report(mut rt) } }
+fn font_arrived(mut rt: js.Rt, id: u32, face: u32, bytes: Vec<u8>, error: str) {
+    let _ = id
+    if error.len() > 0 { rt.page.fonts.web_failed(face) } else { rt.page.fonts.web_loaded(face, bytes) catch { _ => rt.page.fonts.web_failed(face) } }
+    rt.page.tree.fonts_changed()
+}
+
+fn focus(mut rt: js.Rt, n: u32, visible: bool) { let _ = visible; let d = rt.page.doc.focus; rt.page.doc.focus = n; rt.page.doc.focus_visible = visible; if d != 0 { rt.page.doc.state_changed(d) }; if n != 0 { rt.page.doc.state_changed(n) } }
+fn commit(mut rt: js.Rt, n: u32) {}
+fn submit_form(mut rt: js.Rt, form: u32) { let _ = form; rt.page.unsupported("implicit form submission") }
+fn close_top(mut rt: js.Rt) { let _ = rt.top }
+fn scrolled(mut rt: js.Rt, n: u32) { rt.page.web.scrolls += 1; if !rt.page.web.scrolled.contains(n) { rt.page.web.scrolled.push(n) } }
+fn viewport_changed(mut rt: js.Rt) { rt.page.refresh() }
+fn drag_and_drop(mut t: Tab, from: u32, to: u32, x0: f32, y0: f32, x: f32, y: f32) -> Result<(), str> { let _ = (from, to, x0, y0, x, y); t.rt.page.unsupported("drag and drop"); .Err("unsupported: drag and drop") }

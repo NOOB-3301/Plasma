@@ -1,0 +1,188 @@
+/// `check`: statements about the page that are true or not. They wait a while to become true.
+namespace plasma
+
+struct Verdict { ok: bool, say: str }
+
+fn Session.check(mut s: Session, l: Line) -> Answer needs { Io } {
+    if l.words.len() == 0 { return usage("check") }
+    let limit = l.num("timeout", 5000)
+    let start = std.perf.now_ns() / 1_000_000
+    // A statement that something is absent means nothing while the page is still busy.
+    if l.words[0] is "no" | "not" || l.words[l.words.len() - 1] is "hidden" { let _ = s.b.settle() }
+    let v = s.judge(l.words)
+    while !v.ok && !v.say.starts_with("usage") && std.perf.now_ns() / 1_000_000 - start < limit {
+        s.b.turn(15)
+        v = s.judge(l.words)
+        // At rest and still not so: a little patience for timers, then no more.
+        if !v.ok && !s.b.is_busy() && !s.b.has_timers() { break }
+    }
+    let line = std.text.join(l.words, " ")
+    if v.say.starts_with("usage") { return Answer { text: "${v.say}\n", code: 2 } }
+    let lacks = s.page_missing()
+    if !s.allow_unsupported && lacks.len() > 0 { return Answer { text: "fail: $line: the page needs what Plasma lacks: ${std.text.join(lacks, ", ")} (--allow-unsupported to judge anyway)\n", code: 3 } }
+    if v.ok { return Answer { text: "pass: $line\n" } }
+    let out = "fail: $line: ${v.say}\n"
+    out.push(s.report(false))
+    Answer { text: out, code: 1 }
+}
+
+const STATES: [(str, u32, bool); 14] = [
+    ("disabled", 0x40, true), ("enabled", 0x40, false), ("checked", 1, true), ("unchecked", 1, false), ("expanded", 8, true), ("collapsed", 8, false)
+    ("selected", 0x20, true), ("focused", 0x1000, true), ("required", 0x400, true), ("invalid", 0x200, true), ("valid", 0x200, false), ("readonly", 0x2000, true)
+    ("pressed", 0x80, true), ("current", 0x800, true)
+]
+
+fn flip(v: Verdict, no: bool) -> Verdict { if no { Verdict { ok: !v.ok, say: v.say.clone() } } else { Verdict { ok: v.ok, say: v.say.clone() } } }
+
+fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
+    let words = words0.clone()
+    // One quoted argument is a whole statement.
+    if words.len() == 1 && words[0].contains(" ") {
+        let q = words[0].find("\"") ?? words[0].len()
+        let head = words[0][..q].trim().split(" ")
+        let more: Vec<str> = []
+        for h in head { if h.len() > 0 { more.push(h.clone()) } }
+        let parts = words[0].split("\"")
+        for k in 1..parts.len() { if k % 2 == 1 { more.push(parts[k].clone()) } else { for h in parts[k].trim().split(" ") { if h.len() > 0 { more.push(h.clone()) } } } }
+        words = more
+    }
+    let no = words[0] is "no" | "not"
+    if no { words = words.slice(1, words.len()) }
+    if words.len() == 0 { return Verdict { ok: false, say: "usage: ${help("check")}" } }
+    let i = s.i()
+    let last = words[words.len() - 1].clone()
+    match words[0] {
+        "errors" | "error" => {
+            let p: view page.Page = s.b.tabs[i].rt.page
+            let n = p.errors.len()
+            let first = if n > 0 { one_line(p.errors[0].text, 200) } else { "" }
+            for c in p.console { if c.level is .Error { n += 1; if first.is_empty() { first = one_line(c.text, 200) } } }
+            for k in s.b.net.log.first..s.b.net.log.next_seq() { if s.b.net.log.at(k) is .Some(e) { if e.state is .Failed || e.status >= 500 { n += 1; if first.is_empty() { first = "${e.method} ${e.url} ${e.status}${e.error}" } } } }
+            return flip(Verdict { ok: n > 0, say: if n == 0 { "there are no errors" } else { "$n errors, first: $first" } }, no)
+        }
+        "url" => {
+            let u = s.b.tabs[i].rt.page.url.clone()
+            let path = path_of(u, u)
+            let ok = u == last || path == last || (last.contains("*") && (net.glob_match(last, path) || net.glob_match(last, u))) || (path.contains("?") && !last.contains("?") && path.starts_with("$last?")) || (path.contains("#") && !last.contains("#") && path.starts_with("$last#"))
+            return flip(Verdict { ok: ok, say: "it is $path" }, no)
+        }
+        "title" => { let t = title_of(s.b.tabs[i].rt.page); return flip(Verdict { ok: t == last || t.contains(last), say: "it is \"$t\"" }, no) }
+        "request" => {
+            if words.len() < 3 { return Verdict { ok: false, say: "usage: check request <method> <url> [status]" } }
+            let like: Vec<str> = []
+            let hit = false
+            for k in s.b.net.log.first..s.b.net.log.next_seq() {
+                let .Some(e) = s.b.net.log.at(k) else { continue }
+                let p = path_of(e.url, s.b.tabs[i].rt.page.url)
+                let at = words[2]
+                if !(p == at || e.url == at || p.starts_with("$at?") || (at.contains("*") && (net.glob_match(at, p) || net.glob_match(at, e.url)))) { continue }
+                if (words[1] == "*" || std.text.upper(words[1]) == e.method) && (words.len() < 4 || words[3] == "${e.status}") { hit = true } else { like.push("${e.method} $p ${e.status}") }
+            }
+            return flip(Verdict { ok: hit, say: if hit { "it was sent" } else if like.len() > 0 { "there was ${std.text.join(like, ", ")}" } else { "no request to ${words[2]}" } }, no)
+        }
+        _ => {}
+    }
+    let t = s.tree()
+    match words[0] {
+        "text" => {
+            if words.len() < 2 { return Verdict { ok: false, say: "usage: check text <text> [in <target>]" } }
+            let at: u32 = 0
+            if words.len() > 3 && words[2] == "in" {
+                match s.resolve(t, words.slice(3, words.len()), .Any) { .Err(e) => return Verdict { ok: false, say: e }, .Ok(x) => { at = x.entry } }
+            }
+            let want = agent.names.squash(words[1])
+            let all = t.text_of(at)
+            let ok = all.contains(want) || any_name(t, at, want)
+            let near = if ok { "" } else { closest(t, at, want) }
+            return flip(Verdict { ok: ok, say: if ok { "it is there" } else if at != 0 { "it says \"${one_line(all, 160)}\"" } else if near.is_empty() { "it is not on the page" } else { "it is not on the page; nearest is \"$near\"" } }, no)
+        }
+        "count" => {
+            if words.len() < 3 { return Verdict { ok: false, say: "usage: check count <role or css=..> <n>" } }
+            let .Some(want) = (try std.num.parse_u64(last)).ok() else { return Verdict { ok: false, say: "usage: check count <role or css=..> <n>" } }
+            let n: u64 = 0
+            if words[1].starts_with("css=") {
+                if s.b.tabs[i].query(words[1][4..].clone()) is .Some(list) { n = list.len() }
+                else { return Verdict { ok: false, say: "usage: bad selector ${words[1]}" } }
+            } else {
+                let .Some((r, lv)) = agent.role_word(words[1]) else { return Verdict { ok: false, say: "usage: ${words[1]} is not a role; use css= for a selector" } }
+                let name = if words.len() > 3 { words[2].clone() } else { "" }
+                let k = t.next_in(0, 0)
+                while k != 0 {
+                    if t.n[k].role == r && (lv == 0 || t.n[k].level == lv) && (name.is_empty() || t.text_of(k).contains(name)) && !(r == agent.role.ROW && is_header(t, k)) { n += 1 }
+                    k = t.next_in(k, 0)
+                }
+            }
+            return flip(Verdict { ok: n == want, say: "there are $n" }, no)
+        }
+        "value" => {
+            if words.len() < 3 { return Verdict { ok: false, say: "usage: check value <field> <value>" } }
+            match s.resolve(t, words.slice(1, words.len() - 1), .Field) {
+                .Err(e) => return Verdict { ok: false, say: e }
+                .Ok(x) => {
+                    let v = if x.entry != 0 { t.n[x.entry].value.clone() } else { s.b.tabs[i].rt.page.doc.value(x.node) }
+                    let raw = if s.b.tabs[i].rt.page.doc.is_html(x.node, dom.names.SELECT) { s.b.tabs[i].rt.page.doc.option_value(s.b.tabs[i].rt.page.doc.selected_option(x.node)) } else { v.clone() }
+                    return flip(Verdict { ok: v == last || raw == last, say: "it is \"${one_line(v, 200)}\"" }, no)
+                }
+            }
+        }
+        _ => {}
+    }
+    let state = if words.len() > 1 { last.clone() } else { "" }
+    let known = state is "visible" | "hidden" | "empty"
+    for (nm, _, _) in STATES { if nm == state { known = true } }
+    let target = if known { words.slice(0, words.len() - 1) } else { words }
+    let r = s.resolve(t, target, .Any)
+    if !known || state is "visible" | "hidden" {
+        let there = match r {
+            .Ok(x) => x.entry != 0 || s.b.tabs[i].rt.page.styles.has(x.node)
+            // Several of them is still "there".
+            .Err(e) => e.contains(" match ")
+        }
+        let say = match r { .Ok(_) => "it is there", .Err(e) => e.clone() }
+        return flip(Verdict { ok: there != (state == "hidden"), say: say }, no)
+    }
+    match r {
+        .Err(e) => Verdict { ok: false, say: e }
+        .Ok(x) => {
+            if x.entry == 0 { return Verdict { ok: false, say: "it is hidden" } }
+            let f = t.n[x.entry].flags
+            let now = agent.states_text(f, t.n[x.entry].role)
+            if state == "empty" { return flip(Verdict { ok: t.n[x.entry].value.is_empty() && t.text_of(x.entry).is_empty(), say: "it holds \"${one_line(t.text_of(x.entry), 100)}${one_line(t.n[x.entry].value, 100)}\"" }, no) }
+            for (nm, bit, on) in STATES { if nm == state { return flip(Verdict { ok: (f & bit != 0) == on, say: if now.is_empty() { "it is not $state" } else { "it is $now" } }, no) } }
+            Verdict { ok: false, say: "usage: unknown state $state" }
+        }
+    }
+}
+
+fn is_header(t: agent.ax.Tree, row: u32) -> bool {
+    for c in agent.cells_of(t, row) { if t.n[c].role != agent.role.COLUMNHEADER { return false } }
+    t.n[row].first != 0
+}
+
+fn any_name(t: agent.ax.Tree, at: u32, want: str) -> bool {
+    if t.n[at].name.contains(want) || t.n[at].desc.contains(want) { return true }
+    let k = t.next_in(at, at)
+    while k != 0 {
+        if t.n[k].name.contains(want) || t.n[k].desc.contains(want) { return true }
+        k = t.next_in(k, at)
+    }
+    false
+}
+
+/// The text on the page that shares most words with what was looked for.
+fn closest(t: agent.ax.Tree, at: u32, want: str) -> str {
+    let words = std.text.lower(want).split(" ")
+    let best: u64 = 0
+    let out = ""
+    let k = t.next_in(at, at)
+    while k != 0 {
+        if t.n[k].name.len() > 0 {
+            let l = std.text.lower(t.n[k].name)
+            let n: u64 = 0
+            for w in words { if w.len() > 2 && l.contains(w) { n += 1 } }
+            if n > best { best = n; out = one_line(t.n[k].name, 100) }
+        }
+        k = t.next_in(k, at)
+    }
+    out
+}

@@ -9,6 +9,8 @@ pub struct Refs {
     priv rows: Vec<u64> = [0]        // r1, r2, ..
 }
 
+pub fn Refs.new() -> Refs { Refs {} }
+
 fn key_of(d: dom.Doc, n: u32) -> u64 { d.nodes[n].gen.to_u64() << 32 | n.to_u64() }
 
 pub fn Refs.of(mut r: Refs, d: dom.Doc, n: u32) -> u32 {

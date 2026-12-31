@@ -1,0 +1,15 @@
+/// A tab in words: the functions of `agent` with this tab's references.
+namespace agent.driver
+
+/// The accessibility tree, brought up to date.
+pub fn Tab.tree(mut t: Tab) -> agent.ax.Tree { t.rt.page.refresh_styles(); agent.ax.build(t.rt.page.doc, t.rt.page.styles) }
+pub fn Tab.view(mut t: Tab, x: agent.ax.Tree, at: u32, o: agent.ViewOptions) -> str { agent.view(mut t.refs, x, t.rt.page.doc, at, o) }
+pub fn Tab.describe(mut t: Tab, x: agent.ax.Tree, i: u32) -> str { agent.describe(mut t.refs, x, t.rt.page.doc, i) }
+pub fn Tab.find(mut t: Tab, x: agent.ax.Tree, scope: u32, s: agent.Step, want: agent.Want) -> Result<agent.Spot, str> { agent.find_step(mut t.refs, x, mut t.rt.page.doc, scope, s, want) }
+pub fn Tab.diff(mut t: Tab, a: agent.ax.Tree, b: agent.ax.Tree) -> agent.Changes { agent.diff(mut t.refs, a, b, t.rt.page.doc) }
+pub fn Tab.query(mut t: Tab, selector: str) -> Option<Vec<u32>> {
+    let .Some(sel) = css.parse_selectors(selector, mut t.rt.page.doc.atoms) else { return .None }
+    let out: Vec<u32> = []
+    css.query_all(t.rt.page.doc, t.rt.page.doc.root, sel, mut out)
+    .Some(out)
+}
