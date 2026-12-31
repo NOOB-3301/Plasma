@@ -3,9 +3,9 @@
 ///     blood run --release jstools.parsebench.main -- file.js ...
 namespace jstools.parsebench
 
-pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     for path in std.os.args() {
-        let src = std.sys.Fs.read_text(path) catch { std.Malformed { at } => "", _ => ? }
+        let src = std.sys.Fs.read_text(path)?
         let opts = js.ast.ParseOptions { module: path.ends_with(".mjs") }
         let best: u64 = std.u64.MAX
         let lex_best: u64 = std.u64.MAX

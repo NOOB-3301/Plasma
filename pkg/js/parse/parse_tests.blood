@@ -55,7 +55,7 @@ test "names are interned once, also past the table's first size" {
     assert a.names.len() == 3000 + WORDS.len() + 1
     assert a.names[0] == "" && a.names[N_EVAL] == "eval" && a.names[N_ARGUMENTS] == "arguments" && a.names[N_STAR_DEFAULT] == "*default*"
     assert a.names[N_PROTOTYPE] == "prototype" && a.names[N_CONSTRUCTOR] == "constructor" && a.names[N_PROTO] == "__proto__" && a.names[N_DEFAULT] == "default"
-    assert a.names[N_IMPLEMENTS] == "implements" && a.names[N_AWAIT] == "await" && a.names[LAST_RESERVED] == "with" && a.names[LAST_STRICT] == "yield"
+    assert a.names[N_AWAIT] == "await" && a.names[LAST_RESERVED] == "with" && a.names[LAST_STRICT] == "yield"
 }
 
 test "an empty source is an empty program" {

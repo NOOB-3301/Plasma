@@ -432,7 +432,7 @@ priv fn walk_fn(mut w: Walker, f: u32, expr: bool) fails { Stop } {
         declare_vars(mut w, f)
         let list = w.ast.nodes[body].a
         declare_list(mut w, list, true)?
-        hoist_block_fns(mut w, f, list)?
+        hoist_block_fns(mut w, f, list)
         if !code {
             if expr && name != 0 && own(w, name) == 0 && !w.ast.fns[f].is_method { add_bind(mut w, s, name, .FnName, start) }
             for i in 0..count { init_target(mut w, w.ast.lists[params + 1 + i])? }
@@ -483,9 +483,9 @@ priv fn walk_items(mut w: Walker, l: u32) fails { Stop } {
 
 // ---- Annex B: functions in blocks of sloppy code ----
 
-/// Decides which functions declared in blocks also get a `var` in function `f`, and declares those. The rest
-/// is as if they had been written as `var`: a name that a `let` in between would refuse stays in its block.
-priv fn hoist_block_fns(mut w: Walker, f: u32, body: u32) fails { Stop } {
+/// Decides which functions declared in blocks also get a `var` in function `f`, and declares those. One where
+/// a `var` of that name would be an error, because of a `let` on the way out, stays in its block.
+priv fn hoist_block_fns(mut w: Walker, f: u32, body: u32) {
     let l: u64 = w.aux[f].block_fns.to_u64()
     if l == 0 { return }
     for i in 0..w.ast.lists[l].to_u64() { w.ast.nodes[w.ast.lists[l + 1 + i]].d = 1 }
@@ -619,7 +619,7 @@ priv fn walk_program(mut w: Walker, export_pos: [u32]) fails { Stop } {
         }
     }
     declare_list(mut w, body, !w.ast.is_module)?
-    hoist_block_fns(mut w, 1, body)?
+    hoist_block_fns(mut w, 1, body)
     walk_list(mut w, body)?
     for i in 0..w.ast.exports.len() {
         let e = w.ast.exports[i]

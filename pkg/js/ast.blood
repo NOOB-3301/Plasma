@@ -11,6 +11,10 @@ pub const NIL: u32 = 0
 /// `list` = list index, `name` = index into `Ast.names`, `fn` = index into `Ast.fns`,
 /// `scope` = index into `Ast.scopes`, `op` = an `Op` tag, `flag` = 0 or 1.
 ///
+/// The parser refuses code nested more than 2,000 deep, so recursion over the tree is safe, with three
+/// exceptions that must be walked in a loop because real code makes them very long: the left side of
+/// Binary, Logical, Member, Index, Call and TaggedTemplate, and the `else` of If.
+///
 /// `d` isn't 0 on an Ident, Array, Object, Assign, Logical or Function that was written in parentheses
 /// (`(x) = function () {}` doesn't name the function). On an Array or Object it may also be 2, which means
 /// nothing to the compiler.

@@ -132,13 +132,7 @@ const WORD_KIND: [T; 37] = [
 
 /// Name numbers of the words the parser looks for.
 pub const N_DEFAULT: u32 = 8
-const N_IMPLEMENTS: u32 = 37
-const N_INTERFACE: u32 = 38
 const N_LET: u32 = 39
-const N_PACKAGE: u32 = 40
-const N_PRIVATE: u32 = 41
-const N_PROTECTED: u32 = 42
-const N_PUBLIC: u32 = 43
 const N_STATIC: u32 = 44
 const N_YIELD: u32 = 45
 const N_AWAIT: u32 = 46
