@@ -1,0 +1,226 @@
+/// `Date` arithmetic and its fixed text formats. A time is milliseconds since 1970 in UTC, as a
+/// double: NaN is an invalid date. A local time is the same count read off a wall clock.
+namespace jslib.date
+
+pub const DAY_MS: i64 = 86_400_000
+/// Largest magnitude `Date` can hold.
+pub const MAX_TIME: f64 = 8.64e15
+
+/// A time broken into calendar fields. `month` is 0 to 11 and `weekday` counts from Sunday, 0.
+@derive(Copy, Eq, Show)
+pub struct Fields {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+    pub ms: i64
+    pub weekday: i64
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a date; `month` counts from 0 and must be 0 to 11.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March here, so that the leap day comes last.
+    let m = if month > 1 { month - 2 } else { month + 10 }
+    let y = if month > 1 { year } else { year - 1 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * m + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The year, month (from 0) and day of a day number.
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    (yoe + era * 400 + if month < 2 { 1 } else { 0 }, month, day)
+}
+
+/// The fields of a finite time, as they read in the time line `t` is on.
+pub fn fields(t: f64) -> Fields {
+    let ms = t.floor().to_i64()
+    let days = floor_div(ms, DAY_MS)
+    let rest = ms - days * DAY_MS
+    let (year, month, day) = civil_from_days(days)
+    let weekday = (days + 4) % 7
+    if weekday < 0 { weekday += 7 }
+    Fields {
+        year, month, day, hour: rest / 3_600_000, minute: rest / 60_000 % 60, second: rest / 1000 % 60, ms: rest % 1000, weekday,
+    }
+}
+
+/// The specification's MakeTime: any finite numbers, fractions dropped.
+pub fn make_time(hour: f64, minute: f64, second: f64, ms: f64) -> f64 {
+    if !(hour.is_finite() && minute.is_finite() && second.is_finite() && ms.is_finite()) { return std.f64.NAN }
+    hour.trunc() * 3600000.0 + minute.trunc() * 60000.0 + second.trunc() * 1000.0 + ms.trunc()
+}
+
+/// The specification's MakeDay: months outside 0 to 11 carry into the year.
+pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !(year.is_finite() && month.is_finite() && date.is_finite()) { return std.f64.NAN }
+    let y = year.trunc()
+    let m = month.trunc()
+    let d = date.trunc()
+    let whole = y + (m / 12.0).floor()
+    if whole.abs() > 400000.0 || m.abs() > 5e6 { return std.f64.NAN }
+    let mi = m.to_i64()
+    days_from_civil(y.to_i64() + floor_div(mi, 12), mi - floor_div(mi, 12) * 12, 1).to_f64() + d - 1.0
+}
+
+/// The specification's MakeDate.
+pub fn make_date(day: f64, time: f64) -> f64 {
+    let t = day * 86400000.0 + time
+    if t.is_finite() { t } else { std.f64.NAN }
+}
+
+/// The specification's TimeClip: NaN when out of range, else a whole number and never -0.
+pub fn time_clip(t: f64) -> f64 {
+    if t != t || t.abs() > MAX_TIME { std.f64.NAN } else { t.trunc() + 0.0 }
+}
+
+/// A two-digit year as the `Date` constructor and `Date.UTC` read it: 0 to 99 mean 1900 to 1999.
+pub fn full_year(year: f64) -> f64 {
+    if year != year { return year }
+    let y = year.trunc()
+    if y >= 0.0 && y <= 99.0 { 1900.0 + y } else { y }
+}
+
+const WEEKDAYS: str = "SunMonTueWedThuFriSat"
+const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+fn three(names: str, i: i64) -> str {
+    let at = i.to_u64() * 3
+    names[at..at + 3].clone()
+}
+
+fn pad(mut out: str, v: i64, width: u64) {
+    let n = if v < 0 { 0 - v } else { v }
+    let digits = std.text.decimal_len(n.to_u64())
+    while digits < width {
+        out.push("0")
+        digits += 1
+    }
+    out.push_i64(n)
+}
+
+fn push_year(mut out: str, year: i64) {
+    if year < 0 { out.push("-") }
+    pad(mut out, year, 4)
+}
+
+fn push_clock(mut out: str, f: Fields) {
+    pad(mut out, f.hour, 2)
+    out.push(":")
+    pad(mut out, f.minute, 2)
+    out.push(":")
+    pad(mut out, f.second, 2)
+}
+
+/// `toISOString()` for a valid time.
+pub fn to_iso(t: f64) -> str {
+    let f = fields(t)
+    let out: str = ""
+    if f.year < 0 || f.year > 9999 {
+        out.push(if f.year < 0 { "-" } else { "+" })
+        pad(mut out, f.year, 6)
+    } else {
+        pad(mut out, f.year, 4)
+    }
+    out.push("-")
+    pad(mut out, f.month + 1, 2)
+    out.push("-")
+    pad(mut out, f.day, 2)
+    out.push("T")
+    push_clock(mut out, f)
+    out.push(".")
+    pad(mut out, f.ms, 3)
+    out.push("Z")
+    out
+}
+
+/// `toUTCString()` for a valid time.
+pub fn to_utc_string(t: f64) -> str {
+    let f = fields(t)
+    let out: str = "${three(WEEKDAYS, f.weekday)}, "
+    pad(mut out, f.day, 2)
+    out.push(" ${three(MONTHS, f.month)} ")
+    push_year(mut out, f.year)
+    out.push(" ")
+    push_clock(mut out, f)
+    out.push(" GMT")
+    out
+}
+
+fn push_date(mut out: str, f: Fields) {
+    out.push("${three(WEEKDAYS, f.weekday)} ${three(MONTHS, f.month)} ")
+    pad(mut out, f.day, 2)
+    out.push(" ")
+    push_year(mut out, f.year)
+}
+
+fn push_time(mut out: str, f: Fields, z: Zone, t: f64) {
+    push_clock(mut out, f)
+    let o = z.at(t)
+    out.push(" GMT${offset_text(o.seconds, false)} (${z.long_name(like_year(t))})")
+}
+
+/// Browsers name the zone of a time outside 1970 to 2037 as if it were in a year from 2008 to 2035
+/// with the same calendar, so that summer still reads as summer.
+fn like_year(t: f64) -> f64 {
+    if t >= 0.0 && t <= 2147483647000.0 { return t }
+    let ms = t.to_i64()
+    let days = floor_div(ms, DAY_MS)
+    let (year, month, day) = civil_from_days(days)
+    let start = days_from_civil(year, 0, 1)
+    let leap = days_from_civil(year + 1, 0, 1) - start == 366
+    let weekday = ((start + 4) % 7 + 7) % 7
+    let recent = (if leap { 1956 } else { 1967 }) + weekday * 12 % 28
+    let same = 2008 + (recent + 84 - 2008) % 28
+    (days_from_civil(same, month, day) * DAY_MS + (ms - days * DAY_MS)).to_f64()
+}
+
+/// `toString()` for a valid time.
+pub fn to_string(t: f64, z: Zone) -> str {
+    let f = fields(z.to_local(t))
+    let out: str = ""
+    push_date(mut out, f)
+    out.push(" ")
+    push_time(mut out, f, z, t)
+    out
+}
+
+/// `toDateString()` for a valid time.
+pub fn to_date_string(t: f64, z: Zone) -> str {
+    let out: str = ""
+    push_date(mut out, fields(z.to_local(t)))
+    out
+}
+
+/// `toTimeString()` for a valid time.
+pub fn to_time_string(t: f64, z: Zone) -> str {
+    let out: str = ""
+    push_time(mut out, fields(z.to_local(t)), z, t)
+    out
+}
+
+/// `+0530`, or `+05:30` with `colon`; seconds are dropped.
+fn offset_text(seconds: i64, colon: bool) -> str {
+    let m = (if seconds < 0 { 0 - seconds } else { seconds }) / 60
+    let out: str = if seconds < 0 { "-" } else { "+" }
+    pad(mut out, m / 60, 2)
+    if colon { out.push(":") }
+    pad(mut out, m % 60, 2)
+    out
+}

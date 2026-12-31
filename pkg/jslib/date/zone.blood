@@ -1,0 +1,358 @@
+namespace jslib.date
+
+/// Offset from UTC in force at some moment.
+@derive(Copy, Eq)
+pub struct Offset {
+    pub seconds: i64
+    /// Whether clocks are on their summer setting.
+    pub daylight: bool
+}
+
+@derive(Copy)
+struct Change {
+    at: i64
+    to: Offset
+}
+
+/// When a yearly rule fires: a day of the year and a wall-clock second in it.
+@derive(Copy)
+struct Turn {
+    /// 0: `week`-th `weekday` of `month` (week 5 is the last); 1: day 1 to 365, never counting
+    /// February 29; 2: day 0 to 365.
+    kind: u8
+    month: i64
+    week: i64
+    day: i64
+    second: i64
+}
+
+@derive(Copy)
+struct Yearly {
+    standard: i64
+    daylight: i64
+    start: Turn
+    end: Turn
+}
+
+/// The rules of one time zone.
+pub struct Zone {
+    /// The name `resolvedOptions().timeZone` gives.
+    pub name: str
+    priv first: Offset
+    priv changes: Vec<Change>
+    priv yearly: Option<Yearly>
+    /// The rules call winter time the special one, as Ireland's do.
+    priv reversed: bool
+    priv labels: Vec<str>
+}
+
+/// Coordinated Universal Time.
+pub fn Zone.utc() -> Zone { Zone.fixed("UTC", 0) }
+
+/// A zone that never changes, such as `+05:30`.
+pub fn Zone.fixed(name: str, seconds: i64) -> Zone {
+    Zone { name: name.clone(), first: Offset { seconds, daylight: false }, changes: [], yearly: .None, reversed: false, labels: [] }
+}
+
+/// The name a browser reports for a zone: the case is put right and an alias becomes the name it
+/// stands for. `.None` when it isn't a known zone. Offsets like `+05:30` are valid and stay.
+pub fn canonical_zone(name: str) -> Option<str> {
+    if zone_offset(name) is .Some(s) { return .Some(offset_text(s, true)) }
+    if std.text.eq_ignore_ascii_case(name, "UTC") || std.text.eq_ignore_ascii_case(name, "GMT") { return .Some("UTC") }
+    for line in ZONE_NAMES {
+        for entry in line.split("|")[4].split(",") {
+            let names = entry.split("~")
+            for n in names { if std.text.eq_ignore_ascii_case(n, name) { return .Some(names[0].clone()) } }
+        }
+    }
+    .None
+}
+
+/// The file under a zoneinfo folder that holds a zone, or `.None` when it needs no file.
+/// Look here with the name [[canonical_zone]] gave: some of its names are old spellings.
+pub fn zone_file(name: str) -> Option<str> {
+    if name == "UTC" || zone_offset(name) is .Some(_) { .None } else { .Some(name.clone()) }
+}
+
+/// Seconds of an offset name: `+05`, `+0530`, `-05:30`.
+fn zone_offset(name: str) -> Option<i64> {
+    let b: [u8] = name
+    let n = b.len()
+    if n != 3 && n != 5 && n != 6 || (b[0] != '+' && b[0] != '-') || (n == 6 && b[3] != ':') { return .None }
+    let digits: Vec<i64> = []
+    for i in 1..n {
+        if n == 6 && i == 3 { continue }
+        if b[i] < '0' || b[i] > '9' { return .None }
+        digits.push((b[i] - '0').to_i64())
+    }
+    let h = digits[0] * 10 + digits[1]
+    let m = if digits.len() > 2 { digits[2] * 10 + digits[3] } else { 0 }
+    if h > 23 || m > 59 { return .None }
+    let s = h * 3600 + m * 60
+    .Some(if b[0] == '-' { 0 - s } else { s })
+}
+
+/// The zone for an offset name such as `+05:30`, or UTC; `.None` when a rules file is needed.
+pub fn Zone.built_in(name: str) -> Option<Zone> {
+    if name == "UTC" { return .Some(Zone.utc()) }
+    if zone_offset(name) is .Some(s) { .Some(Zone.fixed(name, s)) } else { .None }
+}
+
+fn be32(d: [u8], at: u64) -> i64 {
+    let v = d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32()
+    v.to_i32().to_i64()
+}
+
+/// Reads a compiled rules file (TZif, as under /usr/share/zoneinfo). `.None` when it is damaged.
+pub fn Zone.from_tzif(name: str, data: [u8]) -> Option<Zone> {
+    let at: u64 = 0
+    let wide = false
+    let counts = tzif_counts(data, 0)
+    let .Some(head) = counts else { return .None }
+    if data[4] >= '2' {
+        // The first copy has 32-bit times; skip it for the 64-bit one.
+        at = 44 + head.size(4)
+        wide = true
+        let .Some(h) = tzif_counts(data, at) else { return .None }
+        head = h
+    }
+    let width: u64 = if wide { 8 } else { 4 }
+    let times = at + 44
+    let kinds = times + head.times * width
+    let types = kinds + head.times
+    let end = at + 44 + head.size(width)
+    if end > data.len() || head.types == 0 { return .None }
+    let offsets: Vec<Offset> = []
+    for i in 0..head.types {
+        let p = types + i * 6
+        offsets.push(Offset { seconds: be32(data, p), daylight: data[p + 4] != 0 })
+    }
+    let changes = Vec.with_capacity<Change>(head.times)
+    for i in 0..head.times {
+        let p = times + i * width
+        let t = if wide { be32(data, p) << 32 | (be32(data, p + 4) & 0xffffffff) } else { be32(data, p) }
+        let k = data[kinds + i].to_u64()
+        if k >= offsets.len() { return .None }
+        changes.push(Change { at: t, to: offsets[k] })
+    }
+    let yearly: Option<Yearly> = .None
+    if wide && end + 2 <= data.len() {
+        let tail = data[end + 1..]
+        let n = tail.find_byte(0, tail.len(), '\n')
+        yearly = parse_rule(tail[..n])
+    }
+    let reversed = false
+    if yearly is .Some(y) { reversed = y.daylight < y.standard }
+    .Some(Zone { name: name.clone(), first: offsets[0], changes, yearly, reversed, labels: zone_labels(name) })
+}
+
+@derive(Copy)
+struct TzifCounts {
+    times: u64
+    types: u64
+    chars: u64
+    leaps: u64
+    std_flags: u64
+    ut_flags: u64
+}
+
+fn TzifCounts.size(c: TzifCounts, width: u64) -> u64 {
+    c.times * width + c.times + c.types * 6 + c.chars + c.leaps * (width + 4) + c.std_flags + c.ut_flags
+}
+
+fn tzif_counts(d: [u8], at: u64) -> Option<TzifCounts> {
+    if at + 44 > d.len() || !d[at..at + 4].eq(b"TZif") { return .None }
+    let n: Vec<u64> = []
+    for i in 0u64..6 { n.push(be32(d, at + 20 + i * 4).to_u32().to_u64()) }
+    .Some(TzifCounts { ut_flags: n[0], std_flags: n[1], leaps: n[2], times: n[3], types: n[4], chars: n[5] })
+}
+
+/// A cursor over the POSIX rule at the end of a rules file, like `EST5EDT,M3.2.0,M11.1.0`.
+struct RuleReader {
+    s: Vec<u8>
+    at: u64
+}
+
+fn RuleReader.peek(r: RuleReader) -> u8 { if r.at < r.s.len() { r.s[r.at] } else { 0 } }
+
+fn RuleReader.eat(mut r: RuleReader, c: u8) -> bool {
+    if r.peek() == c && r.at < r.s.len() {
+        r.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+fn RuleReader.skip_name(mut r: RuleReader) {
+    if r.eat('<') {
+        while r.at < r.s.len() && !r.eat('>') { r.at += 1 }
+        return
+    }
+    while (r.peek() | 32) >= 'a' && (r.peek() | 32) <= 'z' { r.at += 1 }
+}
+
+fn RuleReader.number(mut r: RuleReader) -> i64 {
+    let v: i64 = 0
+    while r.peek() >= '0' && r.peek() <= '9' {
+        v = (v * 10 + (r.peek() - '0').to_i64()) % 1_000_000
+        r.at += 1
+    }
+    v
+}
+
+fn RuleReader.clock(mut r: RuleReader) -> i64 {
+    let neg = r.eat('-')
+    if !neg { let _plus = r.eat('+') }
+    let s = r.number() * 3600
+    if r.eat(':') { s += r.number() * 60 }
+    if r.eat(':') { s += r.number() }
+    if neg { 0 - s } else { s }
+}
+
+fn RuleReader.turn(mut r: RuleReader) -> Turn {
+    let t = Turn { kind: 2, month: 0, week: 0, day: 0, second: 7200 }
+    if r.eat('M') {
+        t.kind = 0
+        t.month = r.number() - 1
+        let _a = r.eat('.')
+        t.week = r.number()
+        let _b = r.eat('.')
+        t.day = r.number()
+    } else {
+        if r.eat('J') { t.kind = 1 }
+        t.day = r.number()
+    }
+    if r.eat('/') { t.second = r.clock() }
+    t
+}
+
+/// `.None` for a rule with no yearly change: the last entry of the file then holds for good.
+fn parse_rule(text: [u8]) -> Option<Yearly> {
+    let r = RuleReader { s: text.to_vec(), at: 0 }
+    r.skip_name()
+    let standard = 0 - r.clock()
+    if r.at >= r.s.len() { return .None }
+    r.skip_name()
+    let daylight = if r.peek() == ',' { standard + 3600 } else { 0 - r.clock() }
+    if !r.eat(',') { return .None }
+    let start = r.turn()
+    if !r.eat(',') { return .None }
+    let end = r.turn()
+    if start.kind == 0 && (start.month < 0 || start.month > 11) || end.kind == 0 && (end.month < 0 || end.month > 11) { return .None }
+    .Some(Yearly { standard, daylight, start, end })
+}
+
+/// Wall-clock second, counted from 1970, at which a rule fires in `year`.
+fn Turn.in_year(t: Turn, year: i64) -> i64 {
+    let day = match t.kind {
+        0 => {
+            let first = days_from_civil(year, t.month, 1)
+            let weekday = ((first + 4) % 7 + 7) % 7
+            let d = first + (t.day - weekday + 7) % 7 + (t.week - 1) * 7
+            let next = if t.month == 11 { days_from_civil(year + 1, 0, 1) } else { days_from_civil(year, t.month + 1, 1) }
+            if d >= next { d - 7 } else { d }
+        },
+        1 => {
+            let start = days_from_civil(year, 0, 1)
+            let leap = days_from_civil(year, 2, 1) - start == 60
+            start + t.day - 1 + if leap && t.day > 59 { 1 } else { 0 }
+        },
+        _ => days_from_civil(year, 0, 1) + t.day,
+    }
+    day * 86400 + t.second
+}
+
+fn Yearly.at(y: Yearly, t: i64) -> Offset {
+    let (year, _, _) = civil_from_days(floor_div(t + y.standard, 86400))
+    let on = y.start.in_year(year) - y.standard
+    let off = y.end.in_year(year) - y.daylight
+    let daylight = if on < off { t >= on && t < off } else { t >= on || t < off }
+    Offset { seconds: if daylight { y.daylight } else { y.standard }, daylight }
+}
+
+/// The offset in force at a finite UTC time.
+pub fn Zone.at(z: Zone, utc: f64) -> Offset { z.at_second(floor_div(utc.floor().to_i64(), 1000)) }
+
+fn Zone.at_second(z: Zone, t: i64) -> Offset {
+    let n = z.changes.len()
+    let o = if (n == 0 || t >= z.changes[n - 1].at) && z.yearly is .Some(y) {
+        y.at(t)
+    } else {
+        let k = z.changes.view_of().partition_point { c => c.at <= t }
+        if k == 0 { z.first } else { z.changes[k - 1].to }
+    }
+    if z.reversed && t > 0 { Offset { seconds: o.seconds, daylight: !o.daylight } } else { o }
+}
+
+/// A finite UTC time as the wall clock shows it.
+pub fn Zone.to_local(z: Zone, utc: f64) -> f64 { utc + z.at(utc).seconds.to_f64() * 1000.0 }
+
+/// The UTC time a wall clock means. A time clocks showed twice means the first; one they skipped
+/// counts on from before the jump. NaN stays NaN.
+pub fn Zone.to_utc(z: Zone, local: f64) -> f64 {
+    if !local.is_finite() || local.abs() > MAX_TIME + 1e9 { return std.f64.NAN }
+    // Offsets in force a day either side cover both readings.
+    let before = z.at(local - 86400000.0).seconds
+    let after = z.at(local + 86400000.0).seconds
+    let first = local - before.to_f64() * 1000.0
+    if before == after || z.at(first).seconds == before { return first }
+    let second = local - after.to_f64() * 1000.0
+    if z.at(second).seconds == after { second } else { first }
+}
+
+/// Standard name, daylight name, their short forms, then the zones.
+fn zone_labels(name: str) -> Vec<str> {
+    for line in ZONE_NAMES {
+        if !line.contains(name) { continue }
+        let parts = line.split("|")
+        for entry in parts[4].split(",") { for n in entry.split("~") { if n == name { return parts } } }
+    }
+    []
+}
+
+fn Zone.label(z: Zone, k: u64) -> str { if z.labels.len() > k { z.labels[k].clone() } else { "" } }
+
+/// `Central European Summer Time`, or `GMT+03:00` for a zone with no English name.
+pub fn Zone.long_name(z: Zone, utc: f64) -> str {
+    if z.name == "UTC" { return "Coordinated Universal Time" }
+    let o = z.at(utc)
+    let s = z.label(if o.daylight { 1 } else { 0 })
+    if s.len() > 0 { return s }
+    if o.seconds == 0 { "GMT" } else { "GMT${offset_text(o.seconds, true)}" }
+}
+
+/// `EST`, `PDT`, or `GMT+5:30` where American English has no short form.
+pub fn Zone.short_name(z: Zone, utc: f64) -> str {
+    if z.name == "UTC" { return "UTC" }
+    let o = z.at(utc)
+    // Names belong to today's rules: an offset from the zone's past prints as a number, and so does
+    // everything before 1970 or after the year 9999.
+    if utc >= 0.0 && utc < 253402300800000.0 && z.is_usual(o) {
+        let s = z.label(if o.daylight { 3 } else { 2 })
+        if s.len() > 0 { return s }
+    }
+    short_offset(o.seconds)
+}
+
+fn Zone.is_usual(z: Zone, o: Offset) -> bool {
+    if z.yearly is .Some(y) { return o.seconds == if o.daylight != z.reversed { y.daylight } else { y.standard } }
+    let n = z.changes.len()
+    n == 0 || o.daylight || z.changes[n - 1].to.seconds == o.seconds
+}
+
+/// `GMT+5:30`, `GMT-3`, `GMT+0`, with seconds for old local times.
+pub fn short_offset(seconds: i64) -> str {
+    let s = if seconds < 0 { 0 - seconds } else { seconds }
+    let out: str = if seconds < 0 { "GMT-" } else { "GMT+" }
+    out.push_i64(s / 3600)
+    if s % 3600 != 0 {
+        out.push(":")
+        pad(mut out, s / 60 % 60, 2)
+        if s % 60 != 0 {
+            out.push(":")
+            pad(mut out, s % 60, 2)
+        }
+    }
+    out
+}

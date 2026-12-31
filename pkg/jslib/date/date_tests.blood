@@ -1,0 +1,88 @@
+namespace jslib.date
+
+/// A rules file holding nothing but a yearly rule, as every modern file ends.
+priv fn rule_zone(name: str, rule: str, standard: i32) -> Zone {
+    let d: Vec<u8> = []
+    for _ in 0u32..2 {
+        d.push_str("TZif2")
+        for _ in 0u32..15 { d.push(0) }
+        for n in [0u32, 0, 0, 0, 1, 4] { d.push_u32_be(n) }
+        d.push_u32_be(standard.to_u32())
+        d.push(0)
+        d.push(0)
+        d.push_str("AAA")
+        d.push(0)
+    }
+    d.push_str("\n$rule\n")
+    Zone.from_tzif(name, d) ?? Zone.utc()
+}
+
+priv fn new_york() -> Zone { rule_zone("America/New_York", "EST5EDT,M3.2.0,M11.1.0", -18000) }
+
+priv fn say(t: f64) -> str { if t != t { "NaN" } else { to_iso(t) } }
+
+priv fn read(s: str) -> str { say(parse(.Latin1(s), Zone.utc())) }
+
+test "calendar arithmetic" {
+    assert days_from_civil(1970, 0, 1) == 0 && days_from_civil(2000, 1, 29) == 11016 && civil_from_days(-719468) == (0, 2, 1)
+    let days: i64 = -100_000_000
+    while days <= 100_000_000 {
+        let (y, m, d) = civil_from_days(days)
+        assert days_from_civil(y, m, d) == days
+        days += 777_777
+    }
+    assert make_day(2020.0, 13.0, 1.0) == make_day(2021.0, 1.0, 1.0) && make_day(2020.0, -1.0, 31.0) == make_day(2019.0, 11.0, 31.0)
+    assert make_day(std.f64.NAN, 0.0, 1.0).is_nan() && time_clip(8.64e15) == 8.64e15 && time_clip(8.640000000000001e15).is_nan()
+    assert time_clip(-0.0).to_bits() == 0 && full_year(99.0) == 1999.0 && full_year(100.0) == 100.0
+}
+
+test "text formats" {
+    let ny = new_york()
+    assert to_string(1.6e12, ny) == "Sun Sep 13 2020 08:26:40 GMT-0400 (Eastern Daylight Time)"
+    assert to_string(1.61e12, ny) == "Thu Jan 07 2021 01:13:20 GMT-0500 (Eastern Standard Time)" && ny.short_name(1.6e12) == "EDT"
+    assert to_date_string(0.0, ny) == "Wed Dec 31 1969" && to_time_string(0.0, Zone.utc()) == "00:00:00 GMT+0000 (Coordinated Universal Time)"
+    assert to_utc_string(-7e13) == "Fri, 15 Oct -0249 19:33:20 GMT" && to_iso(-7e13) == "-000249-10-15T19:33:20.000Z"
+    assert to_iso(8.64e15) == "+275760-09-13T00:00:00.000Z" && to_iso(-1.0) == "1969-12-31T23:59:59.999Z"
+    let india = Zone.built_in("+05:30") ?? Zone.utc()
+    assert to_string(0.0, india) == "Thu Jan 01 1970 05:30:00 GMT+0530 (GMT+05:30)" && india.short_name(0.0) == "GMT+5:30"
+}
+
+test "local time around clock changes" {
+    let ny = new_york()
+    // 2:30 was skipped on 14 March 2021 and 1:30 came twice on 7 November.
+    assert say(ny.to_utc(1615689000000.0)) == "2021-03-14T07:30:00.000Z" && say(ny.to_utc(1636248600000.0)) == "2021-11-07T05:30:00.000Z"
+    assert ny.to_utc(std.f64.NAN).is_nan() && ny.at(1615705199999.0).daylight == false && ny.at(1615705200000.0).daylight
+    // The southern summer spans the new year.
+    let sydney = rule_zone("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3", 36000)
+    assert sydney.at(1.61e12).daylight && !sydney.at(1.594e12).daylight
+}
+
+test "zone names" {
+    assert canonical_zone("asia/kolkata") == .Some("Asia/Calcutta") && canonical_zone("US/Pacific") == .Some("America/Los_Angeles")
+    assert canonical_zone("gmt") == .Some("UTC") && canonical_zone("+0530") == .Some("+05:30") && canonical_zone("Mars/Base") is .None
+    assert canonical_zone("+24:00") is .None && canonical_zone("") is .None && zone_file("UTC") is .None
+    assert Zone.from_tzif("x", b"TZif") is .None
+}
+
+test "Date.parse, ISO" {
+    assert read("2020-01-02") == "2020-01-02T00:00:00.000Z" && read("2020") == "2020-01-01T00:00:00.000Z" && read("2020-05") == "2020-05-01T00:00:00.000Z"
+    assert read("2020-01-02T03:04:05.6789Z") == "2020-01-02T03:04:05.678Z" && read("2020-01-02T03:04+05:30") == "2020-01-01T21:34:00.000Z"
+    assert read("+012020-01-01T00:00Z") == "+012020-01-01T00:00:00.000Z" && read("2020-01-01T24:00Z") == "2020-01-02T00:00:00.000Z"
+    for bad in ["2020-13-01", "2020-01-32", "2020-01-01T", "2020-01-01T25:00", "2020-01-01T24:01", "-000000-01-01T00:00:00Z", "2020-01-01T10:00 PM", ""] {
+        assert read(bad) == "NaN"
+    }
+    // A date alone is UTC, a time without an offset is local.
+    assert say(parse(.Latin1("2020-01-02"), new_york())) == "2020-01-02T00:00:00.000Z"
+    assert say(parse(.Latin1("2020-01-02T00:00"), new_york())) == "2020-01-02T05:00:00.000Z"
+}
+
+test "Date.parse, everything else" {
+    assert read("Tue Mar 01 2022 10:00:00 GMT+0530 (India Standard Time)") == "2022-03-01T04:30:00.000Z"
+    assert read("Sunday, 06-Nov-94 08:49:37 GMT") == "1994-11-06T08:49:37.000Z" && read("March 7, 2021 3:04 PM") == "2021-03-07T15:04:00.000Z"
+    assert read("3/7/21, 12:02:03 AM") == "2021-03-07T00:02:03.000Z" && read("7 march 2021") == "2021-03-07T00:00:00.000Z"
+    assert read("2021/3/7 10:00:00.5 EST") == "2021-03-07T15:00:00.500Z" && read("Feb 30 2020") == "2020-03-01T00:00:00.000Z"
+    assert read("Jan 1") == "2001-01-01T00:00:00.000Z" && read("32") == "2032-01-01T00:00:00.000Z" && read("Jan 2020") == "2020-01-01T00:00:00.000Z"
+    for bad in ["abc", "13", "1/2/2020 foo", "foo1 2020", "1/2/2020 25:00", "1/2/2020 1:00pm", "13:00 PM Jan 5 2020", "10:00", "1 2 3 4"] {
+        assert read(bad) == "NaN"
+    }
+}

@@ -1,0 +1,328 @@
+namespace jslib.date
+
+/// Reads the text once, in the two grammars browsers know: the specification's ISO format, then a
+/// lenient one for everything people wrote before it.
+struct DateReader {
+    s: Vec<u8>
+    at: u64 = 0
+}
+
+/// `Date.parse(text)`, NaN when it isn't a date. Times without an offset are in `z`.
+pub fn parse(text: jslib.Subject, z: Zone) -> f64 {
+    let s = Vec.with_capacity<u8>(text.len())
+    match text {
+        .Latin1(b) => for c in b { s.push(if jslib.num.is_space(c.to_u32()) { ' ' } else { c }) },
+        .Utf16(w) => for c in w { s.push(if jslib.num.is_space(c.to_u32()) { ' ' } else if c < 128 { c.to_u8() } else { 0xff }) },
+    }
+    let r = DateReader { s }
+    if r.iso() is .Some((t, utc)) { return time_clip(if utc { t } else { z.to_utc(t) }) }
+    r.at = 0
+    let .Some((t, utc)) = r.lenient() else { return std.f64.NAN }
+    time_clip(if utc { t } else { z.to_utc(t) })
+}
+
+fn DateReader.peek(r: DateReader) -> u8 { r.ahead(0) }
+
+fn DateReader.ahead(r: DateReader, n: u64) -> u8 { if r.at + n < r.s.len() { r.s[r.at + n] } else { 0 } }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+/// Exactly `n` digits.
+fn DateReader.digits(mut r: DateReader, n: u64) -> Option<i64> {
+    let v: i64 = 0
+    for i in 0..n {
+        let c = r.ahead(i)
+        if !is_digit(c) { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    r.at += n
+    .Some(v)
+}
+
+fn DateReader.eat(mut r: DateReader, c: u8) -> bool {
+    if r.peek() == c && r.at < r.s.len() {
+        r.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// `YYYY-MM-DD` with valid months and days, not followed by another digit.
+fn DateReader.iso_date(mut r: DateReader) -> Option<(i64, i64, i64)> {
+    let sign = r.peek()
+    let signed = sign == '+' || sign == '-'
+    if signed { r.at += 1 }
+    let .Some(y) = r.digits(if signed { 6 } else { 4 }) else { return .None }
+    if !r.eat('-') { return .None }
+    let .Some(m) = r.digits(2) else { return .None }
+    if !r.eat('-') { return .None }
+    let .Some(d) = r.digits(2) else { return .None }
+    if is_digit(r.peek()) || m < 1 || m > 12 || d < 1 || d > 31 || (sign == '-' && y == 0) { return .None }
+    .Some((if sign == '-' { 0 - y } else { y }, m, d))
+}
+
+/// `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, each with an optional `THH:mm[:ss[.sss]]` and offset.
+/// Gives milliseconds and whether they are UTC.
+fn DateReader.iso(mut r: DateReader) -> Option<(f64, bool)> {
+    let sign = r.peek()
+    let year: i64 = 0
+    if sign == '+' || sign == '-' {
+        r.at += 1
+        let .Some(y) = r.digits(6) else { return .None }
+        if sign == '-' && y == 0 { return .None }
+        year = if sign == '-' { 0 - y } else { y }
+    } else {
+        let .Some(y) = r.digits(4) else { return .None }
+        year = y
+    }
+    let month: i64 = 1
+    let day: i64 = 1
+    if r.eat('-') {
+        let .Some(m) = r.digits(2) else { return .None }
+        month = m
+        if r.eat('-') {
+            let .Some(d) = r.digits(2) else { return .None }
+            day = d
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let date = days_from_civil(year, month - 1, day) * DAY_MS
+    if r.at == r.s.len() { return .Some((date.to_f64(), true)) }
+    if !r.eat('T') && !r.eat('t') { return .None }
+    let .Some(h) = r.digits(2) else { return .None }
+    if !r.eat(':') { return .None }
+    let .Some(m) = r.digits(2) else { return .None }
+    let sec: i64 = 0
+    let ms: i64 = 0
+    if r.eat(':') {
+        let .Some(s) = r.digits(2) else { return .None }
+        sec = s
+        if r.eat('.') {
+            if !is_digit(r.peek()) { return .None }
+            ms = r.fraction()
+        }
+    }
+    if h > 24 || m > 59 || sec > 59 || (h == 24 && (m > 0 || sec > 0 || ms > 0)) { return .None }
+    let t = date + h * 3_600_000 + m * 60_000 + sec * 1000 + ms
+    if r.at == r.s.len() { return .Some((t.to_f64(), false)) }
+    if r.eat('Z') || r.eat('z') { return if r.at == r.s.len() { .Some((t.to_f64(), true)) } else { .None } }
+    let minus = r.peek() == '-'
+    if !minus && r.peek() != '+' { return .None }
+    r.at += 1
+    let .Some(oh) = r.digits(2) else { return .None }
+    let _colon = r.eat(':')
+    let .Some(om) = r.digits(2) else { return .None }
+    if r.at != r.s.len() || oh > 23 || om > 59 { return .None }
+    let o = (oh * 60 + om) * 60_000
+    .Some(((if minus { t + o } else { t - o }).to_f64(), true))
+}
+
+/// Digits after a decimal point as milliseconds, dropping the fourth on.
+fn DateReader.fraction(mut r: DateReader) -> i64 {
+    let v: i64 = 0
+    let n = 0u64
+    while is_digit(r.peek()) {
+        if n < 3 { v = v * 10 + (r.peek() - '0').to_i64() }
+        n += 1
+        r.at += 1
+    }
+    while n < 3 {
+        v *= 10
+        n += 1
+    }
+    v
+}
+
+/// A run of digits, stopping the value from growing without end.
+fn DateReader.number(mut r: DateReader) -> i64 {
+    let v: i64 = 0
+    while is_digit(r.peek()) {
+        if v < 1_000_000_000 { v = v * 10 + (r.peek() - '0').to_i64() }
+        r.at += 1
+    }
+    v
+}
+
+@derive(Copy, Eq)
+enum Word {
+    Month(i64)
+    Half(i64)
+    /// Hours from UTC.
+    ZoneName(i64)
+    Unknown
+}
+
+/// Only the first three letters of a word count.
+fn read_word(b: [u8]) -> Word {
+    let n = if b.len() < 3 { b.len() } else { 3 }
+    let key: str = ""
+    for i in 0..n { key.push_scalar(b[i].to_u32() | 32) }
+    match key {
+        "am" | "pm" => if b.len() == 2 { return .Half(if key == "am" { 0 } else { 12 }) },
+        "z" | "ut" => if b.len() < 3 { return .ZoneName(0) },
+        "utc" | "gmt" => if b.len() == 3 { return .ZoneName(0) },
+        "est" => if b.len() == 3 { return .ZoneName(-5) },
+        "edt" => if b.len() == 3 { return .ZoneName(-4) },
+        "cst" => if b.len() == 3 { return .ZoneName(-6) },
+        "cdt" => if b.len() == 3 { return .ZoneName(-5) },
+        "mst" => if b.len() == 3 { return .ZoneName(-7) },
+        "mdt" => if b.len() == 3 { return .ZoneName(-6) },
+        "pst" => if b.len() == 3 { return .ZoneName(-8) },
+        "pdt" => if b.len() == 3 { return .ZoneName(-7) },
+        _ => {},
+    }
+    if n == 3 {
+        for m in 0i64..12 { if std.text.eq_ignore_ascii_case(three(MONTHS, m), key) { return .Month(m + 1) } }
+    }
+    .Unknown
+}
+
+/// Hours, minutes, seconds and milliseconds as they are found.
+struct ClockParts {
+    n: Vec<i64>
+    /// 0 for AM, 12 for PM, -1 for neither.
+    half: i64
+}
+
+/// Whether a bare number can be the last part of the time read so far.
+fn ClockParts.expects(c: ClockParts, v: i64) -> bool {
+    match c.n.len() {
+        1 | 2 => v < 60,
+        3 => v < 1000,
+        _ => false,
+    }
+}
+
+fn ClockParts.finish(mut c: ClockParts, v: i64) {
+    c.n.push(v)
+    while c.n.len() < 4 { c.n.push(0) }
+}
+
+/// The grammar browsers inherited: words before the first number are skipped, text in parentheses
+/// is a comment, numbers followed by `:` are the time and the others the date.
+fn DateReader.lenient(mut r: DateReader) -> Option<(f64, bool)> {
+    // An ISO date may lead, but then what follows it is not read loosely.
+    let days: Vec<i64> = []
+    if r.iso_date() is .Some((y, m, d)) {
+        days = [y, m, d]
+        let c = r.peek() | 32
+        if r.at < r.s.len() && (c == 't' || r.peek() == '-') { return .None }
+    } else {
+        r.at = 0
+    }
+    let clock = ClockParts { n: [], half: -1 }
+    let month: i64 = 0
+    let zone: Option<i64> = .None
+    let zone_open = false
+    let seen_number = days.len() > 0
+    while r.at < r.s.len() {
+        let c = r.peek()
+        if is_digit(c) {
+            let n = r.number()
+            seen_number = true
+            if zone_open && n < 60 {
+                let z = zone ?? 0
+                zone = .Some(if z < 0 { z - n } else { z + n })
+                zone_open = false
+            } else if r.eat(':') {
+                if clock.n.len() >= 4 { return .None }
+                clock.n.push(n)
+                if r.eat(':') { clock.n.push(0) }
+                if clock.n.len() > 4 { return .None }
+            } else if r.peek() == '.' && clock.expects(n) {
+                r.at += 1
+                clock.n.push(n)
+                if !is_digit(r.peek()) { return .None }
+                let ms = r.fraction()
+                if clock.n.len() >= 4 { return .None }
+                clock.finish(ms)
+            } else if clock.expects(n) {
+                clock.finish(n)
+                let next = r.peek()
+                let ends = r.at >= r.s.len() || next == ' ' || next == '+' || next == '-' || (next | 32) == 'z'
+                if !ends { return .None }
+            } else {
+                if days.len() >= 3 { return .None }
+                days.push(n)
+                let _dash = r.eat('-')
+            }
+        } else if is_letter(c) || c >= 128 {
+            let from = r.at
+            while is_letter(r.peek()) || r.peek() >= 128 { r.at += 1 }
+            match read_word(r.s.view_of()[from..r.at]) {
+                .Month(m) => {
+                    month = m
+                    let _dash = r.eat('-')
+                },
+                .Half(h) if clock.n.len() > 0 => clock.half = h,
+                .ZoneName(h) if seen_number => zone = .Some(h * 60),
+                _ => if seen_number || is_digit(r.peek()) { return .None },
+            }
+        } else if (c == '+' || c == '-') && seen_number && (clock.n.len() > 0 || zone == .Some(0)) {
+            r.at += 1
+            let from = r.at
+            let n = r.number()
+            let width = r.at - from
+            if width == 0 || width > 4 { return .None }
+            zone_open = r.eat(':')
+            if zone_open && width > 2 { return .None }
+            let m = if width > 2 { n / 100 * 60 + n % 100 } else { n * 60 }
+            zone = .Some(if c == '-' { 0 - m } else { m })
+        } else if (c == '+' || c == '-' || c == ')') && seen_number {
+            return .None
+        } else if c == '(' {
+            let depth = 0u64
+            while r.at < r.s.len() {
+                if r.peek() == '(' { depth += 1 }
+                if r.peek() == ')' { depth -= 1 }
+                r.at += 1
+                if depth == 0 { break }
+            }
+        } else {
+            r.at += 1
+        }
+    }
+    let .Some(date) = date_of(days, month) else { return .None }
+    let .Some(time) = time_of(clock) else { return .None }
+    let t = date * DAY_MS + time
+    match zone {
+        .Some(m) => .Some(((t - m * 60_000).to_f64(), true)),
+        .None => .Some((t.to_f64(), false)),
+    }
+}
+
+/// Puts one to three numbers and a named month in the order they must mean.
+fn date_of(n: Vec<i64>, named: i64) -> Option<i64> {
+    if n.len() == 0 { return .None }
+    // A missing number is 1, which as a year is 2001.
+    let a = n[0]
+    let b = if n.len() > 1 { n[1] } else { 1 }
+    let c = if n.len() > 2 { n[2] } else { 1 }
+    let year_first = a < 1 || a > 31
+    let (year, month, day) = if named == 0 {
+        if year_first { (a, b, c) } else { (c, a, b) }
+    } else if year_first {
+        (a, named, b)
+    } else {
+        (b, named, a)
+    }
+    if year >= 0 && year <= 49 { year += 2000 } else if year >= 50 && year <= 99 { year += 1900 }
+    if month < 1 || month > 12 || day < 1 || day > 31 || year > 400_000 { return .None }
+    .Some(days_from_civil(year, month - 1, day))
+}
+
+fn time_of(c: ClockParts) -> Option<i64> {
+    let part: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..c.n.len() { part[i] = c.n[i] }
+    let h = part[0]
+    if c.half >= 0 {
+        if h > 12 { return .None }
+        h = h % 12 + c.half
+    }
+    let spare = part[1] > 0 || part[2] > 0 || part[3] > 0
+    if h > 24 || part[1] > 59 || part[2] > 59 || part[3] > 999 || (h == 24 && spare) { return .None }
+    .Some(h * 3_600_000 + part[1] * 60_000 + part[2] * 1000 + part[3])
+}
