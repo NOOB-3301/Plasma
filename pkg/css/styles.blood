@@ -1,0 +1,68 @@
+/// Where the cascade leaves its results and layout, painting and `getComputedStyle` read them.
+/// Readers use the accessors only, so how styles are stored and shared stays the cascade's business.
+namespace css
+
+pub struct Styles {
+    pub list: Vec<Computed> = []       // entry 0 is unused
+    pub of: Vec<u32> = []              // by node id: index into `list`, 0 = no style (not an element, or inside display:none)
+    pub before: Map<u32, u32> = Map.new() // by node id, only for pseudo-elements that make a box (`content` not empty)
+    pub after: Map<u32, u32> = Map.new()
+}
+
+pub fn Styles.new() -> Styles { Styles {} }
+
+/// Whether the element has a computed style.
+@inline
+pub fn Styles.has(s: Styles, node: u32) -> bool {
+    node < s.of.len() && s.of[node.to_u64()] != 0
+}
+
+/// The element's style. Traps when it has none: ask `has` first.
+@inline
+pub fn Styles.get(s: Styles, node: u32) -> view Computed {
+    s.list[s.of[node.to_u64()].to_u64()]
+}
+
+pub fn Styles.has_before(s: Styles, node: u32) -> bool { s.before.contains(node) }
+pub fn Styles.has_after(s: Styles, node: u32) -> bool { s.after.contains(node) }
+
+/// The `::before` style; ask `has_before` first.
+pub fn Styles.get_before(s: Styles, node: u32) -> view Computed {
+    let .Some(i) = s.before.get_view(node) else { return s.list[0] }
+    s.list[i.to_u64()]
+}
+
+/// The `::after` style; ask `has_after` first.
+pub fn Styles.get_after(s: Styles, node: u32) -> view Computed {
+    let .Some(i) = s.after.get_view(node) else { return s.list[0] }
+    s.list[i.to_u64()]
+}
+
+/// Set an element's style by hand (tests, and engines that don't share styles).
+pub fn Styles.set(mut s: Styles, node: u32, move c: Computed) {
+    if s.list.is_empty() { s.list.push(Computed.initial()) }
+    while s.of.len() <= node { s.of.push(0) }
+    let i = s.of[node.to_u64()]
+    if i != 0 {
+        s.list[i.to_u64()] = move c
+    } else {
+        s.of[node.to_u64()] = s.list.len().to_u32()
+        s.list.push(move c)
+    }
+}
+
+/// Every property at its initial value.
+pub fn Computed.initial() -> Computed {
+    let zero = Len {}
+    let auto = Len { kind: .Auto }
+    Computed {
+        inh: Inherited {}
+        inset: Edges { top: auto, right: auto, bottom: auto, left: auto }
+        margin: Edges { top: zero, right: zero, bottom: zero, left: zero }
+        padding: Edges { top: zero, right: zero, bottom: zero, left: zero }
+        border_width: Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+        border_style: Edges { top: .None, right: .None, bottom: .None, left: .None }
+        border_color: Edges { top: 255, right: 255, bottom: 255, left: 255 }
+        radius: [zero, zero, zero, zero, zero, zero, zero, zero]
+    }
+}
