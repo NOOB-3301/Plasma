@@ -133,11 +133,31 @@ fn Session.whole(mut s: Session, o: agent.ViewOptions) -> str {
     out
 }
 
+fn is_windows_path(s: str) -> bool {
+    if s.len() >= 3 {
+        let c = s.byte(0)
+        if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') && s.byte(1) == ':' && (s.byte(2) == '\\' || s.byte(2) == '/') { return true }
+    }
+    s.starts_with("\\\\")
+}
+
+fn file_url_from_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' { out.push_byte('/') } else { out.push_byte(c) }
+    }
+    let norm = out.to_str() ?? path.clone()
+    if norm.starts_with("//") { return "file:$norm" }
+    "file:///$norm"
+}
+
 fn Session.open_url(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     if l.words.len() != 1 { return usage("open") }
     let i = s.i()
     let url = l.words[0].clone()
     if url.starts_with("/") && s.b.tabs[i].rt.page.url.starts_with("http") { url = s.b.tabs[i].rt.page.resolve(url) ?? url }
+    else if is_windows_path(url) { url = file_url_from_path(url) }
     else if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("data:") { url = "http://$url" }
     s.start_report()
     s.b.goto(i, url)

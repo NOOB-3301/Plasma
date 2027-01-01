@@ -528,14 +528,24 @@ fn Loop.load_roots(l: Loop) -> Result<std.sync.Shared<tls.TrustStore>, str> need
     let store = match try tls.TrustStore.system() { .Ok(s) => s, .Err(_) => tls.TrustStore.new() }
     let pem = l.options.extra_ca_pem.clone()
     if l.options.use_env {
-        for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+        for name in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
             if std.sys.Env.var(name) is .Some(path) { pem.push("\n"); pem.push(std.sys.Fs.read_text(path) ?? "") }
         }
     }
     if !pem.trim().is_empty() {
         if (try tls.TrustStore.from_pem(pem)).ok() is .Some(more) { for a in more.anchors() { let _ = try store.insert_der(a.der) } }
     }
-    if store.len() == 0 { return .Err("net::ERR_CERT_AUTHORITY_INVALID: this machine has no list of trusted certificates") }
+    if store.len() == 0 && l.options.use_env {
+        // Windows system store may not be exposed by the TLS backend; try common CA bundles.
+        for path in ["C:/Program Files/Git/usr/ssl/certs/ca-bundle.crt", "C:/Program Files/Git/mingw64/ssl/certs/ca-bundle.crt", "C:/Program Files (x86)/Git/usr/ssl/certs/ca-bundle.crt"] {
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            if (try tls.TrustStore.from_pem(text)).ok() is .Some(more) {
+                for a in more.anchors() { let _ = try store.insert_der(a.der) }
+            }
+            if store.len() > 0 { break }
+        }
+    }
+    if store.len() == 0 { return .Err("net::ERR_CERT_AUTHORITY_INVALID: this machine has no list of trusted certificates (set SSL_CERT_FILE/CURL_CA_BUNDLE)") }
     .Ok(std.sync.Shared.new(store))
 }
 

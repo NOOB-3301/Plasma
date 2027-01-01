@@ -24,7 +24,14 @@ fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, 
         b.commit(i, url, replace, entry)
         b.tabs[i].status = 200
         if url.starts_with("file:") {
-            let path = if net.url_parse(url) is .Some(u) { std.text.from_utf8(net.percent_decode(std.bytes.of_str(u.path))) ?? "" } else { "" }
+            let path = if net.url_parse(url) is .Some(u) {
+                let p = std.text.from_utf8(net.percent_decode(std.bytes.of_str(u.path))) ?? ""
+                // `file:///C:/x` parses as path `/C:/x`; drop the leading slash for a Windows drive.
+                if p.len() >= 3 && p.byte(0) == '/' {
+                    let c = p.byte(1)
+                    if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') && p.byte(2) == ':' { p[1..].clone() } else { p }
+                } else { p }
+            } else { "" }
             let bytes = std.sys.Fs.read(path) catch { _ => { b.fail_page(i, "can't read the file $path"); return } }
             b.tabs[i].ctype = if path.ends_with(".html") || path.ends_with(".htm") { "text/html" } else { std.mime.from_path(path) ?? "text/plain" }
             b.begin(i)
