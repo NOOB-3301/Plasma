@@ -108,6 +108,17 @@ Put the program on your PATH as `plasma`.
 - **Coding agents:** see [Tell your agent](#tell-your-agent).
 - **e2e tests:** [`plasma-e2e`](npm/plasma-e2e/README.md) runs [e2e](https://github.com/e2e-inc/e2e) suites in Plasma unchanged.
 
+### 500 real sites at once
+
+```sh
+node tools/real-sites.mjs
+```
+
+opens a window with 500 real public websites from the [512KB Club](https://512kb.club), all live in isolated tabs: scrolling,
+pointing, marking headings, changing size and theme, following a link. It sends no forms. On an M5 with 16 GB all 500 were open after
+about 40 s and took up to 6 GB; the script ends processes that grow too large, and stops if the computer runs short of memory.
+It needs the program in `dist/` (see above) or `PLASMA_PATH`. `tools/wall.mjs` shows the tabs of any other command this way.
+
 ## What it can't do yet
 
 - **Not there:** canvas, WebGL, video, audio, embedded frames, PDF, WebAssembly, service workers, a visible window. A page that
