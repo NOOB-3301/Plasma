@@ -16,6 +16,10 @@ const arg = (name, or) => { const i = process.argv.indexOf(`--${name}`); return 
 const RUNS = Number(arg("runs", 10)), only = arg("only", "").split(",").filter(Boolean), WORKERS = arg("workers", "1,2,4").split(",").map(Number);
 const PAGES = [["article", "static", "/article.html"], ["tables", "static", "/tables.html"], ["dashboard", "static", "/dashboard.html"], ["shop orders", "shop", "/api/test/start?as=ada&next=/orders"], ["shop products", "shop", "/api/test/start?as=ada&next=/products"]];
 
+// Pages whose content comes with a request after `load`, and a text that is there only then.
+const SHOWN = [["shop orders", PAGES[3][2], "#1001"], ["shop products", PAGES[4][2], "in stock"]];
+const show_in = async (context, url, text) => { const page = context.pages()[0] ?? await context.newPage(); await page.goto(url, { waitUntil: "commit" }); await page.getByText(text).first().waitFor({ state: "attached" }); };
+
 // --- the browsers -----------------------------------------------------------------------------------------------
 // `files`: what a user must have on disk. `start()`: a new process, ready for `open(url)`, which resolves once the page
 // has loaded, and leaves the page open, as a new page or in place of the last one with `same`. `script(url)`: the lines
@@ -38,7 +42,7 @@ const BROWSERS = {
       const server = await chromium.launchServer(), browser = await chromium.connect(server.wsEndpoint());
       const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
       return { pid: server.process().pid, open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
-        blank: () => timed(() => context.newPage()),
+        blank: () => timed(() => context.newPage()), shown: (url, text) => show_in(context, url, text),
         script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); }, stop: () => server.close() };
     },
   },
@@ -59,7 +63,9 @@ const BROWSERS = {
         async open(url, same) { await cmd(...(any && !same ? ["tabs", "new", url] : ["open", url])); any = true; },
         // Inside one process, so that this is the page alone.
         async blank() { const r = spawnSync(bin, ["run", "--time", "-"], { input: "tabs new about:blank\n".repeat(3), encoding: "utf8" }); return Number([...r.stdout.matchAll(/\((\d+) x 10 us\)/g)].at(-1)[1]) / 100; },
+        async shown(url, text) { if (!(await cmd("open", url)).includes(text)) throw new Error(`${url} was answered without ${text}`); },
         async script(url) { await cmd("open", url); return cmd("log", "console", "--last", "50"); },
+        connect: () => connectMcp(bin),
       };
     },
     async tokens(b, urls) {
@@ -90,6 +96,7 @@ const BROWSERS = {
         cmd, get pid() { return pid; }, stop: () => cmd("close"),
         async open(url, same) { await cmd(...(any && !same ? ["tab", "new", url] : ["open", url])); any = true; pid ??= pidsOf("agent-browser").find((p) => !others.has(p)); },
         blank: () => timed(() => cmd("tab", "new", "about:blank")),
+        async shown(url, text) { await cmd("open", url); await cmd("wait", "--text", text); },
         async script(url) { await cmd("console", "--clear"); await cmd("open", url); await cmd("wait", "--fn", "/orders/.test(document.title)"); return cmd("console"); },
       };
     },
@@ -119,7 +126,7 @@ const BROWSERS = {
       const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`), context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
       return { pid: child.pid, stop: async () => { const gone = new Promise((r) => child.once("exit", r)); await browser.close().catch(() => {}); child.kill(); await gone; },
         open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
-        blank: () => timed(() => context.newPage()),
+        blank: () => timed(() => context.newPage()), shown: (url, text) => show_in(context, url, text),
         script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); } };
     },
   },
@@ -127,6 +134,19 @@ const BROWSERS = {
   lightpanda: { title: "Lightpanda", find: async () => ({ missing: "slot, not measured" }) },
   // SLOT others: copy one of the above.
 };
+
+/** `plasma mcp`, which an agent's program keeps running: one JSON message a line each way. */
+async function connectMcp(bin) {
+  const child = spawn(bin, ["mcp"], { stdio: ["pipe", "pipe", "ignore"] }), waiting = new Map();
+  let rest = "", id = 0;
+  child.stdout.on("data", (d) => { const lines = (rest + d).split("\n"); rest = lines.pop(); for (const l of lines) if (l.trim()) { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id); } });
+  const ask = (method, params) => new Promise((done) => { waiting.set(++id, done); child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
+  await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench", version: "1" } });
+  return {
+    async open(url) { const { result } = await ask("tools/call", { name: "open", arguments: { args: [url] } }); if (!result || result.isError || !result.content[0].text.includes(new URL(url).origin)) throw new Error(`mcp open ${url} failed`); },
+    stop: () => new Promise((done) => { child.once("exit", done); child.kill(); }),
+  };
+}
 
 let sessions = 0;
 function pidsOf(text) { return spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" }).stdout.split("\n").filter((l) => l.includes(text) && !/ npm | sh -c | bench\/run\.mjs|--type=|chrome/.test(l)).map((l) => Number(l.trim().split(" ")[0])); }
@@ -175,6 +195,15 @@ async function measure(name, b, urls) {
     r.load = {};
     const s = await b.start(found);
     for (const [title, app, path] of PAGES) { await s.open(urls[app] + path, true); r.load[title] = await repeat(() => timed(() => s.open(urls[app] + path, true))); }
+    // Playwright's connection is open anyway.
+    if (s.connect) {
+      const c = await s.connect();
+      r.connected = {};
+      try { for (const [title, app, path] of PAGES) { await c.open(urls[app] + path); r.connected[title] = await repeat(() => timed(() => c.open(urls[app] + path))); } }
+      finally { await c.stop(); }
+    } else if (!s.cmd) r.connected = r.load;
+    r.shown = {};
+    for (const [title, path, text] of SHOWN) r.shown[title] = await repeat(() => timed(() => s.shown(urls.shop + path, text)));
     r.blank = await repeat(() => s.blank());
     const react = [];
     for (let i = 0; i < Math.min(RUNS, 5); i++) react.push(await s.script(`${urls.react}/`));
@@ -226,11 +255,11 @@ result.machine.loadAfter = loadavg();
 
 // --- the table --------------------------------------------------------------------------------------------------
 const show = (s, unit) => (!s ? "" : s.failed && !s.median ? `failed: ${s.failed}` : `${unit(s.median)} (${unit(s.min)} to ${unit(s.max)})${s.failed ? " FAILED" : ""}`);
-const ms = (v) => (v >= 10000 ? `${(v / 1000).toFixed(1)} s` : `${v.toFixed(v < 100 ? 1 : 0)} ms`), mb = (v) => (v === null ? "?" : `${(v / 1e6).toFixed(1)} MB`);
+const ms = (v) => (v >= 10000 ? `${(v / 1000).toFixed(1)} s` : `${v.toFixed(v < 1 ? 2 : v < 100 ? 1 : 0)} ms`), mb = (v) => (v === null ? "?" : `${(v / 1e6).toFixed(1)} MB`);
 const list = Object.values(result.browsers), measured = list.filter((b) => !b.missing);
 const row = (title, cell, of = measured) => `| ${title} | ${of.map((b) => cell(b) || "-").join(" | ")} |`;
 let md = `# Benchmark, ${result.date.slice(0, 10)}, commit ${result.commit}\n\n${result.machine.cpu}, ${result.machine.cores} cores, ${mb(result.machine.memory)} memory, ${result.machine.system}, Node ${result.machine.node}. Load average before ${result.machine.loadBefore[0].toFixed(1)}, after ${result.machine.loadAfter[0].toFixed(1)}. Median of ${RUNS} runs (3 for memory and suites), then the lowest and highest.\n\n`;
-if (measured.length) md += [row("", (b) => `${b.title}${b.version ? `, ${b.version}` : ""}`), `|---${"|---".repeat(measured.length)}|`, row("On disk", (b) => mb(b.disk)), row("Start to first page", (b) => show(b.firstPage, ms)), row("Memory, 1 page", (b) => show(b.memory1, mb)), row("Memory, 10 pages", (b) => show(b.memory10, mb)), row("Empty page", (b) => show(b.blank, ms)), ...PAGES.map(([t]) => row(`Load ${t}`, (b) => show(b.load?.[t], ms))), row("React, first 30 rows", (b) => show(b.react?.first30, ms)), row("React, first 1,000 rows", (b) => show(b.react?.first1000, ms)), row("React, re-render of 1,000 rows", (b) => show(b.react?.update1000, ms))].join("\n") + "\n\n";
+if (measured.length) md += [row("", (b) => `${b.title}${b.version ? `, ${b.version}` : ""}`), `|---${"|---".repeat(measured.length)}|`, row("On disk", (b) => mb(b.disk)), row("Start to first page", (b) => show(b.firstPage, ms)), row("Memory, 1 page", (b) => show(b.memory1, mb)), row("Memory, 10 pages", (b) => show(b.memory10, mb)), row("Empty page", (b) => show(b.blank, ms)), ...PAGES.map(([t]) => row(`Load ${t}`, (b) => show(b.load?.[t], ms))), ...PAGES.map(([t]) => row(`Load ${t}, connection open`, (b) => show(b.connected?.[t], ms))), ...SHOWN.map(([t]) => row(`Until ${t} are shown`, (b) => show(b.shown?.[t], ms))), row("React, first 30 rows", (b) => show(b.react?.first30, ms)), row("React, first 1,000 rows", (b) => show(b.react?.first1000, ms)), row("React, re-render of 1,000 rows", (b) => show(b.react?.update1000, ms))].join("\n") + "\n\n";
 if (Object.keys(result.e2e).length) md += [`| Shop e2e suite | ${WORKERS.map((w) => `${w} worker${w > 1 ? "s" : ""}`).join(" | ")} | Tests |`, `|---${"|---".repeat(WORKERS.length + 1)}|`, ...Object.entries(result.e2e).map(([t, r]) => `| ${t} | ${WORKERS.map((w) => show(r[w], ms)).join(" | ")} | ${r.tests ?? ""} |`)].join("\n") + "\n\n";
 const p = result.browsers.plasma;
 if (p?.disk) {
@@ -240,7 +269,7 @@ if (p?.disk) {
   md += `## Tokens\n\nCounted with the o200k tokenizer (Claude's own isn't public; the proportions carry over, the counts not exactly).\n\n- Orders page, first look: ${t.firstLook}; with nothing left out: ${t.wholePage}.\n- Open, refund an order, check it, commands included: ${t.refund} (${t.refundSteps.join(" + ")}).\n- Playwright's ARIA snapshot of the same page: ${aria(t.playwrightAria.ai)} in the mode made for agents, ${aria(t.playwrightAria.default)} in the plain one. Its own page script, run under jsdom rather than in Chromium.\n\n`;
   const other = result.browsers["agent-browser"]?.tokens;
   if (other) md += other.failed ? `- agent-browser: could not be counted (${other.failed}).\n\n` : `- agent-browser on the same task: first look (\`snapshot -i\`, controls only) ${other.firstLook}; whole page (\`snapshot\`) ${other.wholePage}; open, refund and see it done ${other.refund} (${other.refundSteps.join(" + ")})${other.seen ? "" : ", but the refund was not seen in its last snapshot"}.\n\n`;
-  md += "Plasma's load times hold the start of a `plasma` command, and it waits until the page is at rest, not for the `load` event: the shop's pages have a 250 ms timer (a debounced search box) that it waits for.\n\n";
+  md += "Plasma's load times hold the start of a `plasma` command; \"connection open\" is without it, through `plasma mcp`, as the browsers driven by Playwright always are. It answers when the page is at rest, with its data, not at the `load` event, which on the shop's pages comes before any order is there. \"Until ... are shown\" waits for the data in every browser.\n\n";
 }
 for (const b of list.filter((x) => x.missing)) md += `- ${b.title}: ${b.missing}\n`;
 const out = join(root, "bench/results"), label = arg("label", result.date.slice(0, 10));

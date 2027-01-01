@@ -234,6 +234,7 @@ pub struct Scope {
     pub has_eval: bool = false // a direct eval can see this scope by name: every binding is captured
 }
 
+@derive(Copy)
 pub struct Fn {
     pub name: u32 = 0          // name, 0 = anonymous (the compiler infers one from context)
     pub params: u32 = 0        // list of targets / Default / Rest
@@ -312,7 +313,7 @@ pub struct SyntaxError {
     pub pos: u32
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct ParseOptions {
     pub module: bool = false
     pub strict: bool = false

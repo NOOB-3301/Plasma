@@ -126,7 +126,8 @@ fn Worker.advance(mut w: Worker) needs { Io } {
     for k in 0..w.contexts.len() {
         if w.contexts[k].resting || now - w.contexts[k].used < REST_AFTER_MS { continue }
         w.contexts[k].resting = true
-        for t in mut w.b.tabs { if t.context == w.contexts[k].net { t.rt.rest() } }
+        for i in 0..w.b.tabs.len() { if w.b.tabs[i].context == w.contexts[k].net { w.b.rest(i) } }
+        w.b.trim_trees()
     }
 }
 

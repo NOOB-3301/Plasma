@@ -1,0 +1,85 @@
+/// Syntax trees that pages of one process hand on to each other, so that a script many pages load is parsed once.
+///
+/// A tree never changes after parsing, but only one runtime has it at a time: `rest` puts a runtime's trees here,
+/// `load` and `wake` take them out. Whoever finds a tree gone parses the text again, so what is here only saves time.
+namespace js
+
+/// Scripts shorter than this are parsed faster than they are looked up.
+const SHORT: u64 = 2048
+
+struct Tree {
+    src: str
+    opts: js.ast.ParseOptions
+    ast: js.ast.Ast                // without its big parts while `out`
+    out: bool = false
+    used: u64 = 0
+}
+
+@derive(Default)
+pub struct Trees {
+    list: Vec<Tree> = []
+    turn: u64 = 0
+    /// Trees that were taken instead of parsed.
+    pub hits: u64 = 0
+}
+
+/// Moves the parts of a tree that `Rt.rest` drops, most of its size.
+fn move_big(mut to: js.ast.Ast, mut from: js.ast.Ast) {
+    to.nodes = std.mem.take(mut from.nodes)
+    to.lists = std.mem.take(mut from.lists)
+    to.refs = std.mem.take(mut from.refs)
+    to.nums = std.mem.take(mut from.nums)
+    to.strs = std.mem.take(mut from.strs)
+    to.scopes = std.mem.take(mut from.scopes)
+}
+
+/// The other parts, which a unit always needs.
+fn copy_small(a: js.ast.Ast) -> js.ast.Ast {
+    js.ast.Ast {
+        names: a.names.clone(), fns: a.fns.clone(), requests: a.requests.clone(), request_types: a.request_types.clone(),
+        imports: a.imports.clone(), exports: a.exports.clone(), is_module: a.is_module, has_tla: a.has_tla, line_starts: a.line_starts.clone()
+    }
+}
+
+fn Trees.find(t: Trees, src: str, opts: js.ast.ParseOptions) -> u64 {
+    for i in 0..t.list.len() { if t.list[i].src.len() == src.len() && t.list[i].opts == opts && t.list[i].src == src { return i } }
+    t.list.len()
+}
+
+/// The whole tree of `src` if it is here.
+fn Trees.take(mut t: Trees, src: str, opts: js.ast.ParseOptions) -> Option<js.ast.Ast> {
+    if src.len() < SHORT { return .None }
+    let i: u64 = t.find(src, opts)
+    if i == t.list.len() || t.list[i].out { return .None }
+    let a: js.ast.Ast = copy_small(t.list[i].ast)
+    move_big(mut a, mut t.list[i].ast)
+    t.list[i].out = true
+    t.turn += 1
+    t.list[i].used = t.turn
+    t.hits += 1
+    .Some(a)
+}
+
+/// Takes the big parts out of `ast`: to keep them, or to drop them when there is a copy already.
+fn Trees.put(mut t: Trees, src: str, opts: js.ast.ParseOptions, mut ast: js.ast.Ast) {
+    let big: js.ast.Ast = js.ast.Ast {}
+    move_big(mut big, mut ast)
+    if src.len() < SHORT || opts.eval || opts.in_function { return }
+    let i: u64 = t.find(src, opts)
+    if i == t.list.len() { t.list.push(Tree { src: src.clone(), opts, ast: copy_small(ast), out: true }) }
+    t.turn += 1
+    t.list[i].used = t.turn
+    if t.list[i].out { move_big(mut t.list[i].ast, mut big); t.list[i].out = false }
+}
+
+/// Forgets the trees used longest ago until their sources have no more than `most` bytes.
+pub fn Trees.trim(mut t: Trees, most: u64) {
+    let sum: u64 = 0
+    for x in t.list { sum += x.src.len() }
+    while sum > most {
+        let k: u64 = 0
+        for i in 1..t.list.len() { if t.list[i].used < t.list[k].used { k = i } }
+        sum -= t.list[k].src.len()
+        let _ = try t.list.remove(k)
+    }
+}

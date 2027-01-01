@@ -67,3 +67,18 @@ test "plasma.check: words that would be judged wrongly are refused" {
         assert codes([["text", "Refunds", "are", "shut"], ["no", "text", "Paid", "today"], ["no", "txet", "Refunds"], ["title", "Shop", "two"]]) == "2222"
     }
 }
+
+test "plasma.Session: waiting for a timer is skipped, in order, and only a little of it" {
+    provide { std.sys.Host } {
+        // A debounce that looks at the clock itself, as lodash's does, and a timer that must still come after it.
+        let page_ = "<p>a</p><script>let p=document.querySelector('p'),t=Date.now(),n=performance.now();setTimeout(()=>p.textContent+='c',240);setTimeout(()=>p.textContent+=Date.now()-t>=199&&performance.now()-n>=200?'b':'x',200)</script>"
+        let start = std.perf.now_ns()
+        assert run(page_, ["check text abc"]) == "0 pass: text abc\n"
+        assert (std.perf.now_ns() - start) / 1_000_000 < 200
+        // Asking again and again: the first wait may be skipped, the others take their time.
+        let asks = "<p></p><script>let k=0,p=document.querySelector('p'),t=performance.now(),f=()=>{if(++k<4)setTimeout(f,200);else p.textContent='done'};setTimeout(f,200)</script>"
+        start = std.perf.now_ns()
+        assert run(asks, ["check text done"]) == "0 pass: text done\n"
+        assert (std.perf.now_ns() - start) / 1_000_000 >= 500
+    }
+}

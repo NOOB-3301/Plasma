@@ -162,6 +162,7 @@ pub struct Rt {
     // Code
     pub fns: Vec<FnInfo> = []
     pub units: Vec<Unit> = []
+    pub trees: Trees = Trees {}    // lent by the driver to one runtime at a time
     pub handlers: Vec<Handler> = []
     pub positions: Vec<u64> = []   // pc | source position << 32, ascending within a function
     pub ic_sites: Vec<u64> = []    // where inline caches sit in rt.code | SITE_* << 32
@@ -263,14 +264,40 @@ const STACK_WORDS: u64 = 1_048_576
 pub const POLL: u64 = 65_536
 
 /// A runtime with the standard global object. `page` is the tab it runs for.
-pub fn Rt.new(move page: page.Page) -> Rt {
+pub fn Rt.new(move page: page.Page) -> Rt { Rt.new_in(move page, Blocks {}) }
+
+/// The big memory blocks of an engine that is done. The next one starts faster in them than in memory the system
+/// has yet to clear and map.
+pub struct Blocks {
+    heap: Vec<u64> = []
+    stack: Vec<u64> = []
+    code: Vec<u64> = []
+    bytes: Vec<u8> = []
+}
+
+/// Takes the blocks out of an engine that never runs again. Those of a big page go back to the system instead.
+pub fn Rt.take_blocks(mut rt: Rt) -> Blocks {
+    if rt.heap.len() > 262_144 || rt.bytes.len() > 1_048_576 || rt.stack.len() > 65_536 || rt.code.len() > 262_144 { return Blocks {} }
+    let b = Blocks { heap: std.mem.take(mut rt.heap), stack: std.mem.take(mut rt.stack), code: std.mem.take(mut rt.code), bytes: std.mem.take(mut rt.bytes) }
+    b.heap.clear()
+    b.stack.clear()
+    b.code.clear()
+    b.bytes.clear()
+    b
+}
+
+pub fn Rt.new_in(move page: page.Page, move blocks: Blocks) -> Rt {
     let rt: Rt = Rt { gc: Heap.new(), page }
     // 1 GB of addresses: the system gives memory only to pages in use, and a heap that outgrew this would be copied,
     // which needs the old and the new block at once.
-    rt.heap = Vec.with_capacity(134_217_728)
-    rt.stack = Vec.with_capacity(STACK_WORDS)
-    rt.code = Vec.with_capacity(2_097_152)
-    rt.bytes = Vec.with_capacity(16_777_216)
+    rt.heap = std.mem.take(mut blocks.heap)
+    if rt.heap.cap() < 134_217_728 { rt.heap = Vec.with_capacity(134_217_728) }
+    rt.stack = std.mem.take(mut blocks.stack)
+    if rt.stack.cap() < STACK_WORDS { rt.stack = Vec.with_capacity(STACK_WORDS) }
+    rt.code = std.mem.take(mut blocks.code)
+    if rt.code.cap() < 2_097_152 { rt.code = Vec.with_capacity(2_097_152) }
+    rt.bytes = std.mem.take(mut blocks.bytes)
+    if rt.bytes.cap() < 16_777_216 { rt.bytes = Vec.with_capacity(16_777_216) }
     for i in 0..PAGE { rt.heap.push(0) }
     for i in 0..PAGE / 64 { rt.gc.marks.push(0) }
     for i in 0..1024u64 { rt.stack.push(UNDEF) }

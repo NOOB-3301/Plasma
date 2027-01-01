@@ -131,3 +131,39 @@ test "scripts go on after their syntax trees were dropped" {
     rt.rest()
     assert ev_in(mut rt, "g()") == "7"
 }
+
+test "a script that another page left behind is taken, not parsed, and works the same" {
+    let src: str = "function add(a) { return (b) => a + b + `!` }\nclass P { #x = 4; get x() { return this.#x } }\nvar made = add(1)(2) + new P().x + /q+/.exec('aqq')[0];\n"
+    while src.len() < 3000 { src.push("// a script worth keeping\n") }
+    let one: Rt = fresh()
+    assert ev_in(mut one, "$src; made") == "3!4qq"
+    assert one.trees.hits == 0
+    one.rest()
+    let two: Rt = fresh()
+    two.trees = std.mem.take(mut one.trees)
+    assert ev_in(mut two, "$src; made") == "3!4qq"
+    assert two.trees.hits == 1
+    // The first page finds its tree gone and parses again.
+    assert ev_in(mut one, "add('x')('y') + new P().x + add.toString().length") == "xy!445"
+    // One letter more is another script.
+    two.rest()
+    let three: Rt = fresh()
+    three.trees = std.mem.take(mut two.trees)
+    assert ev_in(mut three, "$src ; made") == "3!4qq"
+    assert three.trees.hits == 1
+    three.rest()
+    three.trees.trim(0)
+    assert ev_in(mut three, "add(5)(6)") == "11!"
+    assert three.trees.hits == 1
+}
+
+test "an engine in another one's blocks starts clean" {
+    let old = fresh()
+    let _ = old.run_script("var left = 'over'; var all = []; for (let i = 0; i < 2000; i++) all.push({ i, s: 'x' + i })", "a.js")
+    let blocks = old.take_blocks()
+    let rt = Rt.new_in(move page.Page { doc: dom.Doc.new() }, move blocks)
+    let v = rt.run_script("var o = []; for (let i = 0; i < 2000; i++) o.push({ s: 'y' + i }); typeof left + typeof all + o[1999].s + o.length", "b.js")
+    assert rt.to_utf8(v) == "undefinedundefinedy19992000"
+    rt.collect()
+    assert rt.to_utf8(rt.run_script("o[7].s", "c.js")) == "y7"
+}

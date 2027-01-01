@@ -168,7 +168,8 @@ pub fn Styles.use_sheets(mut s: Styles, mut doc: dom.Doc, ids: [u32]) {
     s.rules.use_sheets(all)
 }
 
-priv fn Styles.start(mut s: Styles, mut doc: dom.Doc) {
+/// Reads the browser's own stylesheet; `update` does it for who hasn't.
+pub fn Styles.start(mut s: Styles, mut doc: dom.Doc) {
     if s.ua != 0 { return }
     s.ua = s.rules.add_sheet(UA_SHEET.clone(), Sheet { origin: .UserAgent }, "", mut doc.atoms)
     s.rules.use_sheets([s.ua])

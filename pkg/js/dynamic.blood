@@ -214,7 +214,7 @@ fn Rt.dyn_delete(mut rt: Rt, w: u64, env: u64) -> u64 {
 
 /// Parses a source and keeps it. Answers the unit number, 0 after throwing a SyntaxError.
 fn Rt.load(mut rt: Rt, src: str, url: str, opts: js.ast.ParseOptions) -> u32 {
-    let ast: js.ast.Ast = js.parse.parse(src, opts) catch {
+    let ast: js.ast.Ast = rt.trees.take(src, opts) ?? js.parse.parse(src, opts) catch {
         js.ast.SyntaxError { msg, pos } => {
             let (line, col): (u32, u32) = text_line_col(src, pos)
             let e: u64 = rt.new_error(C_SYNTAX_ERROR, msg)
@@ -238,17 +238,15 @@ fn Rt.load(mut rt: Rt, src: str, url: str, opts: js.ast.ParseOptions) -> u32 {
     (rt.units.len() - 1).to_u32()
 }
 
-/// Frees the syntax trees, most of what an idle page's scripts take. Compiled code runs on without them;
+/// Hands the syntax trees, most of what an idle page's scripts take, to `rt.trees`. Compiled code runs on without them;
 /// whatever needs a tree again calls `wake`. Only between turns.
 pub fn Rt.rest(mut rt: Rt) {
     for u in mut rt.units {
         if u.resting || u.ast.nodes.len() == 0 { continue }
-        u.ast.nodes = []
-        u.ast.lists = []
-        u.ast.refs = []
-        u.ast.nums = []
-        u.ast.strs = []
-        u.ast.scopes = []
+        let o: js.ast.ParseOptions = u.opts
+        let a: js.ast.Ast = std.mem.take(mut u.ast)
+        rt.trees.put(u.src, o, mut a)
+        u.ast = a
         u.resting = true
     }
 }
@@ -259,7 +257,7 @@ pub fn Rt.rest(mut rt: Rt) {
 fn Rt.wake(mut rt: Rt, unit: u32) { if rt.units[unit].resting { rt.parse_again(unit) } }
 
 fn Rt.parse_again(mut rt: Rt, unit: u32) {
-    let ast: js.ast.Ast = js.parse.parse(rt.units[unit].src, rt.units[unit].opts) catch {
+    let ast: js.ast.Ast = rt.trees.take(rt.units[unit].src, rt.units[unit].opts) ?? js.parse.parse(rt.units[unit].src, rt.units[unit].opts) catch {
         js.ast.SyntaxError { .. } => { assert false; return }   // it parsed before
     }
     rt.units[unit].ast = ast

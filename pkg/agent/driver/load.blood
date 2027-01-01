@@ -91,7 +91,13 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     rt.page.dialog_answers = std.mem.take(mut b.tabs[i].rt.page.dialog_answers)
     rt.page.dialog_default = page.DialogAnswer { accept: b.tabs[i].rt.page.dialog_default.accept, text: b.tabs[i].rt.page.dialog_default.text.clone() }
     // What went wrong on the way out still wants telling.
+    b.rest(i)
+    for j in 0..b.tabs.len() { if j != i && b.busy_with(j, 0).is_empty() { b.rest(j) } }
+    b.take_trees()
+    // With more tabs open, a megabyte kept for the next page counts for more than its time.
+    b.blocks = if b.tabs.len() == 1 { b.tabs[i].rt.take_blocks() } else { js.Blocks {} }
     b.tabs[i].rt = move rt
+    b.lend_trees(i)
     b.refresh_cookies(i)
     b.tabs[i].failed = ""
     b.tabs[i].nav = .None

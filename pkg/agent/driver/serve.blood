@@ -137,6 +137,7 @@ fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
     let ends = e is .Done { .. } | .Failed { .. } | .WsClose { .. }
     let .Some(i) = b.index_of(b.reqs[k].tab) else { if ends { let _ = b.take_req(id) }; return }
     if what is .Document { b.on_document_event(i, id, move e); return }
+    b.lend_trees(i)
     if doc != b.tabs[i].doc && !(what is .Download) { if ends { let _ = b.take_req(id) }; return }
     if what is .Page { id: pid } {
         if ends { let _ = b.take_req(id); let _ = b.ids.remove((b.tabs[i].id, pid)) }
@@ -148,7 +149,7 @@ fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
     let error = ""
     match move e {
         .Head { head } => { b.reqs[k].head = .Some(head); return }
-        .Data { bytes, .. } => { for x in bytes { b.reqs[k].body.push(x) }; return }
+        .Data { bytes, .. } => { let at = b.reqs[k].body.len(); b.reqs[k].body.resize_u8(at + bytes.len(), 0); b.reqs[k].body.copy_from_slice(at, bytes, 0, bytes.len()); return }
         .Failed { kind, text, .. } => { error = kind_name(kind, text) }
         .Done { .. } => {}
         _ => return
