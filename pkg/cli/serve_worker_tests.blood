@@ -1,14 +1,14 @@
 /// The protocol for test workers, without the socket.
 namespace plasma
 
-fn bench() -> Worker needs { std.sys.Host } fails { std.sys.IoError } {
+fn bench() -> Worker needs { std.sys.Host, js.Cpu } fails { std.sys.IoError } {
     let w = Worker { b: agent.driver.Browser.open(agent.driver.Settings {})? }
     w.b.keep_left = true
     let _ = talk(mut w, "{\"id\":1,\"m\":\"open\"}")
     w
 }
 /// Sends one request and runs until its answer is there; events come before it.
-fn talk(mut w: Worker, line: str) -> str needs { std.sys.Host } {
+fn talk(mut w: Worker, line: str) -> str needs { std.sys.Host, js.Cpu } {
     let got = std.bytes.Bytes.new()
     got.push_str(line)
     got.push_str("\n")
@@ -25,9 +25,9 @@ fn talk(mut w: Worker, line: str) -> str needs { std.sys.Host } {
     w.answers = ""
     out
 }
-fn show(mut w: Worker, page_: str) -> str needs { std.sys.Host } { talk(mut w, "{\"id\":2,\"m\":\"navigate\",\"ctx\":1,\"url\":\"data:text/html,${net.percent_encode("<!doctype html><title>T</title>$page_", .Component)}\"}") }
+fn show(mut w: Worker, page_: str) -> str needs { std.sys.Host, js.Cpu } { talk(mut w, "{\"id\":2,\"m\":\"navigate\",\"ctx\":1,\"url\":\"data:text/html,${net.percent_encode("<!doctype html><title>T</title>$page_", .Component)}\"}") }
 /// Texts of what an expression finds, or the error.
-fn found(mut w: Worker, expr: str) -> str needs { std.sys.Host } {
+fn found(mut w: Worker, expr: str) -> str needs { std.sys.Host, js.Cpu } {
     let a = talk(mut w, "{\"id\":3,\"m\":\"locate\",\"ctx\":1,\"expr\":$expr}")
     let v = std.json.Value.parse(a) catch { _ => return "not JSON: $a" }
     let .Some(l) = v.get_view("ok") else { return a }
@@ -36,107 +36,119 @@ fn found(mut w: Worker, expr: str) -> str needs { std.sys.Host } {
     std.text.join(out, "|")
 }
 fn by(kind: str, value: str, more: str) -> str { "{\"kind\":\"query\",\"query\":{\"kind\":\"$kind\",\"value\":{\"kind\":\"string\",\"value\":${json_str(value)},\"exact\":true}$more}}" }
-fn ref_of(mut w: Worker, expr: str) -> str needs { std.sys.Host } {
+fn ref_of(mut w: Worker, expr: str) -> str needs { std.sys.Host, js.Cpu } {
     let a = talk(mut w, "{\"id\":3,\"m\":\"locate\",\"ctx\":1,\"expr\":$expr}")
     let at = a.find("\"id\":\"") ?? 0
     let end = a.find_from("\"", at + 6) ?? 0
     a[at + 6..end].clone()
 }
-fn act(mut w: Worker, expr: str, action: str) -> str needs { std.sys.Host } { let r = ref_of(mut w, expr); talk(mut w, "{\"id\":4,\"m\":\"act\",\"ctx\":1,\"t\":400,\"ref\":\"$r\",\"action\":$action}") }
+fn act(mut w: Worker, expr: str, action: str) -> str needs { std.sys.Host, js.Cpu } { let r = ref_of(mut w, expr); talk(mut w, "{\"id\":4,\"m\":\"act\",\"ctx\":1,\"t\":400,\"ref\":\"$r\",\"action\":$action}") }
 
 test "plasma.Worker: finding by text, label, role, filters and selectors" {
-    provide { std.sys.Host } {
-        let w = bench()?
-        let _ = show(mut w, "<div id=o><p>Total <b>12</b></p><span style='display:none'>Gone</span></div><label>Name <input value=Ada></label><ul><li>One <button>Go</button></li><li>Two <button disabled>Go</button></li></ul><button aria-hidden=true>Go</button><input type=submit value=Send>")
-        assert found(mut w, by("text", "Total 12", "")) == "Total 12"
-        assert found(mut w, by("text", "12", "")) == "12"
-        assert found(mut w, by("text", "total 12", "")) == ""
-        assert found(mut w, by("text", "Gone", "")) == "Gone"
-        assert found(mut w, by("text", "Gone", ",\"visible\":true")) == ""
-        assert found(mut w, by("text", "Send", "")) == "Send"
-        assert found(mut w, by("label", "Name", "")) == "Ada"
-        assert found(mut w, by("role", "button", ",\"name\":{\"kind\":\"regexp\",\"source\":\"^g\",\"flags\":\"i\"}")) == "Go|Go"
-        assert found(mut w, by("role", "button", ",\"states\":{\"disabled\":false}")) == "Go|Send"
-        assert found(mut w, "{\"kind\":\"filter\",\"source\":${by("role", "listitem", "")},\"hasText\":{\"kind\":\"string\",\"value\":\"two\",\"exact\":false}}") == "Two Go"
-        assert found(mut w, "{\"kind\":\"index\",\"source\":${by("role", "listitem", "")},\"index\":\"last\"}") == "Two Go"
-        assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"ul >> li:first-child\"}") == "One Go"
-        assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"//li\"}").contains("UNSUPPORTED_CAPABILITY")
-        assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"li[\"}").contains("INVALID_LOCATOR")
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let _ = show(mut w, "<div id=o><p>Total <b>12</b></p><span style='display:none'>Gone</span></div><label>Name <input value=Ada></label><ul><li>One <button>Go</button></li><li>Two <button disabled>Go</button></li></ul><button aria-hidden=true>Go</button><input type=submit value=Send>")
+            assert found(mut w, by("text", "Total 12", "")) == "Total 12"
+            assert found(mut w, by("text", "12", "")) == "12"
+            assert found(mut w, by("text", "total 12", "")) == ""
+            assert found(mut w, by("text", "Gone", "")) == "Gone"
+            assert found(mut w, by("text", "Gone", ",\"visible\":true")) == ""
+            assert found(mut w, by("text", "Send", "")) == "Send"
+            assert found(mut w, by("label", "Name", "")) == "Ada"
+            assert found(mut w, by("role", "button", ",\"name\":{\"kind\":\"regexp\",\"source\":\"^g\",\"flags\":\"i\"}")) == "Go|Go"
+            assert found(mut w, by("role", "button", ",\"states\":{\"disabled\":false}")) == "Go|Send"
+            assert found(mut w, "{\"kind\":\"filter\",\"source\":${by("role", "listitem", "")},\"hasText\":{\"kind\":\"string\",\"value\":\"two\",\"exact\":false}}") == "Two Go"
+            assert found(mut w, "{\"kind\":\"index\",\"source\":${by("role", "listitem", "")},\"index\":\"last\"}") == "Two Go"
+            assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"ul >> li:first-child\"}") == "One Go"
+            assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"//li\"}").contains("UNSUPPORTED_CAPABILITY")
+            assert found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"li[\"}").contains("INVALID_LOCATOR")
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
     }
 }
 
 test "plasma.Worker: what can't take an action says why, and what can does it" {
-    provide { std.sys.Host } {
-        let w = bench()?
-        let _ = show(mut w, "<button onclick=\"this.textContent='Saved'\">Save</button><button disabled>Off</button><input id=i readonly aria-label=R><select aria-label=S><option>A<option>B</select><button id=late disabled>Late</button><script>setTimeout(()=>{late.disabled=false;late.onclick=()=>{late.textContent='Done'}},120)</script>")
-        assert act(mut w, by("text", "Late", ""), "{\"kind\":\"tap\"}").ends_with("\"ok\":null}\n")
-        assert found(mut w, by("text", "Done", "")) == "Done"
-        assert act(mut w, by("text", "Save", ""), "{\"kind\":\"tap\"}").ends_with("\"ok\":null}\n")
-        assert found(mut w, by("text", "Saved", "")) == "Saved"
-        assert act(mut w, by("text", "Off", ""), "{\"kind\":\"tap\"}").contains("it is disabled")
-        assert act(mut w, by("label", "R", ""), "{\"kind\":\"fill\",\"value\":\"x\"}").contains("it is read-only")
-        assert act(mut w, by("label", "S", ""), "{\"kind\":\"selectOption\",\"value\":\"b\"}").contains("no option with the label")
-        assert act(mut w, by("label", "S", ""), "{\"kind\":\"selectOption\",\"value\":\"B\"}").ends_with("\"ok\":null}\n")
-        assert found(mut w, by("label", "S", "")) == "AB"
-        let old = ref_of(mut w, by("text", "Off", ""))
-        let _ = show(mut w, "<p>Next")
-        assert talk(mut w, "{\"id\":4,\"m\":\"act\",\"ctx\":1,\"ref\":\"$old\",\"action\":{\"kind\":\"tap\"}}").contains("\"code\":\"NODE_STALE\"")
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let _ = show(mut w, "<button onclick=\"this.textContent='Saved'\">Save</button><button disabled>Off</button><input id=i readonly aria-label=R><select aria-label=S><option>A<option>B</select><button id=late disabled>Late</button><script>setTimeout(()=>{late.disabled=false;late.onclick=()=>{late.textContent='Done'}},120)</script>")
+            assert act(mut w, by("text", "Late", ""), "{\"kind\":\"tap\"}").ends_with("\"ok\":null}\n")
+            assert found(mut w, by("text", "Done", "")) == "Done"
+            assert act(mut w, by("text", "Save", ""), "{\"kind\":\"tap\"}").ends_with("\"ok\":null}\n")
+            assert found(mut w, by("text", "Saved", "")) == "Saved"
+            assert act(mut w, by("text", "Off", ""), "{\"kind\":\"tap\"}").contains("it is disabled")
+            assert act(mut w, by("label", "R", ""), "{\"kind\":\"fill\",\"value\":\"x\"}").contains("it is read-only")
+            assert act(mut w, by("label", "S", ""), "{\"kind\":\"selectOption\",\"value\":\"b\"}").contains("no option with the label")
+            assert act(mut w, by("label", "S", ""), "{\"kind\":\"selectOption\",\"value\":\"B\"}").ends_with("\"ok\":null}\n")
+            assert found(mut w, by("label", "S", "")) == "AB"
+            let old = ref_of(mut w, by("text", "Off", ""))
+            let _ = show(mut w, "<p>Next")
+            assert talk(mut w, "{\"id\":4,\"m\":\"act\",\"ctx\":1,\"ref\":\"$old\",\"action\":{\"kind\":\"tap\"}}").contains("\"code\":\"NODE_STALE\"")
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
     }
 }
 
 test "plasma.Worker: microtasks of a script see it as document.currentScript" {
-    provide { std.sys.Host } {
-        let w = bench()?
-        let _ = show(mut w, "<p id=p></p><script id=one>Promise.resolve().then(() => { p.textContent = String(document.currentScript && document.currentScript.id) })</script>")
-        assert found(mut w, by("text", "one", "")) == "one"
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let _ = show(mut w, "<p id=p></p><script id=one>Promise.resolve().then(() => { p.textContent = String(document.currentScript && document.currentScript.id) })</script>")
+            assert found(mut w, by("text", "one", "")) == "one"
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
     }
 }
 
 test "plasma.Worker: a feature the page lacks is told, also when the page has gone" {
-    provide { std.sys.Host } {
-        let w = bench()?
-        let a = show(mut w, "<script>document.createElement('canvas').getContext('2d'); console.log('x'); console.log('x')</script>")
-        assert a.contains("\"type\":\"unsupported\",\"name\":\"canvas")
-        let lines: u64 = 0
-        for l in a.lines() { if l.contains("\"type\":\"console\"") { lines += 1 } }
-        assert lines == 2
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let a = show(mut w, "<script>document.createElement('canvas').getContext('2d'); console.log('x'); console.log('x')</script>")
+            assert a.contains("\"type\":\"unsupported\",\"name\":\"canvas")
+            let lines: u64 = 0
+            for l in a.lines() { if l.contains("\"type\":\"console\"") { lines += 1 } }
+            assert lines == 2
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
     }
 }
 
 test "plasma.Worker: the test's clock" {
-    provide { std.sys.Host } {
-        let w = bench()?
-        let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"install\",\"ms\":1000000}")
-        let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"pauseAt\",\"ms\":2000000}")
-        let _ = show(mut w, "<p id=p>-</p><script>let n = 0; setInterval(() => { p.textContent = ++n + ' ' + Date.now() }, 60000)</script>")
-        let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"runFor\",\"ms\":180000}")
-        let t = found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"#p\"}")
-        assert t.starts_with("3 2180")
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"install\",\"ms\":1000000}")
+            let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"pauseAt\",\"ms\":2000000}")
+            let _ = show(mut w, "<p id=p>-</p><script>let n = 0; setInterval(() => { p.textContent = ++n + ' ' + Date.now() }, 60000)</script>")
+            let _ = talk(mut w, "{\"id\":5,\"m\":\"clock\",\"ctx\":1,\"method\":\"runFor\",\"ms\":180000}")
+            let t = found(mut w, "{\"kind\":\"custom\",\"type\":\"selector\",\"value\":\"#p\"}")
+            assert t.starts_with("3 2180")
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
     }
 }
 
 test "plasma.Worker: a wall shows each tab and changes nothing for the page" {
-    provide { std.sys.Host } {
-        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-wall-test-${std.sys.Clock.wall().ns}")
-        std.sys.Fs.make_dir_all(dir)?
-        let w = bench()?
-        w.b.wall = dir.clone()
-        let _ = show(mut w, "<h1 style='clip-path:circle(9px);height:90px'>Hello</h1>")
-        for _ in 0..20u64 { let _ = w.b.idle(5) }
-        let missing: u64 = 0
-        for t in w.b.tabs { missing += t.rt.page.missing.len() }
-        Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
-        let names: Vec<str> = []
-        let png = ""
-        for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()); if e.name.ends_with(".png") { png = e.name.clone() } }
-        assert names.len() == 2 && png.len() > 0
-        assert std.sys.Fs.read(std.path.join(dir, png))?[1..4] == b"PNG"
-        assert missing == 0
-        std.sys.Fs.remove_tree(dir)?
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-wall-test-${std.sys.Clock.wall().ns}")
+            std.sys.Fs.make_dir_all(dir)?
+            let w = bench()?
+            w.b.wall = dir.clone()
+            let _ = show(mut w, "<h1 style='clip-path:circle(9px);height:90px'>Hello</h1>")
+            for _ in 0..20u64 { let _ = w.b.idle(5) }
+            let missing: u64 = 0
+            for t in w.b.tabs { missing += t.rt.page.missing.len() }
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+            let names: Vec<str> = []
+            let png = ""
+            for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()); if e.name.ends_with(".png") { png = e.name.clone() } }
+            assert names.len() == 2 && png.len() > 0
+            assert std.sys.Fs.read(std.path.join(dir, png))?[1..4] == b"PNG"
+            assert missing == 0
+            std.sys.Fs.remove_tree(dir)?
+        }
     }
 }

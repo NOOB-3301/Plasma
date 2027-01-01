@@ -188,7 +188,7 @@ pub struct Browser {
     fonts: Option<raster.Fonts> = .None     // of a closed document, to save reading them again
 }
 
-pub fn Browser.open(move settings: Settings) -> Browser needs { Io } fails { std.sys.IoError } {
+pub fn Browser.open(move settings: Settings) -> Browser needs { Io, js.Cpu } fails { std.sys.IoError } {
     let loop_ = net.Loop.open(net.Options { ignore_tls_errors: settings.insecure })?
     let b = Browser { net: move loop_, settings: move settings, wall: std.sys.Env.var("PLASMA_WALL") ?? "", wall_id: std.sys.Clock.wall().ns.to_u64() }
     b.new_tab(0, 0)
@@ -198,7 +198,7 @@ pub fn Browser.open(move settings: Settings) -> Browser needs { Io } fails { std
 pub fn Browser.tab(mut b: Browser) -> u64 { b.at }
 
 /// Adds an empty tab and answers its index.
-pub fn Browser.new_tab(mut b: Browser, context: u32, opener: u32) -> u64 needs { Io } {
+pub fn Browser.new_tab(mut b: Browser, context: u32, opener: u32) -> u64 needs { Io, js.Cpu } {
     let id = b.next_tab
     b.next_tab += 1
     let rt = b.new_rt(context, "about:blank")
@@ -210,7 +210,7 @@ pub fn Browser.new_tab(mut b: Browser, context: u32, opener: u32) -> u64 needs {
 }
 
 /// An engine with an empty document at `url`.
-fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io } {
+fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io, js.Cpu } {
     let rt = b.spare.pop() ?? b.fresh_rt()
     rt.page.set_url(url)
     rt.page.history.entries[0].url = url.clone()
@@ -261,7 +261,7 @@ fn Browser.prepare(mut b: Browser) -> bool {
 fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 /// One round. Waits up to `wait_ms` for the network when there is nothing else to do.
-pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
+pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io, js.Cpu } {
     for e in move b.net.poll(wait_ms) { b.on_net(move e) }
     let i: u64 = 0
     while i < b.tabs.len() { b.work(i); i += 1 }
@@ -269,7 +269,7 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io } {
 }
 
 /// Everything a tab can do right now without waiting.
-fn Browser.work(mut b: Browser, i: u64) needs { Io } {
+fn Browser.work(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     if b.has_due(i) { b.lend_trees(i) }
     if !b.tabs[i].rt.stopped { b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4 }
     run_due(mut b.tabs[i].rt)
@@ -278,12 +278,12 @@ fn Browser.work(mut b: Browser, i: u64) needs { Io } {
 }
 
 /// Web fonts that text on the page turned out to need.
-fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io } {
+fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     if b.tabs[i].rt.page.fonts.needs_load() { let _ = b.tabs[i].rt.page.fonts.load(); b.tabs[i].rt.page.tree.fonts_changed() }
 }
 
 /// After any script: errors, imports, new elements, and the requests they lead to.
-pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io } {
+pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     for _ in 0..50u64 {
         if b.tabs[i].rt.stopped {
             b.tabs[i].rt.stopped = false
@@ -291,7 +291,7 @@ pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io } {
         }
         // A step is 65,536 calls and loop turns, a few milliseconds.
         b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4
-        b.tabs[i].rt.run_jobs()
+        b.tabs[i].rt.run_jobs_top()
         dom_changed(mut b.tabs[i].rt)
         let some = b.take_imports(i)
         if b.serve(i) { some = true }
@@ -322,9 +322,9 @@ fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
 }
 
 /// Runs until the current tab (and any tab it opened) is at rest. Answers what was still going on when time ran out.
-pub fn Browser.settle(mut b: Browser) -> str needs { Io } { let ms = b.settings.settle_ms; b.settle_for(ms) }
+pub fn Browser.settle(mut b: Browser) -> str needs { Io, js.Cpu } { let ms = b.settings.settle_ms; b.settle_for(ms) }
 
-pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io } {
+pub fn Browser.settle_for(mut b: Browser, limit_ms: u64) -> str needs { Io, js.Cpu } {
     let start = now_ms()
     let frames: u64 = 0
     let laid = 0u64
@@ -360,7 +360,7 @@ const AHEAD_MS: f64 = 10_000.0
 
 /// When nothing but timers is left to wait for, moves the clock of all tabs on to the next one. Answers by how much,
 /// 0 if there is something else, if it is more than `most`, or if a test has its hands on the clock.
-fn Browser.skip_ahead(mut b: Browser, most: f64) -> f64 needs { Io } {
+fn Browser.skip_ahead(mut b: Browser, most: f64) -> f64 needs { Io, js.Cpu } {
     if b.reqs.len() > 0 { return 0.0 }
     let left = std.f64.INFINITY
     for t in b.tabs {
@@ -374,7 +374,7 @@ fn Browser.skip_ahead(mut b: Browser, most: f64) -> f64 needs { Io } {
 }
 
 /// Tabs nobody looks at keep running, but without what only new code needs.
-fn Browser.rest_others(mut b: Browser) {
+fn Browser.rest_others(mut b: Browser) needs { js.Cpu } {
     for i in 0..b.tabs.len() { if i != b.at { b.rest(i) } }
     b.trim_trees()
 }
@@ -393,14 +393,14 @@ fn Browser.take_trees(mut b: Browser) {
     b.trees_in = 0
 }
 
-/// Takes tab `i`'s syntax trees for the next page that has the same scripts. Only between turns.
-pub fn Browser.rest(mut b: Browser, i: u64) { b.lend_trees(i); b.tabs[i].rt.rest() }
+/// Takes tab `i`'s syntax trees for the next page that has the same scripts, and frees its machine code. Only between turns.
+pub fn Browser.rest(mut b: Browser, i: u64) needs { js.Cpu } { b.lend_trees(i); b.tabs[i].rt.rest(); b.tabs[i].rt.drop_machine_code() }
 
 /// Keeps the trees of about one app's scripts: they take some six times the size of the text.
 pub fn Browser.trim_trees(mut b: Browser) { b.take_trees(); b.trees.trim(2_000_000) }
 
 /// Drops closed tabs; the one before takes over.
-pub fn Browser.drop_closed(mut b: Browser) needs { Io } {
+pub fn Browser.drop_closed(mut b: Browser) needs { Io, js.Cpu } {
     let i: u64 = 0
     while i < b.tabs.len() {
         if !b.tabs[i].closed { i += 1; continue }
@@ -419,7 +419,7 @@ fn Browser.index_of(b: Browser, tab: u32) -> Option<u64> {
     .None
 }
 
-fn Browser.cancel_requests(mut b: Browser, i: u64) needs { Io } {
+fn Browser.cancel_requests(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let t = b.tabs[i].id
     let mine: Vec<u64> = []
     for q in b.reqs { if q.tab == t && !(q.what is .Download) { mine.push(q.id) } }
@@ -444,14 +444,14 @@ pub fn Browser.has_timers(b: Browser) -> bool {
     if web.next_due(b.tabs[b.at].rt) is .Some(t) { t - b.tabs[b.at].rt.page.now() < 5000.0 } else { false }
 }
 
-pub fn Browser.sleep(mut b: Browser, ms: u64) needs { Io } {
+pub fn Browser.sleep(mut b: Browser, ms: u64) needs { Io, js.Cpu } {
     let end = now_ms() + ms
     while now_ms() < end { b.turn(std.num.min(end - now_ms() + 1, 10)) }
 }
-pub fn Browser.scroll(mut b: Browser, i: u64, n: u32, dy: f32) needs { Io } { scroll_by(mut b.tabs[i].rt, n, 0.0, dy); b.after_script(i) }
+pub fn Browser.scroll(mut b: Browser, i: u64, n: u32, dy: f32) needs { Io, js.Cpu } { scroll_by(mut b.tabs[i].rt, n, 0.0, dy); b.after_script(i) }
 
 /// Waits up to `ms` while pages go on. True when a watched descriptor can be read.
-pub fn Browser.idle(mut b: Browser, ms: u64) -> bool needs { Io } {
+pub fn Browser.idle(mut b: Browser, ms: u64) -> bool needs { Io, js.Cpu } {
     let hit = false
     for e in move b.net.poll(ms) { if e is .Watched { .. } { hit = true } else { b.on_net(move e) } }
     for i in 0..b.tabs.len() { b.work(i) }
@@ -459,4 +459,4 @@ pub fn Browser.idle(mut b: Browser, ms: u64) -> bool needs { Io } {
     hit
 }
 
-pub fn Browser.close(move b: Browser) needs { Io } { let Browser { net: l, .. } = move b; net.Loop.close(move l) }
+pub fn Browser.close(move b: Browser) needs { Io, js.Cpu } { let Browser { net: l, .. } = move b; net.Loop.close(move l) }

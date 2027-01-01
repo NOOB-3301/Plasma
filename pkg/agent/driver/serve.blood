@@ -1,7 +1,7 @@
 /// What scripts ask of the outside, and the answers.
 namespace agent.driver
 
-fn Browser.submit(mut b: Browser, i: u64, move r: net.Request, what: For) -> u64 needs { Io } {
+fn Browser.submit(mut b: Browser, i: u64, move r: net.Request, what: For) -> u64 needs { Io, js.Cpu } {
     r.context = b.tabs[i].context
     let url = r.url.clone()
     let background = r.background
@@ -12,7 +12,7 @@ fn Browser.submit(mut b: Browser, i: u64, move r: net.Request, what: For) -> u64
 }
 
 /// Carries out what the page queued. True when there was anything.
-fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
+fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     if b.tabs[i].rt.page.out.len() == 0 { return false }
     for c in move std.mem.take(mut b.tabs[i].rt.page.out) {
         let tab = b.tabs[i].id
@@ -88,7 +88,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io } {
 }
 
 /// Goes `delta` steps in the tab's history. False when there is no such entry.
-pub fn Browser.traverse(mut b: Browser, i: u64, delta: i32) -> bool needs { Io } {
+pub fn Browser.traverse(mut b: Browser, i: u64, delta: i32) -> bool needs { Io, js.Cpu } {
     let h: view page.History = b.tabs[i].rt.page.history
     if delta == 0 { b.reload(i); return true }
     let to = h.at.to_i32() + delta
@@ -100,14 +100,14 @@ pub fn Browser.traverse(mut b: Browser, i: u64, delta: i32) -> bool needs { Io }
     true
 }
 
-pub fn Browser.reload(mut b: Browser, i: u64) needs { Io } {
+pub fn Browser.reload(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let r = net.Request.new(b.tabs[i].rt.page.url.clone())
     r.cache = .NoCache
     let at = b.tabs[i].rt.page.history.at
     b.navigate(i, move r, true, .Some(at))
 }
 
-fn Browser.save_download(mut b: Browser, context: u32, name: str, url: str, move bytes: Vec<u8>) needs { Io } {
+fn Browser.save_download(mut b: Browser, context: u32, name: str, url: str, move bytes: Vec<u8>) needs { Io, js.Cpu } {
     let dir = b.settings.downloads.clone()
     if dir.is_empty() { dir = "plasma-downloads" }
     let clean = file_name(if name.is_empty() { "" } else { "filename=$name" }, url)
@@ -119,7 +119,7 @@ fn Browser.save_download(mut b: Browser, context: u32, name: str, url: str, move
 
 fn kind_name(k: net.FailKind, text: str) -> str { if text.len() > 0 { text.clone() } else { "$k" } }
 
-fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io } {
+fn Browser.on_net(mut b: Browser, move e: net.Event) needs { Io, js.Cpu } {
     if e is .Asked { id, url, method, headers, body } {
         let at = b.req_at(id)
         if at < b.reqs.len() { if b.index_of(b.reqs[at].tab) is .Some(i) { b.asked.push(Asked { id: id, context: b.tabs[i].context, url: url.clone(), method: method.clone(), headers: headers.clone(), body: body.clone() }) } }
@@ -204,12 +204,12 @@ fn image_size(b: Vec<u8>) -> Option<(u32, u32)> {
 }
 
 /// Cookies that answers set, for `document.cookie`.
-fn Browser.sync_cookies(mut b: Browser, i: u64) needs { Io } {
+fn Browser.sync_cookies(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let c = b.tabs[i].context
     if b.tabs[i].cookies_seen != b.net.contexts[c].jar_version { b.tabs[i].cookies_seen = b.net.contexts[c].jar_version; b.refresh_cookies(i) }
 }
 
-fn Browser.on_document_event(mut b: Browser, i: u64, id: u64, move e: net.Event) needs { Io } {
+fn Browser.on_document_event(mut b: Browser, i: u64, id: u64, move e: net.Event) needs { Io, js.Cpu } {
     match move e {
         .Head { head } => { b.on_document(i, id, head); b.sync_cookies(i) }
         .Data { bytes, .. } => b.feed(i, bytes)

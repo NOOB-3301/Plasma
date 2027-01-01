@@ -162,9 +162,83 @@ fn Rt.throw_class_call(mut rt: Rt, f: u64) -> u64 {
     rt.throw_type("Class constructor $s cannot be invoked without 'new'")
 }
 
-/// Runs a native function and releases what it rooted.
-@inline(always)
+/// Leaves the call of `f` to whoever called the running native, whose result is then that of `f`: a native ends with
+/// `return rt.tail(..)`. Unlike `call` this starts no second `run`, so `f` can go on in machine code.
+fn Rt.tail(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 {
+    let nb: u64 = rt.top + 4
+    if nb + args.len() + 64 > rt.stack.len() { if !rt.grow_stack(nb + args.len() + 64) { return EXC } }
+    rt.stack[nb - 1] = f
+    rt.stack[nb] = this
+    for i in 0..args.len() { rt.stack[nb + 1 + i] = args[i] }
+    rt.tail_args = args.len()
+    TAIL
+}
+
+/// Starts the call in the window at `nb0` for the running frame: register `reg` gets the result and the frame goes on
+/// at `next`. Answers where to go on, which is in the function called when scripts can see that; 0 when it threw.
+@overflow(wrap)
+fn Rt.begin_call(mut rt: Rt, nb0: u64, argc0: u64, next: u64, reg: u64) -> u64 {
+    let nb: u64 = nb0
+    let argc: u64 = argc0
+    while true {
+        let f: u64 = rt.stack[nb - 1]
+        let o: u64 = ref_of(f)
+        let w: u64 = if is_obj(f) { rt.heap[o] } else { 0 }
+        let kind: u64 = (w >> 32) & 0xFF
+        if kind == K_FUNC && (w & F_CLASS) == 0 {
+            rt.stack[nb - 2] = UNDEF
+            if !rt.poll_call(std.num.max(rt.top, nb + 1 + argc)) { return 0 }
+            rt.jit.entered = true
+            return rt.enter(o, nb, argc, next, reg << 32)
+        }
+        if kind == K_NATIVE {
+            let id: u64 = rt.heap[o + 2]
+            if id == NATIVE_CALL && rt.is_callable(rt.stack[nb]) {
+                // f.call(this, ...args): shift the window and call f itself.
+                rt.stack[nb - 1] = rt.stack[nb]
+                if argc == 0 { rt.stack[nb] = UNDEF } else { for i in 0..argc { rt.stack[nb + i] = rt.stack[nb + 1 + i] }; argc -= 1 }
+                continue
+            }
+            let top: u64 = rt.top
+            if nb + 1 + argc > top { rt.top = nb + 1 + argc }
+            let v: u64 = rt.start_native(id, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
+            if v == TAIL { nb = rt.top + 4; argc = rt.tail_args; rt.top = top; continue }
+            rt.top = top
+            if v == EXC { return 0 }
+            rt.stack[rt.base + reg] = v
+            return next
+        }
+        if kind == K_BOUND {
+            let c: u64 = ref_of(rt.heap[o + 4])
+            let n: u64 = rt.heap[c] & 0xFFFF_FFFF
+            let to: u64 = std.num.max(rt.top, nb + 1 + argc) + 4
+            if to + n + argc + 64 > rt.stack.len() { if !rt.grow_stack(to + n + argc + 64) { return 0 } }
+            rt.stack[to - 1] = rt.heap[o + 2]
+            rt.stack[to] = rt.heap[o + 3]
+            for i in 0..n { rt.stack[to + 1 + i] = rt.heap[c + 1 + i] }
+            for i in 0..argc { rt.stack[to + 1 + n + i] = rt.stack[nb + 1 + i] }
+            nb = to
+            argc += n
+            continue
+        }
+        let v: u64 = rt.call_window(nb, argc, UNDEF)
+        if v == EXC { return 0 }
+        rt.stack[rt.base + reg] = v
+        return next
+    }
+    0
+}
+
+/// Runs a native function and releases what it rooted. What it passes on with `tail` is called here.
 fn Rt.run_native(mut rt: Rt, n: u64, a: Args) -> u64 {
+    let v: u64 = rt.start_native(n, a)
+    if v == TAIL { return rt.call_at(rt.top + 4, rt.tail_args, UNDEF) }
+    v
+}
+
+/// The same, but answers TAIL for a call that the caller must make: see `begin_call`.
+@inline(always)
+fn Rt.start_native(mut rt: Rt, n: u64, a: Args) -> u64 {
     let mark: u64 = rt.roots.len()
     let f = rt.natives[n].f
     let v: u64 = f(mut rt, a)
@@ -233,6 +307,29 @@ fn Rt.make_this(mut rt: Rt, nb: u64, nt: u64) -> bool {
     rt.stack[nb] = OBJ0 | o
     if rt.heap[ref_of(f) + 5] != UNDEF { return rt.init_fields(OBJ0 | o, ref_of(f)) }
     true
+}
+
+// How a constructor cache's function makes its object, in the upper half of the site's third word: 0 nothing cached,
+// 1 not at all (a derived class), else the words of the object.
+const NEW_DERIVED: u64 = 1
+
+/// Notes at the `new` or `super()` whose words are at `at` how `f` makes objects for new.target `nt`. The words:
+/// `nt | shape << 32`, `prototype | its place in nt << 32`, `f | how << 32`. A site waits some calls, until the
+/// size of the instances is known.
+@inline(never)
+fn Rt.note_new(mut rt: Rt, at: u64, f: u64, nt: u64) {
+    let w: u64 = rt.code[at + 2]
+    if w < 8 { rt.code[at + 2] = w + 1; return }
+    let (o, t): (u64, u64) = (ref_of(f), ref_of(nt))
+    if (rt.fns[rt.fn_of(o)].flags & FN_DERIVED) != 0 { rt.code[at + 2] = o | (NEW_DERIVED << 32); return }
+    if rt.heap[o + 5] != UNDEF || !rt.is_kind(nt, K_FUNC) || rt.has_flag(t, F_LAZYFN) { return }
+    let id: u64 = rt.fn_of(t)
+    let i: u32 = rt.find(rt.shape_of(t), A_prototype)
+    if i == NONE || rt.fns[id].ctor_proto == 0 { return }
+    let shape: u32 = rt.fns[id].ctor_shape
+    rt.code[at] = t | (shape.to_u64() << 32)
+    rt.code[at + 1] = rt.fns[id].ctor_proto.to_u64() | (rt.ic_place(rt.shape_of(t), i).to_u64() << 32)
+    rt.code[at + 2] = o | ((2 + rt.shapes[shape].ninline.to_u64()) << 32)
 }
 
 /// Does the function's own `prototype` still hold the cached object?
@@ -316,7 +413,7 @@ fn Rt.get_private(mut rt: Rt, v: u64, k: u32) -> u64 {
     let i: u32 = rt.find(rt.shape_of(o), k)
     if i == NONE { return rt.throw_type("Cannot read private member ${rt.key_text(k)} from an object whose class did not declare it") }
     let x: u64 = rt.heap[rt.slot_at(o, i)]
-    if x < CELL0 { return x }
+    if x < CELL0 { rt.note_own(o, k, i); return x }
     let g: u64 = rt.heap[ref_of(x) + 1]
     if g == UNDEF { return rt.throw_type("'${rt.key_text(k)}' was defined without a getter") }
     rt.call(g, v, [])
@@ -335,7 +432,15 @@ fn Rt.set_private(mut rt: Rt, v: u64, k: u32, x: u64) -> u64 {
     }
     if (rt.attrs_at(rt.shape_of(o), i) & W) == 0 { return rt.throw_type("Private method '${rt.key_text(k)}' is not writable") }
     rt.heap[at] = x
+    rt.note_own(o, k | KEY_WRITE, i)
     x
+}
+
+/// Notes in the shared cache where property `i` of an object is, under a key that is `k` or a mark with it.
+@overflow(wrap)
+fn Rt.note_own(mut rt: Rt, o: u64, k: u32, i: u32) {
+    let s: u32 = rt.shape_of(o)
+    rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: rt.ic_place(s, i), holder: 0, epoch: rt.epoch }
 }
 
 /// A closure of function `id`.

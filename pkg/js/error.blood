@@ -73,7 +73,7 @@ fn Rt.stack_frames(rt: Rt, max: u64, skip: u32) -> Vec<u64> {
         let f: u64 = rt.stack[base - 1]
         if rt.is_kind(f, K_FUNC) {
             let id: u64 = rt.fn_of(ref_of(f))
-            if left > 0 { left -= 1 } else {
+            if rt.units[rt.fns[id].unit].hosted { } else if left > 0 { left -= 1 } else {
                 out.push(id | (rt.position_at(id.to_u32(), pc).to_u64() << 32))
                 let this: u64 = rt.stack[base]
                 let plain: bool = !is_obj(this) || ref_of(this) == rt.global || (rt.fns[id].flags & (FN_CTOR | FN_ARROW)) != 0 || rt.fns[id].node == 1

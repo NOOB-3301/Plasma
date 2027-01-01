@@ -57,7 +57,7 @@ fn refuse(code: str, why: str) -> Option<Reply> { .Some(Reply { ok: false, body:
 fn base64(b: [u8]) -> str { std.enc.base64_str(b, .Standard) }
 fn unbase64(s: str) -> Vec<u8> { net.base64_decode(std.bytes.of_str(s)) ?? [] }
 
-fn worker(path: str) -> u8 needs { std.sys.Host } {
+fn worker(path: str) -> u8 needs { std.sys.Host, js.Cpu } {
     let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => { say("can't connect to $path\n"); return 1 } }
     let b = agent.driver.Browser.open(agent.driver.Settings {}) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return 1 } }
     b.keep_left = true
@@ -92,7 +92,7 @@ fn worker(path: str) -> u8 needs { std.sys.Host } {
     0
 }
 
-fn Worker.take_lines(mut w: Worker, mut got: std.bytes.Bytes) needs { Io } {
+fn Worker.take_lines(mut w: Worker, mut got: std.bytes.Bytes) needs { Io, js.Cpu } {
     let from: u64 = 0
     let end = got.len()
     let lines: Vec<Vec<u8>> = []
@@ -111,7 +111,7 @@ fn Worker.take_lines(mut w: Worker, mut got: std.bytes.Bytes) needs { Io } {
 }
 
 /// Looks at every request once.
-fn Worker.advance(mut w: Worker) needs { Io } {
+fn Worker.advance(mut w: Worker) needs { Io, js.Cpu } {
     let left: Vec<Job> = []
     for j in move std.mem.take(mut w.jobs) {
         let job = move j
@@ -148,7 +148,7 @@ fn Worker.tab_of(mut w: Worker, k: u64, wanted: u32) -> Option<u64> {
     first
 }
 
-fn Worker.open_tab(mut w: Worker, k: u64) -> u64 needs { Io } {
+fn Worker.open_tab(mut w: Worker, k: u64) -> u64 needs { Io, js.Cpu } {
     let c = w.contexts[k].net
     let none = w.tab_of(k, 0).is_none()
     let i = w.b.new_tab(c, 0)
@@ -158,7 +158,7 @@ fn Worker.open_tab(mut w: Worker, k: u64) -> u64 needs { Io } {
     i
 }
 
-fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io } {
+fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io, js.Cpu } {
     if j.m == "open" {
         let c = if w.free.len() > 0 { let x = w.free[w.free.len() - 1]; w.free.truncate(w.free.len() - 1); x } else { w.b.net.add_context() }
         let id = w.next
@@ -208,7 +208,7 @@ fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io } {
 }
 
 /// Requests about a context as a whole.
-fn Worker.settle_context(mut w: Worker, k: u64, j: Job) -> Option<Reply> needs { Io } {
+fn Worker.settle_context(mut w: Worker, k: u64, j: Job) -> Option<Reply> needs { Io, js.Cpu } {
     let c = w.contexts[k].net
     match j.m {
         "close" => {
@@ -309,7 +309,7 @@ fn Worker.settle_context(mut w: Worker, k: u64, j: Job) -> Option<Reply> needs {
     }
 }
 
-fn Worker.locate(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+fn Worker.locate(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io, js.Cpu } {
     let epoch = w.b.tabs[i].rt.page.doc.epoch
     let late = ms_now() - j.start >= 40 || !w.b.tab_busy(i)
     if j.stage == 1 && !late && j.doc == w.b.tabs[i].doc && j.epoch == epoch { return .None }
@@ -329,7 +329,7 @@ fn Worker.locate(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io 
     }
 }
 
-fn Worker.act(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+fn Worker.act(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io, js.Cpu } {
     if j.stage == 0 {
         match w.try_input(mut j, i) {
             .Fail(code, why) => return refuse(code, why)
@@ -368,7 +368,7 @@ fn mods_of(a: std.json.Value) -> u32 {
 fn pressed(r: Result<(), str>) -> agent.driver.Try { match r { .Ok(_) => .Done, .Err(e) => .Fail("INVALID_ARGUMENT", e.clone()) } }
 
 /// Gives the input of one request, if the page can take it now.
-fn Worker.try_input(mut w: Worker, mut j: Job, i: u64) -> agent.driver.Try needs { Io } {
+fn Worker.try_input(mut w: Worker, mut j: Job, i: u64) -> agent.driver.Try needs { Io, js.Cpu } {
     match j.m {
         "press" => return pressed(w.b.press_combo(i, text_at(j.msg, "key")))
         "key" => return if w.b.half_key(i, text_at(j.msg, "key"), is_on(j.msg, "down")) { .Done } else { .Fail("INVALID_ARGUMENT", "unknown key ${text_at(j.msg, "key")}") }
@@ -442,7 +442,7 @@ fn Worker.try_input(mut w: Worker, mut j: Job, i: u64) -> agent.driver.Try needs
 }
 
 /// Loading, and steps through the history.
-fn Worker.go(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+fn Worker.go(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io, js.Cpu } {
     let wait = if j.m == "navigate" { text_at(j.msg, "wait") } else { "load" }
     if j.stage == 0 {
         j.stage = 1
@@ -475,7 +475,7 @@ fn Worker.go(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
     ok("null")
 }
 
-fn Worker.eval(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } {
+fn Worker.eval(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io, js.Cpu } {
     if j.stage == 0 {
         j.stage = 1
         j.doc = w.b.tabs[i].doc
@@ -489,7 +489,7 @@ fn Worker.eval(mut w: Worker, mut j: Job, i: u64) -> Option<Reply> needs { Io } 
     }
 }
 
-fn Worker.picture(mut w: Worker, j: Job, i: u64) -> Option<Reply> needs { Io } {
+fn Worker.picture(mut w: Worker, j: Job, i: u64) -> Option<Reply> needs { Io, js.Cpu } {
     w.b.load_pictures(i)
     w.b.tabs[i].lay()
     let area = layout.Rect { x: 0.0, y: 0.0, w: w.b.tabs[i].rt.page.env.width, h: w.b.tabs[i].rt.page.env.height }
@@ -521,7 +521,7 @@ fn Worker.tell_rest(mut w: Worker, net_: u32, tab: u32, errors: [page.PageError]
     for m in missing { w.event(net_, "{\"type\":\"unsupported\",\"name\":${json_str(m)},\"tab\":$tab}") }
 }
 
-fn Worker.tell(mut w: Worker) needs { Io } {
+fn Worker.tell(mut w: Worker) needs { Io, js.Cpu } {
     for l in move std.mem.take(mut w.b.left) {
         let at = Told { tab: l.tab }
         for t in w.told { if t.tab == l.tab && t.doc == l.doc { at = Told { tab: t.tab, console: t.console, errors: t.errors, dialogs: t.dialogs, missing: t.missing } } }
@@ -583,7 +583,7 @@ fn Worker.tell(mut w: Worker) needs { Io } {
 fn headers_json(h: net.Headers) -> str { let out = "["; for (k, v) in h.list { if out.len() > 1 { out.push(",") }; out.push("[${json_str(k)},${json_str(v)}]") }; out.push("]"); out }
 
 /// Failed requests always, all of them for a context that watches.
-fn Worker.tell_requests(mut w: Worker) needs { Io } {
+fn Worker.tell_requests(mut w: Worker) needs { Io, js.Cpu } {
     let end = w.b.net.log.next_seq()
     for q in w.seq..end {
         w.going.push(q)

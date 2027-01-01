@@ -209,14 +209,14 @@ fn border_box(rt: js.Rt, n: u32) -> (f32, f32) { let b: u32 = rt.page.tree.box_o
 fn size_box(mut rt: js.Rt, w: f32, h: f32) -> u64 { let o: u64 = rt.new_object(); rt.put_named(o, "inlineSize", js.num(w.to_f64())); rt.put_named(o, "blockSize", js.num(h.to_f64())); rt.new_array([o]) }
 
 fn observers_due(rt: js.Rt) -> bool { rt.page.web.resize_left + rt.page.web.crossing_left > 0 && rt.page.web.seen_layout != stamp(rt) + rt.page.web.scrolls }
-fn run_observers(mut rt: js.Rt) {
+fn run_observers(mut rt: js.Rt) needs { js.Cpu } {
     if !observers_due(rt) { return }
     rt.page.refresh()
     // Callbacks may change sizes; a few rounds settle that, more are left to the next frame as browsers do.
     for _ in 0u64..4 { rt.page.web.seen_layout = stamp(rt) + rt.page.web.scrolls; if !run_resize(mut rt) { break }; rt.page.refresh() }
     run_crossing(mut rt)
 }
-fn run_resize(mut rt: js.Rt) -> bool {
+fn run_resize(mut rt: js.Rt) -> bool needs { js.Cpu } {
     let any: bool = false
     for i in 0..rt.page.web.resize.len() {
         if rt.page.web.resize[i].targets.len() == 0 { continue }
@@ -248,7 +248,7 @@ fn run_resize(mut rt: js.Rt) -> bool {
             let b3: u64 = size_box(mut rt, c.w * rt.page.env.dpr, c.h * rt.page.env.dpr)
             rt.put_named(e, "devicePixelContentBoxSize", b3)
         }
-        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.resize[i].object != page.NO_HANDLE { any = true; let o: u64 = rt.held_value(rt.page.web.resize[i].object); rt.root(o); rt.callback_call(rt.host_value(o), o, [list, o]) }
+        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.resize[i].object != page.NO_HANDLE { any = true; let o: u64 = rt.held_value(rt.page.web.resize[i].object); rt.root(o); rt.callback_top(rt.host_value(o), o, [list, o]) }
         rt.unroot_to(mark)
     }
     if any { report_events(mut rt) }
@@ -348,7 +348,7 @@ fn meet(a: layout.Rect, b: layout.Rect) -> Option<layout.Rect> {
     let s: f32 = std.f32.min(a.y + a.h, b.y + b.h)
     if r < x || s < y { .None } else { .Some(layout.Rect { x, y, w: r - x, h: s - y }) }
 }
-fn run_crossing(mut rt: js.Rt) {
+fn run_crossing(mut rt: js.Rt) needs { js.Cpu } {
     for i in 0..rt.page.web.crossing.len() {
         if rt.page.web.crossing[i].targets.len() == 0 { continue }
         let mark: u64 = rt.root_mark()
@@ -388,7 +388,7 @@ fn run_crossing(mut rt: js.Rt) {
             for (name, q) in [("boundingClientRect", r), ("intersectionRect", cut), ("rootBounds", area)] { let v: u64 = new_rect(mut rt, q.x.to_f64(), q.y.to_f64(), q.w.to_f64(), q.h.to_f64()); rt.put_named(e, name, v) }
             rt.put_named(e, "time", js.num(rt.page.now()))
         }
-        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.crossing[i].object != page.NO_HANDLE { let o: u64 = rt.held_value(rt.page.web.crossing[i].object); rt.root(o); rt.callback_call(rt.host_value(o), o, [list, o]); report_events(mut rt) }
+        if rt.array_len(js.ref_of(list)) > 0 && rt.page.web.crossing[i].object != page.NO_HANDLE { let o: u64 = rt.held_value(rt.page.web.crossing[i].object); rt.root(o); rt.callback_top(rt.host_value(o), o, [list, o]); report_events(mut rt) }
         rt.unroot_to(mark)
     }
 }

@@ -102,11 +102,11 @@ pub fn load_module(mut rt: js.Rt, from: str, spec: str, kind: str) -> u32 needs 
 }
 
 /// Runs jobs and answers imports until nothing is left to do. Uncaught errors come back as text.
-pub fn settle(mut rt: js.Rt) -> Vec<str> needs { std.sys.Fs } {
+pub fn settle(mut rt: js.Rt) -> Vec<str> needs { std.sys.Fs, js.Cpu } {
     let bad: Vec<str> = []
     let waiting: Vec<u64> = []
     while !rt.stopped {
-        rt.run_jobs()
+        rt.run_jobs_top()
         if rt.events.len() == 0 { break }
         let evs: Vec<js.HostEvent> = std.mem.take(mut rt.events)
         for e in evs {

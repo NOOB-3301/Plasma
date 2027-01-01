@@ -67,7 +67,7 @@ pub fn scroll_by(mut rt: js.Rt, n: u32, dx: f32, dy: f32) {
 }
 
 /// Why `n` can't be clicked now, or the point to click.
-fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io } {
+fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io, js.Cpu } {
     b.tabs[i].lay()
     if !b.tabs[i].rt.page.doc.is_connected(n) { return .Err("it is gone from the page") }
     let r = b.tabs[i].rt.page.rect_of(n)
@@ -99,7 +99,7 @@ fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, 
 }
 
 /// Waits until `n` can be clicked.
-fn Browser.ready(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io } {
+fn Browser.ready(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, u32), str> needs { Io, js.Cpu } {
     let start = now_ms()
     while true {
         let r = point_of(mut b, i, n, enabled)
@@ -112,7 +112,7 @@ fn Browser.ready(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, 
     .Err("")
 }
 
-pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32) -> Result<(), str> needs { Io } {
+pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32) -> Result<(), str> needs { Io, js.Cpu } {
     match b.ready(i, n, true) {
         .Err(e) => .Err(e)
         .Ok(p) => { web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), mods)
@@ -122,18 +122,18 @@ pub fn Browser.click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mo
     }
 }
 
-pub fn Browser.hover(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } {
+pub fn Browser.hover(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io, js.Cpu } {
     match b.ready(i, n, false) {
         .Err(e) => .Err(e)
         .Ok(p) => { web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), 0); b.after_script(i); .Ok(()) }
     }
 }
 
-pub fn Browser.focus_on(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io } {
+pub fn Browser.focus_on(mut b: Browser, i: u64, n: u32) -> Result<(), str> needs { Io, js.Cpu } {
     b.tabs[i].lay()
     let x = n
     while x != 0 {
-        if b.tabs[i].rt.page.doc.is_element(x) && web.focus_node(mut b.tabs[i].rt, x, true) { b.after_script(i); return .Ok(()) }
+        if b.tabs[i].rt.page.doc.is_element(x) && web.focus_node_top(mut b.tabs[i].rt, x, true) { b.after_script(i); return .Ok(()) }
         x = b.tabs[i].rt.page.doc.flat_parent(x)
     }
     .Err("it can't take the focus")
@@ -151,7 +151,7 @@ fn field_of(d: dom.Doc, n: u32) -> u32 {
 }
 
 /// Replaces what a field holds.
-pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), str> needs { Io } {
+pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), str> needs { Io, js.Cpu } {
     let n = field_of(b.tabs[i].rt.page.doc, n0)
     if n == 0 { return .Err("it is not a field to fill in") }
     if b.tabs[i].rt.page.doc.is_html(n, dom.names.SELECT) { return b.choose(i, n, [text.clone()]) }
@@ -163,7 +163,7 @@ pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), st
     match b.ready(i, n, true) { .Err(e) => { if !e.starts_with("covered") { return .Err(e) } }, .Ok(_) => {} }
     let kind = b.tabs[i].rt.page.doc.input_type(n)
     let whole = b.tabs[i].rt.page.doc.is_html(n, dom.names.INPUT) && !kind.is_text()
-    if !web.fill(mut b.tabs[i].rt, n, text) { return .Err("it refuses \"$text\"${if whole { " (a ${kind.name()} field)" } else { "" }}") }
+    if !web.fill_top(mut b.tabs[i].rt, n, text) { return .Err("it refuses \"$text\"${if whole { " (a ${kind.name()} field)" } else { "" }}") }
     if !is_editable(b.tabs[i].rt.page.doc, n) && b.tabs[i].rt.page.doc.is_connected(n) {
         let got = b.tabs[i].rt.page.doc.value(n)
         if got.is_empty() && !text.is_empty() && whole { return .Err("it refuses \"$text\" (a ${kind.name()} field)") }
@@ -174,7 +174,7 @@ pub fn Browser.fill(mut b: Browser, i: u64, n0: u32, text: str) -> Result<(), st
 }
 
 /// Types key by key into the focused element.
-pub fn Browser.type_keys(mut b: Browser, i: u64, text: str) needs { Io } {
+pub fn Browser.type_keys(mut b: Browser, i: u64, text: str) needs { Io, js.Cpu } {
     let at: u64 = 0
     while at < text.len() {
         let end = at + 1
@@ -188,7 +188,7 @@ pub fn Browser.type_keys(mut b: Browser, i: u64, text: str) needs { Io } {
 }
 
 /// `Control+A`, `Shift+Tab`, `Enter`.
-pub fn Browser.press_combo(mut b: Browser, i: u64, combo: str) -> Result<(), str> needs { Io } {
+pub fn Browser.press_combo(mut b: Browser, i: u64, combo: str) -> Result<(), str> needs { Io, js.Cpu } {
     let mods: u32 = 0
     let last = ""
     if combo == "+" { last = "+" } else {
@@ -210,7 +210,7 @@ pub fn Browser.press_combo(mut b: Browser, i: u64, combo: str) -> Result<(), str
 }
 
 /// Picks options of a `<select>` by label, value or `#n`.
-pub fn Browser.choose(mut b: Browser, i: u64, n: u32, wanted: Vec<str>) -> Result<(), str> needs { Io } {
+pub fn Browser.choose(mut b: Browser, i: u64, n: u32, wanted: Vec<str>) -> Result<(), str> needs { Io, js.Cpu } {
     if b.tabs[i].rt.page.doc.is_disabled(n) { return .Err("it is disabled") }
     let many = b.tabs[i].rt.page.doc.has_attr(n, dom.names.MULTIPLE)
     if wanted.len() > 1 && !many { return .Err("it takes only one option") }
@@ -231,14 +231,14 @@ pub fn Browser.choose(mut b: Browser, i: u64, n: u32, wanted: Vec<str>) -> Resul
         if b.tabs[i].rt.page.doc.is_disabled(found) { return .Err("the option \"$w\" is disabled") }
         picks.push(found)
     }
-    let _ = web.focus_node(mut b.tabs[i].rt, n, false)
+    let _ = web.focus_node_top(mut b.tabs[i].rt, n, false)
     web.choose_options(mut b.tabs[i].rt, n, picks)
     b.after_script(i)
     .Ok(())
 }
 
 /// Puts files into a file field.
-pub fn Browser.upload(mut b: Browser, i: u64, n0: u32, paths: Vec<str>) -> Result<(), str> needs { Io } {
+pub fn Browser.upload(mut b: Browser, i: u64, n0: u32, paths: Vec<str>) -> Result<(), str> needs { Io, js.Cpu } {
     let d: view dom.Doc = b.tabs[i].rt.page.doc
     let n = if d.is_html(n0, dom.names.LABEL) { d.labeled_control(n0) } else { n0 }
     if n != 0 && !d.is_input(n, .File) { let k = d.next_elem_in(n, n); while k != 0 { if d.is_input(k, .File) { n = k; break }; k = d.next_elem_in(k, n) } }
@@ -255,7 +255,7 @@ pub fn Browser.upload(mut b: Browser, i: u64, n0: u32, paths: Vec<str>) -> Resul
 }
 
 /// Presses on `from`, moves to `to` and lets go, with the drag events of `draggable` elements.
-pub fn Browser.drag(mut b: Browser, i: u64, from: u32, to: u32) -> Result<(), str> needs { Io } {
+pub fn Browser.drag(mut b: Browser, i: u64, from: u32, to: u32) -> Result<(), str> needs { Io, js.Cpu } {
     let p = match b.ready(i, from, true) { .Ok(p) => p, .Err(e) => return .Err(e) }
     web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), 0)
     web.mouse_down(mut b.tabs[i].rt, 0, 0, 1)
@@ -272,7 +272,7 @@ pub fn Browser.drag(mut b: Browser, i: u64, from: u32, to: u32) -> Result<(), st
 }
 
 /// Presses and releases one key, modifiers held.
-fn press(mut rt: js.Rt, k: Key, mods: u32) {
+fn press(mut rt: js.Rt, k: Key, mods: u32) needs { js.Cpu } {
     let held: Vec<(u32, str)> = [(CTRL, "Control"), (SHIFT, "Shift"), (ALT, "Alt"), (META, "Meta")]
     let now: u32 = 0
     for (bit, name) in held { if mods & bit != 0 { now |= bit; let _ = web.key_down(mut rt, name, "${name}Left", now, false) } }

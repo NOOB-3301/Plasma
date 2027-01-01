@@ -7,7 +7,7 @@ pub struct Kit { pub files: Map<str, str> = Map.new(), pub log: Vec<str> = [] }
 /// Parses `html` into the document, running its classic scripts where they stand, then the deferred ones, and fires
 /// `DOMContentLoaded` and `load`. Modules
 /// run when they import nothing.
-pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) {
+pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) needs { js.Cpu } {
     let p: dom.Parser = dom.Parser.new(rt.page.doc.root)
     p.feed_str(move html)
     p.finish()
@@ -35,7 +35,7 @@ pub fn Kit.load(mut kit: Kit, mut rt: js.Rt, move html: str) {
     fire_window(mut rt, "load")
     kit.settle(mut rt)
 }
-fn Kit.run(mut kit: Kit, mut rt: js.Rt, n: u32) {
+fn Kit.run(mut kit: Kit, mut rt: js.Rt, n: u32) needs { js.Cpu } {
     let text: str = rt.page.doc.child_text(n)
     let url: str = rt.page.url.clone()
     if rt.page.doc.has_attr(n, dom.names.SRC) {
@@ -50,7 +50,7 @@ fn Kit.run(mut kit: Kit, mut rt: js.Rt, n: u32) {
     kit.answer(mut rt)
 }
 /// Answers the commands for files; all others go to `log` by name.
-pub fn Kit.answer(mut kit: Kit, mut rt: js.Rt) {
+pub fn Kit.answer(mut kit: Kit, mut rt: js.Rt) needs { js.Cpu } {
     for _ in 0u64..100 {
         load_requests(mut rt)
         if rt.page.out.len() == 0 { return }
@@ -86,11 +86,11 @@ pub fn Kit.answer(mut kit: Kit, mut rt: js.Rt) {
     }
 }
 /// Runs everything that is due now.
-pub fn Kit.settle(mut kit: Kit, mut rt: js.Rt) {
+pub fn Kit.settle(mut kit: Kit, mut rt: js.Rt) needs { js.Cpu } {
     for _ in 0u64..100_000 { rt.run_jobs(); touched(mut rt); report_events(mut rt); kit.answer(mut rt); if !run_due(mut rt) { break } }
 }
 /// Lets `ms` pass, stopping at each timer on the way.
-pub fn Kit.wait(mut kit: Kit, mut rt: js.Rt, ms: f64) {
+pub fn Kit.wait(mut kit: Kit, mut rt: js.Rt, ms: f64) needs { js.Cpu } {
     let end: f64 = rt.page.now() + ms
     loop {
         kit.settle(mut rt)
@@ -111,7 +111,7 @@ pub fn find(mut rt: js.Rt, selector: str) -> u32 {
     node_of(rt, v)
 }
 /// Moves the mouse to the middle of `n` and clicks there, as a person would.
-pub fn Kit.click(mut kit: Kit, mut rt: js.Rt, n: u32) {
+pub fn Kit.click(mut kit: Kit, mut rt: js.Rt, n: u32) needs { js.Cpu } {
     reveal(mut rt, n, 1, 1)
     rt.page.refresh()
     let r: layout.Rect = rt.page.rect_of(n)

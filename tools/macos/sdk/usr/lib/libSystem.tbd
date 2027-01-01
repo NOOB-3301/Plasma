@@ -16,7 +16,7 @@ exports:
                        _memchr, _memcmp, _memcpy, _memmove, _memset, _memset_pattern16, _mkdir, _mkdirat, _mmap,
                        _mprotect, _munmap, _nanosleep, _open, _openat, _os_sync_wait_on_address,
                        _os_sync_wait_on_address_with_timeout, _os_sync_wake_by_address_all,
-                       _os_sync_wake_by_address_any, _pipe, _poll, _posix_memalign,
+                       _os_sync_wake_by_address_any, _pipe, _pthread_jit_write_protect_np, _sys_icache_invalidate, _poll, _posix_memalign,
                        _posix_spawn_file_actions_addchdir_np, _posix_spawn_file_actions_adddup2,
                        _posix_spawn_file_actions_addopen, _posix_spawn_file_actions_destroy,
                        _posix_spawn_file_actions_init, _posix_spawnattr_destroy, _posix_spawnattr_init,

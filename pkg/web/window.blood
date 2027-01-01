@@ -106,6 +106,10 @@ fn drop_timer(mut rt: js.Rt, i: u64) {
 }
 /// Runs `f` as a task of its own, soon.
 pub fn queue_task(mut rt: js.Rt, f: u64) { let _: u32 = add_timer(mut rt, f, UNDEF, 0.0, -1.0, .Task) }
+fn run_waiting(mut rt: js.Rt, t: u64, e: u64) needs { js.Cpu } {
+    if rt.str_is(slot(rt, e, SLOT_TYPE), "selectionchange") { rt.page.web.selection_due = false }
+    let _: bool = dispatch_top(mut rt, t, e)
+}
 fn run_dispatch(mut rt: js.Rt, a: js.Args) -> u64 {
     let e: u64 = rt.data(a, 1)
     let ty: u64 = slot(rt, e, SLOT_TYPE)
@@ -144,7 +148,7 @@ const FRAME_MS: f64 = 16.666666666666668
 
 /// Runs one thing that is due: a task, a timer, the callbacks of a frame, or a transition's end. False when nothing
 /// was due. The driver calls it until then, between looks at the network.
-pub fn run_due(mut rt: js.Rt) -> bool {
+pub fn run_due(mut rt: js.Rt) -> bool needs { js.Cpu } {
     let now: f64 = rt.page.now()
     let best: u64 = std.u64.MAX
     for i in 0..rt.page.timers.len() {
@@ -175,7 +179,7 @@ pub fn next_due(rt: js.Rt) -> Option<f64> {
 }
 fn frame_wanted(rt: js.Rt) -> bool { rt.page.frames.len() > 0 || rt.page.web.scrolled.len() > 0 || observers_due(rt) }
 
-fn run_timer(mut rt: js.Rt, i: u64) {
+fn run_timer(mut rt: js.Rt, i: u64) needs { js.Cpu } {
     let t: page.Timer = rt.page.timers[i]
     let mark: u64 = rt.root_mark()
     let f: u64 = rt.held_value(t.callback)
@@ -198,13 +202,14 @@ fn run_timer(mut rt: js.Rt, i: u64) {
     let outer: u32 = rt.page.web.timer_level
     rt.page.web.timer_level = t.level
     let g: u64 = window_of(rt)
-    rt.callback_call(f, g, args)
+    // An event that waited its turn (a message, mostly) goes to its listeners from here, not from inside a native.
+    if rt.is_native(f, rt.named_native("%dispatch")) { run_waiting(mut rt, rt.captured(f, 0), rt.captured(f, 1)); rt.run_jobs_top() } else { rt.callback_top(f, g, args) }
     rt.page.web.timer_level = outer
     rt.unroot_to(mark)
     report_events(mut rt)
 }
 /// One turn of "update the rendering": scroll events, frame callbacks, then the observers that look at boxes.
-fn run_frame(mut rt: js.Rt, now: f64) {
+fn run_frame(mut rt: js.Rt, now: f64) needs { js.Cpu } {
     rt.page.next_frame_ms = now + FRAME_MS
     if rt.page.web.scrolled.len() > 0 {
         for n in std.mem.take(mut rt.page.web.scrolled) {
@@ -212,8 +217,8 @@ fn run_frame(mut rt: js.Rt, now: f64) {
             let main: bool = n == rt.page.doc.html()
             let at: u32 = if main { rt.page.doc.root } else { n }
             let w: u64 = wrap(mut rt, at)
-            fire_with(mut rt, w, "scroll", if main { EV_BUBBLES } else { 0 })
-            fire_with(mut rt, w, "scrollend", if main { EV_BUBBLES } else { 0 })
+            fire_with_top(mut rt, w, "scroll", if main { EV_BUBBLES } else { 0 })
+            fire_with_top(mut rt, w, "scrollend", if main { EV_BUBBLES } else { 0 })
         }
     }
     let list: Vec<page.Frame> = std.mem.take(mut rt.page.frames)
@@ -223,13 +228,13 @@ fn run_frame(mut rt: js.Rt, now: f64) {
         let mark: u64 = rt.root_mark()
         rt.root(c)
         rt.release(f.callback)
-        rt.callback_call(c, g, [js.num(now)])
+        rt.callback_top(c, g, [js.num(now)])
         rt.unroot_to(mark)
     }
     report_events(mut rt)
     run_observers(mut rt)
 }
-fn run_ending(mut rt: js.Rt, i: u64) {
+fn run_ending(mut rt: js.Rt, i: u64) needs { js.Cpu } {
     let e: page.Ending = (try rt.page.endings.remove(i)).ok() ?? page.Ending { at: 0.0, node: 0, gen: 0, name: "", animation: false, elapsed: 0.0, pseudo: "" }
     if !rt.page.doc.is_live(e.node, e.gen) || !rt.page.doc.has_flag(e.node, dom.CONNECTED) { return }
     let mark: u64 = rt.root_mark()
@@ -243,7 +248,7 @@ fn run_ending(mut rt: js.Rt, i: u64) {
         set_field(mut rt, v, "elapsedTime", js.num(if ty.ends_with("end") { e.elapsed } else { 0.0 }))
         let p: u64 = rt.str(e.pseudo)
         set_field(mut rt, v, "pseudoElement", p)
-        dispatch(mut rt, w, v)
+        dispatch_top(mut rt, w, v)
     }
     rt.unroot_to(mark)
 }
@@ -268,22 +273,22 @@ fn win_prompt(mut rt: js.Rt, a: js.Args) -> u64 {
     rt.str(t)
 }
 /// Asks `beforeunload` listeners whether the document may go. The driver calls it before a navigation.
-pub fn before_unload(mut rt: js.Rt) -> bool {
+pub fn before_unload(mut rt: js.Rt) -> bool needs { js.Cpu } {
     let e: u64 = new_event(mut rt, W_BEFORE_UNLOAD_EVENT, "beforeunload", EV_CANCELABLE)
     let g: u64 = window_of(rt)
-    if dispatch(mut rt, g, e) { return true }
+    if dispatch_top(mut rt, g, e) { return true }
     ask(mut rt, .BeforeUnload, "", "").accept
 }
 /// Tells the document that it is being left.
-pub fn on_unload(mut rt: js.Rt) {
+pub fn on_unload(mut rt: js.Rt) needs { js.Cpu } {
     let g: u64 = window_of(rt)
     let e: u64 = new_event(mut rt, W_PAGE_TRANSITION_EVENT, "pagehide", 0)
-    let _: bool = dispatch(mut rt, g, e)
+    let _: bool = dispatch_top(mut rt, g, e)
     rt.page.visible = false
     let n: u32 = rt.page.doc.root
     let w: u64 = wrap(mut rt, n)
-    fire_with(mut rt, w, "visibilitychange", EV_BUBBLES)
-    let _: bool = fire(mut rt, g, "unload")
+    fire_with_top(mut rt, w, "visibilitychange", EV_BUBBLES)
+    let _: bool = fire_top(mut rt, g, "unload")
 }
 fn win_print(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("window.print"); UNDEF }
 fn win_close(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.CloseTab); UNDEF }
@@ -462,7 +467,7 @@ fn history_go(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(d) = rt.to_i32(rt.ar
 fn history_back(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.Traverse(-1)); UNDEF }
 fn history_forward(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.out.push(.Traverse(1)); UNDEF }
 /// Moves to another entry of the loaded document: new address and state, then `popstate` and `hashchange`.
-pub fn on_traverse(mut rt: js.Rt, at: u32) {
+pub fn on_traverse(mut rt: js.Rt, at: u32) needs { js.Cpu } {
     let (x, y) = page_scroll(rt)
     let from: u64 = rt.page.history.at.to_u64()
     if from < rt.page.history.entries.len() { rt.page.history.entries[from].scroll_x = x.to_f32(); rt.page.history.entries[from].scroll_y = y.to_f32() }
@@ -477,7 +482,7 @@ pub fn on_traverse(mut rt: js.Rt, at: u32) {
     rt.root(e)
     let s: u64 = history_state(mut rt, js.Args { base: 0, n: 0, this: UNDEF })
     set_field(mut rt, e, "state", s)
-    dispatch(mut rt, g, e)
+    dispatch_top(mut rt, g, e)
     if old != new && before_hash(old) == before_hash(new) { hash_changed(mut rt, old, new) }
     let h: u32 = rt.page.doc.html()
     if !rt.page.history.manual_scroll && h != 0 { scroll_node(mut rt, h, to.0.to_f64(), to.1.to_f64()) }
@@ -546,9 +551,9 @@ fn mql_media(mut rt: js.Rt, a: js.Args) -> u64 { if rt.host_tag(a.this) != TAG_M
 fn mql_add(mut rt: js.Rt, a: js.Args) -> u64 { let f: u64 = rt.arg(a, 0); if js.is_obj(f) { let t: u64 = rt.str("change"); listen(mut rt, a.this, t, f, 0, UNDEF) }; UNDEF }
 fn mql_remove(mut rt: js.Rt, a: js.Args) -> u64 { let l: u64 = hidden(rt, a.this, H_LISTENERS); if l != UNDEF { let t: u64 = rt.str("change"); let i: u64 = find_listener(mut rt, l, t, rt.arg(a, 0), 0); if i != std.u64.MAX { drop_listener(mut rt, l, i) } }; UNDEF }
 /// After `Page.env` changed: `resize` when the size did, and `change` on media query lists.
-pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) {
+pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) needs { js.Cpu } {
     let g: u64 = window_of(rt)
-    if resized { fire(mut rt, g, "resize") }
+    if resized { fire_top(mut rt, g, "resize") }
     for i in 0..rt.page.web.media.len() {
         let on: bool = rt.page.web.media[i].cond.holds(rt.page.env)
         if on == rt.page.web.media[i].on { continue }
@@ -559,7 +564,7 @@ pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) {
         set_field(mut rt, e, "matches", js.bool(on))
         let s: u64 = rt.str(rt.page.web.media[i].text)
         set_field(mut rt, e, "media", s)
-        dispatch(mut rt, v, e)
+        dispatch_top(mut rt, v, e)
     }
     rt.page.web.edits += 1
 }

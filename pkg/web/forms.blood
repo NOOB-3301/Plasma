@@ -387,13 +387,13 @@ fn set_files(mut rt: js.Rt, a: js.Args) -> u64 {
     UNDEF
 }
 /// The user chose files: the driver calls this, for tests' `setInputFiles` too.
-pub fn choose_files(mut rt: js.Rt, n: u32, move files: Vec<dom.File>) {
+pub fn choose_files(mut rt: js.Rt, n: u32, move files: Vec<dom.File>) needs { js.Cpu } {
     rt.page.doc.edit_form(n) { mut f => f.files = files.clone() }
     rt.page.doc.state_changed(n)
     let w: u64 = wrap(mut rt, n)
     set_hidden(mut rt, w, H_FILES, UNDEF)
-    fire_with(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED)
-    let _: bool = fire_with(mut rt, w, "change", EV_BUBBLES)
+    fire_with_top(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED)
+    let _: bool = fire_with_top(mut rt, w, "change", EV_BUBBLES)
 }
 fn get_datalist(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let t: u32 = elem_by_ref(rt, n, dom.names.LIST); wrap(mut rt, if t != 0 && rt.page.doc.is_html(t, dom.names.DATALIST) { t } else { 0 }) }
 fn show_picker(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; if rt.page.doc.is_input(n, .File) { rt.page.out.push(.ChooseFiles { node: n }) }; UNDEF }

@@ -30,6 +30,7 @@ const T_ROOT: u32 = 0x1000_0000
 const DICT_AT: u32 = 128
 pub const NONE: u32 = 0xFFFF_FFFF
 
+@repr(C)
 @derive(Copy)
 pub struct Shape {
     pub list: u32 = 0

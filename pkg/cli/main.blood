@@ -2,7 +2,9 @@
 namespace plasma
 
 /// Exit codes: 0 ok, 1 a check or action failed, 2 wrong usage, 3 the page needs something unsupported.
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe, js.Cpu } { command() } }
+
+fn command() -> u8 needs { std.sys.Host, js.Cpu } {
     let args = std.os.args()
     if args.len() == 0 { say(help("")); return 2 }
     let json = false
@@ -66,7 +68,7 @@ pub fn split_line(l: str) -> Vec<str> {
     out
 }
 
-fn run_file(args: Vec<str>, json: bool) -> Answer needs { std.sys.Host } {
+fn run_file(args: Vec<str>, json: bool) -> Answer needs { std.sys.Host, js.Cpu } {
     let keep = args.contains("--keep-going")
     let timed = args.contains("--time")
     let file = ""

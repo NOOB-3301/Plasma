@@ -270,6 +270,8 @@ pub fn Rt.instance_of(mut rt: Rt, v: u64, c: u64) -> u64 {
         return if r == EXC { EXC } else { bool(rt.truthy(r)) }
     }
     if !rt.is_callable(c) { return rt.throw_type("Right-hand side of 'instanceof' is not callable") }
+    rt.note_place(ref_of(c), SYM_hasInstance)
+    rt.note_place(ref_of(c), A_prototype)
     rt.ordinary_has_instance(c, v)
 }
 
@@ -398,5 +400,6 @@ pub fn Rt.has_value(mut rt: Rt, key: u64, o: u64) -> u64 {
     if !is_obj(o) { return rt.throw_type("Cannot use 'in' operator to search for '${rt.describe(key)}' in ${rt.describe(o)}") }
     let k: u32 = rt.to_key(key)
     if k == KEY_EXC { return EXC }
+    rt.note_place(ref_of(o), k)
     rt.has(ref_of(o), k)
 }

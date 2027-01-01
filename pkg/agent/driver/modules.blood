@@ -48,7 +48,7 @@ fn resolve_module(t: Tab, from: str, spec: str) -> Option<str> {
 }
 
 /// Asks for a module unless it is there or on its way.
-fn Browser.want_module(mut b: Browser, i: u64, url: str, kind: str) needs { Io } {
+fn Browser.want_module(mut b: Browser, i: u64, url: str, kind: str) needs { Io, js.Cpu } {
     let key = if kind.is_empty() { url.clone() } else { "$url#$kind" }
     if b.tabs[i].rt.find_module(key) != 0 || b.tabs[i].module_fails.contains(key) { return }
     let on_way = false
@@ -63,13 +63,13 @@ fn Browser.want_module(mut b: Browser, i: u64, url: str, kind: str) needs { Io }
 }
 
 /// Loads the module at `url` and all it needs, for `g`, whose `key` is that address.
-fn Browser.start_graph(mut b: Browser, i: u64, url: str, move g: Graph) needs { Io } {
+fn Browser.start_graph(mut b: Browser, i: u64, url: str, move g: Graph) needs { Io, js.Cpu } {
     b.want_module(i, url, "")
     b.tabs[i].graphs.push(g)
 }
 
 /// A module's bytes arrived (or not).
-fn Browser.on_module(mut b: Browser, i: u64, id: u64, body: Vec<u8>, error: str, mime: str) needs { Io } {
+fn Browser.on_module(mut b: Browser, i: u64, id: u64, body: Vec<u8>, error: str, mime: str) needs { Io, js.Cpu } {
     let .Some(key) = b.tabs[i].module_loads.remove(id) else { return }
     let bare = if key.ends_with("#json") { key[..key.len() - 5].clone() } else { key.clone() }
     if error.len() > 0 { b.tabs[i].module_fails.insert(key, error.clone()); return }
@@ -79,7 +79,7 @@ fn Browser.on_module(mut b: Browser, i: u64, id: u64, body: Vec<u8>, error: str,
         let j = b.tabs[i].rt.get_named(g, "JSON")
         let f = b.tabs[i].rt.get_named(j, "parse")
         let s = b.tabs[i].rt.str(src)
-        let v = b.tabs[i].rt.call(f, j, [s])
+        let v = b.tabs[i].rt.call_top(f, j, [s])
         if v == js.EXC { let e = b.tabs[i].rt.take_exc(); let t = b.tabs[i].rt.error_text(e); b.tabs[i].module_fails.insert(key, t) } else { let _ = b.tabs[i].rt.add_value_module(key, v) }
         return
     }
@@ -95,7 +95,7 @@ fn Browser.on_module(mut b: Browser, i: u64, id: u64, body: Vec<u8>, error: str,
 }
 
 /// Links what has arrived, asks for what is missing, and finishes graphs that are whole.
-fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io } {
+fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     let some = false
     let j: u64 = 0
     while j < b.tabs[i].graphs.len() {
@@ -130,7 +130,7 @@ fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io } {
         if g.ticket != NO_SCRIPT {
             if fail.is_empty() { b.tabs[i].rt.finish_import(g.ticket, root) }
             else { let e = b.tabs[i].rt.new_error(js.C_TYPE_ERROR, "Failed to fetch dynamically imported module: $fail"); b.tabs[i].rt.fail_import(g.ticket, e) }
-            b.tabs[i].rt.run_jobs()
+            b.tabs[i].rt.run_jobs_top()
         } else if g.script != NO_SCRIPT {
             b.tabs[i].scripts[g.script].graph = root
             b.tabs[i].scripts[g.script].source = .Some("")
@@ -140,12 +140,12 @@ fn Browser.link_graphs(mut b: Browser, i: u64) -> bool needs { Io } {
     some
 }
 
-fn Browser.run_module(mut b: Browser, i: u64, m: u32) {
+fn Browser.run_module(mut b: Browser, i: u64, m: u32) needs { js.Cpu } {
     if b.tabs[i].rt.evaluate_module(m) == js.EXC { report(mut b.tabs[i].rt) }
 }
 
 /// Takes `import()` calls and errors that the engine collected.
-fn Browser.take_imports(mut b: Browser, i: u64) -> bool needs { Io } {
+fn Browser.take_imports(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     if b.tabs[i].rt.events.len() == 0 { return false }
     let rest: Vec<js.HostEvent> = []
     let some = false

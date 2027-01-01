@@ -32,7 +32,7 @@ fn object_static_members(mut rt: Rt, o: u64) {
 }
 fn object_proto_members(mut rt: Rt, o: u64) {
     rt.members(o, [
-        .{ name: "hasOwnProperty", f: object_has_own_property, len: 1 },
+        .{ name: "hasOwnProperty", f: object_has_own_property, len: 1, quick: QUICK_HAS_OWN },
         .{ name: "isPrototypeOf", f: object_is_prototype_of, len: 1 },
         .{ name: "propertyIsEnumerable", f: object_is_enumerable, len: 1 },
         .{ name: "toLocaleString", f: object_to_locale_string },
@@ -329,7 +329,9 @@ fn object_has_own_property(mut rt: Rt, a: Args) -> u64 {
     let k: u32 = rt.to_key(rt.arg(a, 0))
     if k == KEY_EXC { return EXC }
     let o: u64 = rt.to_object(a.this)
-    if o == EXC { EXC } else { rt.has_own(ref_of(o), k) }
+    if o == EXC { return EXC }
+    rt.note_place(ref_of(o), k)
+    rt.has_own(ref_of(o), k)
 }
 fn object_is_prototype_of(mut rt: Rt, a: Args) -> u64 {
     let v: u64 = rt.arg(a, 0)
@@ -770,7 +772,7 @@ fn reflect_apply(mut rt: Rt, a: Args) -> u64 {
     if !rt.is_callable(f) { return rt.throw_not_callable(f) }
     if !is_obj(rt.arg(a, 2)) { return rt.throw_type("CreateListFromArrayLike called on non-object") }
     let .Some(args) = rt.array_like(rt.arg(a, 2)) else { return EXC }
-    rt.call(f, rt.arg(a, 1), args)
+    rt.tail(f, rt.arg(a, 1), args)
 }
 fn reflect_construct(mut rt: Rt, a: Args) -> u64 {
     let f: u64 = rt.arg(a, 0)

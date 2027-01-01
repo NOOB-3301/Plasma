@@ -418,7 +418,7 @@ pub fn Browser.wanted_pictures(mut b: Browser, i: u64) -> Vec<str> {
 }
 
 /// Loads background pictures; a page view has no use for them until someone looks.
-pub fn Browser.load_pictures(mut b: Browser, i: u64) needs { Io } {
+pub fn Browser.load_pictures(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let any = false
     let list = b.wanted_pictures(i)
     for u in list {

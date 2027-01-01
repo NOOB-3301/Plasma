@@ -1,9 +1,11 @@
 /// Turns a page into text for an agent, and drives tabs on its behalf.
 Package {
     name: "agent"
+    // `main` and the tests provide `js.Cpu`, which runs the machine code that `js` makes.
+    ffi: Ffi { symbols: ["@indirect"] }
     caps: [.Clock, .Env, .Fs, .Net, .Random]
     deps: [
         Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "page" }
-        Dep { name: "netbase" }, Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Random] }, Dep { name: "js" }, Dep { name: "jslib" }, Dep { name: "web" }
+        Dep { name: "netbase" }, Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Random] }, Dep { name: "js", allow_ffi: true }, Dep { name: "jslib" }, Dep { name: "web", allow_ffi: true }
     ]
 }

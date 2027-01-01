@@ -44,7 +44,7 @@ pub fn Tab.is_loaded(t: Tab) -> bool { t.loaded }
 pub fn Browser.requests_of(b: Browser, i: u64) -> u64 { let n: u64 = 0; for q in b.reqs { if q.tab == b.tabs[i].id && !q.background && !q.socket { n += 1 } }; n }
 
 /// Where to press `n`, once it stands still, can be seen and is not covered. `last` is where it stood before.
-fn aim(mut b: Browser, i: u64, n: u32, enabled: bool, mut last: layout.Rect) -> Result<(f32, f32, u32), str> needs { Io } {
+fn aim(mut b: Browser, i: u64, n: u32, enabled: bool, mut last: layout.Rect) -> Result<(f32, f32, u32), str> needs { Io, js.Cpu } {
     b.tabs[i].lay()
     if b.tabs[i].rt.page.frames.len() > 0 {
         let r = b.tabs[i].rt.page.rect_of(n)
@@ -68,7 +68,7 @@ fn aim(mut b: Browser, i: u64, n: u32, enabled: bool, mut last: layout.Rect) -> 
 }
 
 /// Presses the mouse `count` times at `n`. `hold_ms` is for a caller that lets go itself.
-pub fn Browser.try_click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32, mut last: layout.Rect, let_go: bool) -> Try needs { Io } {
+pub fn Browser.try_click(mut b: Browser, i: u64, n: u32, button: u32, count: u32, mods: u32, mut last: layout.Rect, let_go: bool) -> Try needs { Io, js.Cpu } {
     match aim(mut b, i, n, true, mut last) {
         .Err(e) => .Wait(e)
         .Ok(p) => {
@@ -80,7 +80,7 @@ pub fn Browser.try_click(mut b: Browser, i: u64, n: u32, button: u32, count: u32
     }
 }
 
-pub fn Browser.try_hover(mut b: Browser, i: u64, n: u32, mut last: layout.Rect) -> Try needs { Io } {
+pub fn Browser.try_hover(mut b: Browser, i: u64, n: u32, mut last: layout.Rect) -> Try needs { Io, js.Cpu } {
     match aim(mut b, i, n, false, mut last) {
         .Err(e) => .Wait(e)
         .Ok(p) => { web.mouse_move(mut b.tabs[i].rt, p.0.to_f64(), p.1.to_f64(), 0); b.after_script(i); .Done }
@@ -88,7 +88,7 @@ pub fn Browser.try_hover(mut b: Browser, i: u64, n: u32, mut last: layout.Rect) 
 }
 
 /// The mouse without a target: `move`, `down`, `up` or `wheel`.
-pub fn Browser.mouse(mut b: Browser, i: u64, what: str, x: f64, y: f64) needs { Io } {
+pub fn Browser.mouse(mut b: Browser, i: u64, what: str, x: f64, y: f64) needs { Io, js.Cpu } {
     b.tabs[i].lay()
     match what {
         "move" => web.mouse_move(mut b.tabs[i].rt, x, y, 0)
@@ -113,7 +113,7 @@ pub fn Browser.checkable(b: Browser, i: u64, n0: u32) -> (u32, bool) {
 pub fn Browser.is_radio(b: Browser, i: u64, n: u32) -> bool { b.tabs[i].rt.page.doc.is_input(n, .Radio) || b.tabs[i].rt.page.doc.attr_is(n, dom.names.ROLE, "radio") }
 
 /// Why a field can't be written in now; `""` when it can.
-fn closed(mut b: Browser, i: u64, n: u32) -> str needs { Io } {
+fn closed(mut b: Browser, i: u64, n: u32) -> str needs { Io, js.Cpu } {
     b.tabs[i].lay()
     if agent.query.is_hidden(mut b.tabs[i].rt, n) { return "it is not visible" }
     let d: view dom.Doc = b.tabs[i].rt.page.doc
@@ -123,7 +123,7 @@ fn closed(mut b: Browser, i: u64, n: u32) -> str needs { Io } {
 }
 
 /// Replaces what a field holds, as one input.
-pub fn Browser.try_fill(mut b: Browser, i: u64, n0: u32, text: str) -> Try needs { Io } {
+pub fn Browser.try_fill(mut b: Browser, i: u64, n0: u32, text: str) -> Try needs { Io, js.Cpu } {
     let n = field_of(b.tabs[i].rt.page.doc, n0)
     if n == 0 { return .Fail("NOT_ACTIONABLE", "it is not a field to fill in") }
     let d: view dom.Doc = b.tabs[i].rt.page.doc
@@ -136,14 +136,14 @@ pub fn Browser.try_fill(mut b: Browser, i: u64, n0: u32, text: str) -> Try needs
     if input && kind == dom.InputType.Number && text.trim().len() > 0 && dom.parse_float(text.trim()).is_none() { return .Fail("NOT_ACTIONABLE", "a number field doesn't take \"$text\"") }
     reveal(mut b.tabs[i].rt, n)
     let whole = input && !kind.is_text()
-    let ok = web.fill(mut b.tabs[i].rt, n, text)
+    let ok = web.fill_top(mut b.tabs[i].rt, n, text)
     if ok && whole && text.len() > 0 && b.tabs[i].rt.page.doc.is_connected(n) && b.tabs[i].rt.page.doc.value(n).is_empty() { ok = false }
     b.after_script(i)
     if ok { .Done } else { .Fail("NOT_ACTIONABLE", "a ${kind.name()} field doesn't take that text") }
 }
 
 /// Picks one option of a `<select>`: `by` is label, value or index.
-pub fn Browser.try_select(mut b: Browser, i: u64, n0: u32, by: str, want: str) -> Try needs { Io } {
+pub fn Browser.try_select(mut b: Browser, i: u64, n0: u32, by: str, want: str) -> Try needs { Io, js.Cpu } {
     let d0: view dom.Doc = b.tabs[i].rt.page.doc
     let n = if d0.is_html(n0, dom.names.LABEL) { d0.labeled_control(n0) } else { n0 }
     if n == 0 || !d0.is_html(n, dom.names.SELECT) { return .Fail("NOT_ACTIONABLE", "it is not a select") }
@@ -161,14 +161,14 @@ pub fn Browser.try_select(mut b: Browser, i: u64, n0: u32, by: str, want: str) -
     }
     if found == 0 { return .Wait("it has no option with the $by \"$want\"") }
     if d.is_disabled(found) { return .Wait("the option \"$want\" is disabled") }
-    let _ = web.focus_node(mut b.tabs[i].rt, n, false)
+    let _ = web.focus_node_top(mut b.tabs[i].rt, n, false)
     web.choose_options(mut b.tabs[i].rt, n, [found])
     b.after_script(i)
     .Done
 }
 
 /// Puts files into a file field; it need not be visible.
-pub fn Browser.try_files(mut b: Browser, i: u64, n0: u32, move files: Vec<dom.File>) -> Try needs { Io } {
+pub fn Browser.try_files(mut b: Browser, i: u64, n0: u32, move files: Vec<dom.File>) -> Try needs { Io, js.Cpu } {
     let d: view dom.Doc = b.tabs[i].rt.page.doc
     let n = if d.is_html(n0, dom.names.LABEL) { d.labeled_control(n0) } else { n0 }
     if n == 0 || !d.is_input(n, .File) { return .Fail("NOT_ACTIONABLE", "it is not a file field") }
@@ -180,7 +180,7 @@ pub fn Browser.try_files(mut b: Browser, i: u64, n0: u32, move files: Vec<dom.Fi
     .Done
 }
 
-pub fn Browser.try_drag(mut b: Browser, i: u64, from: u32, to: u32, mut last: layout.Rect) -> Try needs { Io } {
+pub fn Browser.try_drag(mut b: Browser, i: u64, from: u32, to: u32, mut last: layout.Rect) -> Try needs { Io, js.Cpu } {
     if agent.query.is_hidden(mut b.tabs[i].rt, to) { return .Wait("the element to drop on is not visible") }
     match aim(mut b, i, from, true, mut last) { .Err(e) => return .Wait(e), .Ok(_) => {} }
     let r = b.tabs[i].rt.page.rect_of(to)
@@ -190,20 +190,20 @@ pub fn Browser.try_drag(mut b: Browser, i: u64, from: u32, to: u32, mut last: la
 }
 
 /// Focuses `n` itself, not what is around it.
-pub fn Browser.try_focus(mut b: Browser, i: u64, n: u32) -> Try needs { Io } {
+pub fn Browser.try_focus(mut b: Browser, i: u64, n: u32) -> Try needs { Io, js.Cpu } {
     b.tabs[i].lay()
     if b.tabs[i].rt.page.doc.focus == n { return .Done }
-    if !web.focus_node(mut b.tabs[i].rt, n, true) { return .Wait("it can't take the focus") }
+    if !web.focus_node_top(mut b.tabs[i].rt, n, true) { return .Wait("it can't take the focus") }
     b.after_script(i)
     .Done
 }
-pub fn Browser.blur(mut b: Browser, i: u64, n: u32) needs { Io } { if b.tabs[i].rt.page.doc.focus == n { web.blur_node(mut b.tabs[i].rt); b.after_script(i) } }
+pub fn Browser.blur(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } { if b.tabs[i].rt.page.doc.focus == n { web.blur_node_top(mut b.tabs[i].rt); b.after_script(i) } }
 
 /// Whether keys would write somewhere.
 pub fn Tab.is_writing(t: Tab) -> bool { let f = t.rt.page.doc.focus; f != 0 && (t.rt.page.doc.is_text_control(f) || web.editing_host(t.rt.page.doc, f) != 0) }
-pub fn Browser.insert_text(mut b: Browser, i: u64, text: str) -> bool needs { Io } { let ok = web.type_text(mut b.tabs[i].rt, text); b.after_script(i); ok }
+pub fn Browser.insert_text(mut b: Browser, i: u64, text: str) -> bool needs { Io, js.Cpu } { let ok = web.type_text_top(mut b.tabs[i].rt, text); b.after_script(i); ok }
 /// One half of a key press.
-pub fn Browser.half_key(mut b: Browser, i: u64, name: str, down: bool) -> bool needs { Io } {
+pub fn Browser.half_key(mut b: Browser, i: u64, name: str, down: bool) -> bool needs { Io, js.Cpu } {
     let .Some(k) = key_of(name) else { return false }
     if down { let _ = web.key_down(mut b.tabs[i].rt, k.key, k.code, 0, false) } else { web.key_up(mut b.tabs[i].rt, k.key, k.code, 0) }
     b.after_script(i)
@@ -211,7 +211,7 @@ pub fn Browser.half_key(mut b: Browser, i: u64, name: str, down: bool) -> bool n
 }
 
 /// Turns the wheel over the middle of `n` (the view, for the root) by a share of its size.
-pub fn Browser.swipe(mut b: Browser, i: u64, n: u32, direction: str, share: f32) needs { Io } {
+pub fn Browser.swipe(mut b: Browser, i: u64, n: u32, direction: str, share: f32) needs { Io, js.Cpu } {
     b.tabs[i].lay()
     let root = n == b.tabs[i].rt.page.doc.html()
     let r = if root { layout.Rect { x: 0.0, y: 0.0, w: b.tabs[i].rt.page.env.width, h: b.tabs[i].rt.page.env.height } } else { reveal(mut b.tabs[i].rt, n); b.tabs[i].rt.page.rect_of(n) }
@@ -222,7 +222,7 @@ pub fn Browser.swipe(mut b: Browser, i: u64, n: u32, direction: str, share: f32)
 }
 
 /// Scrolls `n`, or what scrolls around it, to an edge.
-pub fn Browser.scroll_to_edge(mut b: Browser, i: u64, n: u32, edge: str) needs { Io } {
+pub fn Browser.scroll_to_edge(mut b: Browser, i: u64, n: u32, edge: str) needs { Io, js.Cpu } {
     b.tabs[i].lay()
     let at = n
     while at != 0 && b.tabs[i].rt.page.doc.is_element(at) {
@@ -238,8 +238,8 @@ pub fn Browser.scroll_to_edge(mut b: Browser, i: u64, n: u32, edge: str) needs {
 }
 
 /// Starts a script; its value is held until `take_value`.
-pub fn Browser.start_eval(mut b: Browser, i: u64, code: str) -> Result<u32, str> needs { Io } {
-    let v = b.tabs[i].rt.run_script(code, "evaluate")
+pub fn Browser.start_eval(mut b: Browser, i: u64, code: str) -> Result<u32, str> needs { Io, js.Cpu } {
+    let v = b.tabs[i].rt.run_script_top(code, "evaluate")
     if v == js.EXC { let e = b.tabs[i].rt.take_exc(); let t = b.tabs[i].rt.error_text(e); b.after_script(i); return .Err(t) }
     let h = b.tabs[i].rt.persist(v)
     b.after_script(i)
@@ -261,7 +261,7 @@ pub fn Browser.take_value(mut b: Browser, i: u64, h: u32) -> Option<Result<str, 
 }
 
 /// Closes a tab, keeping what it stored.
-pub fn Browser.close_tab(mut b: Browser, i: u64) needs { Io } {
+pub fn Browser.close_tab(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     b.keep_storage(i)
     b.tabs[i].closed = true
     b.drop_closed()
@@ -299,7 +299,7 @@ pub fn Browser.forget_storage(mut b: Browser, context: u32) {
     for o in move gone { let _ = b.local.remove((context, move o)) }
 }
 
-pub fn Browser.media_changed(mut b: Browser, context: u32) needs { Io } {
+pub fn Browser.media_changed(mut b: Browser, context: u32) needs { Io, js.Cpu } {
     let .Some(v) = b.views.get_view(context) else { return }
     let (w, h, dark, less) = (v.width, v.height, v.dark, v.reduced_motion)
     for i in 0..b.tabs.len() {
@@ -318,17 +318,17 @@ pub fn Browser.answer_dialogs(mut b: Browser, context: u32, accept: bool, text: 
 }
 
 /// After a change to the context's cookies from outside: `document.cookie` follows.
-pub fn Browser.cookies_changed(mut b: Browser, context: u32) needs { Io } {
+pub fn Browser.cookies_changed(mut b: Browser, context: u32) needs { Io, js.Cpu } {
     b.net.contexts[context].jar_version += 1
     for i in 0..b.tabs.len() { if b.tabs[i].context == context { b.sync_cookies(i) } }
 }
 /// A context as new, for the next user of its number.
-pub fn Browser.clear_context(mut b: Browser, context: u32) needs { Io } {
+pub fn Browser.clear_context(mut b: Browser, context: u32) needs { Io, js.Cpu } {
     b.close_tabs(context)
     b.forget_storage(context)
     b.net.contexts[context] = net.Context.new()
 }
-pub fn Browser.close_tabs(mut b: Browser, context: u32) needs { Io } {
+pub fn Browser.close_tabs(mut b: Browser, context: u32) needs { Io, js.Cpu } {
     let i: u64 = 0
     while i < b.tabs.len() { if b.tabs[i].context == context { b.keep_storage(i); b.tabs[i].closed = true }; i += 1 }
     b.drop_closed()
@@ -352,7 +352,7 @@ fn push_time(mut rt: js.Rt, ms: f64, fixed: bool) {
 }
 
 /// `install`, `setSystemTime`, `setFixedTime`, `pauseAt`, `resume`, `runFor` or `fastForward`; `ms` is a time or a span.
-pub fn Browser.set_clock(mut b: Browser, context: u32, method: str, ms: f64) -> Result<(), str> needs { Io } {
+pub fn Browser.set_clock(mut b: Browser, context: u32, method: str, ms: f64) -> Result<(), str> needs { Io, js.Cpu } {
     let now = std.sys.Clock.wall().ns.to_f64() / 1e6
     let c = TestClock { date_ms: now, real_ns: std.perf.now_ns() }
     if b.views.get_view(context) is .Some(v) { if v.clock is .Some(k) {

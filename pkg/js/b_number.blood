@@ -169,19 +169,19 @@ fn make_math(mut rt: Rt, a: Args) -> u64 {
     ]
     for (name, x) in consts { let k: u32 = rt.atom(name); rt.def(o, k, num(x), 0) }
     rt.members(o, [
-        .{ name: "abs", f: math_abs, len: 1 }, .{ name: "acos", f: math_acos, len: 1 }, .{ name: "acosh", f: math_acosh, len: 1 },
+        .{ name: "abs", f: math_abs, len: 1, quick: QUICK_ABS }, .{ name: "acos", f: math_acos, len: 1 }, .{ name: "acosh", f: math_acosh, len: 1 },
         .{ name: "asin", f: math_asin, len: 1 }, .{ name: "asinh", f: math_asinh, len: 1 }, .{ name: "atan", f: math_atan, len: 1 },
-        .{ name: "atanh", f: math_atanh, len: 1 }, .{ name: "atan2", f: math_atan2, len: 2 }, .{ name: "ceil", f: math_ceil, len: 1 },
+        .{ name: "atanh", f: math_atanh, len: 1 }, .{ name: "atan2", f: math_atan2, len: 2 }, .{ name: "ceil", f: math_ceil, len: 1, quick: QUICK_CEIL },
         .{ name: "cbrt", f: math_cbrt, len: 1 }, .{ name: "expm1", f: math_expm1, len: 1 }, .{ name: "clz32", f: math_clz32, len: 1 },
         .{ name: "cos", f: math_cos, len: 1 }, .{ name: "cosh", f: math_cosh, len: 1 }, .{ name: "exp", f: math_exp, len: 1 },
-        .{ name: "floor", f: math_floor, len: 1 }, .{ name: "fround", f: math_fround, len: 1 }, .{ name: "f16round", f: math_f16round, len: 1 },
-        .{ name: "hypot", f: math_hypot, len: 2 }, .{ name: "imul", f: math_imul, len: 2 }, .{ name: "log", f: math_log, len: 1 },
+        .{ name: "floor", f: math_floor, len: 1, quick: QUICK_FLOOR }, .{ name: "fround", f: math_fround, len: 1 }, .{ name: "f16round", f: math_f16round, len: 1 },
+        .{ name: "hypot", f: math_hypot, len: 2 }, .{ name: "imul", f: math_imul, len: 2, quick: QUICK_IMUL }, .{ name: "log", f: math_log, len: 1 },
         .{ name: "log1p", f: math_log1p, len: 1 }, .{ name: "log2", f: math_log2, len: 1 }, .{ name: "log10", f: math_log10, len: 1 },
-        .{ name: "max", f: math_max, len: 2 }, .{ name: "min", f: math_min, len: 2 }, .{ name: "pow", f: math_pow, len: 2 },
-        .{ name: "random", f: math_random }, .{ name: "round", f: math_round, len: 1 }, .{ name: "sign", f: math_sign, len: 1 },
-        .{ name: "sin", f: math_sin, len: 1 }, .{ name: "sinh", f: math_sinh, len: 1 }, .{ name: "sqrt", f: math_sqrt, len: 1 },
+        .{ name: "max", f: math_max, len: 2, quick: QUICK_MAX }, .{ name: "min", f: math_min, len: 2, quick: QUICK_MIN }, .{ name: "pow", f: math_pow, len: 2 },
+        .{ name: "random", f: math_random }, .{ name: "round", f: math_round, len: 1, quick: QUICK_ROUND }, .{ name: "sign", f: math_sign, len: 1 },
+        .{ name: "sin", f: math_sin, len: 1 }, .{ name: "sinh", f: math_sinh, len: 1 }, .{ name: "sqrt", f: math_sqrt, len: 1, quick: QUICK_SQRT },
         .{ name: "sumPrecise", f: math_sum_precise, len: 1 }, .{ name: "tan", f: math_tan, len: 1 }, .{ name: "tanh", f: math_tanh, len: 1 },
-        .{ name: "trunc", f: math_trunc, len: 1 },
+        .{ name: "trunc", f: math_trunc, len: 1, quick: QUICK_TRUNC },
     ])
     rt.tag(o, "Math")
     m

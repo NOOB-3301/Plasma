@@ -33,6 +33,8 @@ pub const TDZ: u64 = 0xFFFE_0000_0000_0005
 pub const EXC: u64 = 0xFFFE_0000_0000_0006
 /// Marks "no such property" inside the engine.
 pub const ABSENT: u64 = 0xFFFE_0000_0000_0007
+/// What a native returns to have a function called in its place: see `Rt.tail`.
+const TAIL: u64 = 0xFFFE_0000_0000_0008
 /// A property value that is created on first use: the low 28 bits say which, see `lazy.blood`.
 pub const LAZY0: u64 = 0xFFFE_0000_1000_0000
 

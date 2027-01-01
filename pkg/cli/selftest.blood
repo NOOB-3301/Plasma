@@ -3,7 +3,7 @@ namespace plasma
 
 const SELFTEST_PAGE: str = "<!doctype html><title>Self-test</title><style>button{padding:8px}</style><h1>Hello</h1><button onclick=\"count.textContent='Clicked '+(++n)\">Click</button><p id=count>Not yet</p><script>let n=0;document.querySelector('h1').append(' from '+['a','script'].join(' '))</script>"
 
-fn selftest() -> u8 needs { std.sys.Host } {
+fn selftest() -> u8 needs { std.sys.Host, js.Cpu } {
     let url = "data:text/html,${net.percent_encode(SELFTEST_PAGE, .Component)}"
     let png = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-selftest-${std.sys.Clock.wall().ns}.png")
     let bad: u64 = 0

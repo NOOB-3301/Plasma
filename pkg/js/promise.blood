@@ -139,14 +139,30 @@ fn Rt.promise_for(mut rt: Rt, v: u64) -> u64 {
 
 /// Runs queued jobs until none are left, then reports rejections nobody handled as host events.
 pub fn Rt.run_jobs(mut rt: Rt) {
-    while rt.job_head < rt.jobs.len() && !rt.stopped {
-        let j: Job = rt.jobs[rt.job_head]
-        rt.job_head += 1
-        if rt.job_head == rt.jobs.len() { rt.jobs.clear(); rt.job_head = 0 }
-        else if rt.job_head >= 4096 && rt.job_head * 2 > rt.jobs.len() { rt.jobs.drop_front(rt.job_head); rt.job_head = 0 }
-        rt.run_job(j)
-        if rt.poll == 1 && rt.want_gc { let _ok: bool = rt.safepoint() }
-    }
+    while rt.next_job() is .Some(j) { rt.run_job(j); rt.between_jobs() }
+    rt.end_jobs()
+}
+
+/// `run_jobs` from the event loop, with machine code.
+pub fn Rt.run_jobs_top(mut rt: Rt) needs { Cpu } {
+    while rt.next_job() is .Some(j) { rt.run_job_top(j); rt.between_jobs() }
+    rt.end_jobs()
+}
+
+/// Not before the first job: who asks for the jobs may hold values that nothing else does.
+@inline(always)
+fn Rt.between_jobs(mut rt: Rt) { if rt.poll == 1 && rt.want_gc { let _ok: bool = rt.safepoint() } }
+
+fn Rt.next_job(mut rt: Rt) -> Option<Job> {
+    if rt.job_head >= rt.jobs.len() || rt.stopped { return .None }
+    let j: Job = rt.jobs[rt.job_head]
+    rt.job_head += 1
+    if rt.job_head == rt.jobs.len() { rt.jobs.clear(); rt.job_head = 0 }
+    else if rt.job_head >= 4096 && rt.job_head * 2 > rt.jobs.len() { rt.jobs.drop_front(rt.job_head); rt.job_head = 0 }
+    .Some(j)
+}
+
+fn Rt.end_jobs(mut rt: Rt) {
     rt.kept.clear()
     if rt.rejected.len() > 0 {
         let list: Vec<u64> = std.mem.take(mut rt.rejected)
@@ -157,27 +173,45 @@ pub fn Rt.run_jobs(mut rt: Rt) {
     }
 }
 
+/// `run_job`, with machine code for what scripts queue most: reactions, `await` and callbacks.
+fn Rt.run_job_top(mut rt: Rt, j: Job) needs { Cpu } {
+    let kind: u64 = j.d & 0xFF
+    if j.kind == JOB_REACT && kind == R_AWAIT && rt.heap[ref_of(j.c) + 5] == GK_ASYNC {
+        let _r: u64 = rt.resume_top(ref_of(j.c), if (j.d & 0x100) != 0 { M_THROW } else { M_NEXT }, j.b)
+    } else if j.kind == JOB_REACT && kind != R_AWAIT && j.a != UNDEF {
+        rt.root(j.c)
+        let r: u64 = rt.call_top(j.a, UNDEF, [j.b])
+        rt.roots.truncate(rt.roots.len() - 1)
+        rt.reacted(j, r, r == EXC)
+    } else if j.kind == JOB_CALL {
+        let r: u64 = if j.b == ABSENT { rt.call_top(j.a, UNDEF, []) } else { rt.call_top(j.a, UNDEF, [j.b]) }
+        if r == EXC && !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
+    } else { rt.run_job(j) }
+}
+
+/// Passes on what the handler of reaction `j` gave, EXC when it threw, or what came in when it has none.
+fn Rt.reacted(mut rt: Rt, j: Job, r0: u64, bad: bool) {
+    let r: u64 = r0
+    let kind: u64 = j.d & 0xFF
+    if r == EXC { if rt.stopped { return }; r = rt.take_exc() }
+    if kind == R_PROMISE { if bad { rt.reject_promise(j.c, r) } else { rt.resolve_promise(j.c, r) } }
+    else if kind == R_CAP {
+        let f: u64 = rt.heap[ref_of(j.c) + (if bad { 3 } else { 2 })]
+        if rt.call(f, UNDEF, [r]) == EXC && !rt.stopped { rt.exc = UNDEF }
+    }
+    else if bad { rt.report_error(r) }
+}
+
 fn Rt.run_job(mut rt: Rt, j: Job) {
     match j.kind {
         JOB_REACT => {
             let failed: bool = (j.d & 0x100) != 0
-            let kind: u64 = j.d & 0xFF
-            if kind == R_AWAIT { rt.await_done(ref_of(j.c), j.b, failed); return }
-            let r: u64 = j.b
-            let bad: bool = failed
-            if j.a != UNDEF {
-                rt.root(j.c)
-                r = rt.call(j.a, UNDEF, [j.b])
-                rt.roots.truncate(rt.roots.len() - 1)
-                bad = r == EXC
-                if bad { if rt.stopped { return }; r = rt.take_exc() }
-            }
-            if kind == R_PROMISE { if bad { rt.reject_promise(j.c, r) } else { rt.resolve_promise(j.c, r) } }
-            else if kind == R_CAP {
-                let f: u64 = rt.heap[ref_of(j.c) + (if bad { 3 } else { 2 })]
-                if rt.call(f, UNDEF, [r]) == EXC && !rt.stopped { rt.exc = UNDEF }
-            }
-            else if bad { rt.report_error(r) }
+            if (j.d & 0xFF) == R_AWAIT { rt.await_done(ref_of(j.c), j.b, failed); return }
+            if j.a == UNDEF { rt.reacted(j, j.b, failed); return }
+            rt.root(j.c)
+            let r: u64 = rt.call(j.a, UNDEF, [j.b])
+            rt.roots.truncate(rt.roots.len() - 1)
+            rt.reacted(j, r, r == EXC)
         }
         JOB_THENABLE => {
             // A plain promise with an untouched `then` needs no resolving functions.

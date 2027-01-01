@@ -2,115 +2,131 @@
 namespace web
 
 test "dialogs, popovers, details" {
-    expect_lines("<dialog id=d><button id=x>x</button><form method=dialog><button id=ok value=yes>ok</button></form></dialog><button id=o popovertarget=p>o</button><div id=p popover>P</div><details id=e name=g><summary id=su>s</summary>t</details><details id=e2 name=g open>u</details>", [
-        ("var out = []; d.addEventListener('close', () => out.push('close ' + d.returnValue)); d.showModal(); out.push(d.open, document.activeElement.id, d.matches(':modal')); ok.click(); out.push(d.open); 0", "true,x,true,false,close yes"),
-        ("var out = []; d.addEventListener('cancel', (e) => out.push('cancel'), { once: true }); d.showModal(); try { d.show() } catch (e) { out.push(e.name) } d.close('no'); 0", "InvalidStateError,close no"),
-        ("var out = []; p.addEventListener('toggle', (e) => out.push(e.oldState + '>' + e.newState)); o.click(); out.push(p.matches(':popover-open')); p.hidePopover(); out.push(p.matches(':popover-open')); 0", "true,false,closed>closed"),
-        ("var out = []; e.ontoggle = () => out.push('toggle ' + e.open); su.click(); out.push(e.open, e2.open); 0", "true,false,toggle true"),
-    ])
-    let (kit, rt) = kit_rt("<dialog id=d><input id=i></dialog>", false)
-    assert value_of(mut kit, mut rt, "log = []; d.oncancel = (e) => log.push(e.type); d.onclose = (e) => log.push(e.type); d.showModal(); 1") == "1"
-    let _: bool = key_down(mut rt, "Escape", "Escape", 0, false)
-    kit.settle(mut rt)
-    dbg_same(value_of(mut kit, mut rt, "log + ' ' + d.open"), "cancel,close false")
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<dialog id=d><button id=x>x</button><form method=dialog><button id=ok value=yes>ok</button></form></dialog><button id=o popovertarget=p>o</button><div id=p popover>P</div><details id=e name=g><summary id=su>s</summary>t</details><details id=e2 name=g open>u</details>", [
+            ("var out = []; d.addEventListener('close', () => out.push('close ' + d.returnValue)); d.showModal(); out.push(d.open, document.activeElement.id, d.matches(':modal')); ok.click(); out.push(d.open); 0", "true,x,true,false,close yes"),
+            ("var out = []; d.addEventListener('cancel', (e) => out.push('cancel'), { once: true }); d.showModal(); try { d.show() } catch (e) { out.push(e.name) } d.close('no'); 0", "InvalidStateError,close no"),
+            ("var out = []; p.addEventListener('toggle', (e) => out.push(e.oldState + '>' + e.newState)); o.click(); out.push(p.matches(':popover-open')); p.hidePopover(); out.push(p.matches(':popover-open')); 0", "true,false,closed>closed"),
+            ("var out = []; e.ontoggle = () => out.push('toggle ' + e.open); su.click(); out.push(e.open, e2.open); 0", "true,false,toggle true"),
+        ])
+        let (kit, rt) = kit_rt("<dialog id=d><input id=i></dialog>", false)
+        assert value_of(mut kit, mut rt, "log = []; d.oncancel = (e) => log.push(e.type); d.onclose = (e) => log.push(e.type); d.showModal(); 1") == "1"
+        let _: bool = key_down(mut rt, "Escape", "Escape", 0, false)
+        kit.settle(mut rt)
+        dbg_same(value_of(mut kit, mut rt, "log + ' ' + d.open"), "cancel,close false")
+    }
 }
 
 test "timers, frames, microtasks, message channels" {
-    expect_lines("<p>", [
-        ("var out = []; setTimeout(() => out.push('t0'), 0); queueMicrotask(() => out.push('m')); Promise.resolve().then(() => out.push('p')); const ch = new MessageChannel(); ch.port1.onmessage = (e) => out.push('c' + e.data.a); ch.port2.postMessage({ a: 1 }); out.push('s'); 0", "s,m,p,c1,t0"),
-        ("var out = []; const id = setInterval((a) => { out.push(a); clearInterval(id) }, 0, 'i'); clearTimeout(setTimeout(() => out.push('never'))); setTimeout(() => 0, 30); 0", "i"),
-        ("var out = []; addEventListener('message', (e) => out.push(e.data, e.origin, e.source === window), { once: true }); postMessage('hey', '*'); 0", "hey,https://app.test,true"),
-    ])
-    let (kit, rt) = kit_rt("<p>", false)
-    assert value_of(mut kit, mut rt, "log = []; requestAnimationFrame((t) => log.push(typeof t)); requestIdleCallback((d) => log.push(d.timeRemaining() > 0, d.didTimeout)); let k = 0; const id = setInterval(() => { log.push(++k); if (k == 3) clearInterval(id) }, 10); 1") == "1"
-    kit.wait(mut rt, 100.0)
-    dbg_same(value_of(mut kit, mut rt, "'' + log.sort()"), "1,2,3,false,number,true")
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<p>", [
+            ("var out = []; setTimeout(() => out.push('t0'), 0); queueMicrotask(() => out.push('m')); Promise.resolve().then(() => out.push('p')); const ch = new MessageChannel(); ch.port1.onmessage = (e) => out.push('c' + e.data.a); ch.port2.postMessage({ a: 1 }); out.push('s'); 0", "s,m,p,c1,t0"),
+            ("var out = []; const id = setInterval((a) => { out.push(a); clearInterval(id) }, 0, 'i'); clearTimeout(setTimeout(() => out.push('never'))); setTimeout(() => 0, 30); 0", "i"),
+            ("var out = []; addEventListener('message', (e) => out.push(e.data, e.origin, e.source === window), { once: true }); postMessage('hey', '*'); 0", "hey,https://app.test,true"),
+        ])
+        let (kit, rt) = kit_rt("<p>", false)
+        assert value_of(mut kit, mut rt, "log = []; requestAnimationFrame((t) => log.push(typeof t)); requestIdleCallback((d) => log.push(d.timeRemaining() > 0, d.didTimeout)); let k = 0; const id = setInterval(() => { log.push(++k); if (k == 3) clearInterval(id) }, 10); 1") == "1"
+        kit.wait(mut rt, 100.0)
+        dbg_same(value_of(mut kit, mut rt, "'' + log.sort()"), "1,2,3,false,number,true")
+    }
 }
 
 test "observers" {
-    expect_lines("<div id=a style='width:50px;height:20px'><b>1</b></div>", [
-        ("var out = []; const mo = new MutationObserver((l) => l.forEach((r) => out.push(r.type + ':' + (r.attributeName || r.addedNodes.length) + ':' + r.oldValue))); mo.observe(a, { childList: true, attributes: true, attributeOldValue: true, subtree: true, characterData: true, characterDataOldValue: true }); a.title = 'x'; a.title = 'y'; a.append('t'); a.lastChild.data = 'u'; 0", "attributes:title:null,attributes:title:x,childList:1:null,characterData:0:t"),
-        ("mo.disconnect(); a.title = 'z'; mo.takeRecords().length", "0"),
-        ("var out = []; const ro = new ResizeObserver((l) => out.push(l[0].contentRect.width, l[0].borderBoxSize[0].blockSize)); ro.observe(a); 0", "50,20"),
-    ])
-    let (kit, rt) = kit_rt("<div id=a style='width:50px;height:20px'></div><div style='height:3000px'></div><div id=z style='height:10px'></div>", false)
-    let _: str = value_of(mut kit, mut rt, "log = []; new ResizeObserver((l) => log.push('r' + l[0].contentRect.width)).observe(a); new IntersectionObserver((l) => l.forEach((e) => log.push(e.target.id + e.isIntersecting))).observe(z); 1")
-    kit.wait(mut rt, 50.0)
-    let _: str = value_of(mut kit, mut rt, "a.style.width = '70px'; scrollTo(0, 5000); 1")
-    kit.wait(mut rt, 50.0)
-    dbg_same(value_of(mut kit, mut rt, "log.join() + ' ' + (scrollY > 2000)"), "r50,zfalse,r70,ztrue true")
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<div id=a style='width:50px;height:20px'><b>1</b></div>", [
+            ("var out = []; const mo = new MutationObserver((l) => l.forEach((r) => out.push(r.type + ':' + (r.attributeName || r.addedNodes.length) + ':' + r.oldValue))); mo.observe(a, { childList: true, attributes: true, attributeOldValue: true, subtree: true, characterData: true, characterDataOldValue: true }); a.title = 'x'; a.title = 'y'; a.append('t'); a.lastChild.data = 'u'; 0", "attributes:title:null,attributes:title:x,childList:1:null,characterData:0:t"),
+            ("mo.disconnect(); a.title = 'z'; mo.takeRecords().length", "0"),
+            ("var out = []; const ro = new ResizeObserver((l) => out.push(l[0].contentRect.width, l[0].borderBoxSize[0].blockSize)); ro.observe(a); 0", "50,20"),
+        ])
+        let (kit, rt) = kit_rt("<div id=a style='width:50px;height:20px'></div><div style='height:3000px'></div><div id=z style='height:10px'></div>", false)
+        let _: str = value_of(mut kit, mut rt, "log = []; new ResizeObserver((l) => log.push('r' + l[0].contentRect.width)).observe(a); new IntersectionObserver((l) => l.forEach((e) => log.push(e.target.id + e.isIntersecting))).observe(z); 1")
+        kit.wait(mut rt, 50.0)
+        let _: str = value_of(mut kit, mut rt, "a.style.width = '70px'; scrollTo(0, 5000); 1")
+        kit.wait(mut rt, 50.0)
+        dbg_same(value_of(mut kit, mut rt, "log.join() + ' ' + (scrollY > 2000)"), "r50,zfalse,r70,ztrue true")
+    }
 }
 
 test "custom elements, shadow trees, slots" {
-    expect_lines("<x-a k=1><i>s</i></x-a>", [
-        ("""
-            var out = []; class A extends HTMLElement { static observedAttributes = ['k']; constructor() { super(); out.push('new'); this.attachShadow({ mode: 'open' }).innerHTML = '<slot id=s></slot><slot name=n></slot>' }
-            connectedCallback() { out.push('in') } disconnectedCallback() { out.push('gone') } attributeChangedCallback(n, a, b) { out.push(n + a + b) } }
-            customElements.define('x-a', A); 0
-            """, "new,knull1,in"),
-        ("var out = []; const x = document.querySelector('x-a'); x.setAttribute('k', 2); x.remove(); document.body.append(x); 0", "k12,gone,in"),
-        ("var out = []; const y = document.createElement('x-a'); out.push(y instanceof A, y.matches(':defined'), customElements.get('x-a') === A); 0", "new,true,true,true"),
-        ("var out = []; const s = x.shadowRoot.getElementById('s'); s.addEventListener('slotchange', () => out.push('slot' + s.assignedNodes().length)); x.append('more'); out.push(x.firstChild.assignedSlot === s, x.shadowRoot.host === x); 0", "true,true,slot2"),
-        ("customElements.whenDefined('x-b').then((c) => { out = c.name }); customElements.define('x-b', class B extends HTMLElement {}); 0", "B"),
-        ("try { customElements.define('x-b', class extends HTMLElement {}) } catch (e) { e.name }", "NotSupportedError"),
-        ("try { new HTMLElement() } catch (e) { e.message }", "Illegal constructor"),
-    ])
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<x-a k=1><i>s</i></x-a>", [
+            ("""
+                var out = []; class A extends HTMLElement { static observedAttributes = ['k']; constructor() { super(); out.push('new'); this.attachShadow({ mode: 'open' }).innerHTML = '<slot id=s></slot><slot name=n></slot>' }
+                connectedCallback() { out.push('in') } disconnectedCallback() { out.push('gone') } attributeChangedCallback(n, a, b) { out.push(n + a + b) } }
+                customElements.define('x-a', A); 0
+                """, "new,knull1,in"),
+            ("var out = []; const x = document.querySelector('x-a'); x.setAttribute('k', 2); x.remove(); document.body.append(x); 0", "k12,gone,in"),
+            ("var out = []; const y = document.createElement('x-a'); out.push(y instanceof A, y.matches(':defined'), customElements.get('x-a') === A); 0", "new,true,true,true"),
+            ("var out = []; const s = x.shadowRoot.getElementById('s'); s.addEventListener('slotchange', () => out.push('slot' + s.assignedNodes().length)); x.append('more'); out.push(x.firstChild.assignedSlot === s, x.shadowRoot.host === x); 0", "true,true,slot2"),
+            ("customElements.whenDefined('x-b').then((c) => { out = c.name }); customElements.define('x-b', class B extends HTMLElement {}); 0", "B"),
+            ("try { customElements.define('x-b', class extends HTMLElement {}) } catch (e) { e.name }", "NotSupportedError"),
+            ("try { new HTMLElement() } catch (e) { e.message }", "Illegal constructor"),
+        ])
+    }
 }
 
 test "styles and geometry" {
-    expect_lines("<style id=st>.k { color: red; margin: 1px 2px } :root { --v: 7px }</style><body style='margin:0'><div id=a class=k style='width: 100px; height: 40px; position: absolute; left: 10px; top: 5px'>x</div>", [
-        ("const cs = getComputedStyle(a); [cs.color, cs.marginLeft, cs.getPropertyValue('width'), cs.display, cs.getPropertyValue('--v'), cs.position].join('|')", "rgb(255, 0, 0)|2px|100px|block|7px|absolute"),
-        ("a.style.color = 'blue'; a.style.setProperty('--z', '1'); a.style.fontSize = '20px'; a.style.color = 'nonsense'; [cs.color, a.style.fontSize, a.style.getPropertyValue('--z'), a.style.length, a.style.cssText.includes('font-size: 20px')].join('|')", "rgb(0, 0, 255)|20px|1|8|true"),
-        ("a.style.color = ''; a.style.removeProperty('--z'); [cs.color, 'color' in a.style, a.style.color === ''].join('|')", "rgb(255, 0, 0)|true|true"),
-        ("const r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height, r.right, r.bottom, a.offsetLeft, a.offsetTop, a.offsetWidth, a.clientHeight, a.getClientRects().length].join()", "12,6,100,40,112,46,12,6,100,40,1"),
-        ("document.elementFromPoint(20, 10) === a", "true"),
-        ("const sh = st.sheet; sh.insertRule('.k { padding: 3px }', 0); [sh.cssRules.length, sh.cssRules[0].selectorText, sh.cssRules[0].style.paddingTop, cs.paddingTop, document.styleSheets.length].join()", "3,.k,3px,3px,1"),
-        ("const cs2 = new CSSStyleSheet(); cs2.replaceSync('.k { opacity: .5 }'); document.adoptedStyleSheets = [cs2]; cs.opacity", "0.5"),
-        ("[CSS.supports('display', 'grid'), CSS.supports('(foo: bar)'), CSS.escape('1a b'), matchMedia('(min-width: 10px)').matches, matchMedia('print').matches].join()", "true,false,\\31 a\\ b,true,false"),
-    ])
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<style id=st>.k { color: red; margin: 1px 2px } :root { --v: 7px }</style><body style='margin:0'><div id=a class=k style='width: 100px; height: 40px; position: absolute; left: 10px; top: 5px'>x</div>", [
+            ("const cs = getComputedStyle(a); [cs.color, cs.marginLeft, cs.getPropertyValue('width'), cs.display, cs.getPropertyValue('--v'), cs.position].join('|')", "rgb(255, 0, 0)|2px|100px|block|7px|absolute"),
+            ("a.style.color = 'blue'; a.style.setProperty('--z', '1'); a.style.fontSize = '20px'; a.style.color = 'nonsense'; [cs.color, a.style.fontSize, a.style.getPropertyValue('--z'), a.style.length, a.style.cssText.includes('font-size: 20px')].join('|')", "rgb(0, 0, 255)|20px|1|8|true"),
+            ("a.style.color = ''; a.style.removeProperty('--z'); [cs.color, 'color' in a.style, a.style.color === ''].join('|')", "rgb(255, 0, 0)|true|true"),
+            ("const r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height, r.right, r.bottom, a.offsetLeft, a.offsetTop, a.offsetWidth, a.clientHeight, a.getClientRects().length].join()", "12,6,100,40,112,46,12,6,100,40,1"),
+            ("document.elementFromPoint(20, 10) === a", "true"),
+            ("const sh = st.sheet; sh.insertRule('.k { padding: 3px }', 0); [sh.cssRules.length, sh.cssRules[0].selectorText, sh.cssRules[0].style.paddingTop, cs.paddingTop, document.styleSheets.length].join()", "3,.k,3px,3px,1"),
+            ("const cs2 = new CSSStyleSheet(); cs2.replaceSync('.k { opacity: .5 }'); document.adoptedStyleSheets = [cs2]; cs.opacity", "0.5"),
+            ("[CSS.supports('display', 'grid'), CSS.supports('(foo: bar)'), CSS.escape('1a b'), matchMedia('(min-width: 10px)').matches, matchMedia('print').matches].join()", "true,false,\\31 a\\ b,true,false"),
+        ])
+    }
 }
 
 test "windows: location, history, storage, navigator" {
-    expect_lines("<p id=x>", [
-        ("[window === self, top === window, parent === window, frames === window, length, location.href, location.origin, document.URL === location.href, '' + location, document.defaultView === window].join()", "true,true,true,true,0,https://app.test/dir/page,https://app.test,true,https://app.test/dir/page,true"),
-        ("const st = { a: [1, new Date(0)] }; history.pushState(st, '', '/two?q=1'); [location.pathname, location.search, history.length, history.state.a[1].getTime(), history.state !== st].join()", "/two,?q=1,2,0,true"),
-        ("var out = []; onpopstate = (e) => out.push('pop', location.pathname, e.state); history.back(); 0", "pop,/dir/page,"),
-        ("onpopstate = null; var out = []; onhashchange = (e) => out.push(e.newURL); location.hash = 'x'; 0", "https://app.test/dir/page#x"),
-        ("localStorage.setItem('a', 1); localStorage.b = 'two'; [localStorage.a, localStorage.getItem('b'), localStorage.length, Object.keys(localStorage), 'b' in localStorage, localStorage.getItem('zz')].join()", "1,two,2,a,b,true,"),
-        ("delete localStorage.b; localStorage.removeItem('a'); sessionStorage.k = 'v'; [localStorage.length, sessionStorage.key(0)].join()", "0,k"),
-        ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2'; document.cookie", "b=2; a=1"),
-        ("[navigator.webdriver, navigator.onLine, navigator.language, navigator.languages.length > 0, typeof navigator.userAgent, screen.width > 0, innerWidth, devicePixelRatio].join()", "true,true,en-US,true,string,true,1280,1"),
-        ("navigator.clipboard.writeText('hi').then(() => navigator.clipboard.readText()).then((t) => { out = t }); 0", "hi"),
-        ("const c = structuredClone({ m: new Map([[1, { z: 2 }]]), s: new Set(['q']), u: new Uint8Array([1, 2]), e: new RangeError('r'), n: null, d: undefined }); [c.m.get(1).z, c.s.has('q'), c.u[1], c.e.name, c.e.message, c.n, 'd' in c].join()", "2,true,2,RangeError,r,,true"),
-        ("const cyc = {}; cyc.me = cyc; const c3 = structuredClone(cyc); try { structuredClone(() => 1) } catch (e) { (c3.me === c3) + e.name }", "trueDataCloneError"),
-        ("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then((b) => { out = [...new Uint8Array(b)].slice(0, 4).join() }); 0", "186,120,22,191"),
-        ("/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()) + ' ' + crypto.getRandomValues(new Uint32Array(4)).length", "true 4"),
-        ("performance.mark('a'); performance.measure('m', 'a'); [performance.getEntriesByType('mark').length, performance.getEntriesByName('m')[0].entryType, performance.now() > 0].join()", "1,measure,true"),
-        ("[typeof Worker, typeof indexedDB, typeof WebAssembly, document.createElement('canvas').getContext('2d')].join()", "undefined,undefined,undefined,"),
-        ("window.x === x", "true"),
-    ])
+    provide { std.Unsafe, js.Cpu } {
+        expect_lines("<p id=x>", [
+            ("[window === self, top === window, parent === window, frames === window, length, location.href, location.origin, document.URL === location.href, '' + location, document.defaultView === window].join()", "true,true,true,true,0,https://app.test/dir/page,https://app.test,true,https://app.test/dir/page,true"),
+            ("const st = { a: [1, new Date(0)] }; history.pushState(st, '', '/two?q=1'); [location.pathname, location.search, history.length, history.state.a[1].getTime(), history.state !== st].join()", "/two,?q=1,2,0,true"),
+            ("var out = []; onpopstate = (e) => out.push('pop', location.pathname, e.state); history.back(); 0", "pop,/dir/page,"),
+            ("onpopstate = null; var out = []; onhashchange = (e) => out.push(e.newURL); location.hash = 'x'; 0", "https://app.test/dir/page#x"),
+            ("localStorage.setItem('a', 1); localStorage.b = 'two'; [localStorage.a, localStorage.getItem('b'), localStorage.length, Object.keys(localStorage), 'b' in localStorage, localStorage.getItem('zz')].join()", "1,two,2,a,b,true,"),
+            ("delete localStorage.b; localStorage.removeItem('a'); sessionStorage.k = 'v'; [localStorage.length, sessionStorage.key(0)].join()", "0,k"),
+            ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2'; document.cookie", "b=2; a=1"),
+            ("[navigator.webdriver, navigator.onLine, navigator.language, navigator.languages.length > 0, typeof navigator.userAgent, screen.width > 0, innerWidth, devicePixelRatio].join()", "true,true,en-US,true,string,true,1280,1"),
+            ("navigator.clipboard.writeText('hi').then(() => navigator.clipboard.readText()).then((t) => { out = t }); 0", "hi"),
+            ("const c = structuredClone({ m: new Map([[1, { z: 2 }]]), s: new Set(['q']), u: new Uint8Array([1, 2]), e: new RangeError('r'), n: null, d: undefined }); [c.m.get(1).z, c.s.has('q'), c.u[1], c.e.name, c.e.message, c.n, 'd' in c].join()", "2,true,2,RangeError,r,,true"),
+            ("const cyc = {}; cyc.me = cyc; const c3 = structuredClone(cyc); try { structuredClone(() => 1) } catch (e) { (c3.me === c3) + e.name }", "trueDataCloneError"),
+            ("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then((b) => { out = [...new Uint8Array(b)].slice(0, 4).join() }); 0", "186,120,22,191"),
+            ("/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()) + ' ' + crypto.getRandomValues(new Uint32Array(4)).length", "true 4"),
+            ("performance.mark('a'); performance.measure('m', 'a'); [performance.getEntriesByType('mark').length, performance.getEntriesByName('m')[0].entryType, performance.now() > 0].join()", "1,measure,true"),
+            ("[typeof Worker, typeof indexedDB, typeof WebAssembly, document.createElement('canvas').getContext('2d')].join()", "undefined,undefined,undefined,"),
+            ("window.x === x", "true"),
+        ])
+    }
 }
 
 test "scripts and files elements ask for" {
-    let (kit, rt) = kit_rt("<body>", false)
-    kit.files.insert("https://app.test/a.js", "log.push('a', document.currentScript.id)")
-    kit.files.insert("https://app.test/b.js", "log.push('b')")
-    kit.files.insert("https://app.test/s.css", "p { color: green }")
-    kit.files.insert("https://app.test/i.png", "")
-    dbg_same(value_of(mut kit, mut rt, """
-        log = []; const on = (e) => log.push(e.type + ' ' + e.target.tagName);
-        const add = (t, p) => { const e = Object.assign(document.createElement(t), p); e.onload = e.onerror = on; document.head.append(e) };
-        add('script', { textContent: 'log.push("inline")' }); log.push('after');
-        add('script', { src: '/a.js', id: 'A', async: false }); add('script', { src: '/none.js' }); add('link', { rel: 'stylesheet', href: '/s.css' });
-        const im = new Image(); im.onload = () => log.push('img ' + im.naturalWidth + im.complete); im.src = '/i.png'; document.body.innerHTML = '<p>x</p><script>log.push("never")</' + 'script>'; out = log; 0
-        """), "inline,after,a,A,load SCRIPT,error SCRIPT,load LINK,img 20true")
-    dbg_same(value_of(mut kit, mut rt, "out = undefined; getComputedStyle(document.querySelector('p')).color"), "rgb(0, 128, 0)")
+    provide { std.Unsafe, js.Cpu } {
+        let (kit, rt) = kit_rt("<body>", false)
+        kit.files.insert("https://app.test/a.js", "log.push('a', document.currentScript.id)")
+        kit.files.insert("https://app.test/b.js", "log.push('b')")
+        kit.files.insert("https://app.test/s.css", "p { color: green }")
+        kit.files.insert("https://app.test/i.png", "")
+        dbg_same(value_of(mut kit, mut rt, """
+            log = []; const on = (e) => log.push(e.type + ' ' + e.target.tagName);
+            const add = (t, p) => { const e = Object.assign(document.createElement(t), p); e.onload = e.onerror = on; document.head.append(e) };
+            add('script', { textContent: 'log.push("inline")' }); log.push('after');
+            add('script', { src: '/a.js', id: 'A', async: false }); add('script', { src: '/none.js' }); add('link', { rel: 'stylesheet', href: '/s.css' });
+            const im = new Image(); im.onload = () => log.push('img ' + im.naturalWidth + im.complete); im.src = '/i.png'; document.body.innerHTML = '<p>x</p><script>log.push("never")</' + 'script>'; out = log; 0
+            """), "inline,after,a,A,load SCRIPT,error SCRIPT,load LINK,img 20true")
+        dbg_same(value_of(mut kit, mut rt, "out = undefined; getComputedStyle(document.querySelector('p')).color"), "rgb(0, 128, 0)")
+    }
 }
 
 test "console and errors are kept short" {
-    let (kit, rt) = kit_rt("<p id=x class=k>", false)
-    let _: str = value_of(mut kit, mut rt, "console.log('a %s %d %o', 'b', 4.5, [1], { k: 'v', f() {} }); console.error(new TypeError('bad')); console.log(x, null, undefined, 1n, [1, [2, { z: 1 }]]); console.log('same'); console.log('same'); console.assert(1 === 2, 'eq'); console.count(); 1")
-    let l: view Vec<page.ConsoleLine> = rt.page.console
-    for i in 0..l.len() { dbg("${l[i].level} ${l[i].text} x${l[i].repeats} ${l[i].line}") }
-    assert l[0].text.starts_with("a b 4 ")
+    provide { std.Unsafe, js.Cpu } {
+        let (kit, rt) = kit_rt("<p id=x class=k>", false)
+        let _: str = value_of(mut kit, mut rt, "console.log('a %s %d %o', 'b', 4.5, [1], { k: 'v', f() {} }); console.error(new TypeError('bad')); console.log(x, null, undefined, 1n, [1, [2, { z: 1 }]]); console.log('same'); console.log('same'); console.assert(1 === 2, 'eq'); console.count(); 1")
+        let l: view Vec<page.ConsoleLine> = rt.page.console
+        for i in 0..l.len() { dbg("${l[i].level} ${l[i].text} x${l[i].repeats} ${l[i].line}") }
+        assert l[0].text.starts_with("a b 4 ")
+    }
 }

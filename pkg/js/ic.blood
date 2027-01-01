@@ -16,7 +16,41 @@ fn Rt.ic_place(rt: Rt, s: u32, i: u32) -> u32 {
 
 fn Rt.set_op(mut rt: Rt, ip: u64, op: u64) { rt.code[ip] = (rt.code[ip] & ~0xFF) | op }
 
-/// Reads the property of site `ip` from `v` and refills its cache.
+/// `call_getter`, or TAIL when it is a script's function.
+@inline
+fn Rt.getter_tail(mut rt: Rt, g: u64, recv: u64) -> u64 { if rt.is_kind(g, K_FUNC) { rt.tail(g, recv, []) } else { rt.call_getter(g, recv) } }
+
+/// The setter that writing `k` of an object with shape `s` calls, as the shared cache knows it. 0 for none.
+@overflow(wrap)
+fn Rt.cached_setter(rt: Rt, o: u64, s: u32, k: u32) -> u64 {
+    let e: Stub = rt.stubs[stub_index(s, k)]
+    if e.shape != s || e.key != k || e.at == 0 || e.holder != 0 && e.epoch != rt.epoch { return 0 }
+    let h: u64 = if e.holder == 0 { o } else { e.holder.to_u64() }
+    let x: u64 = rt.heap[if e.at < IC_FAR { h + e.at.to_u64() } else { (rt.heap[h + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
+    if x < CELL0 { return 0 }
+    let f: u64 = rt.heap[ref_of(x) + 2]
+    if rt.is_kind(f, K_FUNC) { f } else { 0 }
+}
+
+/// Looks for the setter along the prototypes, and notes its place for `cached_setter`.
+@overflow(wrap)
+fn Rt.find_setter(mut rt: Rt, o: u64, s: u32, k: u32) -> u64 {
+    let h: u64 = o
+    while h != 0 {
+        if rt.has_flag(h, F_EXOTIC | F_LAZYFN) { return 0 }
+        let hs: u32 = rt.shape_of(h)
+        let i: u32 = rt.find(hs, k)
+        if i != NONE {
+            if rt.heap[rt.slot_at(h, i)] < CELL0 { return 0 }
+            rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: rt.ic_place(hs, i), holder: if h == o { 0 } else { h.to_u32() }, epoch: rt.epoch }
+            return rt.cached_setter(o, s, k)
+        }
+        h = rt.proto_of(h)
+    }
+    0
+}
+
+/// Reads the property of site `ip` from `v` and refills its cache. TAIL when that calls a script's getter.
 @inline(never)
 @overflow(wrap)
 fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
@@ -36,14 +70,36 @@ fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
     // Shapes this site doesn't hold may be known elsewhere.
     let e: Stub = rt.stubs[stub_index(s, k)]
     if e.shape == s && e.key == k && (e.holder == 0 || e.epoch == rt.epoch) {
+        if e.at == 0 { return UNDEF }
         let h: u64 = if e.holder == 0 { o } else { e.holder.to_u64() }
         let x: u64 = rt.heap[if e.at < IC_FAR { h + e.at.to_u64() } else { (rt.heap[h + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
         // A site that sees several shapes in turn would only rewrite itself each time.
         rt.misses += 1
         if (rt.misses & 7) == 0 || rt.code[ip + 2] == 0 { rt.fill_get(ip, s, e.at, e.holder, method, x) }
         if x < LAZY0 { return x }
-        if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
+        if x >= CELL0 { return rt.getter_tail(rt.heap[ref_of(x) + 1], v) }
     }
+    rt.get_walk(ip, o, s, k, v, method)
+}
+
+/// `v[name]` of an object, through the shared cache.
+@overflow(wrap)
+fn Rt.get_by_name(mut rt: Rt, v: u64, k: u32) -> u64 {
+    let o: u64 = ref_of(v)
+    let s: u32 = rt.shape_of(o)
+    let e: Stub = rt.stubs[stub_index(s, k)]
+    if e.shape == s && e.key == k && (e.holder == 0 || e.epoch == rt.epoch) {
+        if e.at == 0 { return UNDEF }
+        let h: u64 = if e.holder == 0 { o } else { e.holder.to_u64() }
+        let x: u64 = rt.heap[if e.at < IC_FAR { h + e.at.to_u64() } else { (rt.heap[h + 1] & 0xFFFF_FFFF) + (e.at & 0x3FFF_FFFF).to_u64() }]
+        if x < LAZY0 { return x }
+    }
+    rt.get_walk(0, o, s, k, v, false)
+}
+
+/// Looks the property up along the prototypes and notes where it was, at site `ip` too unless that is 0.
+@overflow(wrap)
+fn Rt.get_walk(mut rt: Rt, ip: u64, o: u64, s: u32, k: u32, v: u64, method: bool) -> u64 {
     let w: u64 = rt.heap[o]
     // The text of a stack is made when first read: the next error of this shape still holds a note, not a string.
     if k == A_stack && rt.kind(o) == K_ERROR { return rt.get_from(o, k, v) }
@@ -60,13 +116,15 @@ fn Rt.get_miss(mut rt: Rt, ip: u64, v: u64) -> u64 {
             let at: u32 = rt.ic_place(hs, i)
             let holder: u32 = if h == o { 0 } else { h.to_u32() }
             // An own property of a changing dictionary is fine: removing one gives the object a new shape.
-            rt.fill_get(ip, s, at, holder, method, x)
+            if ip != 0 { rt.fill_get(ip, s, at, holder, method, x) }
             rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at, holder, epoch: rt.epoch }
-            if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return rt.call_getter(g, v) }
+            if x >= CELL0 { let g: u64 = rt.heap[ref_of(x) + 1]; return if ip != 0 { rt.getter_tail(g, v) } else { rt.call_getter(g, v) } }
             return x
         }
         h = rt.proto_of(h)
     }
+    // Any prototype that gets the property later starts a new epoch; the object itself, a new shape.
+    if (rt.shapes[s].flags & SH_DICT) == 0 { rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: 0, holder: NONE, epoch: rt.epoch } }
     UNDEF
 }
 
@@ -97,7 +155,7 @@ fn Rt.get_cached(mut rt: Rt, p: u64, k: u32, recv: u64) -> u64 {
     r
 }
 
-/// Writes the property of site `ip` on `v` and refills its cache.
+/// Writes the property of site `ip` on `v` and refills its cache. TAIL when that calls a script's setter.
 @inline(never)
 @overflow(wrap)
 fn Rt.set_miss(mut rt: Rt, ip: u64, v: u64, x: u64) -> u64 {
@@ -117,21 +175,52 @@ fn Rt.set_miss(mut rt: Rt, ip: u64, v: u64, x: u64) -> u64 {
             rt.code[ip + 1] = k.to_u64() | (at.to_u64() << 32)
             rt.code[ip + 2] = s.to_u64()
             rt.set_op(ip, if at < IC_FAR { B_SETPOWN } else { B_SETP })
+            rt.note_own(o, k | KEY_WRITE, i)
             return TRUE
         }
+        let f: u64 = rt.cached_setter(o, s, k)
+        if f == 0 { f = rt.find_setter(o, s, k) }
+        if f != 0 { return rt.tail(f, v, [x]) }
         let r: u64 = rt.set(v, k, x, strict)
         if r == EXC { return EXC }
     }
     // Did that add a property by moving to the next shape? Then the next object can do the same, as long
     // as no prototype changes.
     let n: u32 = rt.shape_of(o)
-    if n != s && (rt.shapes[s].flags & SH_DICT) == 0 && (rt.shapes[n].flags & SH_DICT) == 0 && rt.shapes[n].count == rt.shapes[s].count + 1 && rt.shapes[n].proto == rt.shapes[s].proto && rt.transition(s, k, WEC) == n {
+    if n != s && rt.adds(s, n, k) {
         rt.code[ip + 1] = k.to_u64() | (rt.ic_place(n, rt.shapes[s].count).to_u64() << 32)
         rt.code[ip + 2] = s.to_u64() | (n.to_u64() << 32)
         rt.code[ip + 3] = rt.epoch
         rt.set_op(ip, if op == B_DEFP { B_DEFP } else { B_SETP })
+        rt.note_add(s, n, k)
     }
     TRUE
+}
+
+/// Is shape `n` what an object of shape `s` gets by adding the plain property `k`?
+fn Rt.adds(mut rt: Rt, s: u32, n: u32, k: u32) -> bool {
+    (rt.shapes[s].flags & SH_DICT) == 0 && (rt.shapes[n].flags & SH_DICT) == 0 && rt.shapes[n].count == rt.shapes[s].count + 1 && rt.shapes[n].proto == rt.shapes[s].proto && rt.transition(s, k, WEC) == n
+}
+
+/// Notes that in the shared cache, for as long as no prototype changes.
+@overflow(wrap)
+fn Rt.note_add(mut rt: Rt, s: u32, n: u32, k: u32) {
+    rt.stubs[stub_index(s, k | KEY_ADD)] = Stub { shape: s, key: k | KEY_ADD, at: rt.ic_place(n, rt.shapes[s].count), holder: n, epoch: rt.epoch }
+}
+
+/// Notes in the shared cache where `o` or its prototypes have `k`, or that they don't, for `in` and `hasOwnProperty`.
+@overflow(wrap)
+fn Rt.note_place(mut rt: Rt, o: u64, k: u32) {
+    let s: u32 = rt.shape_of(o)
+    let h: u64 = o
+    while h != 0 {
+        if is_index(k) || k == A_length || rt.has_flag(h, F_EXOTIC | F_LAZYFN) { return }
+        let hs: u32 = rt.shape_of(h)
+        let i: u32 = rt.find(hs, k)
+        if i != NONE { rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: rt.ic_place(hs, i), holder: if h == o { 0 } else { h.to_u32() }, epoch: rt.epoch }; return }
+        h = rt.proto_of(h)
+    }
+    if (rt.shapes[s].flags & SH_DICT) == 0 { rt.stubs[stub_index(s, k)] = Stub { shape: s, key: k, at: 0, holder: NONE, epoch: rt.epoch } }
 }
 
 /// `v[key] = x`.
@@ -144,6 +233,19 @@ fn Rt.set_value(mut rt: Rt, v: u64, key: u64, x: u64, strict: bool) -> u64 {
     }
     let k: u32 = rt.to_key(key)
     if k == KEY_EXC { return EXC }
+    if !is_index(k) && is_obj(v) && !rt.has_flag(ref_of(v), F_EXOTIC | F_LAZYFN | F_WATCH) && !(k == A_length && rt.kind(ref_of(v)) == K_ARRAY) {
+        let i: u32 = rt.find(rt.shape_of(ref_of(v)), k)
+        if i != NONE && (rt.attrs_at(rt.shape_of(ref_of(v)), i) & (W | ACC)) == W {
+            rt.heap[rt.slot_at(ref_of(v), i)] = x
+            rt.note_own(ref_of(v), k | KEY_WRITE, i)
+            return TRUE
+        }
+        let s: u32 = rt.shape_of(ref_of(v))
+        let r: u64 = rt.set(v, k, x, strict)
+        let n: u32 = rt.shape_of(ref_of(v))
+        if r != EXC && n != s && rt.adds(s, n, k) { rt.note_add(s, n, k) }
+        return r
+    }
     rt.set(v, k, x, strict)
 }
 
@@ -175,6 +277,13 @@ fn Rt.sweep_caches(mut rt: Rt) {
             if rt.shape_marks_dead((w >> 32).to_u32()) { rt.code[at] = w & 0xFFFF_FFFF }
             continue
         }
+        if site >> 32 == SITE_NEW {
+            let f: u64 = rt.code[at + 2]
+            if f >> 32 == 0 { continue }
+            let gone: bool = !rt.is_marked(ref_of(f)) || (f >> 32) != NEW_DERIVED && (!rt.is_marked(ref_of(w)) || rt.shape_marks_dead((w >> 32).to_u32()) || !rt.is_marked(ref_of(rt.code[at + 1])))
+            if gone { for k in 0u64..3 { rt.code[at + k] = 0 } }
+            continue
+        }
         if w == 0 { continue }
         let op: u64 = rt.code[at - 2] & 0xFF
         let other: u32 = (w >> 32).to_u32()
@@ -188,5 +297,6 @@ fn Rt.sweep_caches(mut rt: Rt) {
 const SITE_PROP: u64 = 0
 const SITE_LITERAL: u64 = 1
 const SITE_GLOBAL: u64 = 2
+const SITE_NEW: u64 = 3
 
 fn Rt.shape_marks_dead(rt: Rt, s: u32) -> bool { s != 0 && (rt.shapes[s].flags & SH_FREE) != 0 }

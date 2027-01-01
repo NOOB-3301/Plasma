@@ -2,15 +2,15 @@
 namespace agent.driver
 
 /// Runs what is due, a bounded number of things so that a busy page can't hold the loop.
-fn run_due(mut rt: js.Rt) { for _ in 0..200u64 { if !web.run_due(mut rt) { return } } }
+fn run_due(mut rt: js.Rt) needs { js.Cpu } { for _ in 0..200u64 { if !web.run_due(mut rt) { return } } }
 
 fn dom_changed(mut rt: js.Rt) { web.touched(mut rt) }
-fn fire_window(mut rt: js.Rt, ty: str) { let w = web.window_of(rt); let _ = web.fire(mut rt, w, ty) }
-fn fire_document(mut rt: js.Rt, ty: str) { let r = rt.page.doc.root; let w = web.wrap(mut rt, r); let _ = web.fire_with(mut rt, w, ty, if ty == "DOMContentLoaded" { web.EV_BUBBLES } else { 0 }) }
-fn fire_node(mut rt: js.Rt, n: u32, ty: str) { if rt.page.doc.kind(n) is .Free { return }; let w = web.wrap(mut rt, n); let _ = web.fire(mut rt, w, ty) }
+fn fire_window(mut rt: js.Rt, ty: str) needs { js.Cpu } { let w = web.window_of(rt); let _ = web.fire_top(mut rt, w, ty) }
+fn fire_document(mut rt: js.Rt, ty: str) needs { js.Cpu } { let r = rt.page.doc.root; let w = web.wrap(mut rt, r); let _ = web.fire_with_top(mut rt, w, ty, if ty == "DOMContentLoaded" { web.EV_BUBBLES } else { 0 }) }
+fn fire_node(mut rt: js.Rt, n: u32, ty: str) needs { js.Cpu } { if rt.page.doc.kind(n) is .Free { return }; let w = web.wrap(mut rt, n); let _ = web.fire_top(mut rt, w, ty) }
 /// Reports what a script threw.
 fn report(mut rt: js.Rt) { let e = rt.take_exc(); let m = rt.root_mark(); rt.root(e); web.report_error(mut rt, e); rt.unroot_to(m) }
 fn report_events(mut rt: js.Rt) { web.report_events(mut rt) }
 fn on_page_net(mut rt: js.Rt, id: u32, move e: net.Event) { web.on_net(mut rt, id, move e) }
-fn on_traverse(mut rt: js.Rt, at: u32) { web.on_traverse(mut rt, at) }
-fn viewport_changed(mut rt: js.Rt) { web.on_viewport_changed(mut rt, true) }
+fn on_traverse(mut rt: js.Rt, at: u32) needs { js.Cpu } { web.on_traverse(mut rt, at) }
+fn viewport_changed(mut rt: js.Rt) needs { js.Cpu } { web.on_viewport_changed(mut rt, true) }

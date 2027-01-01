@@ -32,14 +32,36 @@ fn Rt.save_frame(mut rt: Rt, g: u64, pc: u64) {
 }
 
 /// Puts the frame of `g` back at the top and runs it until it yields, awaits or ends.
-@overflow(wrap)
 fn Rt.resume(mut rt: Rt, g: u64, how: u64, v: u64) -> u64 {
-    if rt.depth >= MAX_DEPTH { return rt.throw_range("Maximum call stack size exceeded") }
+    let outer: u64 = rt.pc
+    let (pc, throwing): (u64, bool) = rt.restore_frame(g, how, v)
+    if pc == 0 { return EXC }
+    let r: u64 = rt.run(pc, throwing)
+    rt.depth -= 1
+    rt.pc = outer
+    r
+}
+
+/// `resume` from the event loop.
+fn Rt.resume_top(mut rt: Rt, g: u64, how: u64, v: u64) -> u64 needs { Cpu } {
+    let outer: u64 = rt.pc
+    let (pc, throwing): (u64, bool) = rt.restore_frame(g, how, v)
+    if pc == 0 { return EXC }
+    let r: u64 = rt.run_top(pc, throwing)
+    rt.depth -= 1
+    rt.pc = outer
+    r
+}
+
+/// Where the frame of `g`, now back at the top, goes on, and whether it does so by throwing. Place 0 when it can't.
+@overflow(wrap)
+fn Rt.restore_frame(mut rt: Rt, g: u64, how: u64, v: u64) -> (u64, bool) {
+    if rt.depth >= MAX_DEPTH { rt.throw_range("Maximum call stack size exceeded"); return (0, false) }
     let c: u64 = ref_of(rt.heap[g + 3])
     let n: u64 = (rt.heap[c] & 0xFFFF_FFFF) - 2
     let nb: u64 = rt.top + 4
     let top: u64 = rt.top
-    if nb + n + 64 > rt.stack.len() { if !rt.grow_stack(nb + n + 64) { return EXC } }
+    if nb + n + 64 > rt.stack.len() { if !rt.grow_stack(nb + n + 64) { return (0, false) } }
     let outer: u64 = rt.pc
     for i in 0..n + 1 { rt.stack[nb - 1 + i] = rt.heap[c + 2 + i] }
     let kind: u64 = rt.heap[g + 5]
@@ -64,10 +86,7 @@ fn Rt.resume(mut rt: Rt, g: u64, how: u64, v: u64) -> u64 {
             if how == M_THROW { rt.exc = v } else { rt.exc = ABSENT; rt.result = v }
         }
     }
-    let r: u64 = rt.run(pc, throwing)
-    rt.depth -= 1
-    rt.pc = outer
-    r
+    (pc, throwing)
 }
 
 /// B_INITGEN: makes the generator object and leaves the frame.

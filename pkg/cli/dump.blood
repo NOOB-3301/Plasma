@@ -10,7 +10,7 @@ const PROPS: [str; 52] = [
     "grid-template-columns", "transform", "pointer-events", "cursor", "", "", ""
 ]
 
-fn debug(args: Vec<str>) -> Answer needs { std.sys.Host } {
+fn debug(args: Vec<str>) -> Answer needs { std.sys.Host, js.Cpu } {
     if args.len() < 3 || args[1] != "dump" { return Answer { text: "usage: plasma debug dump <url> [--steps '<json>']\n", code: 2 } }
     let s = Session.open() catch { std.sys.IoError { .. } => return Answer { text: "can't start\n", code: 1 } }
     s.b.goto(0, args[2])
@@ -22,7 +22,7 @@ fn debug(args: Vec<str>) -> Answer needs { std.sys.Host } {
     Answer { text: out, code: if bad.len() > 0 { 1 } else { 0 } }
 }
 
-fn Session.steps(mut s: Session, json: str) -> str needs { Io } {
+fn Session.steps(mut s: Session, json: str) -> str needs { Io, js.Cpu } {
     let v = std.json.Value.parse(json) catch { _ => return "bad --steps" }
     for i in 0..v.len() {
         let w: Vec<str> = []
@@ -45,7 +45,7 @@ fn Session.steps(mut s: Session, json: str) -> str needs { Io } {
 
 fn num2(x: f32) -> str { let v = (x.to_f64() * 100.0).round() / 100.0; dom.show_number(if v == 0.0 { 0.0 } else { v }) }
 
-fn Session.dump(mut s: Session) -> str needs { Io } {
+fn Session.dump(mut s: Session) -> str needs { Io, js.Cpu } {
     let i = s.i()
     s.b.tabs[i].lay()
     let t = s.tree()

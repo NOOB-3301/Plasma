@@ -18,6 +18,7 @@ pub struct NativeInfo {
     pub len: u32 = 0
     pub prefix: u8 = 0     // 1: name reads "get x", 2: "set x"
     pub ctor: bool = false
+    quick: u8 = 0          // see `Member`
     pub step: bool = false // `next` of a built-in iterator: loops call iter_step instead
 }
 
@@ -39,6 +40,7 @@ pub struct FnInfo {
     pub ctor_proto: u32 = 0   // shape cache for `new`
     pub ctor_shape: u32 = 0
     pub ctor_hint: u32 = 4    // inline slots for its instances
+    heat: u32 = 0             // calls and jumps back so far, or JIT_DONE and how its machine code fares
     pub class_scope: u32 = 0  // class constructors: scope whose range is the class's text
 }
 
@@ -86,10 +88,13 @@ pub struct Unit {
     pub outer_derived: bool = false // direct eval inside a derived constructor
     pub line_base: u32 = 0         // lines to subtract (new Function wraps the source)
     opts: js.ast.ParseOptions = js.ast.ParseOptions {}
+    hosted: bool = false           // a built-in written in JavaScript, see hosted.blood
     resting: bool = false          // the big parts of `ast` are gone until `Rt.wake`
 }
 
 /// Lookup cache shared by all property sites that saw many shapes.
+/// `at` 0: there is no such property.
+@repr(C)
 @derive(Copy)
 pub struct Stub {
     pub shape: u32 = 0
@@ -167,6 +172,8 @@ pub struct Rt {
     pub positions: Vec<u64> = []   // pc | source position << 32, ascending within a function
     pub ic_sites: Vec<u64> = []    // where inline caches sit in rt.code | SITE_* << 32
     pub consts: Vec<u64> = []      // heap values that rt.code refers to
+    pub jit: Jit = Jit {}
+    tail_args: u64 = 0             // how many arguments `tail` passes
     pub natives: Vec<NativeInfo> = []
     pub native_ids: Map<str, u32> = Map.new()
     // Globals and classes
@@ -182,6 +189,7 @@ pub struct Rt {
     pub held: Vec<u64> = []
     pub held_free: Vec<u32> = []
     joining: Vec<u64> = []         // arrays being joined, to stop at cycles
+    hosted: Vec<u64> = []          // built-ins written in JavaScript, UNDEF = not compiled yet
     from_async: u64 = UNDEF        // Array.fromAsync's body, compiled on first use
     species_epoch: u64 = 0         // array constructor lookups were found plain at this epoch
     pub kept: Vec<u64> = []        // WeakRef targets read this turn

@@ -49,27 +49,36 @@ fn can_focus(rt: js.Rt, n: u32) -> bool {
     if d.nodes[n].ns is .Html && d.is_disabled(n) { return false }
     leading_int(d.attr_or_empty(n, dom.names.TABINDEX).to_owned()) is .Some(_)
 }
-fn focus_event(mut rt: js.Rt, n: u32, ty: str, other: u32, bubbles: bool) {
+@inline
+fn focus_event_by(mut rt: js.Rt, n: u32, ty: str, other: u32, bubbles: bool, send: (mut js.Rt, u64, u64) -> bool) {
     if n == 0 || rt.page.doc.nodes[n].kind is .Free { return }
     let e: u64 = new_event(mut rt, W_FOCUS_EVENT, ty, EV_COMPOSED | (if bubbles { EV_BUBBLES } else { 0 }))
     rt.root(e)
     let o: u64 = wrap(mut rt, other)
     set_field(mut rt, e, "relatedTarget", o)
     let w: u64 = wrap(mut rt, n)
-    let _: bool = dispatch(mut rt, w, e)
+    let _: bool = send(mut rt, w, e)
 }
+fn focus_event(mut rt: js.Rt, n: u32, ty: str, other: u32, bubbles: bool) { focus_event_by(mut rt, n, ty, other, bubbles, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `focus_event` for the driver, with machine code for the listeners.
+fn focus_event_top(mut rt: js.Rt, n: u32, ty: str, other: u32, bubbles: bool) needs { js.Cpu } { focus_event_by(mut rt, n, ty, other, bubbles, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 /// Sends `change` for a text box that was typed in since it got the focus.
-fn commit_text(mut rt: js.Rt, n: u32) {
+@inline
+fn commit_text_by(mut rt: js.Rt, n: u32, send: (mut js.Rt, u64, u64) -> bool) {
     if n == 0 || rt.page.web.commit_node != n { return }
     rt.page.web.commit_node = 0
     let v: str = rt.page.doc.value(n)
     if v == rt.page.web.focus_value { return }
     rt.page.web.focus_value = v
     let w: u64 = wrap(mut rt, n)
-    let _: bool = fire_with(mut rt, w, "change", EV_BUBBLES)
+    let _: bool = fire_with_by(mut rt, w, "change", EV_BUBBLES, send)
 }
+fn commit_text(mut rt: js.Rt, n: u32) { commit_text_by(mut rt, n, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `commit_text` for the driver, with machine code for the listeners.
+fn commit_text_top(mut rt: js.Rt, n: u32) needs { js.Cpu } { commit_text_by(mut rt, n, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 /// Moves the focus to `n` when it can have it. `keyboard` decides `:focus-visible`.
-pub fn focus_node(mut rt: js.Rt, n: u32, keyboard: bool) -> bool {
+@inline
+fn focus_node_by(mut rt: js.Rt, n: u32, keyboard: bool, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     let old: u32 = if rt.page.doc.focus != 0 && rt.page.doc.has_flag(rt.page.doc.focus, dom.CONNECTED) { rt.page.doc.focus } else { 0 }
     rt.page.refresh_styles()
     let to: u32 = n
@@ -85,26 +94,33 @@ pub fn focus_node(mut rt: js.Rt, n: u32, keyboard: bool) -> bool {
     }
     if to == old { return true }
     let mark: u64 = rt.root_mark()
-    if old != 0 { commit_text(mut rt, old) }
+    if old != 0 { commit_text_by(mut rt, old, send) }
     rt.page.doc.focus = to
     rt.page.doc.focus_visible = keyboard || rt.page.doc.is_text_control(to) || editing_host(rt.page.doc, to) != 0
     if rt.page.doc.is_text_control(to) { rt.page.web.focus_value = rt.page.doc.value(to) }
-    focus_event(mut rt, old, "blur", to, false)
-    focus_event(mut rt, old, "focusout", to, true)
-    if rt.page.doc.focus == to { focus_event(mut rt, to, "focus", old, false) }
-    if rt.page.doc.focus == to { focus_event(mut rt, to, "focusin", old, true) }
+    focus_event_by(mut rt, old, "blur", to, false, send)
+    focus_event_by(mut rt, old, "focusout", to, true, send)
+    if rt.page.doc.focus == to { focus_event_by(mut rt, to, "focus", old, false, send) }
+    if rt.page.doc.focus == to { focus_event_by(mut rt, to, "focusin", old, true, send) }
     rt.unroot_to(mark)
     true
 }
-pub fn blur_node(mut rt: js.Rt) {
+pub fn focus_node(mut rt: js.Rt, n: u32, keyboard: bool) -> bool { focus_node_by(mut rt, n, keyboard, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `focus_node` for the driver, with machine code for the listeners.
+pub fn focus_node_top(mut rt: js.Rt, n: u32, keyboard: bool) -> bool needs { js.Cpu } { focus_node_by(mut rt, n, keyboard, { rt, t, e => dispatch_top(mut rt, t, e) }) }
+@inline
+fn blur_node_by(mut rt: js.Rt, send: (mut js.Rt, u64, u64) -> bool) {
     let old: u32 = rt.page.doc.focus
     if old == 0 { return }
-    commit_text(mut rt, old)
+    commit_text_by(mut rt, old, send)
     rt.page.doc.focus = 0
     if !rt.page.doc.has_flag(old, dom.CONNECTED) { return }
-    focus_event(mut rt, old, "blur", 0, false)
-    focus_event(mut rt, old, "focusout", 0, true)
+    focus_event_by(mut rt, old, "blur", 0, false, send)
+    focus_event_by(mut rt, old, "focusout", 0, true, send)
 }
+pub fn blur_node(mut rt: js.Rt) { blur_node_by(mut rt, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `blur_node` for the driver, with machine code for the listeners.
+pub fn blur_node_top(mut rt: js.Rt) needs { js.Cpu } { blur_node_by(mut rt, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 fn el_focus(mut rt: js.Rt, a: js.Args) -> u64 {
     let n: u32 = this_elem(mut rt, a)
     if n == 0 { return EXC }
@@ -192,7 +208,8 @@ fn before_click(mut rt: js.Rt, n: u32) -> Undo {
     if u.acted { touched(mut rt) }
     u
 }
-fn after_click(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo) {
+@inline
+fn after_click_by(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo, send: (mut js.Rt, u64, u64) -> bool) {
     if rt.page.doc.nodes[n].kind is .Free { return }
     if u.acted {
         let radio: bool = rt.page.doc.is_input(n, .Radio)
@@ -206,8 +223,8 @@ fn after_click(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo) {
         if radio && u.was || !rt.page.doc.has_flag(n, dom.CONNECTED) { return }
         rt.page.doc.edit_form(n) { mut f => f.interacted = true }
         let w: u64 = wrap(mut rt, n)
-        fire_with(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED)
-        fire_with(mut rt, w, "change", EV_BUBBLES)
+        fire_with_by(mut rt, w, "input", EV_BUBBLES | EV_COMPOSED, send)
+        fire_with_by(mut rt, w, "change", EV_BUBBLES, send)
         return
     }
     if !fine { return }
@@ -229,6 +246,9 @@ fn after_click(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo) {
         }
     }
 }
+fn after_click(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo) { after_click_by(mut rt, n, e, fine, u, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `after_click` for the driver, with machine code for the listeners.
+fn after_click_top(mut rt: js.Rt, n: u32, e: u64, fine: bool, u: Undo) needs { js.Cpu } { after_click_by(mut rt, n, e, fine, u, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 fn press_button(mut rt: js.Rt, n: u32, kind: u32) {
     let form: u32 = rt.page.doc.form_owner(n)
     if form != 0 && kind == 1 { submit_form(mut rt, form, n); return }
@@ -286,10 +306,15 @@ fn follow_link(mut rt: js.Rt, n: u32, e: u64) {
 }
 
 /// Sends a mouse or pointer event to `n`. False when a listener prevented what follows.
-fn click_event(mut rt: js.Rt, n: u32, ty: str, x: f64, y: f64, button: i32, mods: u32, detail: i32, trusted: bool) -> bool {
-    mouse_event(mut rt, n, W_POINTER_EVENT, ty, x, y, button, 0, mods, detail, 0, EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED, trusted)
+@inline
+fn click_event_by(mut rt: js.Rt, n: u32, ty: str, x: f64, y: f64, button: i32, mods: u32, detail: i32, trusted: bool, send: (mut js.Rt, u64, u64) -> bool) -> bool {
+    mouse_event_by(mut rt, n, W_POINTER_EVENT, ty, x, y, button, 0, mods, detail, 0, EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED, trusted, send)
 }
-fn mouse_event(mut rt: js.Rt, n: u32, class: u32, ty: str, x: f64, y: f64, button: i32, buttons: i32, mods: u32, detail: i32, related: u32, flags: u32, trusted: bool) -> bool {
+fn click_event(mut rt: js.Rt, n: u32, ty: str, x: f64, y: f64, button: i32, mods: u32, detail: i32, trusted: bool) -> bool { click_event_by(mut rt, n, ty, x, y, button, mods, detail, trusted, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `click_event` for the driver, with machine code for the listeners.
+fn click_event_top(mut rt: js.Rt, n: u32, ty: str, x: f64, y: f64, button: i32, mods: u32, detail: i32, trusted: bool) -> bool needs { js.Cpu } { click_event_by(mut rt, n, ty, x, y, button, mods, detail, trusted, { rt, t, e => dispatch_top(mut rt, t, e) }) }
+@inline
+fn mouse_event_by(mut rt: js.Rt, n: u32, class: u32, ty: str, x: f64, y: f64, button: i32, buttons: i32, mods: u32, detail: i32, related: u32, flags: u32, trusted: bool, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     if n == 0 || rt.page.doc.nodes[n].kind is .Free { return true }
     let mark: u64 = rt.root_mark()
     let e: u64 = new_event(mut rt, class, ty, flags)
@@ -307,10 +332,13 @@ fn mouse_event(mut rt: js.Rt, n: u32, class: u32, ty: str, x: f64, y: f64, butto
         if buttons != 0 { set_field(mut rt, e, "pressure", js.num(0.5)) }
     }
     let w: u64 = wrap(mut rt, n)
-    let ok: bool = dispatch(mut rt, w, e)
+    let ok: bool = send(mut rt, w, e)
     rt.unroot_to(mark)
     ok
 }
+fn mouse_event(mut rt: js.Rt, n: u32, class: u32, ty: str, x: f64, y: f64, button: i32, buttons: i32, mods: u32, detail: i32, related: u32, flags: u32, trusted: bool) -> bool { mouse_event_by(mut rt, n, class, ty, x, y, button, buttons, mods, detail, related, flags, trusted, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `mouse_event` for the driver, with machine code for the listeners.
+fn mouse_event_top(mut rt: js.Rt, n: u32, class: u32, ty: str, x: f64, y: f64, button: i32, buttons: i32, mods: u32, detail: i32, related: u32, flags: u32, trusted: bool) -> bool needs { js.Cpu } { mouse_event_by(mut rt, n, class, ty, x, y, button, buttons, mods, detail, related, flags, trusted, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 fn el_click(mut rt: js.Rt, a: js.Args) -> u64 {
     let n: u32 = this_elem(mut rt, a)
     if n == 0 { return EXC }
@@ -321,7 +349,7 @@ fn el_click(mut rt: js.Rt, a: js.Args) -> u64 {
     UNDEF
 }
 /// A trusted click on `n` without a mouse, as pressing Enter on a button makes one.
-pub fn dispatch_click(mut rt: js.Rt, n: u32) -> bool { if rt.page.doc.is_disabled(n) { return false }; click_event(mut rt, n, "click", 0.0, 0.0, 0, 0, 0, true) }
+pub fn dispatch_click(mut rt: js.Rt, n: u32) -> bool needs { js.Cpu } { if rt.page.doc.is_disabled(n) { return false }; click_event_top(mut rt, n, "click", 0.0, 0.0, 0, 0, 0, true) }
 
 // ---- The mouse
 
@@ -331,7 +359,7 @@ pub fn element_at(mut rt: js.Rt, x: f64, y: f64) -> u32 { rt.page.refresh(); let
 fn set_hover(mut rt: js.Rt, n: u32) { if rt.page.doc.hover != n { rt.page.doc.hover = n } }
 
 /// Moves the pointer: `pointermove`, `mousemove`, and the over, out, enter and leave events when it changes elements.
-pub fn mouse_move(mut rt: js.Rt, x: f64, y: f64, mods: u32) {
+pub fn mouse_move(mut rt: js.Rt, x: f64, y: f64, mods: u32) needs { js.Cpu } {
     let to: u32 = element_at(mut rt, x, y)
     let old: u32 = if rt.page.web.over != 0 && rt.page.doc.has_flag(rt.page.web.over, dom.CONNECTED) { rt.page.web.over } else { 0 }
     let b: i32 = rt.page.web.buttons.to_i32()
@@ -349,20 +377,20 @@ pub fn mouse_move(mut rt: js.Rt, x: f64, y: f64, mods: u32) {
         while at != 0 { if rt.page.doc.is_element(at) && !(old != 0 && rt.page.doc.contains_shadow(at, old)) { came.push(at) }; at = rt.page.doc.up(at) }
         came.reverse()
         for (class, prefix) in [(W_POINTER_EVENT, "pointer"), (W_MOUSE_EVENT, "mouse")] {
-            mouse_event(mut rt, old, class, "${prefix}out", x, y, 0, b, mods, 0, to, all, true)
-            for n in left { mouse_event(mut rt, n, class, "${prefix}leave", x, y, 0, b, mods, 0, to, EV_COMPOSED, true) }
-            mouse_event(mut rt, to, class, "${prefix}over", x, y, 0, b, mods, 0, old, all, true)
-            for n in came { mouse_event(mut rt, n, class, "${prefix}enter", x, y, 0, b, mods, 0, old, EV_COMPOSED, true) }
+            mouse_event_top(mut rt, old, class, "${prefix}out", x, y, 0, b, mods, 0, to, all, true)
+            for n in left { mouse_event_top(mut rt, n, class, "${prefix}leave", x, y, 0, b, mods, 0, to, EV_COMPOSED, true) }
+            mouse_event_top(mut rt, to, class, "${prefix}over", x, y, 0, b, mods, 0, old, all, true)
+            for n in came { mouse_event_top(mut rt, n, class, "${prefix}enter", x, y, 0, b, mods, 0, old, EV_COMPOSED, true) }
         }
     }
-    mouse_event(mut rt, to, W_POINTER_EVENT, "pointermove", x, y, -1, b, mods, 0, 0, all, true)
-    mouse_event(mut rt, to, W_MOUSE_EVENT, "mousemove", x, y, 0, b, mods, 0, 0, all, true)
+    mouse_event_top(mut rt, to, W_POINTER_EVENT, "pointermove", x, y, -1, b, mods, 0, 0, all, true)
+    mouse_event_top(mut rt, to, W_MOUSE_EVENT, "mousemove", x, y, 0, b, mods, 0, 0, all, true)
     if rt.page.web.pressed != 0 && rt.page.web.drag_from != 0 { rt.page.unsupported("drag and drop by mouse"); rt.page.web.drag_from = 0 }
 }
 fn button_bit(button: u32) -> u32 { match button { 0 => 1, 1 => 4, 2 => 2, 3 => 8, _ => 16 } }
 
 /// Presses a button (0 left, 1 middle, 2 right) where the pointer is. `count` is 2 for the second press of a double click.
-pub fn mouse_down(mut rt: js.Rt, button: u32, mods: u32, count: u32) {
+pub fn mouse_down(mut rt: js.Rt, button: u32, mods: u32, count: u32) needs { js.Cpu } {
     let x: f64 = rt.page.web.mouse_x
     let y: f64 = rt.page.web.mouse_y
     let n: u32 = element_at(mut rt, x, y)
@@ -371,13 +399,13 @@ pub fn mouse_down(mut rt: js.Rt, button: u32, mods: u32, count: u32) {
     let all: u32 = EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED
     rt.page.web.pressed = n
     rt.page.doc.active = n
-    let go: bool = mouse_event(mut rt, n, W_POINTER_EVENT, "pointerdown", x, y, button.to_i32(), b, mods, 0, 0, all, true)
+    let go: bool = mouse_event_top(mut rt, n, W_POINTER_EVENT, "pointerdown", x, y, button.to_i32(), b, mods, 0, 0, all, true)
     // Open `auto` popovers close when the press is outside them.
     if go || true { let keep: u32 = n; light_dismiss(mut rt, keep) }
     if disabled_target(rt.page.doc, n) { return }
-    if !mouse_event(mut rt, n, W_MOUSE_EVENT, "mousedown", x, y, button.to_i32(), b, mods, count.to_i32(), 0, all, true) { if button == 2 { mouse_event(mut rt, n, W_POINTER_EVENT, "contextmenu", x, y, 2, b, mods, 0, 0, all, true) }; return }
+    if !mouse_event_top(mut rt, n, W_MOUSE_EVENT, "mousedown", x, y, button.to_i32(), b, mods, count.to_i32(), 0, all, true) { if button == 2 { mouse_event_top(mut rt, n, W_POINTER_EVENT, "contextmenu", x, y, 2, b, mods, 0, 0, all, true) }; return }
     if button == 0 { focus_by_mouse(mut rt, n, x, y, count) }
-    if button == 2 { mouse_event(mut rt, n, W_POINTER_EVENT, "contextmenu", x, y, 2, b, mods, 0, 0, all, true) }
+    if button == 2 { mouse_event_top(mut rt, n, W_POINTER_EVENT, "contextmenu", x, y, 2, b, mods, 0, 0, all, true) }
     if button == 0 && rt.page.doc.attr_named(n, "draggable") is .Some(v) { if v == "true" { rt.page.web.drag_from = n } }
 }
 /// Disabled form controls get no mouse events, neither does what is inside them.
@@ -386,7 +414,7 @@ fn disabled_target(d: dom.Doc, n: u32) -> bool {
     while at != 0 { if d.is_element(at) && d.is_listed(at) && !d.is_html(at, dom.names.FIELDSET) && d.is_disabled(at) { return true }; at = d.up(at) }
     false
 }
-fn light_dismiss(mut rt: js.Rt, n: u32) {
+fn light_dismiss(mut rt: js.Rt, n: u32) needs { js.Cpu } {
     if rt.page.web.top_layer.len() == 0 { return }
     // A press on the button that opened a popover is left to that button.
     let at: u32 = n
@@ -401,11 +429,11 @@ fn light_dismiss(mut rt: js.Rt, n: u32) {
         if x < r.x || y < r.y || x > r.x + r.w || y > r.y + r.h { cancel_dialog(mut rt, top, .None) }
     } }
 }
-fn focus_by_mouse(mut rt: js.Rt, n: u32, x: f64, y: f64, count: u32) {
+fn focus_by_mouse(mut rt: js.Rt, n: u32, x: f64, y: f64, count: u32) needs { js.Cpu } {
     let at: u32 = n
     rt.page.refresh_styles()
     while at != 0 && !(rt.page.doc.is_element(at) && can_focus(rt, at)) { at = rt.page.doc.up(at) }
-    if at == 0 { blur_node(mut rt) } else { focus_node(mut rt, at, false) }
+    if at == 0 { blur_node_top(mut rt) } else { focus_node_top(mut rt, at, false) }
     if at != 0 && rt.page.doc.is_text_control(at) {
         let end: u32 = dom.len16(rt.page.doc.value(at))
         if count >= 2 { rt.page.doc.set_selection(at, 0, end, false) } else { rt.page.doc.set_selection(at, end, end, false) }
@@ -426,7 +454,7 @@ fn focus_by_mouse(mut rt: js.Rt, n: u32, x: f64, y: f64, count: u32) {
     }
 }
 /// Releases a button: `click` follows when press and release share an element, then `dblclick`, or `auxclick`.
-pub fn mouse_up(mut rt: js.Rt, button: u32, mods: u32, count: u32) {
+pub fn mouse_up(mut rt: js.Rt, button: u32, mods: u32, count: u32) needs { js.Cpu } {
     let x: f64 = rt.page.web.mouse_x
     let y: f64 = rt.page.web.mouse_y
     let n: u32 = element_at(mut rt, x, y)
@@ -436,27 +464,27 @@ pub fn mouse_up(mut rt: js.Rt, button: u32, mods: u32, count: u32) {
     let from: u32 = rt.page.web.pressed
     rt.page.web.pressed = 0
     rt.page.web.drag_from = 0
-    mouse_event(mut rt, n, W_POINTER_EVENT, "pointerup", x, y, button.to_i32(), b, mods, 0, 0, all, true)
+    mouse_event_top(mut rt, n, W_POINTER_EVENT, "pointerup", x, y, button.to_i32(), b, mods, 0, 0, all, true)
     rt.page.doc.active = 0
     if disabled_target(rt.page.doc, n) { return }
-    mouse_event(mut rt, n, W_MOUSE_EVENT, "mouseup", x, y, button.to_i32(), b, mods, count.to_i32(), 0, all, true)
+    mouse_event_top(mut rt, n, W_MOUSE_EVENT, "mouseup", x, y, button.to_i32(), b, mods, count.to_i32(), 0, all, true)
     // The click goes to the nearest element that holds both ends.
     let to: u32 = n
     while to != 0 && !(from != 0 && rt.page.doc.is_element(to) && !(rt.page.doc.nodes[from].kind is .Free) && rt.page.doc.contains_shadow(to, from)) { to = rt.page.doc.up(to) }
     if to == 0 || rt.page.doc.nodes[to].kind is .Free { return }
-    if button != 0 { click_event(mut rt, to, "auxclick", x, y, button.to_i32(), mods, count.to_i32(), true); if button == 1 { return }; return }
-    click_event(mut rt, to, "click", x, y, 0, mods, count.to_i32(), true)
-    if count == 2 && !(rt.page.doc.nodes[to].kind is .Free) { let _: bool = mouse_event(mut rt, to, W_MOUSE_EVENT, "dblclick", x, y, 0, 0, mods, 2, 0, all, true) }
+    if button != 0 { click_event_top(mut rt, to, "auxclick", x, y, button.to_i32(), mods, count.to_i32(), true); if button == 1 { return }; return }
+    click_event_top(mut rt, to, "click", x, y, 0, mods, count.to_i32(), true)
+    if count == 2 && !(rt.page.doc.nodes[to].kind is .Free) { let _: bool = mouse_event_top(mut rt, to, W_MOUSE_EVENT, "dblclick", x, y, 0, 0, mods, 2, 0, all, true) }
 }
 /// Turns the wheel where the pointer is, and scrolls unless a listener prevents it.
-pub fn mouse_wheel(mut rt: js.Rt, dx: f64, dy: f64, mods: u32) {
+pub fn mouse_wheel(mut rt: js.Rt, dx: f64, dy: f64, mods: u32) needs { js.Cpu } {
     let n: u32 = element_at(mut rt, rt.page.web.mouse_x, rt.page.web.mouse_y)
     let mark: u64 = rt.root_mark()
     let e: u64 = new_event(mut rt, W_WHEEL_EVENT, "wheel", EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED)
     rt.root(e)
     for (name, v) in [("deltaX", js.num(dx)), ("deltaY", js.num(dy)), ("clientX", js.num(rt.page.web.mouse_x)), ("clientY", js.num(rt.page.web.mouse_y)), ("ctrlKey", js.bool(mods & MOD_CTRL != 0)), ("shiftKey", js.bool(mods & MOD_SHIFT != 0))] { set_field(mut rt, e, name, v) }
     let w: u64 = wrap(mut rt, n)
-    let go: bool = dispatch(mut rt, w, e)
+    let go: bool = dispatch_top(mut rt, w, e)
     rt.unroot_to(mark)
     if !go { return }
     rt.page.refresh()
@@ -479,7 +507,7 @@ pub fn mouse_wheel(mut rt: js.Rt, dx: f64, dy: f64, mods: u32) {
 
 /// Presses a key: `keydown` at the focused element, then what the key does. `key` is `a`, `Enter`, `ArrowLeft` and so
 /// on. Returns false when a listener prevented it.
-pub fn key_down(mut rt: js.Rt, key: str, code: str, mods: u32, repeat: bool) -> bool {
+pub fn key_down(mut rt: js.Rt, key: str, code: str, mods: u32, repeat: bool) -> bool needs { js.Cpu } {
     let n: u32 = key_target(rt)
     if !key_event(mut rt, n, "keydown", key, code, mods, repeat) { return false }
     let plain_mods: bool = mods & (MOD_CTRL | MOD_META | MOD_ALT) == 0
@@ -488,7 +516,7 @@ pub fn key_down(mut rt: js.Rt, key: str, code: str, mods: u32, repeat: bool) -> 
     key_action(mut rt, key, text, mods, plain_mods)
     true
 }
-pub fn key_up(mut rt: js.Rt, key: str, code: str, mods: u32) {
+pub fn key_up(mut rt: js.Rt, key: str, code: str, mods: u32) needs { js.Cpu } {
     let n: u32 = key_target(rt)
     let go: bool = key_event(mut rt, n, "keyup", key, code, mods, false)
     // Space clicks when it comes up.
@@ -513,7 +541,7 @@ fn key_number(key: str, code: str) -> i32 {
         }
     }
 }
-fn key_event(mut rt: js.Rt, n: u32, ty: str, key: str, code: str, mods: u32, repeat: bool) -> bool {
+fn key_event(mut rt: js.Rt, n: u32, ty: str, key: str, code: str, mods: u32, repeat: bool) -> bool needs { js.Cpu } {
     if n == 0 { return true }
     let mark: u64 = rt.root_mark()
     let e: u64 = new_event(mut rt, W_KEYBOARD_EVENT, ty, EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED)
@@ -528,24 +556,24 @@ fn key_event(mut rt: js.Rt, n: u32, ty: str, key: str, code: str, mods: u32, rep
     for (name, v) in [("view", g), ("repeat", js.bool(repeat)), ("keyCode", js.int(number)), ("charCode", js.int(if ty == "keypress" { number } else { 0 })), ("location", js.int(place)),
         ("ctrlKey", js.bool(mods & MOD_CTRL != 0)), ("shiftKey", js.bool(mods & MOD_SHIFT != 0)), ("altKey", js.bool(mods & MOD_ALT != 0)), ("metaKey", js.bool(mods & MOD_META != 0))] { set_field(mut rt, e, name, v) }
     let w: u64 = wrap(mut rt, n)
-    let ok: bool = dispatch(mut rt, w, e)
+    let ok: bool = dispatch_top(mut rt, w, e)
     rt.unroot_to(mark)
     ok
 }
-fn key_action(mut rt: js.Rt, key: str, text: str, mods: u32, plain_mods: bool) {
+fn key_action(mut rt: js.Rt, key: str, text: str, mods: u32, plain_mods: bool) needs { js.Cpu } {
     let n: u32 = key_target(rt)
     if n == 0 { return }
     let box: bool = rt.page.doc.is_text_control(n) && !rt.page.doc.is_disabled(n)
     let rich: bool = !box && editing_host(rt.page.doc, n) != 0
     let command: bool = mods & (MOD_CTRL | MOD_META) != 0
     match key {
-        "Tab" => { let to: u32 = next_tab_stop(mut rt, mods & MOD_SHIFT != 0); if to != 0 { focus_node(mut rt, to, true); if rt.page.doc.is_text_control(to) { let end: u32 = dom.len16(rt.page.doc.value(to)); rt.page.doc.set_selection(to, 0, end, false) }; reveal(mut rt, to, 1, 1) } else { blur_node(mut rt) } }
+        "Tab" => { let to: u32 = next_tab_stop(mut rt, mods & MOD_SHIFT != 0); if to != 0 { focus_node_top(mut rt, to, true); if rt.page.doc.is_text_control(to) { let end: u32 = dom.len16(rt.page.doc.value(to)); rt.page.doc.set_selection(to, 0, end, false) }; reveal(mut rt, to, 1, 1) } else { blur_node_top(mut rt) } }
         "Escape" => {
             let i: u64 = rt.page.web.top_layer.len()
             if i > 0 { let top: u32 = rt.page.web.top_layer[i - 1]; if is_modal(rt.page.doc, top) { if !(rt.page.doc.attr_named(top, "closedby") is .Some(v) && v == "none") { cancel_dialog(mut rt, top, .None) } } else if popover_kind(rt, top) != "manual" { switch_popover(mut rt, top, false) } }
         }
         "Enter" => {
-            if rt.page.doc.is_html(n, dom.names.TEXTAREA) || rich { if plain_mods { let _: bool = type_text(mut rt, "\n") } }
+            if rt.page.doc.is_html(n, dom.names.TEXTAREA) || rich { if plain_mods { let _: bool = type_text_top(mut rt, "\n") } }
             else if rt.page.doc.is_html(n, dom.names.INPUT) && !(rt.page.doc.input_type(n) is .Submit | .Button | .Reset | .Image | .File) {
                 commit_and_keep(mut rt, n)
                 let f: u32 = rt.page.doc.form_owner(n)
@@ -566,19 +594,19 @@ fn key_action(mut rt: js.Rt, key: str, text: str, mods: u32, plain_mods: bool) {
                 return
             }
             if text == "" || !plain_mods { return }
-            if box || rich { type_text(mut rt, text); return }
+            if box || rich { type_text_top(mut rt, text); return }
             if rt.page.doc.is_html(n, dom.names.SELECT) && text != " " { pick_by_letter(mut rt, n, text) }
         }
     }
 }
-fn commit_and_keep(mut rt: js.Rt, n: u32) { commit_text(mut rt, n) }
-fn pick_by_letter(mut rt: js.Rt, n: u32, text: str) {
+fn commit_and_keep(mut rt: js.Rt, n: u32) needs { js.Cpu } { commit_text_top(mut rt, n) }
+fn pick_by_letter(mut rt: js.Rt, n: u32, text: str) needs { js.Cpu } {
     let want: str = std.text.lower(text)
     let from: u32 = rt.page.doc.selected_option(n)
     let o: u32 = rt.page.doc.next_option(n, from)
     while o != 0 { if std.text.lower(rt.page.doc.option_text(o)).starts_with(want) && !rt.page.doc.is_disabled(o) { change_option(mut rt, n, o); return }; o = rt.page.doc.next_option(n, o) }
 }
-fn change_option(mut rt: js.Rt, n: u32, o: u32) {
+fn change_option(mut rt: js.Rt, n: u32, o: u32) needs { js.Cpu } {
     if rt.page.doc.is_selected(o) { return }
     rt.page.doc.set_selected(o, true)
     after_choice(mut rt, n)
@@ -591,13 +619,13 @@ fn after_choice(mut rt: js.Rt, n: u32) {
     let _: bool = fire_with(mut rt, w, "change", EV_BUBBLES)
 }
 /// Chooses these `<option>` nodes of a select, as a user does who opens it. Others are deselected.
-pub fn choose_options(mut rt: js.Rt, n: u32, options: Vec<u32>) {
+pub fn choose_options(mut rt: js.Rt, n: u32, options: Vec<u32>) needs { js.Cpu } {
     let many: bool = rt.page.doc.has_attr(n, dom.names.MULTIPLE)
     if many { let o: u32 = rt.page.doc.next_option(n, 0); while o != 0 { if rt.page.doc.is_selected(o) && !options.contains(o) { rt.page.doc.set_selected(o, false) }; o = rt.page.doc.next_option(n, o) } }
     for o in options { rt.page.doc.set_selected(o, true) }
     after_choice(mut rt, n)
 }
-fn arrow_key(mut rt: js.Rt, n: u32, key: str, mods: u32, box: bool) {
+fn arrow_key(mut rt: js.Rt, n: u32, key: str, mods: u32, box: bool) needs { js.Cpu } {
     let fwd: bool = key == "ArrowRight" || key == "ArrowDown"
     if rt.page.doc.is_html(n, dom.names.SELECT) {
         let all: Vec<u32> = collect_nodes(mut rt, L_OPTIONS, n, "")
@@ -609,7 +637,7 @@ fn arrow_key(mut rt: js.Rt, n: u32, key: str, mods: u32, box: bool) {
     }
     if rt.page.doc.is_input(n, .Radio) {
         let g: Vec<u32> = rt.page.doc.radio_group(n)
-        for i in 0..g.len() { if g[i] == n { let k: u64 = i; for _ in 0..g.len() { k = if fwd { (k + 1) % g.len() } else { (k + g.len() - 1) % g.len() }; if !rt.page.doc.is_disabled(g[k]) { break } }; let to: u32 = g[k]; if to != n { focus_node(mut rt, to, true); dispatch_click(mut rt, to) }; return } }
+        for i in 0..g.len() { if g[i] == n { let k: u64 = i; for _ in 0..g.len() { k = if fwd { (k + 1) % g.len() } else { (k + g.len() - 1) % g.len() }; if !rt.page.doc.is_disabled(g[k]) { break } }; let to: u32 = g[k]; if to != n { focus_node_top(mut rt, to, true); dispatch_click(mut rt, to) }; return } }
         return
     }
     if rt.page.doc.is_input(n, .Number) || rt.page.doc.is_input(n, .Range) {
@@ -648,7 +676,8 @@ fn line_end(v: str, at: u32, only: bool) -> u32 {
     len
 }
 
-fn input_event(mut rt: js.Rt, n: u32, ty: str, kind: str, data: Option<str>) -> bool {
+@inline
+fn input_event_by(mut rt: js.Rt, n: u32, ty: str, kind: str, data: Option<str>, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     let mark: u64 = rt.root_mark()
     let e: u64 = new_event(mut rt, W_INPUT_EVENT, ty, EV_BUBBLES | EV_COMPOSED | (if ty == "beforeinput" { EV_CANCELABLE } else { 0 }))
     rt.root(e)
@@ -657,34 +686,45 @@ fn input_event(mut rt: js.Rt, n: u32, ty: str, kind: str, data: Option<str>) -> 
     let d: u64 = str_or_null(mut rt, data)
     set_field(mut rt, e, "data", d)
     let w: u64 = wrap(mut rt, n)
-    let ok: bool = dispatch(mut rt, w, e)
+    let ok: bool = send(mut rt, w, e)
     rt.unroot_to(mark)
     ok
 }
+fn input_event(mut rt: js.Rt, n: u32, ty: str, kind: str, data: Option<str>) -> bool { input_event_by(mut rt, n, ty, kind, data, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `input_event` for the driver, with machine code for the listeners.
+fn input_event_top(mut rt: js.Rt, n: u32, ty: str, kind: str, data: Option<str>) -> bool needs { js.Cpu } { input_event_by(mut rt, n, ty, kind, data, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 /// Puts text where the caret is, with `beforeinput` and `input` but no key events, as an input method does.
-pub fn type_text(mut rt: js.Rt, s: str) -> bool { insert_as(mut rt, s, if s == "\n" { "insertLineBreak" } else { "insertText" }) }
-fn insert_as(mut rt: js.Rt, s: str, kind: str) -> bool {
+@inline
+fn type_text_by(mut rt: js.Rt, s: str, send: (mut js.Rt, u64, u64) -> bool) -> bool { insert_as_by(mut rt, s, if s == "\n" { "insertLineBreak" } else { "insertText" }, send) }
+pub fn type_text(mut rt: js.Rt, s: str) -> bool { type_text_by(mut rt, s, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `type_text` for the driver, with machine code for the listeners.
+pub fn type_text_top(mut rt: js.Rt, s: str) -> bool needs { js.Cpu } { type_text_by(mut rt, s, { rt, t, e => dispatch_top(mut rt, t, e) }) }
+@inline
+fn insert_as_by(mut rt: js.Rt, s: str, kind: str, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     let n: u32 = key_target(rt)
     if n == 0 { return false }
     if rt.page.doc.is_text_control(n) {
         if rt.page.doc.is_disabled(n) || rt.page.doc.has_attr(n, dom.names.READONLY) { return false }
         let data: Option<str> = if kind == "insertLineBreak" { .None } else { .Some(s.clone()) }
-        if !input_event(mut rt, n, "beforeinput", kind, data.clone()) || rt.page.doc.focus != n { return false }
+        if !input_event_by(mut rt, n, "beforeinput", kind, data.clone(), send) || rt.page.doc.focus != n { return false }
         rt.page.web.commit_node = n
         let put: str = rt.page.doc.type_text(n, s)
         note_pattern(mut rt, n)
         touched(mut rt)
-        if put != "" || s == "" { input_event(mut rt, n, "input", kind, data) }
+        if put != "" || s == "" { input_event_by(mut rt, n, "input", kind, data, send) }
         return true
     }
     let host: u32 = editing_host(rt.page.doc, n)
     if host == 0 { return false }
     let real: str = if s == "\n" { "insertParagraph" } else { kind.clone() }
-    if !input_event(mut rt, host, "beforeinput", real, if s == "\n" { .None } else { .Some(s.clone()) }) { return false }
+    if !input_event_by(mut rt, host, "beforeinput", real, if s == "\n" { .None } else { .Some(s.clone()) }, send) { return false }
     edit_rich(mut rt, host, s)
-    input_event(mut rt, host, "input", real, if s == "\n" { .None } else { .Some(s.clone()) })
+    input_event_by(mut rt, host, "input", real, if s == "\n" { .None } else { .Some(s.clone()) }, send)
     true
 }
+fn insert_as(mut rt: js.Rt, s: str, kind: str) -> bool { insert_as_by(mut rt, s, kind, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `insert_as` for the driver, with machine code for the listeners.
+fn insert_as_top(mut rt: js.Rt, s: str, kind: str) -> bool needs { js.Cpu } { insert_as_by(mut rt, s, kind, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 fn delete_text(mut rt: js.Rt, n: u32, back: bool, far: bool) {
     let kind: str = if back { if far { "deleteWordBackward" } else { "deleteContentBackward" } } else if far { "deleteWordForward" } else { "deleteContentForward" }
     if rt.page.doc.is_text_control(n) {
@@ -706,27 +746,31 @@ fn delete_text(mut rt: js.Rt, n: u32, back: bool, far: bool) {
     let _: bool = input_event(mut rt, host, "input", kind, .None)
 }
 /// Replaces the whole value of a control as a tool does that fills in forms: focus, one `input`, and `change`.
-pub fn fill(mut rt: js.Rt, n: u32, value: str) -> bool {
-    if !focus_node(mut rt, n, true) { return false }
+@inline
+fn fill_by(mut rt: js.Rt, n: u32, value: str, send: (mut js.Rt, u64, u64) -> bool) -> bool {
+    if !focus_node_by(mut rt, n, true, send) { return false }
     if rt.page.doc.is_text_control(n) {
         if rt.page.doc.has_attr(n, dom.names.READONLY) { return false }
         let end: u32 = dom.len16(rt.page.doc.value(n))
         rt.page.doc.set_selection(n, 0, end, false)
         if value == "" { if end > 0 { delete_text(mut rt, n, true, false) }; return true }
-        return insert_as(mut rt, value, "insertText")
+        return insert_as_by(mut rt, value, "insertText", send)
     }
     let host: u32 = editing_host(rt.page.doc, n)
-    if host != 0 { let k: u32 = rt.page.doc.child_count(host); select_points(mut rt, host, 0, host, k); if value == "" { delete_text(mut rt, n, true, false); return true }; return insert_as(mut rt, value, "insertText") }
+    if host != 0 { let k: u32 = rt.page.doc.child_count(host); select_points(mut rt, host, 0, host, k); if value == "" { delete_text(mut rt, n, true, false); return true }; return insert_as_by(mut rt, value, "insertText", send) }
     // Dates, colors, ranges.
     rt.page.doc.set_typed_value(n, value)
     after_choice(mut rt, n)
     rt.page.web.focus_value = rt.page.doc.value(n)
     true
 }
+pub fn fill(mut rt: js.Rt, n: u32, value: str) -> bool { fill_by(mut rt, n, value, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `fill` for the driver, with machine code for the listeners.
+pub fn fill_top(mut rt: js.Rt, n: u32, value: str) -> bool needs { js.Cpu } { fill_by(mut rt, n, value, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 
 // ---- Clipboard
 
-fn clip_event(mut rt: js.Rt, ty: str, text: str) -> (bool, str) {
+fn clip_event(mut rt: js.Rt, ty: str, text: str) -> (bool, str) needs { js.Cpu } {
     let mark: u64 = rt.root_mark()
     let e: u64 = new_event(mut rt, W_CLIPBOARD_EVENT, ty, EV_BUBBLES | EV_CANCELABLE | EV_COMPOSED)
     rt.root(e)
@@ -736,12 +780,12 @@ fn clip_event(mut rt: js.Rt, ty: str, text: str) -> (bool, str) {
     set_field(mut rt, e, "clipboardData", t)
     let n: u32 = key_target(rt)
     let w: u64 = wrap(mut rt, n)
-    let ok: bool = dispatch(mut rt, w, e)
+    let ok: bool = dispatch_top(mut rt, w, e)
     let s: str = transfer_get(mut rt, t, "text/plain")
     rt.unroot_to(mark)
     (ok, s)
 }
-fn copy_text(mut rt: js.Rt, ty: str) {
+fn copy_text(mut rt: js.Rt, ty: str) needs { js.Cpu } {
     let t: str = selected_text(rt)
     let (go, custom) = clip_event(mut rt, ty, "")
     if !go { rt.page.clipboard = custom; return }
@@ -750,10 +794,10 @@ fn copy_text(mut rt: js.Rt, ty: str) {
     if ty == "cut" { let n: u32 = key_target(rt); delete_text(mut rt, n, true, false) }
 }
 /// Pastes `Page.clipboard` at the caret.
-pub fn paste_text(mut rt: js.Rt) {
+pub fn paste_text(mut rt: js.Rt) needs { js.Cpu } {
     let t: str = rt.page.clipboard.clone()
     let (go, _) = clip_event(mut rt, "paste", t)
-    if go && t != "" { let _: bool = insert_as(mut rt, t, "insertFromPaste") }
+    if go && t != "" { let _: bool = insert_as_top(mut rt, t, "insertFromPaste") }
 }
 /// The selected text, in the focused text box or in the page.
 pub fn selected_text(rt: js.Rt) -> str {

@@ -1,5 +1,6 @@
 Package {
     name: "js"
     caps: []
+    ffi: Ffi { symbols: ["mmap", "munmap", "pthread_jit_write_protect_np", "sys_icache_invalidate", "memcpy", "@indirect"] }
     deps: [Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "jslib" }]
 }

@@ -194,7 +194,7 @@ fn Rt.compile(mut rt: Rt, id: u32) -> bool {
     rt.wake(unit)
     let u: Unit = std.mem.replace(mut rt.units[unit], Unit { ast: js.ast.Ast {}, src: "", url: "" })
     let c: Fc = Fc { fnode: rt.fns[id].node, id }
-    // Two header words: how many registers must start undefined, then the frame's shape.
+    // Two header words: how many registers must start undefined and the code's length, then the frame's shape.
     rt.code.push(0)
     rt.code.push(0)
     let code: u64 = rt.code.len()
@@ -207,7 +207,7 @@ fn Rt.compile(mut rt: Rt, id: u32) -> bool {
     f.code = code.to_u32()
     f.nregs = c.max + 1        // the last one takes the arguments, see FN_ARGS
     if f.nregs > 0xFFFF { c.unsupported = "a function this large" }
-    rt.code[code - 2] = c.locals.to_u64()
+    rt.code[code - 2] = c.locals.to_u64() | ((rt.code.len() - code) << 32)
     rt.code[code - 1] = f.nregs.to_u64() | (f.nparams.to_u64() << 16) | ((f.flags & 0xFFFF).to_u64() << 32) | (c.locals.to_u64() << 48)
     f.handlers = h.to_u32()
     f.nhandlers = c.handlers.len().to_u32()

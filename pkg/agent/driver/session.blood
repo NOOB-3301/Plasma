@@ -2,8 +2,8 @@
 namespace agent.driver
 
 /// Runs a script and answers its result in words, promises awaited.
-pub fn Browser.eval(mut b: Browser, i: u64, code: str) -> Result<str, str> needs { Io } {
-    let rt_v = b.tabs[i].rt.run_script(code, "eval")
+pub fn Browser.eval(mut b: Browser, i: u64, code: str) -> Result<str, str> needs { Io, js.Cpu } {
+    let rt_v = b.tabs[i].rt.run_script_top(code, "eval")
     if rt_v == js.EXC { let e = b.tabs[i].rt.take_exc(); return .Err(b.tabs[i].rt.error_text(e)) }
     let h = b.tabs[i].rt.persist(rt_v)
     b.after_script(i)
@@ -34,7 +34,7 @@ fn show_value(mut rt: js.Rt, v: u64) -> str {
     if js.is_str(s) { rt.to_utf8(s) } else { rt.describe(v) }
 }
 
-pub fn Browser.apply_settings(mut b: Browser) needs { Io } {
+pub fn Browser.apply_settings(mut b: Browser) needs { Io, js.Cpu } {
     for i in 0..b.tabs.len() {
         b.tabs[i].rt.page.env.width = b.settings.width
         b.tabs[i].rt.page.env.height = b.settings.height
@@ -46,7 +46,7 @@ pub fn Browser.apply_settings(mut b: Browser) needs { Io } {
 }
 
 /// Everything back to how a new browser is.
-pub fn Browser.reset(mut b: Browser) needs { Io } {
+pub fn Browser.reset(mut b: Browser) needs { Io, js.Cpu } {
     for i in 0..b.tabs.len() { b.tabs[i].closed = true }
     b.at = 0
     b.drop_closed()

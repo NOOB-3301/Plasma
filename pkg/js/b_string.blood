@@ -24,7 +24,7 @@ fn string_init(mut rt: Rt, c: u64, p: u64) {
     rt.members(p, [
         .{ name: "anchor", f: string_anchor, len: 1 }, .{ name: "at", f: string_at, len: 1 }, .{ name: "big", f: string_big },
         .{ name: "blink", f: string_blink }, .{ name: "bold", f: string_bold }, .{ name: "charAt", f: string_char_at, len: 1 },
-        .{ name: "charCodeAt", f: string_char_code_at, len: 1 }, .{ name: "codePointAt", f: string_code_point_at, len: 1 },
+        .{ name: "charCodeAt", f: string_char_code_at, len: 1, quick: QUICK_CHAR_CODE }, .{ name: "codePointAt", f: string_code_point_at, len: 1 },
         .{ name: "concat", f: string_concat, len: 1 }, .{ name: "endsWith", f: string_ends_with, len: 1 },
         .{ name: "fontcolor", f: string_fontcolor, len: 1 }, .{ name: "fontsize", f: string_fontsize, len: 1 }, .{ name: "fixed", f: string_fixed },
         .{ name: "includes", f: string_includes, len: 1 }, .{ name: "indexOf", f: string_index_of, len: 1 }, .{ name: "italics", f: string_italics },

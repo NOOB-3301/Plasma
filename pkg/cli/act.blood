@@ -1,7 +1,7 @@
 /// `do`: actions, one after another, and what they changed.
 namespace plasma
 
-fn Session.actions(mut s: Session, args: Vec<str>) -> Answer needs { Io } {
+fn Session.actions(mut s: Session, args: Vec<str>) -> Answer needs { Io, js.Cpu } {
     let groups: Vec<Vec<str>> = [[]]
     for a in args { if a == "--then" { groups.push([]) } else { let k = groups.len() - 1; groups[k].push(a.clone()) } }
     if groups[0].len() == 0 { return usage("do") }
@@ -43,7 +43,7 @@ fn shown_target(l: Line) -> str {
 }
 
 /// Goes to a tab that the last action opened.
-fn Session.follow_tabs(mut s: Session) needs { Io } {
+fn Session.follow_tabs(mut s: Session) needs { Io, js.Cpu } {
     let here = s.b.tabs[s.b.at].id
     let any = false
     for t in s.b.tabs { if t.closed { any = true } }
@@ -83,7 +83,7 @@ fn Session.changes(mut s: Session, acted: u32) -> str {
 }
 
 /// Finds the target of an action. On the way through `a > b`, a control `a` is clicked first.
-fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32, str> needs { Io } {
+fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32, str> needs { Io, js.Cpu } {
     let steps = agent.parse_target(words)
     if steps.len() == 0 { return .Err("usage: name a target: e4, r3.Actions, button \"Save\", a label or visible text") }
     let scope: u32 = 0
@@ -122,7 +122,7 @@ fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32,
 fn no_note(r: Result<(), str>) -> Result<str, str> { match r { .Ok(_) => .Ok(""), .Err(e) => .Err(e.clone()) } }
 
 /// One action. The text of `.Ok` is a remark.
-fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> needs { Io } {
+fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> needs { Io, js.Cpu } {
     let w = l.words
     let rest = w.slice(1, w.len())
     let i = s.i()

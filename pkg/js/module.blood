@@ -313,7 +313,7 @@ fn Rt.decl_closure(mut rt: Rt, unit: u32, f: u32, env: u64) -> u64 {
 // ---- Evaluation, after the specification's cyclic module algorithm
 
 /// Links and runs a module graph. Answers a promise for its completion; `EXC` when linking failed.
-pub fn Rt.evaluate_module(mut rt: Rt, m0: u32) -> u64 {
+pub fn Rt.evaluate_module(mut rt: Rt, m0: u32) -> u64 needs { Cpu } {
     let m: u32 = m0
     if !rt.link_module(m) { return EXC }
     if rt.modules[m].status >= MS_ASYNC && !rt.modules[m].synthetic { m = rt.modules[m].cycle }
@@ -335,7 +335,7 @@ pub fn Rt.evaluate_module(mut rt: Rt, m0: u32) -> u64 {
     p
 }
 
-fn Rt.evaluate_inner(mut rt: Rt, m: u32, mut stack: Vec<u32>, mut next: u32) -> bool {
+fn Rt.evaluate_inner(mut rt: Rt, m: u32, mut stack: Vec<u32>, mut next: u32) -> bool needs { Cpu } {
     let st: u32 = rt.modules[m].status
     if st == MS_ASYNC || st == MS_DONE {
         if rt.modules[m].failed { rt.exc = rt.modules[m].values[MV_ERROR]; return false }
@@ -372,7 +372,7 @@ fn Rt.evaluate_inner(mut rt: Rt, m: u32, mut stack: Vec<u32>, mut next: u32) -> 
         if rt.modules[m].pending == 0 { rt.run_async_module(m) }
     } else {
         let f: u64 = rt.modules[m].values[MV_BODY]
-        if rt.call(f, UNDEF, []) == EXC { return false }
+        if rt.call_top(f, UNDEF, []) == EXC { return false }
     }
     if rt.modules[m].low == rt.modules[m].index {
         while true {
@@ -485,7 +485,7 @@ fn Rt.import_kind(mut rt: Rt, o: u64) -> Option<str> {
 }
 
 /// Completes an `import()`: evaluates `m`, whose graph is loaded, and settles the promise the script holds.
-pub fn Rt.finish_import(mut rt: Rt, ticket: u32, m: u32) {
+pub fn Rt.finish_import(mut rt: Rt, ticket: u32, m: u32) needs { Cpu } {
     let p: u64 = rt.held_value(ticket)
     let done: u64 = rt.evaluate_module(m)
     rt.release(ticket)

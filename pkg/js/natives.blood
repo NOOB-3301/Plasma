@@ -18,6 +18,8 @@ pub struct Member {
     pub f: fn(mut Rt, Args) -> u64
     pub len: u32 = 0
     pub kind: u8 = 0
+    /// Which piece of the shared machine code does the same: QUICK_*, 0 = none.
+    quick: u8 = 0
 }
 
 /// A class the runtime can make when first needed.
@@ -117,7 +119,7 @@ pub fn Rt.members(mut rt: Rt, o: u64, list: [Member]) {
     for m in list {
         let k: u32 = rt.member_key(m.name)
         let kind: u8 = m.kind & 3
-        rt.natives.push(NativeInfo { f: m.f, name: k, len: m.len, prefix: kind })
+        rt.natives.push(NativeInfo { f: m.f, name: k, len: m.len, prefix: kind, quick: m.quick })
         let mark: u64 = LAZY0 | LAZY_FN | (rt.natives.len() - 1)
         let e: u32 = if m.kind >= 4 { E } else { 0 }
         if kind == METHOD { rt.def(o, k, mark, WC | e); continue }
@@ -330,19 +332,30 @@ pub fn Rt.node_wrapper(mut rt: Rt, node: u32, class: u32, tag: u32) -> u64 {
 /// instead of the caller, and when no script is running below, the queued promise jobs run afterwards.
 /// Answers what the callback returned, UNDEF when it threw.
 pub fn Rt.callback_call(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 {
-    let mark: u64 = rt.root_mark()
     let v: u64 = rt.call(f, this, args)
-    if v == EXC {
-        v = UNDEF
-        if !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
-    }
-    if rt.depth == 0 {
-        rt.root(v)
-        rt.run_jobs()
-        rt.unroot_to(mark)
-    }
+    v = rt.called_back(v)
+    if rt.depth == 0 { let mark: u64 = rt.root_mark(); rt.root(v); rt.run_jobs(); rt.unroot_to(mark) }
     v
 }
+
+/// The same from the event loop, with machine code.
+pub fn Rt.callback_top(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 needs { Cpu } {
+    let v: u64 = rt.call_top(f, this, args)
+    v = rt.called_back(v)
+    if rt.depth == 0 { let mark: u64 = rt.root_mark(); rt.root(v); rt.run_jobs_top(); rt.unroot_to(mark) }
+    v
+}
+
+fn Rt.called_back(mut rt: Rt, v: u64) -> u64 {
+    if v != EXC { return v }
+    if !rt.stopped { let e: u64 = rt.take_exc(); rt.report_error(e) }
+    UNDEF
+}
+
+/// The number of the native made by `closure` under `name`, 0 when there is none yet.
+pub fn Rt.named_native(rt: Rt, name: str) -> u32 { if rt.native_ids.get_view_str(name) is .Some(i) { i } else { 0 } }
+/// Value 0 or 1 that the function `f`, made by `closure`, carries.
+pub fn Rt.captured(rt: Rt, f: u64, i: u64) -> u64 { rt.heap[ref_of(f) + 3 + i] }
 
 /// The prototype for iterators of a host class, `Headers Iterator` and the like, with their `next`. Make one per
 /// class, keep it with `persist`, and pass it to `host_iter`.

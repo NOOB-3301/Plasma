@@ -1,10 +1,12 @@
 Package {
     name: "cli"
+    // `main` and the tests provide `js.Cpu`, which runs the machine code that `js` makes.
+    ffi: Ffi { symbols: ["@indirect"] }
     entry: "plasma.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty]
     deps: [
         Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Net, .Random] }
         Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Random] }
-        Dep { name: "netbase" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "layout" }, Dep { name: "raster" }, Dep { name: "js" }, Dep { name: "web" }
+        Dep { name: "netbase" }, Dep { name: "page" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "layout" }, Dep { name: "raster" }, Dep { name: "js", allow_ffi: true }, Dep { name: "web", allow_ffi: true }
     ]
 }

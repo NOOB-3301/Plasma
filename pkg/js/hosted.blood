@@ -1,0 +1,72 @@
+/// Built-ins whose loops are written in JavaScript: those that call a script's function for each element.
+///
+/// A native that calls back starts a second `run` for each call, and never one with machine code. A loop in JavaScript
+/// has neither cost, so natives hand over to these with `Rt.tail`, once the engine has machine code at all.
+///
+/// In their source `f.call(t, ..)` calls `f` whatever `Function.prototype.call` is now, and `r.push(v)` and `r.skip()`
+/// add an element or a gap to an array that no script has seen.
+namespace js
+
+const HOSTED_FOR_EACH: u64 = 0
+const HOSTED_MAP: u64 = 1
+const HOSTED_FILTER: u64 = 2
+const HOSTED_SOME: u64 = 3
+const HOSTED_EVERY: u64 = 4
+const HOSTED_FIND: u64 = 5
+const HOSTED_FIND_INDEX: u64 = 6
+const HOSTED_REDUCE: u64 = 7
+const HOSTED_SORT: u64 = 8
+const HOSTED_COUNT: u64 = 9
+
+const HOSTED: [str; 9] = [
+    "(function (a, n, f, t) { for (let i = 0; i < n; i++) { const v = a[i]; if (v !== undefined || i in a) f.call(t, v, i, a); } })",
+    "(function (a, n, f, t, r) { for (let i = 0; i < n; i++) { const v = a[i]; if (v !== undefined || i in a) r.push(f.call(t, v, i, a)); else r.skip(); } return r; })",
+    "(function (a, n, f, t, r) { for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== undefined || i in a) && f.call(t, v, i, a)) r.push(v); } return r; })",
+    "(function (a, n, f, t) { for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== undefined || i in a) && f.call(t, v, i, a)) return true; } return false; })",
+    "(function (a, n, f, t) { for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== undefined || i in a) && !f.call(t, v, i, a)) return false; } return true; })",
+    "(function (a, n, f, t) { for (let i = 0; i < n; i++) { const v = a[i]; if (f.call(t, v, i, a)) return v; } })",
+    "(function (a, n, f, t) { for (let i = 0; i < n; i++) if (f.call(t, a[i], i, a)) return i; return -1; })",
+    "(function (a, n, f, x, i) { for (; i < n; i++) { const v = a[i]; if (v !== undefined || i in a) x = f.call(undefined, x, v, i, a); } return x; })",
+    // v: the n values to sort, w: as many again, for the merges. `done` writes them back.
+    "(function (v, w, n, f, done, o, len) {
+        for (let s = 0; s < n; s += 8) {
+            const e = s + 8 < n ? s + 8 : n;
+            for (let i = s + 1; i < e; i++) {
+                const x = v[i];
+                let j = i;
+                while (j > s) { const y = v[j - 1]; if (!(+f.call(undefined, y, x) > 0)) break; v[j--] = y; }
+                v[j] = x;
+            }
+        }
+        for (let width = 8; width < n; width *= 2) {
+            for (let lo = 0; lo < n; lo += width * 2) {
+                const mid = lo + width < n ? lo + width : n, hi = mid + width < n ? mid + width : n;
+                let i = lo, j = mid, k = lo;
+                while (i < mid && j < hi) { const x = v[i], y = v[j]; if (+f.call(undefined, x, y) > 0) { w[k++] = y; j++; } else { w[k++] = x; i++; } }
+                while (i < mid) w[k++] = v[i++];
+                while (j < hi) w[k++] = v[j++];
+            }
+            const x = v; v = w; w = x;
+        }
+        return done.call(o, v, n, len);
+    })",
+]
+
+/// Should a native hand over? Without machine code around, its own loop is faster.
+@inline
+fn Rt.hosts(rt: Rt) -> bool { rt.jit.live && rt.jit.block != 0 }
+
+/// Built-in `i` as a function, compiled on first use. EXC when that failed.
+fn Rt.hosted_fn(mut rt: Rt, i: u64) -> u64 {
+    if rt.hosted.len() == 0 { rt.hosted = Vec.filled(HOSTED_COUNT, UNDEF) }
+    if rt.hosted[i] != UNDEF { return rt.hosted[i] }
+    let f: u64 = rt.compile_builtin(HOSTED[i])
+    if f != EXC { rt.hosted[i] = rt.persist_value(f) }
+    f
+}
+
+/// Ends a native with built-in `i`. Nothing of the script's has run since its arguments were checked.
+fn Rt.host(mut rt: Rt, i: u64, args: [u64]) -> u64 {
+    let f: u64 = rt.hosted_fn(i)
+    if f == EXC { EXC } else { rt.tail(f, UNDEF, args) }
+}

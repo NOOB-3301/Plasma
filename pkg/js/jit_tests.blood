@@ -1,0 +1,75 @@
+namespace js
+
+fn words(f: fn(mut Asm) -> ()) -> Vec<u32> { let s = Asm {}; f(mut s); s.w }
+
+test "instructions are encoded as the architecture manual says" {
+    assert words({ mut s => s.ldr(1, 7, 16) }) == [0xF94008E1]
+    assert words({ mut s => s.ldr(1, 7, -8) }) == [0xF85F80E1]
+    assert words({ mut s => s.ldp(12, 13, 7, -32) }) == [0xA97E34EC]
+    assert words({ mut s => s.lsr(13, 12, 32) }) == [0xD360FD8D]
+    assert words({ mut s => s.lsl(13, 12, 29) }) == [0xD363898D]
+    assert words({ mut s => s.bits(14, 13, 32, 8) }) == [0xD3609DAE]
+    assert words({ mut s => s.tst(13, 51, 1) }) == [0xF24D01BF]
+    assert words({ mut s => s.tst(13, 48, 8) }) == [0xF2501DBF]
+    assert words({ mut s => s.addi(3, 4, 0x12345) }) == [0x91404883, 0x910D1463]
+    assert words({ mut s => s.imm(8, INT0) }) == [0xD2FFFF28]
+    assert words({ mut s => s.imm(5, 0) }) == [0xD2E00005]
+    assert words({ mut s => s.cset(3, LT) }) == [0x9A9FA7E3]
+}
+
+/// What `ev` gives, with machine code from the first call on, collecting all the time when `gc` is set.
+fn ev_machine(src: str, gc: bool) -> str needs { Cpu } {
+    let rt: Rt = fresh()
+    rt.jit.warm = 1
+    if gc { rt.gc_always = true; rt.poll = 1 }
+    defer rt.drop_machine_code()
+    let v: u64 = rt.run_script_top(src, "t.js")
+    rt.root(v)
+    rt.run_jobs_top()
+    if v == EXC { let e: u64 = rt.take_exc(); return first_line(rt.error_text(e)) }
+    let o: u64 = rt.get_named(OBJ0 | rt.global, "out")
+    let s: u64 = rt.to_str(if o != UNDEF { o } else { v })
+    rt.to_utf8(s)
+}
+
+/// Each script runs a function often enough to be compiled, and again when its sites have met other things.
+const SCRIPTS: [str; 12] = [
+    "const vs = [0, -0, 7, -7, 2147483647, 0.5, NaN, Infinity, '', 'a', '12', true, null, undefined, [], {}]; const t = (x) => Object.is(x, -0) ? '-0' : String(x); const f = (a, b) => [-a, ~a, a | 0, a >>> 0, a % b, a / b, a * b, a - b, a + b, a < b, a == b, a === b, typeof a, a ? 1 : 0].map(t).join(); let r = ''; for (let k = 0; k < 3; k++) { r = ''; for (const a of vs) for (const b of vs) r += f(a, b) + ';'; } r",
+    "class A { #n = 0; x = 1; get v() { return this.#n } set v(n) { this.#n = n + this.x } m() { return 'A' } } class B extends A { constructor(...r) { super(); this.k = r.length } m() { return super.m() + 'B' } get v() { return super.v * 2 } set v(n) { super.v = n } } let s = ''; for (let i = 0; i < 40; i++) { const b = new B(i, i); b.v = i; s = [b.v, b.m(), b.k, b instanceof A, Object.keys(b)].join() } s",
+    "const o = (i) => i % 3 ? { a: i, b: 2 } : { b: i, a: 1, c: 0 }; let s = 0; for (let i = 0; i < 90; i++) { const x = o(i); x['d' + i % 5] = i; x.b += x.a; s += x.b + ('c' in x ? 1 : 0) + (x.hasOwnProperty('d1') ? 1 : 0) } s",
+    "const f = (a, b = a, ...c) => [a, b, c.length, c[0]].join(); function g() { return arguments.length + ':' + arguments[1] } let s; for (let i = 0; i < 30; i++) s = [f(), f(1), f(1, 2, 3), f(1, 2, 3, 4, 5, 6, 7, 8, 9), g(), g(1, i), g.call(0, 5, 6), g.apply(0, [7, 8]), g.bind(0, 9)(1)].join('|'); s",
+    "const a = [5, , undefined, 3, 1]; let s; for (let i = 0; i < 30; i++) s = [a.map((x) => x * 2), a.filter((x) => x > 1), a.some((x) => x == 3), a.every((x) => x), a.find((x) => x < 4), a.findIndex((x) => x == 1), a.reduce((p, x) => p + '-' + x), a.slice().sort((x, y) => x - y), a.map((x) => x).length].join('|'); s",
+    "const c = Function.prototype.call; Function.prototype.call = () => { throw 1 }; let s; for (let i = 0; i < 30; i++) s = [1, 2].map((x) => x + 1).join(); Function.prototype.call = c; s",
+    "const b = new ArrayBuffer(16, { maxByteLength: 64 }), t = new Int16Array(b), v = new Uint8Array(b, 2, 4); let s = ''; for (let i = 0; i < 60; i++) { t[i % 9] = i * 1000.7; s += t[i % 9] + ',' + v[i % 5] + ' '; if (i == 30) b.resize(4); if (i == 45) b.resize(64) } s",
+    "const m = new Map(), q = new Set(); let s = 0; for (let i = 0; i < 99; i++) { m.set('k' + i % 7, i); m.set(i % 5, i); q.add(i % 3 + 0.5); s += m.get('k' + i % 9) || 0; s += m.has(i % 6) + q.has(i % 4 - 0.5) } s",
+    "let s = ''; const f = (x) => { switch (x) { case 'a': return 1; case 'b': return 2; case 3: return 'n' } return x.charCodeAt?.(0) + x[1] }; for (let i = 0; i < 60; i++) s = ['a', 'b', 3, 'xyz', '\\u{1F600}', 'x' + i % 2].map(f).join(); s",
+    "const f = (n) => { try { if (n % 3 == 0) throw new RangeError('r' + n); return n } catch (e) { return e.message } finally { k++ } }; var k = 0; let s = ''; for (let i = 0; i < 50; i++) s += f(i); s + k",
+    "var out; (async () => { let s = 0; const w = async (x) => { await null; if (x % 4 == 0) throw x; return x }; for (let i = 0; i < 60; i++) try { s += await w(i) } catch (e) { s -= e } function* g(n) { for (let i = 0; i < n; i++) yield i } for (const x of g(50)) s += x; out = s })()",
+    "function f(n) { return n ? f(n - 1) + 1 : 0 } let s = f(3000); function g() { return g() + 1 } try { g() } catch (e) { s += e.message } s",
+]
+
+test "machine code does what the interpreter does" {
+    provide { std.Unsafe, Cpu } {
+        for i in 0..SCRIPTS.len() {
+            let want: str = ev(SCRIPTS[i])
+            assert ev_machine(SCRIPTS[i], false) == want
+            // The first and the last make too many calls to collect at each.
+            if i != 0 && i != SCRIPTS.len() - 1 { assert ev_machine(SCRIPTS[i], true) == want }
+        }
+    }
+}
+
+test "a page that does little gets no machine code, and a dropped engine's code comes back when it runs on" {
+    provide { std.Unsafe, Cpu } {
+        let rt: Rt = fresh()
+        let src: str = "var f = (n) => { let s = 0; for (let i = 0; i < n; i++) s += i; return s }; f(20000)"
+        rt.run_script_top(src, "t.js")
+        assert rt.jit.block == 0
+        rt.run_script_top("f(400000)", "t.js")
+        if std.os.target() is .MacOs { assert rt.jit.block != 0 }
+        rt.drop_machine_code()
+        assert rt.jit.block == 0
+        assert rt.run_script_top("f(400000)", "t.js") == num(79999800000.0)
+        rt.drop_machine_code()
+    }
+}

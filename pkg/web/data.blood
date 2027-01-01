@@ -414,7 +414,7 @@ fn st_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
 fn st_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { if rt.is_symbol_key(k) { return ABSENT }; let name: str = rt.key_text(k); let w: u32 = rt.host_payload(js.OBJ0 | o); st_drop(mut rt, w, name); TRUE }
 fn st_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { for s in st_names(rt, rt.host_payload(js.OBJ0 | o)) { let k: u64 = rt.str(s); out.push(rt.to_key(k)) } }
 /// Another tab changed localStorage: the driver has put the values in `Page.local`; this tells the scripts.
-pub fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) {
+pub fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) needs { js.Cpu } {
     let e: u64 = new_event(mut rt, W_STORAGE_EVENT, "storage", 0)
     rt.root(e)
     for (n, v) in [("key", key.clone()), ("oldValue", old.clone()), ("newValue", new.clone())] { let x: u64 = str_or_null(mut rt, v); set_field(mut rt, e, n, x) }
@@ -423,7 +423,7 @@ pub fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option
     let s: u64 = storage_object(mut rt, 0)
     if s != EXC { set_field(mut rt, e, "storageArea", s) } else { rt.exc = UNDEF }
     let g: u64 = window_of(rt)
-    let _: bool = dispatch(mut rt, g, e)
+    let _: bool = dispatch_top(mut rt, g, e)
 }
 
 // ---- performance

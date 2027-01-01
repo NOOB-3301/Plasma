@@ -1,0 +1,252 @@
+/// The pieces of a compiled function that lie behind its main line: for operands that are less usual, but not so rare
+/// that the interpreter should run the instruction.
+namespace js
+
+/// A piece of code out of the main line.
+@derive(Copy)
+struct Cold {
+    kind: u32
+    w: u64          // the instruction
+    pc: u64         // the place after it
+    from: u32       // label of the piece
+    back: u32       // label to go on at
+    slow: u32
+    key: u32 = 0
+    yes: u32 = 0
+    no: u32 = 0
+}
+const COLD_ARITH: u32 = 0
+const COLD_JCMP: u32 = 1
+const COLD_CMP: u32 = 2
+const COLD_STRICT: u32 = 3
+const COLD_TRUTHY: u32 = 4
+const COLD_STRLEN: u32 = 5
+const COLD_LOOSE: u32 = 6
+const COLD_NAME: u32 = 7        // the shared cache, for a name; 12 and 13 as its routine wants them
+const COLD_KEYED: u32 = 8       // ... for the string in a register
+const COLD_PUTNAME: u32 = 10   // ... a name
+const COLD_STRING: u32 = 11     // a property of a string
+const COLD_CHAR: u32 = 12       // a[i] that is no element of an object
+const COLD_TYPED: u32 = 17      // an element of a typed array
+const COLD_TYPED_SET: u32 = 18
+const COLD_BITS: u32 = 13       // ToInt32 of what may be doubles
+const COLD_ADDI: u32 = 14
+const COLD_NEG: u32 = 15
+const COLD_MOD: u32 = 16
+const COLD_PUT: u32 = 9         // a write to the property that the string in a register names
+
+/// Writes one piece. It ends at `back`, at `yes` or `no` for a test, or at `slow` for the interpreter.
+fn Jc.cold(mut j: Jc, c: Cold) {
+    let w: u64 = c.w
+    match c.kind {
+        COLD_TRUTHY => j.cold_truthy(c)
+        COLD_STRICT => j.cold_strict(c)
+        COLD_LOOSE => {
+            // Two numbers, two objects or two strings: as strictly equal. Anything else may convert.
+            let other: u32 = j.s.label()
+            j.s.cmp(11, TO)
+            j.s.bc(HS, other)
+            j.double(0, 11, c.slow)
+            j.double(2, 12, c.slow)
+            j.s.fcmp(0, 2)
+            j.s.bc(EQ, c.yes)
+            j.s.b(c.no)
+            j.s.place(other)
+            for (v, t) in [(11u32, 13u32), (12u32, 14u32)] { j.s.rrr(SUB, t, v, TI); j.s.lsr(t, t, 48) }
+            j.s.cmp(13, 14)
+            j.s.bc(NE, c.slow)
+            j.s.cmpi(13, 1)
+            j.s.bc(EQ, c.no)
+            j.s.cmpi(13, 2)
+            j.s.bc(NE, c.slow)
+            j.texts(c)
+        }
+        COLD_STRLEN => {
+            j.s.lsr(12, 11, 48)
+            j.s.imm(13, TAG_STR)
+            j.s.cmp(12, 13)
+            j.s.bc(NE, c.slow)
+            j.cell(12, 11)
+            j.s.ldrw(12, 12, 0)
+            j.box(11, 12)
+            j.s.b(c.back)
+        }
+        COLD_NAME => {
+            j.cell(12, 11)
+            j.s.ldrw(13, 12, 0)
+            if c.yes != 0 { j.s.place(c.yes) }
+            j.s.imm(16, c.key.to_u64())
+            j.s.imm(17, c.key.wrapping_mul(0x85EB_CA6B).to_u64())
+            j.s.bl(j.shared[STUB_LOOKUP])
+            j.s.cmp(13, AB)
+            j.s.bc(HS, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_KEYED => {
+            j.load(16, w >> 48)
+            j.s.rrr(SUB, 17, 16, TI)
+            j.s.lsr(17, 17, 48)
+            j.s.cmpi(17, 2)
+            j.s.bc(NE, c.slow)
+            j.cell(16, 16)
+            j.s.ldrw(16, 16, 16)
+            // No atom yet?
+            j.s.cbz(16, c.slow)
+            j.s.mov(12, 13)
+            j.s.ldrw(13, 12, 0)
+            j.s.imm(14, 0x85EB_CA6B)
+            j.s.put(0x1B00_7C00 | (14 << 16) | (16 << 5) | 17)
+            j.s.bl(j.shared[STUB_LOOKUP])
+            j.s.cmp(13, AB)
+            j.s.bc(HS, c.slow)
+            j.s.mov(11, 13)
+            j.s.b(c.back)
+        }
+        COLD_TYPED | COLD_TYPED_SET => {
+            let set: bool = c.kind == COLD_TYPED_SET
+            j.cell(13, 11)
+            j.load(16, if set { (w >> 32) & 0xFFFF } else { w >> 48 })
+            if set { j.load(11, w >> 48) }
+            j.s.bl(j.shared[if set { STUB_TYPED_SET } else { STUB_TYPED }])
+            j.s.cbnz(13, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_BITS => {
+            let two: bool = (w & 0xFF) == B_ARITH
+            j.to_int32(13, 11, c.slow)
+            if two { j.to_int32(14, 12, c.slow) } else if (w & 0xFF) == B_BITI { j.s.imm(14, (w >> 48).to_i16().to_i32().to_u32().to_u64()) }
+            j.s.b(c.back)
+        }
+        COLD_ADDI => {
+            j.s.cmp(11, TI)
+            j.s.bc(HS, c.slow)
+            j.s.fmov_dx(0, 11)
+            j.s.imm(14, (w >> 48).to_i16().to_i64().to_f64().to_bits())
+            j.s.fmov_dx(1, 14)
+            j.s.rrr(FADD, 0, 0, 1)
+            j.s.fmov_xd(11, 0)
+            j.s.b(c.back)
+        }
+        COLD_NEG => {
+            j.double(0, 11, c.slow)
+            j.s.ff(FNEG, 0, 0)
+            j.number()
+            // NaN has one form.
+            let fine: u32 = j.s.label()
+            j.s.fcmp(0, 0)
+            j.s.bc(NE, c.slow)
+            j.s.place(fine)
+            j.s.b(c.back)
+        }
+        COLD_MOD => {
+            // The sign is the left side's; zero would be -0.
+            j.s.rrr(SDIVW, 15, 13, 14)
+            j.s.put(0x1B00_8000 | (14 << 16) | (13 << 10) | (15 << 5) | 15)
+            let fine: u32 = j.s.label()
+            j.s.cbnzw(15, fine)
+            j.s.tst(13, 31, 1)
+            j.s.bc(NE, c.slow)
+            j.s.place(fine)
+            j.s.movw(13, 15)
+            j.s.b(c.back)
+        }
+        COLD_STRING => {
+            j.s.lsr(12, 11, 48)
+            j.s.imm(13, TAG_STR)
+            j.s.cmp(12, 13)
+            j.s.bc(NE, c.slow)
+            j.s.ldr(12, X, 8 * X_STRING.to_i32())
+            j.s.cbz(12, c.slow)
+            j.s.rrrs(ADD, 12, H, 12, 3)
+            j.s.ldrw(13, 12, 0)
+            j.s.b(c.back)
+        }
+        COLD_CHAR => {
+            j.s.bl(j.shared[STUB_CHAR])
+            j.s.cbnz(13, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_PUTNAME => {
+            let add: u32 = j.s.label()
+            j.cell(12, 11)
+            j.s.ldrw(13, 12, 0)
+            j.s.imm(16, (c.key | KEY_WRITE).to_u64())
+            j.s.imm(17, (c.key | KEY_WRITE).wrapping_mul(0x85EB_CA6B).to_u64())
+            j.s.bl(j.shared[STUB_LOOKUP])
+            j.s.cmp(13, AB)
+            j.s.bc(HS, add)
+            j.load(11, (w >> 32) & 0xFFFF)
+            j.s.str(11, 14, 0)
+            j.s.b(c.back)
+            j.s.place(add)
+            j.load(12, (w >> 16) & 0xFFFF)
+            j.cell(12, 12)
+            j.s.ldrw(13, 12, 0)
+            j.s.imm(16, c.key.to_u64())
+            j.load(11, (w >> 32) & 0xFFFF)
+            j.s.bl(j.shared[STUB_ADD])
+            j.s.cbnz(13, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_PUT => {
+            j.load(16, (w >> 32) & 0xFFFF)
+            j.s.rrr(SUB, 17, 16, TI)
+            j.s.lsr(17, 17, 48)
+            j.s.cmpi(17, 2)
+            j.s.bc(NE, c.slow)
+            j.cell(16, 16)
+            j.s.ldrw(16, 16, 16)
+            j.s.cbz(16, c.slow)
+            j.s.imm(17, KEY_WRITE.to_u64())
+            j.s.rrr(ORRW, 16, 16, 17)
+            j.s.mov(12, 13)
+            j.s.ldrw(13, 12, 0)
+            j.s.imm(14, 0x85EB_CA6B)
+            j.s.put(0x1B00_7C00 | (14 << 16) | (16 << 5) | 17)
+            j.s.bl(j.shared[STUB_LOOKUP])
+            let add: u32 = j.s.label()
+            j.s.cmp(13, AB)
+            j.s.bc(HS, add)
+            j.load(11, w >> 48)
+            j.s.str(11, 14, 0)
+            j.s.b(c.back)
+            j.s.place(add)
+            j.load(16, (w >> 32) & 0xFFFF)
+            j.cell(16, 16)
+            j.s.ldrw(16, 16, 16)
+            j.load(12, (w >> 16) & 0xFFFF)
+            j.cell(12, 12)
+            j.s.ldrw(13, 12, 0)
+            j.load(11, w >> 48)
+            j.s.bl(j.shared[STUB_ADD])
+            j.s.cbnz(13, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_JCMP => {
+            j.double(0, 11, c.slow)
+            j.double(2, 12, c.slow)
+            j.s.fcmp(0, 2)
+            let op: u64 = (w & 0xFF) - B_JLT
+            let cond: u32 = double_cond(op)
+            j.go_if(if op < 4 { cond } else { cond ^ 1 }, w, c.pc, c.slow)
+            j.s.b(c.back)
+        }
+        COLD_CMP => {
+            j.double(0, 11, c.slow)
+            j.double(2, 12, c.slow)
+            j.s.fcmp(0, 2)
+            j.truth(11, double_cond((w >> 8) & 3))
+            j.s.b(c.back)
+        }
+        _ => {
+            j.double(0, 11, c.slow)
+            j.double(2, 12, c.slow)
+            match w & 0xFF {
+                B_SUB => { j.s.rrr(FSUB, 0, 0, 2); j.s.fmov_xd(11, 0) }
+                B_MUL => { j.s.rrr(FMUL, 0, 0, 2); j.number() }
+                _ => { j.s.rrr(FADD, 0, 0, 2); j.s.fmov_xd(11, 0) }
+            }
+            j.s.b(c.back)
+        }
+    }
+}

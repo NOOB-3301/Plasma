@@ -250,7 +250,8 @@ fn dispatch_native(mut rt: js.Rt, a: js.Args) -> u64 {
 
 /// Sends an event to `t` and its ancestors and does what the browser does by default. False when a listener
 /// prevented that. The event must be reachable: argument or rooted.
-pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
+@inline
+fn dispatch_by(mut rt: js.Rt, t: u64, e: u64, call: (mut js.Rt, u64, u64, [u64]) -> u64) -> bool {
     let mark: u64 = rt.root_mark()
     rt.root(t)
     rt.root(e)
@@ -287,13 +288,13 @@ pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
     while i > 0 {
         i -= 1
         if event_flags(rt, e) & EV_STOP != 0 { break }
-        invoke(mut rt, steps[i], e, ty, name, attr, true, i == 0 || steps[i].target == steps[i].node && steps[i].node != 0, related)
+        invoke_by(mut rt, steps[i], e, ty, name, attr, true, i == 0 || steps[i].target == steps[i].node && steps[i].node != 0, related, call)
     }
     for i in 0..steps.len() {
         if event_flags(rt, e) & EV_STOP != 0 { break }
         let here: bool = i == 0 || steps[i].target == steps[i].node && steps[i].node != 0
         if !here && flags & EV_BUBBLES == 0 { continue }
-        invoke(mut rt, steps[i], e, ty, name, attr, false, here, related)
+        invoke_by(mut rt, steps[i], e, ty, name, attr, false, here, related, call)
     }
     rt.page.web.dispatching -= 1
     set_hidden(mut rt, g, H_EVENT, outer)
@@ -308,6 +309,9 @@ pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool {
     rt.unroot_to(mark)
     fine
 }
+pub fn dispatch(mut rt: js.Rt, t: u64, e: u64) -> bool { dispatch_by(mut rt, t, e, { rt, f, this, args => rt.callback_call(f, this, args) }) }
+/// `dispatch` for the driver, with machine code for the listeners.
+pub fn dispatch_top(mut rt: js.Rt, t: u64, e: u64) -> bool needs { js.Cpu } { dispatch_by(mut rt, t, e, { rt, f, this, args => rt.callback_top(f, this, args) }) }
 
 fn path_from(rt: js.Rt, n: u32, composed: bool, to_window: bool) -> Vec<Step> {
     let d: view dom.Doc = rt.page.doc
@@ -335,7 +339,8 @@ fn path_from(rt: js.Rt, n: u32, composed: bool, to_window: bool) -> Vec<Step> {
 }
 
 /// Runs the listeners of one object on the way.
-fn invoke(mut rt: js.Rt, s: Step, e: u64, ty: u64, name: str, attr: u32, capture: bool, here: bool, related: u32) {
+@inline
+fn invoke_by(mut rt: js.Rt, s: Step, e: u64, ty: u64, name: str, attr: u32, capture: bool, here: bool, related: u32, call: (mut js.Rt, u64, u64, [u64]) -> u64) {
     let t: u64 = s.value
     let inline: u64 = UNDEF
     if s.node != 0 {
@@ -369,7 +374,7 @@ fn invoke(mut rt: js.Rt, s: Step, e: u64, ty: u64, name: str, attr: u32, capture
     let phase: u32 = if here { 2 } else if capture { 1 } else { 3 }
     let f0: u32 = (event_flags(rt, e) & ~EV_PHASE) | (phase << EV_PHASE_SHIFT)
     set_event_flags(mut rt, e, f0)
-    if inline != UNDEF && handler_place(mut rt, t, name) == std.u64.MAX { call_listener(mut rt, t, e, inline, L_HANDLER, name) }
+    if inline != UNDEF && handler_place(mut rt, t, name) == std.u64.MAX { call_listener_by(mut rt, t, e, inline, L_HANDLER, name, call) }
     i = 0
     while i < n && event_flags(rt, e) & EV_STOP_NOW == 0 {
         let at: u64 = i
@@ -386,13 +391,13 @@ fn invoke(mut rt: js.Rt, s: Step, e: u64, ty: u64, name: str, attr: u32, capture
         if bits & L_ONCE != 0 { rt.put_elem(o, at + 1, UNDEF) }
         rt.root(f)
         if bits & L_PASSIVE != 0 { let x: u32 = event_flags(rt, e) | EV_PASSIVE; set_event_flags(mut rt, e, x) }
-        call_listener(mut rt, t, e, f, bits, name)
+        call_listener_by(mut rt, t, e, f, bits, name, call)
         if bits & L_PASSIVE != 0 { let x: u32 = event_flags(rt, e) & ~EV_PASSIVE; set_event_flags(mut rt, e, x) }
     }
     rt.unroot_to(mark)
 }
 
-fn call_listener(mut rt: js.Rt, t: u64, e: u64, f: u64, bits: i32, name: str) {
+fn call_listener_by(mut rt: js.Rt, t: u64, e: u64, f: u64, bits: i32, name: str, call: (mut js.Rt, u64, u64, [u64]) -> u64) {
     let g: u64 = f
     let this: u64 = t
     if !rt.is_callable(f) {
@@ -405,11 +410,11 @@ fn call_listener(mut rt: js.Rt, t: u64, e: u64, f: u64, bits: i32, name: str) {
     if bits & L_HANDLER != 0 && name == "error" && t == window_of(rt) && event_class(rt, e) == W_ERROR_EVENT {
         let args: Vec<u64> = []
         for i in 0u64..5 { args.push(slot(rt, e, SLOT_FIELDS + i)) }
-        let r: u64 = rt.callback_call(g, this, args)
+        let r: u64 = call(mut rt, g, this, args)
         if r == TRUE { prevent(mut rt, e) }
         return
     }
-    let r: u64 = rt.callback_call(g, this, [e])
+    let r: u64 = call(mut rt, g, this, [e])
     if bits & L_HANDLER != 0 {
         if name == "beforeunload" { if !js.is_nullish(r) { prevent(mut rt, e) } }
         else if r == FALSE { prevent(mut rt, e) }
@@ -428,15 +433,23 @@ fn retarget(d: dom.Doc, n: u32, from: u32) -> u32 {
 }
 
 /// Sends a plain event that doesn't bubble: `load`, `change` on a MediaQueryList and so on.
-pub fn fire(mut rt: js.Rt, t: u64, ty: str) -> bool {
+@inline
+fn fire_by(mut rt: js.Rt, t: u64, ty: str, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     let e: u64 = new_event(mut rt, W_EVENT, ty, 0)
-    dispatch(mut rt, t, e)
+    send(mut rt, t, e)
 }
+pub fn fire(mut rt: js.Rt, t: u64, ty: str) -> bool { fire_by(mut rt, t, ty, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `fire` for the driver, with machine code for the listeners.
+pub fn fire_top(mut rt: js.Rt, t: u64, ty: str) -> bool needs { js.Cpu } { fire_by(mut rt, t, ty, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 /// `fire` with EV_BUBBLES and EV_CANCELABLE as wanted.
-pub fn fire_with(mut rt: js.Rt, t: u64, ty: str, flags: u32) -> bool {
+@inline
+fn fire_with_by(mut rt: js.Rt, t: u64, ty: str, flags: u32, send: (mut js.Rt, u64, u64) -> bool) -> bool {
     let e: u64 = new_event(mut rt, W_EVENT, ty, flags)
-    dispatch(mut rt, t, e)
+    send(mut rt, t, e)
 }
+pub fn fire_with(mut rt: js.Rt, t: u64, ty: str, flags: u32) -> bool { fire_with_by(mut rt, t, ty, flags, { rt, t, e => dispatch(mut rt, t, e) }) }
+/// `fire_with` for the driver, with machine code for the listeners.
+pub fn fire_with_top(mut rt: js.Rt, t: u64, ty: str, flags: u32) -> bool needs { js.Cpu } { fire_with_by(mut rt, t, ty, flags, { rt, t, e => dispatch_top(mut rt, t, e) }) }
 
 // ---- Errors nobody caught
 

@@ -287,11 +287,17 @@ fn Rt.unit_function(mut rt: Rt, unit: u32, env: u64, cell: u64, flags: u32) -> u
 /// Runs a classic script. Answers its completion value, or EXC with the error in `rt.exc`. Jobs are not run:
 /// call `run_jobs` afterwards.
 pub fn Rt.run_script(mut rt: Rt, src: str, url: str) -> u64 {
+    let f: u64 = rt.script_function(src, url)
+    if f == EXC { return EXC }
+    rt.call(f, OBJ0 | rt.global, [])
+}
+
+/// A classic script as a function to call with the global object, its globals declared.
+fn Rt.script_function(mut rt: Rt, src: str, url: str) -> u64 {
     let u: u32 = rt.load(src, url, js.ast.ParseOptions {})
     if u == 0 { return EXC }
     if rt.declare_globals(u, false) == EXC { return EXC }
-    let f: u64 = rt.unit_function(u, UNDEF, UNDEF, 0)
-    rt.call(f, OBJ0 | rt.global, [])
+    rt.unit_function(u, UNDEF, UNDEF, 0)
 }
 
 /// GlobalDeclarationInstantiation. `deletable` for eval code.

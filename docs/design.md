@@ -13,7 +13,7 @@ done, say so through `Page.unsupported(name)` rather than returning a plausible 
   copied or translated from other browsers, engines or libraries. Public specs and ideas are fine.
 - Targets: `aarch64-apple-darwin` and `x86_64-linux`. Program under 10 MB. Start to first page under 10 ms.
 - Not in the first version: video, audio, PDF, canvas, WebGL, WebAssembly, embedded frames, service
-  workers, a visible window, extensions, a debugger, a JavaScript compiler to machine code.
+  workers, a visible window, extensions, a debugger.
 
 ## Packages (each depends only on those above it)
 
@@ -55,6 +55,18 @@ done, say so through `Page.unsupported(name)` rather than returning a plausible 
   from the flat syntax tree in `js/ast.blood`.
 - No dependence on the machine stack for JavaScript-to-JavaScript calls: one `run` loop pushes frames.
   Generators and async functions save and restore their register window.
+- **Machine code** (`js/jit*.blood`, arm64 macOS only; elsewhere everything is interpreted). A function that runs often
+  is compiled, one instruction at a time, to code that keeps every register in `rt.stack` and never calls into Blood:
+  what a quick path can't do leaves with the instruction's place, and `Rt.run_mixed` runs that and goes back in. So
+  the interpreter stays the one definition of what an instruction does, and may take over anywhere.
+  - Meant for many short-lived tabs: an engine compiles nothing until it has made 200,000 calls and loop turns, so a
+    page that only loads pays neither time nor memory. Resting tabs give their code back. Functions whose code keeps
+    leaving return to the interpreter (`Rt.judge`).
+  - Running it takes `js.Cpu`, the one use of `ffi` and `std.Unsafe`. `main` provides it and the event loop passes it
+    down: `call_top`, `run_jobs_top` and other `_top` functions. Natives don't have it, so what they call is interpreted;
+    one that ends by calling a script's function returns `rt.tail(..)` instead, and loops over callbacks are written
+    in JavaScript (`js/hosted.blood`).
+  - Check changes with `jstools.test262 --jit`, which compiles every function on its first call, and with `--jit --gc`.
 - Designed for later: breakpoints (every statement has a position entry) and copying a loaded page.
 
 ## Data flow of one turn
@@ -74,7 +86,7 @@ request beyond a few; long polls and WebSockets don't count. `do` returns after 
   outside: fetch, abort, socket, navigate, load script/style/image/font, download, ...) and replies the driver hands back by calling
   `web` functions with the command's id. `page` depends on dom, css, layout, raster and netbase (the types of net).
   `page.Command` is in `pkg/page/command.blood`.
-- `web` is pure (no `needs`): `web.install(mut rt)` registers every class; `web.run_due(mut rt, now_ms)` runs due timers, frames,
+- `web` does no I/O; what the driver calls to run scripts needs `js.Cpu`, its natives need nothing. `web.install(mut rt)` registers every class; `web.run_due(mut rt, now_ms)` runs due timers, frames,
   observers; `web.on_*` functions take replies. Files are one topic each and register through one list in `web/install.blood`.
 - `agent/driver` holds `Tab { rt: js.Rt, ... }` and `Browser` (tabs, contexts, the one `net.Loop`): it does all I/O, feeds the
   parser, runs scripts in order, moves commands and replies, decides when the page has settled, and offers the user-level actions.

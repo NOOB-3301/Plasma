@@ -5,7 +5,9 @@
 /// Prints the console, errors and unsupported features, then the text of the page.
 namespace jstools.load
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } { provide { std.Unsafe, js.Cpu } { load()? } }
+
+fn load() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, js.Cpu } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.perf.now_ns()
     let args = std.os.args()
     let path: str = args[args.len() - 1].clone()

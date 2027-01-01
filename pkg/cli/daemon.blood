@@ -115,7 +115,7 @@ fn start_background(name: str) -> Result<(), str> needs { std.sys.Host } {
 }
 
 /// The background process: one session, one request at a time, until told to close or left alone too long.
-fn serve(name: str) needs { std.sys.Host } {
+fn serve(name: str) needs { std.sys.Host, js.Cpu } {
     let path = socket_path(name)
     let l = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { std.sys.IoError { .. } => return }
     let s = Session.open() catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move l); return } }

@@ -1,9 +1,11 @@
 /// Runs the test262 suite and prints the pass rate per directory and why tests failed.
 ///
-///     blood run --release jstools.test262.main -- CHECKOUT PATH... [--width N] [--not PATH]... [--gc]
+///     blood run --release jstools.test262.main -- CHECKOUT PATH... [--width N] [--not PATH]... [--gc] [--jit]
+///
+/// `--jit` gives every function machine code on its first call.
 ///
 /// `--gc` collects at every safepoint of the tests, which is slow. A PATH is below `test/`, like `language/statements`. Tests run in child processes, so that one that
-/// crashes the engine counts as one failure. Every failure is listed in `/tmp/test262-failures.txt`.
+/// crashes the engine counts as one failure. Every failure is listed in `/tmp/test262-failures.txt`, or `-jit.txt`.
 namespace jstools.test262
 
 /// Features the engine leaves out by design; their tests don't count.
@@ -104,9 +106,11 @@ fn thrown(mut rt: js.Rt) -> (str, str) {
 }
 
 /// "" when it passed, else why not.
-fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, warm: u32, mut cache: Map<str, str>) -> str needs { std.sys.Fs, js.Cpu } {
     let rt: js.Rt = jstools.host.new_rt()
     rt.max_steps = 400
+    rt.jit.warm = warm
+    defer rt.drop_machine_code()
     let h: u64 = rt.new_object()
     let ho: u64 = js.ref_of(h)
     let g: u64 = js.OBJ0 | rt.global
@@ -121,7 +125,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut 
         for i in m.includes { need.push(i.clone()) }
         for n in need {
             let s: str = harness(root, n, mut cache)
-            if rt.run_script(s, n) == js.EXC { let (_, t): (str, str) = thrown(mut rt); return "harness $n: $t" }
+            if rt.run_script_top(s, n) == js.EXC { let (_, t): (str, str) = thrown(mut rt); return "harness $n: $t" }
         }
     }
     if gc { rt.gc_always = true; rt.poll = 1 }
@@ -143,7 +147,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut 
     } else {
         let text: str = if strict { "\"use strict\";$src" } else { src.clone() }
         rt.syntax_at = ""
-        r = rt.run_script(text, path)
+        r = rt.run_script_top(text, path)
         if r != js.EXC || rt.syntax_at == "" { phase = "runtime" }
     }
     if r == js.EXC {
@@ -166,7 +170,7 @@ fn run_one(root: str, path: str, src: str, m: Meta, strict: bool, gc: bool, mut 
     ""
 }
 
-fn worker(root: str, list: str, from: u64, to: u64, gc: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn worker(root: str, list: str, from: u64, to: u64, gc: bool, warm: u32) needs { std.sys.Fs, std.sys.Stdio, js.Cpu } fails { std.sys.IoError, std.Malformed } {
     let cache: Map<str, str> = Map.new()
     let i: u64 = 0
     let all: str = std.sys.Fs.read_text(list)?
@@ -180,8 +184,8 @@ fn worker(root: str, list: str, from: u64, to: u64, gc: bool) needs { std.sys.Fs
         for f in m.features { for s in SKIPPED { if f == s { why = "skip $f" } } }
         if why == "" {
             let full: str = "$root/test/$path"
-            if m.module || m.raw || !m.only_strict { let w: str = run_one(root, full, src, m, false, gc, mut cache); if w != "" { why = "fail $w" } }
-            if why == "" && !m.module && !m.raw && !m.no_strict { let w: str = run_one(root, full, src, m, true, gc, mut cache); if w != "" { why = "fail strict: $w" } }
+            if m.module || m.raw || !m.only_strict { let w: str = run_one(root, full, src, m, false, gc, warm, mut cache); if w != "" { why = "fail $w" } }
+            if why == "" && !m.module && !m.raw && !m.no_strict { let w: str = run_one(root, full, src, m, true, gc, warm, mut cache); if w != "" { why = "fail strict: $w" } }
         }
         let out: str = if why == "" { "ok" } else { why.replace("\n", " ") }
         std.sys.Stdio.write_out("${i - 1} $out\n")?
@@ -214,19 +218,21 @@ struct Tally { ok: u64 = 0, bad: u64 = 0, skip: u64 = 0 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let args: Vec<str> = std.os.args()
-    if args.len() == 6 && args[0] == "--worker" {
-        worker(args[1], args[2], args[3].parse_u64() ?? 0, args[4].parse_u64() ?? 0, args[5] == "gc")?
+    if args.len() == 7 && args[0] == "--worker" {
+        provide { std.Unsafe, js.Cpu } { worker(args[1], args[2], args[3].parse_u64() ?? 0, args[4].parse_u64() ?? 0, args[5] == "gc", (args[6].parse_u64() ?? 0).to_u32())? }
         return 0
     }
     if args.len() < 2 { std.sys.Stdio.write_out("usage: test262 CHECKOUT PATH... [--width N] [--not PATH]...\n")?; return 2 }
     let root: str = args[0].clone()
     let width: u64 = 2
     let gc: bool = false
+    let jit: bool = false
     let not: Vec<str> = []
     let dirs: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--width" { width = args[i + 1].parse_u64() ?? 2; i += 2; continue }
+        if args[i] == "--jit" { jit = true; i += 1; continue }
         if args[i] == "--gc" { gc = true; i += 1; continue }
         if args[i] == "--not" { not.push(args[i + 1].clone()); i += 2; continue }
         dirs.push(args[i].clone())
@@ -245,7 +251,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
         let cmds: Vec<std.sys.Command> = []
         for (a, b) in todo {
             let c: std.sys.Command = std.sys.command(me)
-            c.args = ["--worker", root.clone(), list.clone(), "$a", "$b", if gc { "gc" } else { "" }]
+            c.args = ["--worker", root.clone(), list.clone(), "$a", "$b", if gc { "gc" } else { "" }, if jit { "1" } else { "0" }]
             c.timeout_ns = 100_000_000_000
             cmds.push(c)
         }
@@ -285,7 +291,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
         else { t.bad += 1; all.bad += 1; failures.push("${tests[i]}: ${results[i]}") }
         groups.insert(g, t)
     }
-    std.sys.write_text("/tmp/test262-failures.txt", lines(failures))?
+    std.sys.write_text(if jit { "/tmp/test262-failures-jit.txt" } else { "/tmp/test262-failures.txt" }, lines(failures))?
     for n in names { let t: Tally = groups.get(n) ?? Tally {}; std.sys.Stdio.write_out("${line(t)}  $n\n")? }
     std.sys.Stdio.write_out("${line(all)}  all\n")?
     if all.bad == 0 { 0 } else { 1 }

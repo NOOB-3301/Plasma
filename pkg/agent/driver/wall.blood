@@ -11,7 +11,7 @@ const WALL_ROUND_NS: u64 = 25_000_000
 @derive(Copy)
 struct Tile { at: u64 = 0, epoch: u64 = 0, doc: u32 = 0, x: f32 = -1.0, y: f32 = -1.0 }
 
-fn Browser.show(mut b: Browser) needs { Io } {
+fn Browser.show(mut b: Browser) needs { Io, js.Cpu } {
     if b.wall.is_empty() || b.tabs.len() == 0 { return }
     let start = std.perf.now_ns()
     b.wall_waits = true
@@ -23,7 +23,7 @@ fn Browser.show(mut b: Browser) needs { Io } {
     b.wall_waits = false
 }
 
-fn Browser.show_tab(mut b: Browser, i: u64) needs { Io } {
+fn Browser.show_tab(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let now = std.perf.now_ns()
     let t: view Tab = b.tabs[i]
     if t.closed || t.styles_due > 0 || t.rt.page.url == "about:blank" { return }

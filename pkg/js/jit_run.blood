@@ -1,0 +1,500 @@
+/// Running machine code: when a function gets some, where it lives, and the loop that goes back and forth between
+/// it and the interpreter.
+///
+/// Only a caller that holds `Cpu` can run machine code, and natives don't: what they call back is interpreted. So
+/// `run_top`, `call_top` and the like are for the outermost calls, from the event loop.
+namespace js
+
+/// The system's side of generated code. Provide it in `main`, together with `std.Unsafe`.
+pub extern service Cpu {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    fn write_protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(at: u64, len: u64) = "sys_icache_invalidate"
+    /// Moves no bytes: answers where `to` is.
+    fn address(@ptr mut to: [u8], @ptr from: [u32], len: u64) -> u64 = "memcpy"
+    fn copy(to: u64, @ptr from: [u32], len: u64) -> u64 = "memcpy"
+    @indirect fn go(at: u64, @ptr mut heap: [u64], @ptr mut stack: [u64], @ptr code: [u64], @ptr mut ctx: [u64], @ptr mut bump: [u64], @ptr entry: [u32], @ptr lexicals: [u64], @ptr stubs: [Stub], @ptr bytes: [u8], @ptr chars: [u32], @ptr quick: [u32], @ptr shapes: [Shape], @ptr buffers: [u64]) -> u64
+}
+
+/// Addresses kept for one engine's machine code; the system gives memory only for what is written.
+const JIT_ROOM: u64 = 64 << 20
+/// In place of its heat, a function with machine code has this, how often it was compiled times JIT_ONCE, and how
+/// often it left at a place that was new when it was compiled.
+const JIT_DONE: u32 = 0x8000_0000
+const JIT_ONCE: u32 = 0x1000_0000
+const JIT_TIMES: u32 = 3
+/// So many of those make it worth compiling it again.
+const JIT_AGAIN: u32 = 100
+/// So many times leaving are looked at together, see `judge`.
+const JIT_WINDOW: u64 = 1024
+
+const JIT_ENTER: u32 = 1
+const JIT_COMPILE: u32 = 2
+
+/// An engine's machine code.
+pub struct Jit {
+    entry: Vec<u32> = []     // by place in rt.code: byte in the block, 0 = none; empty until something is compiled
+    ctx: Vec<u64> = []
+    /// Where some of rt.buffers are, and their length; 0 for the others. Anything but machine code may move or free a
+    /// buffer, so what is `known` holds only from one typed array access that left to whatever leaves next.
+    buffers: Vec<u64> = []
+    known: Vec<u32> = []
+    leaves: u64 = 0          // times machine code left since `since`, in calls and jumps back
+    since: u64 = 0
+    look: u64 = POLL         // `poll` at which the interpreter next looks what runs
+    dice: u64 = 1
+    places: Vec<u32> = []    // where the shared pieces are, in instructions
+    quick: Vec<u32> = []     // by native: byte in the block that does the same, 0 = none known
+    block: u64 = 0           // address of the machine code, 0 = none yet
+    used: u64 = 0
+    off: bool = false
+    /// A function gets machine code after this many calls and jumps back; 0 = never. Most functions of a page run a
+    /// few times while it loads: compiling those would cost more time and memory than it gives.
+    pub warm: u32 = 500
+    /// ... and once the whole engine has made so many. A page that only loads and is looked at stays below.
+    pub after: u64 = 200_000
+    live: bool = false       // the innermost `run` can use machine code
+    again: bool = false      // the running function should be compiled again
+    entered: bool = false    // the place to go on at starts a function
+    why: u32 = 0             // why `run_warm` stopped; 0 = its frame ended
+    pc: u64 = 0              // ... and where to go on
+    id: u32 = 0              // the function being compiled
+    counting: bool = false   // `left` is wanted
+    left: Map<str, u64> = Map.new() // how often each instruction left machine code, by name
+}
+
+/// At the start of a function, after a call or at a jump back to `pc`: must `run_warm` stop here?
+@inline(always)
+fn Rt.stops(mut rt: Rt, pc: u64, base: u64) -> bool {
+    if rt.poll <= rt.jit.look { return rt.look_at(pc, base) }
+    if pc >= rt.jit.entry.len() || rt.jit.entry[pc] == 0 { return false }
+    rt.jit.why = JIT_ENTER
+    rt.jit.pc = pc
+    true
+}
+
+/// Counts heat for the running function, which one call or jump back in about sixteen is seen in: `poll` counts those
+/// anyway. The distance varies, or a loop with a fixed number of calls would always be seen at the same one.
+@inline(never)
+@overflow(wrap)
+fn Rt.look_at(mut rt: Rt, pc: u64, base: u64) -> bool {
+    rt.jit.dice = rt.jit.dice * 5 + 7
+    let step: u64 = 9 + ((rt.jit.dice >> 8) & 15)
+    rt.jit.look = if rt.jit.warm == 1 || rt.poll <= 1 { POLL } else { rt.poll.saturating_sub(step) }
+    if pc < rt.jit.entry.len() && rt.jit.entry[pc] != 0 { rt.jit.why = JIT_ENTER; rt.jit.pc = pc; return true }
+    let id: u64 = rt.heap[(rt.stack[base - 1] & 0xFFFF_FFFF) + 2] & 0xFFFF_FFFF
+    let n: u32 = rt.fns[id].heat
+    if (n & JIT_DONE) != 0 { return false }
+    rt.fns[id].heat = n + 16
+    if n + 16 < rt.jit.warm || rt.steps * POLL + POLL - rt.poll < rt.jit.after && rt.jit.warm != 1 { return false }
+    rt.jit.why = JIT_COMPILE
+    rt.jit.pc = pc
+    true
+}
+
+/// After every so many times that machine code left: was it worth it? Leaving costs about what the quick paths of a
+/// call or a turn of a loop save. When there was less than that in between, the function that left now, which is most
+/// likely one that leaves often, goes back to the interpreter for good.
+@inline(never)
+fn Rt.judge(mut rt: Rt) {
+    let now: u64 = rt.steps * POLL + POLL - rt.poll
+    let done: u64 = now.saturating_sub(rt.jit.since)
+    rt.jit.since = now
+    rt.jit.leaves = 0
+    if done * 3 >= JIT_WINDOW * 2 || rt.jit.warm == 1 { return }
+    let f: u64 = ref_of(rt.stack[rt.base - 1])
+    let start: u64 = rt.heap[f + 2] >> 32
+    for i in start..start + (rt.code[start - 2] >> 32) { rt.jit.entry[i] = 0 }
+    rt.fns[rt.fn_of(f)].heat = JIT_DONE | (JIT_TIMES * JIT_ONCE)
+}
+
+/// The running function left machine code at an instruction whose quick path depends on what it met before.
+@overflow(wrap)
+fn Rt.left_new(mut rt: Rt) {
+    let id: u64 = rt.heap[(rt.stack[rt.base - 1] & 0xFFFF_FFFF) + 2] & 0xFFFF_FFFF
+    let n: u32 = rt.fns[id].heat + 1
+    if (n & JIT_DONE) == 0 || ((n >> 28) & 7) >= JIT_TIMES { return }
+    rt.fns[id].heat = n
+    if (n & 0xFFF_FFFF) >= JIT_AGAIN { rt.jit.again = true }
+}
+
+/// Every place in rt.code has an entry, which machine code relies on.
+fn Rt.jit_room(mut rt: Rt) { while rt.jit.entry.len() < rt.code.len() { rt.jit.entry.push(0) } }
+
+/// Compiles the running function.
+@inline(never)
+fn Rt.jit_running(mut rt: Rt) needs { Cpu } {
+    let f: u64 = ref_of(rt.stack[rt.base - 1])
+    let start: u64 = rt.heap[f + 2] >> 32
+    rt.jit_room()
+    if rt.jit.block == 0 {
+        // Private, anonymous, for generated code.
+        let at: u64 = Cpu.mmap(0, JIT_ROOM, 7, 0x1842, -1, 0)
+        if at == std.u64.MAX { rt.jit.off = true; return }
+        rt.jit.block = at
+        rt.intrinsic(I_HAS_INSTANCE)
+        rt.jit.ctx = Vec.filled(X_WORDS, 0)
+        let places: Vec<u32> = []
+        let w: Vec<u32> = jit_stub(rt, mut places)
+        rt.jit.places = places
+        rt.jit_write(w)
+    }
+    rt.jit.id = rt.fn_of(f).to_u32()
+    let w: Vec<u32> = rt.jit_compile(start, rt.jit.used)
+    let heat: u32 = rt.fns[rt.jit.id].heat
+    let times: u32 = if (heat & JIT_DONE) != 0 { (heat >> 28) & 7 } else { 0 }
+    rt.fns[rt.jit.id].heat = JIT_DONE | ((if w.len() == 0 { JIT_TIMES } else { times + 1 }) * JIT_ONCE)
+    rt.jit.again = false
+    if w.len() * 4 + rt.jit.used > JIT_ROOM { rt.jit.off = true; return }
+    if w.len() > 0 { rt.jit_write(w) }
+}
+
+fn Rt.jit_write(mut rt: Rt, w: Vec<u32>) needs { Cpu } {
+    let at: u64 = rt.jit.block + rt.jit.used
+    Cpu.write_protect(0)
+    let _to: u64 = Cpu.copy(at, w, w.len() * 4)
+    Cpu.write_protect(1)
+    Cpu.flush(at, w.len() * 4)
+    rt.jit.used += w.len() * 4
+}
+
+/// `run`, with machine code for what runs often.
+fn Rt.run_top(mut rt: Rt, start: u64, throwing: bool) -> u64 needs { Cpu } {
+    // The compiler writes arm64 code, and the calls that make it runnable are macOS's.
+    if !(std.os.target() is .MacOs) || rt.jit.warm == 0 || rt.jit.off { return rt.run(start, throwing) }
+    let live: bool = rt.jit.live
+    rt.jit.live = true
+    let r: u64 = rt.run_mixed(start, throwing)
+    rt.jit.live = live
+    r
+}
+
+/// Does the quick path of an instruction depend on what it met before its function was compiled?
+@inline(always)
+fn learns(op: u64) -> bool {
+    op == B_SETP || op == B_SETPOWN || op == B_DEFP || op == B_GETG || op == B_MKOBJ || op == B_NEW || op == B_SUPER || op == B_CLOSURE
+}
+
+fn Rt.forget_buffers(mut rt: Rt) {
+    for i in rt.jit.known { rt.jit.buffers[i.to_u64() * 2] = 0; rt.jit.buffers[i.to_u64() * 2 + 1] = 0 }
+    rt.jit.known.clear()
+}
+
+/// Machine code may use the buffer of `v`, when that is a typed array, until it leaves again.
+fn Rt.know_buffer(mut rt: Rt, v: u64) needs { Cpu } {
+    if !rt.is_kind(v, K_TYPED) { return }
+    let i: u64 = rt.view_buffer(ref_of(v))
+    if i == 0 { return }
+    while rt.jit.buffers.len() <= i * 2 + 1 { rt.jit.buffers.push(0) }
+    let n: u64 = rt.buffers[i].len()
+    if n == 0 { return }
+    rt.jit.buffers[i * 2] = Cpu.address(mut rt.buffers[i], rt.char_strs, 0)
+    rt.jit.buffers[i * 2 + 1] = n
+    rt.jit.known.push(i.to_u32())
+}
+
+/// The interpreter and machine code in turn, until the frame at the top ends.
+fn Rt.run_mixed(mut rt: Rt, start: u64, throwing: bool) -> u64 needs { Cpu } {
+    let pc: u64 = start
+    rt.jit.entered = !throwing
+    let bad: bool = throwing
+    while true {
+        if bad || pc >= rt.jit.entry.len() || rt.jit.entry[pc] == 0 {
+            rt.jit.why = 0
+            let r: u64 = rt.run_warm(pc, bad)
+            if rt.jit.why == 0 { return r }
+            bad = false
+            pc = rt.jit.pc
+            if rt.jit.why == JIT_COMPILE { rt.jit_running(); if rt.jit.off { return rt.run(pc, false) } }
+            rt.jit_room()
+        }
+        while rt.jit.entry[pc] != 0 {
+            rt.jit.entered = false
+            rt.go(rt.jit.entry[pc].to_u64())
+            pc = rt.jit.pc
+            if rt.jit.counting { rt.count_left(pc) }
+            rt.jit.leaves += 1
+            if rt.jit.leaves >= JIT_WINDOW { rt.judge() }
+            let w: u64 = rt.code[pc]
+            let op: u64 = w & 0xFF
+            if op == B_RET || op == B_RETU {
+                let s: u64 = rt.stack[rt.base - 3]
+                if (s & FR_ANY) == FR_ENTRY {
+                    let v: u64 = if op == B_RET { rt.stack[ra(rt.base, w)] } else { UNDEF }
+                    rt.base = rt.stack[rt.base - 4] >> 32
+                    rt.top = s & 0xFFFF_FFFF
+                    return v
+                }
+            }
+            if op == B_AWAIT {
+                // What `interpret` does, without going there: each turn of an async function ends here.
+                rt.pc = pc + 1
+                let v: u64 = rt.suspend(pc + 1, ra(rt.base, w), w)
+                let s: u64 = rt.stack[rt.base - 3]
+                let f: u64 = rt.stack[rt.base - 4]
+                rt.base = f >> 32
+                rt.top = s & 0xFFFF_FFFF
+                if (s & FR_ENTRY) != 0 { rt.yielded = true; return v }
+                rt.stack[rt.base + ((s >> 32) & 0xFFFF)] = v
+                pc = f & 0xFFFF_FFFF
+                continue
+            }
+            if rt.jit.known.len() > 0 { rt.forget_buffers() }
+            if learns(op) { rt.left_new(); if rt.jit.again { rt.jit_running(); if rt.jit.off { return rt.run(pc, false) } } }
+            let to: u64 = rt.step(pc)
+            if to == STEP_OTHER || to == STEP_THREW {
+                rt.jit.why = 0
+                let v: u64 = if to == STEP_THREW { rt.run_one(pc + 1, true) } else { rt.run_one(pc, false) }
+                if rt.jit.why == 0 { return v }
+                pc = rt.jit.pc
+            } else { pc = to }
+            if rt.jit.entry.len() < rt.code.len() { rt.jit_room() }
+        }
+    }
+    EXC
+}
+
+/// Runs machine code from byte `at` of the block on, until it leaves at `rt.jit.pc`.
+@inline(always)
+fn Rt.go(mut rt: Rt, at: u64) needs { Cpu } {
+    {
+        let x: [u64] = rt.jit.ctx.slice_mut(0, X_WORDS)
+        x[X_BASE] = rt.base
+        x[X_TOP] = rt.top
+        x[X_POLL] = rt.poll
+        x[X_EPOCH] = rt.epoch
+        x[X_TARGET] = at
+        x[X_GLOBAL] = rt.global
+        x[X_LIMIT] = rt.stack.len() - 64
+        x[X_FNSHAPE] = rt.fn_shape.to_u64()
+        x[X_NQUICK] = rt.jit.quick.len()
+        x[X_NBUFFERS] = rt.jit.buffers.len() / 2
+        x[X_ITER] = if rt.iter_epoch == rt.epoch { 1 } else { 0 }
+        x[X_STRING] = rt.protos[C_STRING].to_u64()
+        x[X_ARRAY] = if rt.proto_elems || rt.array_shape == 0 { 0 } else { rt.array_shape.to_u64() | (K_ARRAY << 32) }
+    }
+    rt.jit.pc = Cpu.go(rt.jit.block, mut rt.heap, mut rt.stack, rt.code, mut rt.jit.ctx, mut rt.gc.bump, rt.jit.entry, rt.lexicals, rt.stubs, rt.bytes, rt.char_strs, rt.jit.quick, rt.shapes, rt.jit.buffers)
+    rt.base = rt.jit.ctx[X_BASE]
+    rt.top = rt.jit.ctx[X_TOP]
+    rt.poll = rt.jit.ctx[X_POLL]
+}
+
+/// Answers of `step` besides a place: the interpreter must run the instruction, or it threw.
+const STEP_OTHER: u64 = 0
+const STEP_THREW: u64 = std.u64.MAX
+
+/// Runs the instruction at `ip`, which machine code left, when it is one of those that often need more than the
+/// quick path. Answers where to go on. Does what `interpret` does for it.
+@overflow(wrap)
+fn Rt.step(mut rt: Rt, ip: u64) -> u64 needs { Cpu } {
+    let w: u64 = rt.code[ip]
+    let pc: u64 = ip + 1
+    let base: u64 = rt.base
+    let a: u64 = ra(base, w)
+    let b: u64 = rb(base, w)
+    let c: u64 = rc(base, w)
+    match w & 0xFF {
+        B_CALL => {
+            if (w & 0x100) != 0 { rt.stack[a + 4] = UNDEF }
+            rt.pc = pc
+            let f: u64 = rt.stack[a + 3]
+            if is_obj(f) && rt.kind(ref_of(f)) == K_NATIVE && rt.heap[ref_of(f) + 2] != NATIVE_CALL {
+                if rt.natives[rt.heap[ref_of(f) + 2]].quick != 0 { rt.note_quick(rt.heap[ref_of(f) + 2]) }
+                let v: u64 = rt.start_native(rt.heap[ref_of(f) + 2], Args { base: (a + 5).to_u32(), n: ((w >> 32) & 0xFFFF).to_u32(), this: rt.stack[a + 4], callee: ref_of(f).to_u32() })
+                if v == EXC { return STEP_THREW }
+                if v != TAIL { rt.stack[c] = v; return pc }
+                let s: u64 = rt.begin_call(rt.top + 4, rt.tail_args, pc, w >> 48)
+                return if s == 0 { STEP_THREW } else { s }
+            }
+            let s: u64 = rt.begin_call(a + 4, (w >> 32) & 0xFFFF, pc, w >> 48)
+            return if s == 0 { STEP_THREW } else { s }
+        }
+        B_NEW | B_SUPER => {
+            let nb: u64 = a + 4
+            let argc: u64 = (w >> 32) & 0xFFFF
+            let f: u64 = rt.stack[nb - 1]
+            let nt: u64 = if (w & 0xFF) == B_SUPER { rt.stack[nb - 2] } else { f }
+            if rt.poll == 1 || !rt.is_constructor(f) || rt.kind(f & 0xFFFF_FFFF) != K_FUNC { return STEP_OTHER }
+            rt.pc = pc
+            let top: u64 = rt.top
+            if nb + 1 + argc > top { rt.top = nb + 1 + argc }
+            rt.stack[nb] = UNDEF
+            let ok: bool = rt.make_this(nb, nt)
+            rt.top = top
+            if !ok { return STEP_THREW }
+            if rt.code[pc + 2] >> 32 == 0 { rt.note_new(pc, f, nt) }
+            rt.poll -= 1
+            if rt.poll == 0 { if !rt.safepoint() { return STEP_THREW } }
+            rt.stack[nb - 2] = nt
+            rt.jit.entered = true
+            let s: u64 = rt.enter(f & 0xFFFF_FFFF, nb, argc, pc + 3, ((w >> 48) << 32) | FR_CTOR)
+            return if s == 0 { STEP_THREW } else { s }
+        }
+        B_RET | B_RETU => {
+            let s: u64 = rt.stack[base - 3]
+            if (s & FR_ENTRY) != 0 { return STEP_OTHER }
+            let v: u64 = if (w & 0xFF) == B_RET { rt.stack[a] } else { UNDEF }
+            rt.pc = pc
+            if (s & FR_ANY) != 0 { v = rt.leave_special(s, v) }
+            let r: u64 = rt.stack[base - 4]
+            rt.base = r >> 32
+            rt.top = s & 0xFFFF_FFFF
+            rt.stack[(r >> 32) + ((s >> 32) & 0xFFFF)] = v
+            return r & 0xFFFF_FFFF
+        }
+        B_GETP | B_GETPOWN | B_GETM | B_GETMP => {
+            let o: u64 = rt.stack[b]
+            rt.pc = pc
+            let v: u64 = rt.get_miss(ip, o)
+            if v == EXC { return STEP_THREW }
+            if (w & 0xFF) == B_GETM || (w & 0xFF) == B_GETMP { rt.stack[a + 1] = o }
+            if v == TAIL { let s: u64 = rt.begin_call(rt.top + 4, 0, pc + 3, (w >> 16) & 0xFFFF); return if s == 0 { STEP_THREW } else { s } }
+            rt.stack[a] = v
+            return pc + 3
+        }
+        B_SETP | B_SETPOWN | B_DEFP => {
+            rt.pc = pc
+            let v: u64 = rt.stack[b]
+            let x: u64 = rt.set_miss(ip, rt.stack[a], v)
+            if x == EXC { return STEP_THREW }
+            if x == TAIL { let s: u64 = rt.begin_call(rt.top + 4, 1, pc + 3, rt.top - base); return if s == 0 { STEP_THREW } else { s } }
+            return pc + 3
+        }
+        B_GETI | B_GETIK => {
+            let o: u64 = rt.stack[b]
+            let k: u64 = rt.stack[c]
+            // An object as a key is converted once, and kept.
+            if (w & 0xFF) == B_GETIK && is_obj(k) { return STEP_OTHER }
+            rt.pc = pc
+            let v: u64 = UNDEF
+            if is_obj(o) && is_str(k) { let n: u32 = rt.key_of_str(k); v = if is_index(n) { rt.get(o, n) } else { rt.get_by_name(o, n) } }
+            else { v = rt.get_value(o, k) }
+            if v == EXC { return STEP_THREW }
+            if (w & 0xFF) == B_GETIK { rt.stack[base + ((w >> 8) & 0xFF)] = k }
+            rt.stack[a] = v
+            rt.know_buffer(o)
+            return pc
+        }
+        B_SETI => {
+            rt.pc = pc
+            let v: u64 = rt.stack[c]
+            let o: u64 = rt.stack[a]
+            if rt.set_value(o, rt.stack[b], v, (w & 0x100) != 0) == EXC { return STEP_THREW }
+            if is_num(v) { rt.know_buffer(o) }
+            return pc
+        }
+        B_ADD => {
+            rt.pc = pc
+            let v: u64 = rt.add_values(rt.stack[b], rt.stack[c])
+            if v == EXC { return STEP_THREW }
+            rt.stack[a] = v
+            return pc
+        }
+        B_CMP => {
+            let op: u64 = (w >> 8) & 0xFF
+            let (x, y): (u64, u64) = (rt.stack[b], rt.stack[c])
+            rt.pc = pc
+            let v: u64 = if op >= 6 { bool(rt.strict_eq(x, y) == (op == 6)) } else if op >= 4 { rt.loose_eq(x, y) } else { rt.compare(op.to_u32(), x, y) }
+            if v == EXC { return STEP_THREW }
+            rt.stack[a] = if op == 5 { v ^ 1 } else { v }
+            return pc
+        }
+        B_NEWOBJ => { rt.stack[a] = rt.object_with((w >> 32) & 0xFFFF); return pc }
+        B_APUSH => { let v: u64 = rt.stack[b]; rt.array_push(rt.stack[a], v); return pc }
+        B_MKARR => {
+            let n: u64 = w >> 48
+            let o: u64 = rt.array_with(n)
+            if n > 0 {
+                let e: u64 = rt.heap[(o & 0xFFFF_FFFF) + 1] >> 32
+                for i in 0..n { rt.heap[e + 1 + i] = rt.stack[b + i] }
+                rt.heap[(o & 0xFFFF_FFFF) + 2] = n
+            }
+            rt.stack[a] = o
+            return pc
+        }
+        B_GETSUPER | B_GETPRIV | B_SETPRIV | B_IN | B_INSTOF | B_TOKEY | B_TOSTR | B_CONCATN | B_OSPREAD | B_OREST | B_ASPREAD | B_TYPEOF | B_GETITER
+        | B_ITERSTEP | B_ITERCLOSE | B_FORIN | B_REST | B_ARGS | B_REGEXP | B_TEMPLATE | B_DEFI | B_PLUS | B_BITNOT | B_DELP | B_DELI | B_LDFN | B_LDNT
+        | B_BINDTHIS | B_RETCTOR | B_MODENV | B_THISSLOPPY | B_MKTHIS => {
+            rt.pc = pc
+            let n: u32 = rt.misc(w, pc, base)
+            return if n == NONE { STEP_THREW } else { pc + n.to_u64() }
+        }
+        _ => {}
+    }
+    STEP_OTHER
+}
+
+/// Machine code may do native `n` itself from now on.
+fn Rt.note_quick(mut rt: Rt, n: u64) {
+    while rt.jit.quick.len() <= n { rt.jit.quick.push(0) }
+    rt.jit.quick[n] = rt.jit.places[rt.natives[n].quick] * 4
+}
+
+/// `call` from the event loop.
+pub fn Rt.call_top(mut rt: Rt, f: u64, this: u64, args: [u64]) -> u64 needs { Cpu } {
+    if !is_obj(f) { return rt.call(f, this, args) }
+    if rt.kind(ref_of(f)) == K_BOUND {
+        let c: u64 = ref_of(rt.heap[ref_of(f) + 4])
+        let all: Vec<u64> = []
+        for i in 0..(rt.heap[c] & 0xFFFF_FFFF) { all.push(rt.heap[c + 1 + i]) }
+        for x in args { all.push(x) }
+        let (g, t): (u64, u64) = (rt.heap[ref_of(f) + 2], rt.heap[ref_of(f) + 3])
+        return rt.call_top(g, t, all)
+    }
+    if rt.kind(ref_of(f)) != K_FUNC || rt.has_flag(ref_of(f), F_CLASS) { return rt.call(f, this, args) }
+    let top: u64 = rt.top
+    let pc: u64 = rt.pc
+    let nb: u64 = top + 4
+    if nb + args.len() + 64 > rt.stack.len() { if !rt.grow_stack(nb + args.len() + 64) { return EXC } }
+    rt.stack[nb - 2] = UNDEF
+    rt.stack[nb - 1] = f
+    rt.stack[nb] = this
+    for i in 0..args.len() { rt.stack[nb + 1 + i] = args[i] }
+    if !rt.poll_call(nb + 1 + args.len()) { return EXC }
+    rt.depth += 1
+    let start: u64 = rt.enter(ref_of(f), nb, args.len(), pc, FR_ENTRY)
+    let r: u64 = if start != 0 { rt.run_top(start, false) } else { EXC }
+    rt.depth -= 1
+    rt.top = top
+    rt.pc = pc
+    r
+}
+
+/// `run_script`, with machine code.
+pub fn Rt.run_script_top(mut rt: Rt, src: str, url: str) -> u64 needs { Cpu } {
+    let f: u64 = rt.script_function(src, url)
+    if f == EXC { return EXC }
+    rt.call_top(f, OBJ0 | rt.global, [])
+}
+
+/// Gives the machine code's memory back: before an engine goes away, and when a tab rests. What still runs often gets
+/// its code again. Only from outside any call.
+pub fn Rt.drop_machine_code(mut rt: Rt) needs { Cpu } {
+    if rt.jit.block == 0 { return }
+    if std.os.target() is .MacOs { let _r: i32 = Cpu.munmap(rt.jit.block, JIT_ROOM) }
+    for i in 0..rt.fns.len() { rt.fns[i].heat = 0 }
+    rt.jit = Jit { warm: rt.jit.warm, after: rt.jit.after, counting: rt.jit.counting }
+}
+
+/// Starts counting which instructions leave machine code; `left_machine_code` lists them, most frequent first.
+pub fn Rt.count_leaving(mut rt: Rt) { rt.jit.counting = true }
+pub fn Rt.left_machine_code(rt: Rt) -> str {
+    let all: Vec<(u64, str)> = []
+    for (name, n) in rt.jit.left.entries() { all.push((n, name.clone())) }
+    all.sort_by { a, b => b.0.cmp(a.0) }
+    let out: str = ""
+    for (n, name) in all { out.push("$n $name\n") }
+    out
+}
+
+@inline(never)
+fn Rt.count_left(mut rt: Rt, ip: u64) {
+    let w: u64 = rt.code[ip]
+    let name: str = OP_NAMES[w & 0xFF].clone()
+    let f: u64 = if (w & 0xFF) == B_CALL { rt.stack[ra(rt.base, w) + 3] } else { UNDEF }
+    if rt.is_kind(f, K_NATIVE) { name = "$name ${rt.key_text(rt.natives[rt.heap[ref_of(f) + 2]].name)}" }
+    else if is_obj(f) { name = "$name kind ${rt.kind(ref_of(f))}" }
+    let n: u64 = rt.jit.left.get(name) ?? 0
+    rt.jit.left.insert(name, n + 1)
+}

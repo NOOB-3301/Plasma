@@ -18,12 +18,41 @@ fn rc(base: u64, w: u64) -> u64 { base + (w >> 48) }
 /// Runs from code place `start` in the current frame until the innermost FR_ENTRY frame ends, or a generator
 /// yields (`rt.yielded`). `throwing` starts by unwinding `rt.exc` instead.
 @inline(never)
-@overflow(wrap)
 fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
+    let live: bool = rt.jit.live
+    rt.jit.live = false
+    let r: u64 = rt.interpret<Plain>(start, throwing)
+    rt.jit.live = live
+    r
+}
+
+/// `run` for `Rt.run_top`: where a function starts or goes on after a call, and at a jump back, it also stops when
+/// there is machine code or there should be, with `rt.jit.why` set.
+@inline(never)
+fn Rt.run_warm(mut rt: Rt, start: u64, throwing: bool) -> u64 { rt.interpret<Warm>(start, throwing) }
+
+/// Runs one instruction, or finds who handles `rt.exc`, for machine code that left.
+@inline(never)
+fn Rt.run_one(mut rt: Rt, start: u64, throwing: bool) -> u64 { rt.interpret<One>(start, throwing) }
+
+/// The loop's three versions, each compiled without the others' checks.
+trait Mode { fn warm() -> bool; fn one() -> bool; }
+struct Plain {}
+struct Warm {}
+struct One {}
+impl Mode for Plain { fn warm() -> bool { false } fn one() -> bool { false } }
+impl Mode for Warm { fn warm() -> bool { true } fn one() -> bool { false } }
+impl Mode for One { fn warm() -> bool { false } fn one() -> bool { true } }
+
+@inline(never)
+@overflow(wrap)
+fn Rt.interpret<M: Mode>(mut rt: Rt, start: u64, throwing: bool) -> u64 {
+    let begun: bool = throwing
     let pc: u64 = start
     let base: u64 = rt.base
     let ip: u64 = start - 1
     let bad: bool = throwing
+    if M.warm() && rt.jit.entered { rt.jit.entered = false; if rt.stops(pc, base) { return UNDEF } }
     while true {
         if bad {
             if rt.pc == OUTSIDE { ip = 0; rt.pc = 0 }
@@ -31,10 +60,12 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
             if to == 0 { return rt.result }
             pc = to
             base = rt.base
+            if M.warm() && rt.stops(pc, base) { return UNDEF }
         }
         bad = true
         // Leaving this loop with `break` throws `rt.exc` from the instruction at `ip`.
         while true {
+            if M.one() { if begun { rt.jit.why = JIT_ENTER; rt.jit.pc = pc; return UNDEF }; begun = true }
             let w: u64 = rt.code[pc]
             ip = pc
             pc += 1
@@ -161,6 +192,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                         rt.pc = pc
                         let v: u64 = rt.get_miss(ip, o)
                         if v == EXC { break }
+                        if v == TAIL { pc = rt.begin_call(rt.top + 4, 0, pc + 3, (w >> 16) & 0xFFFF); if pc == 0 { break }; base = rt.base; if M.warm() && rt.stops(pc, base) { return UNDEF }; continue }
                         rt.stack[a] = v
                         pc += 3
                     }
@@ -185,6 +217,14 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                         rt.pc = pc
                         v = rt.get_miss(ip, o)
                         if v == EXC { break }
+                        if v == TAIL {
+                            if (w & 0xFF) == B_GETM { rt.stack[a + 1] = o }
+                            pc = rt.begin_call(rt.top + 4, 0, pc + 3, (w >> 16) & 0xFFFF)
+                            if pc == 0 { break }
+                            base = rt.base
+                            if M.warm() && rt.stops(pc, base) { return UNDEF }
+                            continue
+                        }
                     }
                     if (w & 0xFF) == B_GETM { rt.stack[a + 1] = o }
                     rt.stack[a] = v
@@ -206,6 +246,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                         let v: u64 = rt.get_miss(ip, o)
                         if v == EXC { break }
                         rt.stack[a + 1] = o
+                        if v == TAIL { pc = rt.begin_call(rt.top + 4, 0, pc + 3, (w >> 16) & 0xFFFF); if pc == 0 { break }; base = rt.base; if M.warm() && rt.stops(pc, base) { return UNDEF }; continue }
                         rt.stack[a] = v
                         pc += 3
                     }
@@ -235,7 +276,10 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     } else {
                         rt.pc = pc
                         let v: u64 = rt.stack[b]
-                        if rt.set_miss(ip, o, v) == EXC { break }
+                        let x: u64 = rt.set_miss(ip, o, v)
+                        if x == EXC { break }
+                        // A setter's result goes past the frame's registers, where nobody looks.
+                        if x == TAIL { pc = rt.begin_call(rt.top + 4, 1, pc + 3, rt.top - base); if pc == 0 { break }; base = rt.base; if M.warm() && rt.stops(pc, base) { return UNDEF }; continue }
                         pc += 3
                     }
                 }
@@ -273,7 +317,10 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     }
                     if !done {
                         rt.pc = pc
-                        if rt.set_miss(ip, o, v) == EXC { break }
+                        let x: u64 = rt.set_miss(ip, o, v)
+                        if x == EXC { break }
+                        // A setter's result goes past the frame's registers, where nobody looks.
+                        if x == TAIL { pc = rt.begin_call(rt.top + 4, 1, pc + 3, rt.top - base); if pc == 0 { break }; base = rt.base; if M.warm() && rt.stops(pc, base) { return UNDEF }; continue }
                     }
                     pc += 3
                 }
@@ -405,49 +452,41 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                             if s == 0 { break }
                             pc = s
                             base = nb
+                            if M.warm() && rt.stops(pc, base) { return UNDEF }
                             continue
                         }
                         if kind == K_NATIVE {
                             rt.pc = pc
                             let id: u64 = rt.heap[o + 2]
-                            if id == NATIVE_CALL {
-                                // f.call(this, ...args): shift the window and call f itself.
-                                let g: u64 = rt.stack[nb]
-                                if (g >> 48) == TAG_OBJ {
-                                    let gw: u64 = rt.heap[g & 0xFFFF_FFFF]
-                                    if ((gw >> 32) & 0xFF) == K_FUNC && (gw & F_CLASS) == 0 {
-                                        rt.stack[nb - 1] = g
-                                        if argc == 0 { rt.stack[nb] = UNDEF } else { for i in 0..argc { rt.stack[nb + i] = rt.stack[nb + 1 + i] }; argc -= 1 }
-                                        rt.stack[nb - 2] = UNDEF
-                                        let s: u64 = rt.enter(g & 0xFFFF_FFFF, nb, argc, pc, (w >> 48) << 32)
-                                        if s == 0 { break }
-                                        pc = s
-                                        base = nb
-                                        continue
-                                    }
-                                }
+                            if id != NATIVE_CALL {
+                                let v: u64 = rt.start_native(id, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
+                                if v == EXC { break }
+                                if v != TAIL { rt.stack[c] = v; continue }
+                                nb = rt.top + 4
+                                argc = rt.tail_args
                             }
-                            let v: u64 = rt.run_native(id, Args { base: (nb + 1).to_u32(), n: argc.to_u32(), this: rt.stack[nb], callee: o.to_u32() })
-                            if v == EXC { break }
-                            rt.stack[c] = v
-                            continue
                         }
                     }
                     rt.pc = pc
-                    let v: u64 = rt.call_window(nb, argc, UNDEF)
-                    if v == EXC { break }
-                    rt.stack[c] = v
+                    let s: u64 = rt.begin_call(nb, argc, pc, w >> 48)
+                    if s == 0 { break }
+                    let stay: bool = s == pc
+                    pc = s
+                    base = rt.base
+                    if M.warm() && !stay && rt.stops(pc, base) { return UNDEF }
                 }
                 B_CALLS => {
                     let a: u64 = ra(base, w)
-                    let c: u64 = rc(base, w)
                     rt.pc = pc
                     let nb: u64 = a + 4
                     let n: u64 = rt.spread_window(nb)
                     if n == std.u64.MAX { break }
-                    let v: u64 = rt.call_window(nb, n, UNDEF)
-                    if v == EXC { break }
-                    rt.stack[c] = v
+                    let s: u64 = rt.begin_call(nb, n, pc, w >> 48)
+                    if s == 0 { break }
+                    let stay: bool = s == pc
+                    pc = s
+                    base = rt.base
+                    if M.warm() && !stay && rt.stops(pc, base) { return UNDEF }
                 }
                 B_NEW | B_SUPER | B_NEWS | B_SUPERS => {
                     let a: u64 = ra(base, w)
@@ -459,6 +498,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     if op == B_NEWS || op == B_SUPERS { argc = rt.spread_window(nb); if argc == std.u64.MAX { break } }
                     let f: u64 = rt.stack[nb - 1]
                     let nt: u64 = if op == B_SUPER || op == B_SUPERS { rt.stack[nb - 2] } else { f }
+                    let next: u64 = if op == B_NEW || op == B_SUPER { pc + 3 } else { pc }
                     if !rt.is_constructor(f) { rt.throw_type("${rt.describe(f)} is not a constructor"); break }
                     if rt.kind(f & 0xFFFF_FFFF) == K_FUNC {
                         let top: u64 = rt.top
@@ -467,19 +507,22 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                         let ok: bool = rt.make_this(nb, nt)
                         rt.top = top
                         if !ok { break }
+                        if next != pc && rt.code[pc + 2] >> 32 == 0 { rt.note_new(pc, f, nt) }
                         rt.poll -= 1
                         if rt.poll == 0 { if !rt.safepoint() { break } }
                         rt.stack[nb - 2] = nt
-                        let s: u64 = rt.enter(f & 0xFFFF_FFFF, nb, argc, pc, ((w >> 48) << 32) | FR_CTOR)
+                        let s: u64 = rt.enter(f & 0xFFFF_FFFF, nb, argc, next, ((w >> 48) << 32) | FR_CTOR)
                         if s == 0 { break }
                         pc = s
                         base = nb
+                        if M.warm() && rt.stops(pc, base) { return UNDEF }
                         continue
                     }
                     rt.stack[nb] = UNDEF
                     let v: u64 = rt.call_window(nb, argc, nt)
                     if v == EXC { break }
                     rt.stack[c] = v
+                    pc = next
                 }
                 B_RET | B_RETU => {
                     let a: u64 = ra(base, w)
@@ -501,12 +544,13 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     rt.base = base
                     rt.top = s & 0xFFFF_FFFF
                     rt.stack[base + ((s >> 32) & 0xFFFF)] = v
+                    if M.warm() && rt.stops(pc, base) { return UNDEF }
                 }
 
                 // ---- Jumps
                 B_JMP => {
                     pc += sext(w)
-                    if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                    if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                 }
                 B_JT | B_JF => {
                     let a: u64 = ra(base, w)
@@ -514,7 +558,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     let t: bool = if (v | 1) == TRUE { v == TRUE } else { rt.truthy(v) }
                     if t == ((w & 0xFF) == B_JT) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     }
                 }
                 B_JNULLISH => { let a: u64 = ra(base, w); let v: u64 = rt.stack[a]; if (v | 1) == NULL || rt.is_dda(v) { pc += sext(w) } }
@@ -542,7 +586,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     }
                     if t == (op < 4) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     }
                 }
                 B_JSEQ | B_JSNE => {
@@ -551,7 +595,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     let t: bool = if x == y { x != NAN } else { if (x >> 48) == TAG_OBJ || (y >> 48) >= TAG_SPEC { false } else { rt.same_prim(x, y) } }
                     if t == ((w & 0xFF) == B_JSEQ) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     }
                 }
                 B_JEQ | B_JNE => {
@@ -562,7 +606,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     if r == EXC { break }
                     if (r == TRUE) == ((w & 0xFF) == B_JEQ) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     }
                 }
                 B_JSEQK | B_JSNEK => {
@@ -572,7 +616,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     let t: bool = x == y || (x >> 48) != TAG_OBJ && (y >> 48) != TAG_SPEC && rt.same_prim(x, y)
                     if t == ((w & 0xFF) == B_JSEQK) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     } else { pc += 1 }
                 }
                 B_JBITS | B_JNBITS => {
@@ -584,7 +628,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     }
                     if ((v & rt.code[pc]) != 0) == ((w & 0xFF) == B_JBITS) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     } else { pc += 1 }
                 }
                 B_JTYPE | B_JNTYPE => {
@@ -601,7 +645,7 @@ fn Rt.run(mut rt: Rt, start: u64, throwing: bool) -> u64 {
                     }
                     if t == ((w & 0xFF) == B_JTYPE) {
                         pc += sext(w)
-                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } } }
+                        if (w >> 63) != 0 { rt.poll -= 1; if rt.poll == 0 { rt.pc = pc; if !rt.safepoint() { break } }; if M.warm() && rt.stops(pc, base) { return UNDEF } }
                     }
                 }
                 B_SWITCHS => {
@@ -904,6 +948,7 @@ fn Rt.is_dda(rt: Rt, v: u64) -> bool { (v >> 48) == TAG_OBJ && (rt.heap[v & 0xFF
 @inline(never)
 fn Rt.safepoint(mut rt: Rt) -> bool {
     if rt.want_gc { rt.collect() }
+    rt.jit.look = POLL
     rt.poll = if rt.gc_always { rt.want_gc = true; 1 } else { rt.steps += 1; POLL }
     if rt.steps > rt.max_steps { rt.stopped = true; rt.exc = UNDEF; return false }
     true

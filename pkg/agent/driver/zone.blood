@@ -2,7 +2,7 @@
 namespace agent.driver
 
 /// The zone that TZ names, else the machine's own; UTC when its file can't be read.
-fn local_zone() -> jslib.date.Zone needs { Io } {
+fn local_zone() -> jslib.date.Zone needs { Io, js.Cpu } {
     let name: str = "UTC"
     let path: str = "/etc/localtime"
     if std.sys.Env.var_non_empty("TZ") is .Some(t) {

@@ -3,7 +3,7 @@ namespace plasma
 
 struct Verdict { ok: bool, say: str }
 
-fn Session.check(mut s: Session, l: Line) -> Answer needs { Io } {
+fn Session.check(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     if l.words.len() == 0 { return usage("check") }
     let limit = l.num("timeout", 5000)
     let start = std.perf.now_ns() / 1_000_000

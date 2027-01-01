@@ -2,12 +2,12 @@
 namespace agent.driver
 
 /// Starts loading `url` in tab `i`. The old page stays until the answer's head is there.
-pub fn Browser.goto(mut b: Browser, i: u64, url: str) needs { Io } {
+pub fn Browser.goto(mut b: Browser, i: u64, url: str) needs { Io, js.Cpu } {
     let r = net.Request.new(url.clone())
     b.navigate(i, move r, false, .None)
 }
 
-fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, entry: Option<u32>) needs { Io } {
+fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, entry: Option<u32>) needs { Io, js.Cpu } {
     if b.tabs[i].nav is .Some(old) { b.net.cancel(old.req); let _ = b.take_req(old.req); b.tabs[i].nav = .None }
     let url = r.url.clone()
     if b.tabs[i].doc > 0 && b.tabs[i].loaded {
@@ -42,7 +42,7 @@ fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, 
 pub fn origin_of(url: str) -> str { if net.url_parse(url) is .Some(u) { u.origin() } else { "null" } }
 
 /// Leaves the old document and puts an empty one at `url` in its place.
-fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io } {
+fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io, js.Cpu } {
     b.cancel_requests(i)
     if b.tabs[i].doc > 0 { web.on_unload(mut b.tabs[i].rt) }
     let old_origin = origin_of(b.tabs[i].rt.page.url)
@@ -121,17 +121,17 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     b.tabs[i].refs.new_document()
     b.tabs[i].scroll_to = if net.url_parse(url) is .Some(u) { u.fragment ?? "" } else { "" }
     if b.views.get_view(context) is .Some(v) {
-        for s in v.first_scripts.clone() { if b.tabs[i].rt.run_script(s, "init script") == js.EXC { report(mut b.tabs[i].rt) } }
+        for s in v.first_scripts.clone() { if b.tabs[i].rt.run_script_top(s, "init script") == js.EXC { report(mut b.tabs[i].rt) } }
     }
 }
 
-fn Browser.refresh_cookies(mut b: Browser, i: u64) needs { Io } {
+fn Browser.refresh_cookies(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let c = b.tabs[i].context
     b.tabs[i].rt.page.cookies = b.net.contexts[c].jar.clone()
 }
 
 /// The head of a document's answer: a page to show, a file to keep, or nothing (204).
-fn Browser.on_document(mut b: Browser, i: u64, id: u64, head: net.Head) needs { Io } {
+fn Browser.on_document(mut b: Browser, i: u64, id: u64, head: net.Head) needs { Io, js.Cpu } {
     let .Some(nav) = b.tabs[i].nav.take() else { return }
     let mime = net.mime_of(head.headers, [])
     let kind = std.text.lower(net.Mime.text(mime))
@@ -172,7 +172,7 @@ fn Browser.begin(mut b: Browser, i: u64) {
 }
 
 /// A page that says why there is none.
-fn Browser.fail_page(mut b: Browser, i: u64, why: str) needs { Io } {
+fn Browser.fail_page(mut b: Browser, i: u64, why: str) needs { Io, js.Cpu } {
     b.tabs[i].failed = why.clone()
     b.tabs[i].ctype = "text/html"
     b.begin(i)
@@ -180,7 +180,7 @@ fn Browser.fail_page(mut b: Browser, i: u64, why: str) needs { Io } {
     b.end_document(i)
 }
 
-fn Browser.feed(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
+fn Browser.feed(mut b: Browser, i: u64, bytes: [u8]) needs { Io, js.Cpu } {
     let kind = std.text.lower(b.tabs[i].ctype)
     if kind.starts_with("image/") { return }
     if b.tabs[i].charset.is_none() {
@@ -192,7 +192,7 @@ fn Browser.feed(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
     b.feed_known(i, bytes)
 }
 
-fn Browser.pick_charset(mut b: Browser, i: u64) needs { Io } {
+fn Browser.pick_charset(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     match dom.detect_charset(b.tabs[i].raw, b.tabs[i].ctype, b.tabs[i].doc_done) {
         .Ok(c) => { b.tabs[i].charset = .Some(c) }
         .Err(name) => { b.tabs[i].rt.page.unsupported("text encoding $name"); b.tabs[i].charset = dom.charset_of("utf-8") }
@@ -201,7 +201,7 @@ fn Browser.pick_charset(mut b: Browser, i: u64) needs { Io } {
     b.feed_known(i, all)
 }
 
-fn Browser.feed_known(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
+fn Browser.feed_known(mut b: Browser, i: u64, bytes: [u8]) needs { Io, js.Cpu } {
     let plain = !std.text.lower(b.tabs[i].ctype).contains("html") && b.tabs[i].ctype.len() > 0
     let utf8 = b.tabs[i].charset is .Some(c) && c is .Utf8
     if utf8 && !plain { if b.tabs[i].parsing { b.tabs[i].parser.feed(bytes) } }
@@ -215,7 +215,7 @@ fn Browser.feed_known(mut b: Browser, i: u64, bytes: [u8]) needs { Io } {
 }
 
 /// No more bytes come.
-fn Browser.end_document(mut b: Browser, i: u64) needs { Io } {
+fn Browser.end_document(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     b.tabs[i].doc_done = true
     if b.tabs[i].charset.is_none() { b.pick_charset(i) }
     if b.tabs[i].raw.len() > 0 {
@@ -227,7 +227,7 @@ fn Browser.end_document(mut b: Browser, i: u64) needs { Io } {
 }
 
 /// Parses as far as it goes. True when it got anywhere.
-fn Browser.parse(mut b: Browser, i: u64) -> bool needs { Io } {
+fn Browser.parse(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     let some = false
     while b.tabs[i].blocked == NO_SCRIPT && !b.tabs[i].parsed {
         let step = dom.Step.NeedMore
@@ -259,7 +259,7 @@ fn is_js_type(t: str) -> bool {
 }
 
 /// The parser came to a `<script>`: run it, load it, or put it off.
-fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io } {
+fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } {
     let d: view dom.Doc = b.tabs[i].rt.page.doc
     let ty = std.text.ascii_lower_str(d.attr_or_empty(n, dom.names.TYPE).trim())
     let module = ty == "module"
@@ -297,7 +297,7 @@ fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io } {
 }
 
 /// Runs scripts whose turn has come and moves the document through its states. True when something happened.
-fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io } {
+fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     if b.tabs[i].loaded { return false }
     let some = b.link_graphs(i)
     let k = b.tabs[i].blocked
@@ -347,7 +347,7 @@ fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io } {
     true
 }
 
-fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io } {
+fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io, js.Cpu } {
     b.tabs[i].scripts[k].done = true
     let n = b.tabs[i].scripts[k].node
     if b.tabs[i].scripts[k].failed { fire_node(mut b.tabs[i].rt, n, "error"); return }
@@ -359,7 +359,7 @@ fn Browser.run_script(mut b: Browser, i: u64, k: u32) needs { Io } {
         web.run_classic_turn(mut b.tabs[i].rt, n, code, at)
     }
     b.tabs[i].scripts[k].source = .Some("")
-    b.tabs[i].rt.run_jobs()
+    b.tabs[i].rt.run_jobs_top()
     if external { fire_node(mut b.tabs[i].rt, n, "load") }
 }
 

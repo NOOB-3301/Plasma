@@ -96,12 +96,15 @@ fn prepare_script(mut rt: js.Rt, n: u32) {
     rt.page.out.push(.Script { id, node: n, req: move req, module, ordered, source: if has_src { .None } else { .Some(text) } })
 }
 /// Runs a classic script as the one of element `n`; errors go to `window.onerror`.
-pub fn run_classic(mut rt: js.Rt, n: u32, text: str, url: str) {
+@inline
+fn run_classic_by(mut rt: js.Rt, n: u32, text: str, url: str, run: (mut js.Rt, str, str) -> u64) {
     let before: u32 = std.mem.replace(mut rt.page.web.current_script, n)
-    let v: u64 = rt.run_script(text, url)
+    let v: u64 = run(mut rt, text, url)
     rt.page.web.current_script = before
     if v == EXC && !rt.stopped { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
 }
+pub fn run_classic(mut rt: js.Rt, n: u32, text: str, url: str) { run_classic_by(mut rt, n, text, url, { rt, s, u => rt.run_script(s, u) }) }
+fn run_classic_top(mut rt: js.Rt, n: u32, text: str, url: str) needs { js.Cpu } { run_classic_by(mut rt, n, text, url, { rt, s, u => rt.run_script_top(s, u) }) }
 fn add_load(mut rt: js.Rt, kind: page.LoadKind, n: u32, url: str) -> u32 {
     let id: u32 = rt.page.next_id()
     rt.page.web.loads.push(page.Load { id, kind, node: n, gen: if n == 0 { 0 } else { rt.page.doc.nodes[n].gen }, url: url.clone() })
@@ -113,14 +116,14 @@ fn find_load(rt: js.Rt, id: u32) -> Option<u64> { for i in 0..rt.page.web.loads.
 fn take_load(mut rt: js.Rt, i: u64) -> page.Load { let l: page.Load = rt.page.web.loads.remove(i) catch { _ => page.Load { id: 0, kind: .Script, node: 0, gen: 0 } }; if l.held != page.NO_HANDLE { rt.release(l.held) }; l }
 
 /// The text of a classic script asked for with `Command.Script` is here. `url` is the address after redirects.
-pub fn on_script_text(mut rt: js.Rt, id: u32, move text: str, move url: str) {
+pub fn on_script_text(mut rt: js.Rt, id: u32, move text: str, move url: str) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     rt.page.web.loads[i].text = .Some(move text)
     rt.page.web.loads[i].url = url
     run_arrived(mut rt, id)
 }
 /// Runs script `id`, or the ordered ones whose turn has come.
-fn run_arrived(mut rt: js.Rt, id: u32) {
+fn run_arrived(mut rt: js.Rt, id: u32) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     if !rt.page.web.loads[i].ordered { run_load(mut rt, i); return }
     loop {
@@ -131,34 +134,34 @@ fn run_arrived(mut rt: js.Rt, id: u32) {
     }
 }
 /// The same for a script that no other script is running: its microtasks follow while it is still the current one.
-pub fn run_classic_turn(mut rt: js.Rt, n: u32, text: str, url: str) {
+pub fn run_classic_turn(mut rt: js.Rt, n: u32, text: str, url: str) needs { js.Cpu } {
     let before: u32 = std.mem.replace(mut rt.page.web.current_script, n)
-    run_classic(mut rt, n, text, url)
-    rt.run_jobs()
+    run_classic_top(mut rt, n, text, url)
+    rt.run_jobs_top()
     rt.page.web.current_script = before
 }
-fn run_load(mut rt: js.Rt, i: u64) {
+fn run_load(mut rt: js.Rt, i: u64) needs { js.Cpu } {
     let n: u32 = rt.page.web.loads[i].node
     let w: u64 = wrap(mut rt, n)
     let mark: u64 = rt.root_mark()
     rt.root(w)
     let l: page.Load = take_load(mut rt, i)
-    if l.failed { fire(mut rt, w, "error") }
-    else if l.text is .Some(t) { run_classic_turn(mut rt, n, t, l.url); fire(mut rt, w, "load") }
+    if l.failed { fire_top(mut rt, w, "error") }
+    else if l.text is .Some(t) { run_classic_turn(mut rt, n, t, l.url); fire_top(mut rt, w, "load") }
     rt.unroot_to(mark)
 }
 /// The module of `Command.Script` with `module` set was run by the driver (`error` empty), or could not be.
-pub fn on_module_done(mut rt: js.Rt, id: u32, error: str) {
+pub fn on_module_done(mut rt: js.Rt, id: u32, error: str) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     let w: u64 = wrap(mut rt, rt.page.web.loads[i].node)
     let mark: u64 = rt.root_mark()
     rt.root(w)
     let _: page.Load = take_load(mut rt, i)
-    fire(mut rt, w, if error == "" { "load" } else { "error" })
+    fire_top(mut rt, w, if error == "" { "load" } else { "error" })
     rt.unroot_to(mark)
 }
 /// A script, stylesheet, image or font asked for in a command could not be had.
-pub fn on_load_failed(mut rt: js.Rt, id: u32, why: str) {
+pub fn on_load_failed(mut rt: js.Rt, id: u32, why: str) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     let n: u32 = rt.page.web.loads[i].node
     match rt.page.web.loads[i].kind {
@@ -171,7 +174,7 @@ pub fn on_load_failed(mut rt: js.Rt, id: u32, why: str) {
     let mark: u64 = rt.root_mark()
     rt.root(w)
     let _: page.Load = take_load(mut rt, i)
-    if w != UNDEF { fire(mut rt, w, "error") }
+    if w != UNDEF { fire_top(mut rt, w, "error") }
     rt.unroot_to(mark)
 }
 fn is_current(rt: js.Rt, l: page.Load) -> bool { l.node != 0 && rt.page.doc.nodes[l.node].gen == l.gen }
@@ -217,7 +220,7 @@ fn link_changed(mut rt: js.Rt, n: u32, e: dom.Event) {
     }
 }
 /// The stylesheet of `Command.Style` is here.
-pub fn on_style(mut rt: js.Rt, id: u32, move text: str, move url: str) {
+pub fn on_style(mut rt: js.Rt, id: u32, move text: str, move url: str) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     let n: u32 = rt.page.web.loads[i].node
     let w: u64 = if n == 0 { UNDEF } else { wrap(mut rt, n) }
@@ -233,18 +236,18 @@ pub fn on_style(mut rt: js.Rt, id: u32, move text: str, move url: str) {
         let s: u32 = rt.page.set_sheet(n, move text, move url)
         scope_sheet(mut rt, n, s)
         load_requests(mut rt)
-        fire(mut rt, w, "load")
+        fire_top(mut rt, w, "load")
     }
     rt.unroot_to(mark)
 }
 /// A preloaded file is in the cache, or not to be had (`ok` false).
-pub fn on_preload(mut rt: js.Rt, id: u32, ok: bool) {
+pub fn on_preload(mut rt: js.Rt, id: u32, ok: bool) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     let w: u64 = wrap(mut rt, rt.page.web.loads[i].node)
     let mark: u64 = rt.root_mark()
     rt.root(w)
     let _: page.Load = take_load(mut rt, i)
-    fire(mut rt, w, if ok { "load" } else { "error" })
+    fire_top(mut rt, w, if ok { "load" } else { "error" })
     rt.unroot_to(mark)
 }
 
@@ -420,7 +423,7 @@ fn image_changed(mut rt: js.Rt, n: u32, again: bool) {
     rt.page.out.push(.Image { id, node: n, req: move req })
 }
 /// The picture of `Command.Image` was read; `w` and `h` are its size in pixels.
-pub fn on_image(mut rt: js.Rt, id: u32, w: u32, h: u32) {
+pub fn on_image(mut rt: js.Rt, id: u32, w: u32, h: u32) needs { js.Cpu } {
     let .Some(i) = find_load(rt, id) else { return }
     let n: u32 = rt.page.web.loads[i].node
     let o: u64 = wrap(mut rt, n)
@@ -433,7 +436,7 @@ pub fn on_image(mut rt: js.Rt, id: u32, w: u32, h: u32) {
     if now {
         rt.page.tree.set_natural(n, w.to_f32(), h.to_f32())
         rt.page.doc.mark_layout(n)
-        fire(mut rt, o, "load")
+        fire_top(mut rt, o, "load")
     }
     rt.unroot_to(mark)
 }

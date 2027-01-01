@@ -5,7 +5,7 @@ test "plasma.split_line: quotes and escapes as in a shell" {
     assert split_line("do fill \"First name\" 'a b' c\\ d \"\"") == ["do", "fill", "First name", "a b", "c d", ""]
 }
 
-fn run(page_: str, lines: Vec<str>) -> str needs { std.sys.Host } {
+fn run(page_: str, lines: Vec<str>) -> str needs { std.sys.Host, js.Cpu } {
     let s = Session.open() catch { std.sys.IoError { .. } => return "can't start" }
     let _ = s.exec(["open", "data:text/html,<!doctype html><title>T</title>${net.percent_encode(page_, .Component)}"])
     let out = ""
@@ -15,28 +15,34 @@ fn run(page_: str, lines: Vec<str>) -> str needs { std.sys.Host } {
 }
 
 test "plasma.Session: a click, what it changed, and checks" {
-    provide { std.sys.Host } {
-        let got = run("<button onclick=\"document.querySelector('p').textContent='Saved'\">Save</button><p>Draft</p>", ["do click Save", "check text Saved", "check text Draft --timeout 50"])
-        assert got == "0 click \"Save\": ok\n~ \"Draft\" -> \"Saved\"\n0 pass: text Saved\n1 fail: text Draft: it is not on the page\n"
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("<button onclick=\"document.querySelector('p').textContent='Saved'\">Save</button><p>Draft</p>", ["do click Save", "check text Saved", "check text Draft --timeout 50"])
+            assert got == "0 click \"Save\": ok\n~ \"Draft\" -> \"Saved\"\n0 pass: text Saved\n1 fail: text Draft: it is not on the page\n"
+        }
     }
 }
 
 test "plasma.Session: a covered button is not clicked" {
-    provide { std.sys.Host } {
-        let got = run("<button onclick=\"document.title='hit'\">Save</button><div role=dialog aria-label=Confirm style='position:fixed;inset:0;background:white'>Wait</div>", ["do click Save", "check title T"])
-        assert got.starts_with("1 click \"Save\": failed: covered by dialog \"Confirm\"\n") && got.ends_with("0 pass: title T\n")
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("<button onclick=\"document.title='hit'\">Save</button><div role=dialog aria-label=Confirm style='position:fixed;inset:0;background:white'>Wait</div>", ["do click Save", "check title T"])
+            assert got.starts_with("1 click \"Save\": failed: covered by dialog \"Confirm\"\n") && got.ends_with("0 pass: title T\n")
+        }
     }
 }
 
 test "plasma.Session: what Plasma lacks fails a check" {
-    provide { std.sys.Host } {
-        let got = run("<script>document.createElement('canvas').getContext('2d')</script><p>Hi</p>", ["check text Hi"])
-        assert got.starts_with("3 fail: text Hi: the page needs what Plasma lacks: canvas")
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("<script>document.createElement('canvas').getContext('2d')</script><p>Hi</p>", ["check text Hi"])
+            assert got.starts_with("3 fail: text Hi: the page needs what Plasma lacks: canvas")
+        }
     }
 }
 
 /// Exit codes of checks written every way a shell may pass them, on a page that says "Refunds are open".
-fn codes(statements: Vec<Vec<str>>) -> str needs { std.sys.Host } {
+fn codes(statements: Vec<Vec<str>>) -> str needs { std.sys.Host, js.Cpu } {
     let s = Session.open() catch { std.sys.IoError { .. } => return "can't start" }
     let _ = s.exec(["open", "data:text/html,<title>Shop</title><p>Refunds are open</p><button>Save it</button><input aria-label=Name value=Ada>"])
     let out = ""
@@ -52,33 +58,39 @@ fn codes(statements: Vec<Vec<str>>) -> str needs { std.sys.Host } {
 }
 
 test "plasma.check: quotes mean the same however the shell passed them" {
-    provide { std.sys.Host } {
-        // There: each form must pass, and its `no` must fail.
-        assert codes([["text", "Refunds are"], ["text", "\"Refunds are\""], ["text \"Refunds are\""], ["title", "\"Shop\""], ["value", "Name", "\"Ada\""], ["button", "\"Save it\""]]) == "000000"
-        assert codes([["no", "text", "Refunds are"], ["no", "text", "\"Refunds are\""], ["no text \"Refunds are\""], ["no", "text \"Refunds are\""], ["no", "title", "\"Shop\""], ["no", "value", "Name", "\"Ada\""], ["no", "button", "\"Save it\""], ["no button \"Save it\""]]) == "11111111"
-        // Not there: the other way round.
-        assert codes([["text", "\"Paid\""], ["text \"Paid\""], ["button", "\"Paid\""]]) == "111"
-        assert codes([["no", "text", "\"Paid\""], ["no text \"Paid\""], ["no", "button", "\"Paid\""], ["no", "Paid"]]) == "0000"
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            // There: each form must pass, and its `no` must fail.
+            assert codes([["text", "Refunds are"], ["text", "\"Refunds are\""], ["text \"Refunds are\""], ["title", "\"Shop\""], ["value", "Name", "\"Ada\""], ["button", "\"Save it\""]]) == "000000"
+            assert codes([["no", "text", "Refunds are"], ["no", "text", "\"Refunds are\""], ["no text \"Refunds are\""], ["no", "text \"Refunds are\""], ["no", "title", "\"Shop\""], ["no", "value", "Name", "\"Ada\""], ["no", "button", "\"Save it\""], ["no button \"Save it\""]]) == "11111111"
+            // Not there: the other way round.
+            assert codes([["text", "\"Paid\""], ["text \"Paid\""], ["button", "\"Paid\""]]) == "111"
+            assert codes([["no", "text", "\"Paid\""], ["no text \"Paid\""], ["no", "button", "\"Paid\""], ["no", "Paid"]]) == "0000"
+        }
     }
 }
 
 test "plasma.check: words that would be judged wrongly are refused" {
-    provide { std.sys.Host } {
-        assert codes([["text", "Refunds", "are", "shut"], ["no", "text", "Paid", "today"], ["no", "txet", "Refunds"], ["title", "Shop", "two"]]) == "2222"
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            assert codes([["text", "Refunds", "are", "shut"], ["no", "text", "Paid", "today"], ["no", "txet", "Refunds"], ["title", "Shop", "two"]]) == "2222"
+        }
     }
 }
 
 test "plasma.Session: waiting for a timer is skipped, in order, and only a little of it" {
-    provide { std.sys.Host } {
-        // A debounce that looks at the clock itself, as lodash's does, and a timer that must still come after it.
-        let page_ = "<p>a</p><script>let p=document.querySelector('p'),t=Date.now(),n=performance.now();setTimeout(()=>p.textContent+='c',240);setTimeout(()=>p.textContent+=Date.now()-t>=199&&performance.now()-n>=200?'b':'x',200)</script>"
-        let start = std.perf.now_ns()
-        assert run(page_, ["check text abc"]) == "0 pass: text abc\n"
-        assert (std.perf.now_ns() - start) / 1_000_000 < 200
-        // Asking again and again: the first wait may be skipped, the others take their time.
-        let asks = "<p></p><script>let k=0,p=document.querySelector('p'),t=performance.now(),f=()=>{if(++k<4)setTimeout(f,200);else p.textContent='done'};setTimeout(f,200)</script>"
-        start = std.perf.now_ns()
-        assert run(asks, ["check text done"]) == "0 pass: text done\n"
-        assert (std.perf.now_ns() - start) / 1_000_000 >= 500
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            // A debounce that looks at the clock itself, as lodash's does, and a timer that must still come after it.
+            let page_ = "<p>a</p><script>let p=document.querySelector('p'),t=Date.now(),n=performance.now();setTimeout(()=>p.textContent+='c',240);setTimeout(()=>p.textContent+=Date.now()-t>=199&&performance.now()-n>=200?'b':'x',200)</script>"
+            let start = std.perf.now_ns()
+            assert run(page_, ["check text abc"]) == "0 pass: text abc\n"
+            assert (std.perf.now_ns() - start) / 1_000_000 < 200
+            // Asking again and again: the first wait may be skipped, the others take their time.
+            let asks = "<p></p><script>let k=0,p=document.querySelector('p'),t=performance.now(),f=()=>{if(++k<4)setTimeout(f,200);else p.textContent='done'};setTimeout(f,200)</script>"
+            start = std.perf.now_ns()
+            assert run(asks, ["check text done"]) == "0 pass: text done\n"
+            assert (std.perf.now_ns() - start) / 1_000_000 >= 500
+        }
     }
 }

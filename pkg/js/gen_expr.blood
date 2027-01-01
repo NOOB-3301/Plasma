@@ -640,6 +640,7 @@ fn gen_args(mut c: Fc, mut rt: Rt, mut u: Unit, l: u32, w: u32, d: u32, op: u64,
     c.next = w + HDR + 1 + n
     mark(mut rt, pos)
     emit(mut c, mut rt, op, w, n, d)
+    if op == B_NEW || op == B_SUPER { ic_site(mut rt, SITE_NEW); cache(mut rt, 3) }
 }
 
 fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
@@ -656,6 +657,7 @@ fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
         return d
     }
     c.no_this = false
+    if u.hosted && f.kind is .Member && hosted_call(mut c, mut rt, mut u, nd, f, w, d) { c.next = save; return d }
     let eval: bool = gen_callee(mut c, mut rt, mut u, nd.a, w)
     let plain: bool = c.no_this
     c.no_this = false
@@ -683,6 +685,29 @@ fn gen_call(mut c: Fc, mut rt: Rt, mut u: Unit, n: u32, dst: u32) -> u32 {
     } else { gen_args(mut c, mut rt, mut u, nd.b, w, d, if plain { B_CALL | 0x100 } else { B_CALL }, B_CALLS, nd.pos) }
     c.next = save
     d
+}
+
+/// What only built-ins written in JavaScript may say: see hosted.blood.
+fn hosted_call(mut c: Fc, mut rt: Rt, mut u: Unit, nd: js.ast.Node, f: js.ast.Node, w: u32, d: u32) -> bool {
+    let name: str = u.ast.names[f.b].clone()
+    let n: u32 = list_len(u, nd.b)
+    if name == "call" {
+        ex(mut c, mut rt, mut u, f.a, w + 3)
+        for i in 0..n {
+            c.next = w + HDR + i
+            let r: u32 = tmp(mut c)
+            ex(mut c, mut rt, mut u, list_at(u, nd.b, i), r)
+        }
+        c.next = w + HDR + n
+        mark(mut rt, nd.pos)
+        emit(mut c, mut rt, B_CALL, w, n - 1, d)
+        return true
+    }
+    if name != "push" && name != "skip" { return false }
+    ex(mut c, mut rt, mut u, f.a, w)
+    if name == "push" { ex(mut c, mut rt, mut u, list_at(u, nd.b, 0), w + 1); emit(mut c, mut rt, B_APUSH, w, w + 1, 0) }
+    else { emit(mut c, mut rt, B_AHOLE, w, 0, 0) }
+    true
 }
 
 /// Puts the function in `w + 3` and `this` in `w + 4`. True for a possible direct eval.

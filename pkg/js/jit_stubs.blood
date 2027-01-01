@@ -1,0 +1,1098 @@
+/// The machine code all functions share, at the start of an engine's block: the way in and out, calls, returns and
+/// the shared property cache. A site passes what it knows in registers 11 to 17, so that it stays small.
+namespace js
+
+// The pieces, as numbers in `Jit.places`.
+const STUB_LEAVE_DYN: u64 = 0    // leave for the place in register 17
+const STUB_LEAVE: u64 = 1        // ... in register 0
+const STUB_LOOKUP: u64 = 2
+const STUB_CALL: u64 = 3
+const STUB_ENTER: u64 = 4
+const STUB_RET: u64 = 5
+const STUB_ADD: u64 = 6
+const STUB_SAME: u64 = 7
+const STUB_CHAR: u64 = 8
+const STUB_TYPEOF: u64 = 9
+const STUB_INSTANCE: u64 = 10
+const STUB_REST: u64 = 11
+const STUB_TYPED: u64 = 12
+const STUB_TYPED_SET: u64 = 13
+const STUBS: u64 = 14
+// Natives done here, as `Member.quick` names them.
+const QUICK_ABS: u8 = 14
+const QUICK_CEIL: u8 = 15
+const QUICK_FLOOR: u8 = 16
+const QUICK_TRUNC: u8 = 17
+const QUICK_ROUND: u8 = 18
+const QUICK_SQRT: u8 = 19
+const QUICK_IMUL: u8 = 20
+const QUICK_MAX: u8 = 21
+const QUICK_MIN: u8 = 22
+const QUICK_IS_ARRAY: u8 = 23
+const QUICK_PUSH: u8 = 24
+const QUICK_CHAR_CODE: u8 = 25
+const QUICK_HAS_OWN: u8 = 26
+const QUICK_MAP_GET: u8 = 27
+const QUICK_MAP_HAS: u8 = 28
+const QUICK_SET_HAS: u8 = 29
+const PIECES: u64 = 30
+
+// Marks on a key in the shared cache: an own slot that may be written; a name looked up from the prototype on.
+// `stub_index` drops the top two bits of its product, so higher marks would share the plain key's entry.
+const KEY_WRITE: u32 = 0x1000_0000
+const KEY_SUPER: u32 = 0x2000_0000
+const KEY_ADD: u32 = 0x3000_0000    // a property to add: `holder` is the shape with it
+
+/// Writes the pieces; `places` gets the index of each one's first instruction.
+fn jit_stub(rt: Rt, mut places: Vec<u32>) -> Vec<u32> {
+    let s: Asm = Asm {}
+    places = Vec.filled(PIECES, 0)
+    s.str(6, X, 8 * X_LEX.to_i32())
+    s.str(7, X, 8 * X_STUBS.to_i32())
+    s.str(30, X, 8 * X_LINK.to_i32())
+    for i in 0u64..4 { s.ldr(11, XZR, (i * 8).to_i32()); s.str(11, X, 8 * (X_BYTES + i).to_i32()) }
+    s.ldr(11, XZR, 32)
+    s.str(11, X, 8 * X_BUFFERS.to_i32())
+    s.ldr(11, X, 8 * X_BASE.to_i32())
+    s.rrrs(ADD, F, S, 11, 3)
+    s.imm(AB, ABSENT)
+    s.imm(TI, INT0)
+    s.imm(TO, OBJ0)
+    s.ldr(12, X, 8 * X_TARGET.to_i32())
+    s.put(0x1000_0000 | (((0x8_0000 - s.at().to_u32()) & 0x7_FFFF) << 5) | MC)     // adr: the start of this block
+    s.rrr(ADD, 12, 12, MC)
+    s.br(12)
+    places[STUB_LEAVE_DYN] = s.at().to_u32()
+    s.mov(0, 17)
+    places[STUB_LEAVE] = s.at().to_u32()
+    s.rrr(SUB, 13, F, S)
+    s.lsr(13, 13, 3)
+    s.str(13, X, 8 * X_BASE.to_i32())
+    s.ldr(30, X, 8 * X_LINK.to_i32())
+    s.ret(30)
+
+    // The shared cache: property 16 (17 is its part of the hash) of the object at address 12, whose shape is in 13.
+    // Answers its value in 13, its address in 14, its place in 17 (0: there is none) and the holder in 15 (0: the object).
+    // 13 is ABSENT when the interpreter must look, and more when the value is no plain one. Changes 12 to 17.
+    places[STUB_LOOKUP] = s.at().to_u32()
+    let (own, far, none, miss): (u32, u32, u32, u32) = (s.label(), s.label(), s.label(), s.label())
+    s.imm(14, 0x9E37_79B1)
+    s.put(0x1B00_7C00 | (14 << 16) | (13 << 5) | 14)
+    s.rrr(EORW, 14, 14, 17)
+    s.bits(14, 14, 20, 10)
+    s.rrrs(ADD, 14, 14, 14, 1)
+    s.ldr(15, X, 8 * X_STUBS.to_i32())
+    s.rrrs(ADD, 14, 15, 14, 3)
+    s.ldp(15, 17, 14, 0)
+    s.rrrs(ORR, 13, 13, 16, 32)
+    s.cmp(13, 15)
+    s.bc(NE, miss)
+    s.lsr(15, 17, 32)
+    s.cbz(15, own)
+    s.ldr(16, 14, 16)
+    s.ldr(13, X, 8 * X_EPOCH.to_i32())
+    s.cmp(16, 13)
+    s.bc(NE, miss)
+    s.rrrs(ADD, 12, H, 15, 3)
+    s.place(own)
+    s.movw(17, 17)
+    s.cbz(17, none)
+    s.tst(17, 30, 1)
+    s.bc(NE, far)
+    s.rrrs(ADD, 14, 12, 17, 3)
+    s.ldr(13, 14, 0)
+    s.ret(30)
+    s.place(far)
+    s.bits(17, 17, 0, 30)
+    s.ldrw(12, 12, 8)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.rrrs(ADD, 14, 12, 17, 3)
+    s.ldr(13, 14, 0)
+    s.ret(30)
+    s.place(none)
+    s.subi(13, AB, 7)
+    s.ret(30)
+    s.place(miss)
+    s.mov(13, AB)
+    s.ret(30)
+
+    // A call, reached with `bl` from just before the next instruction's code, where the callee returns to. 11 is the
+    // function, 13 the address of the new frame's register 0. The caller wrote `this`, the arguments, the function
+    // and new.target. 16: `place to return to | result register << 32 | FR_* flags`, 17: `place of the instruction |
+    // argument count << 32`.
+    places[STUB_CALL] = s.at().to_u32()
+    let fail: u32 = s.label()
+    s.rrr(EOR, 12, 11, TO)
+    s.lsr(14, 12, 32)
+    s.cbnz(14, fail)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.ldr(14, 12, 0)
+    s.bits(15, 14, 32, 8)
+    s.cmpi(15, K_FUNC.to_u32())
+    let native: u32 = s.label()
+    s.bc(NE, native)
+    s.tst(14, 51, 1)            // F_CLASS
+    s.bc(NE, fail)
+    // The same for the function whose cell is at address 12, already found fit.
+    places[STUB_ENTER] = s.at().to_u32()
+    s.ldr(14, 12, 16)
+    s.lsr(14, 14, 32)
+    s.ldrwx(15, EN, 14)
+    s.cbz(15, fail)
+    s.rrrs(ADD, 14, K, 14, 3)
+    s.ldr(14, 14, -8)           // the function's header
+    s.rrr(SUB, 12, 13, S)
+    s.lsr(12, 12, 3)
+    s.bits(11, 14, 0, 16)
+    s.rrr(ADD, 12, 12, 11)      // the new top
+    s.ldr(11, X, 8 * X_LIMIT.to_i32())
+    s.cmp(12, 11)
+    s.bc(HI, fail)
+    let (keep, kept): (u32, u32) = (s.label(), s.label())
+    s.tst(14, 44, 1)            // FN_ARGS
+    s.bc(NE, keep)
+    s.place(kept)
+    s.ldr(11, X, 8 * X_POLL.to_i32())
+    s.subsi(11, 11, 1)
+    s.bc(EQ, fail)
+    s.str(11, X, 8 * X_POLL.to_i32())
+    s.rrr(SUB, 11, F, S)
+    s.lsl(11, 11, 29)
+    s.bfi(11, 16, 0, 32)
+    s.str(11, 13, -32)
+    s.ldr(11, X, 8 * X_TOP.to_i32())
+    s.bfi(16, 11, 0, 32)
+    s.str(16, 13, -24)
+    s.str(12, X, 8 * X_TOP.to_i32())
+    // Missing arguments and variables start undefined.
+    s.bits(11, 14, 16, 16)
+    s.lsr(16, 17, 32)
+    s.cmp(11, 16)
+    s.csel(11, 11, 16, LO)
+    s.addi(11, 11, 1)
+    s.lsr(16, 14, 48)
+    s.subi(12, AB, 7)
+    let (more, done): (u32, u32) = (s.label(), s.label())
+    s.place(more)
+    s.cmp(11, 16)
+    s.bc(HS, done)
+    s.strx(12, 13, 11)
+    s.addi(11, 11, 1)
+    s.b(more)
+    s.place(done)
+    s.mov(F, 13)
+    s.rrr(ADD, 15, MC, 15)
+    s.br(15)
+    s.place(fail)
+    s.movw(17, 17)
+    let leave: u32 = s.label()
+    s.b(leave)
+    // `arguments` or a rest parameter: up to seven arguments go to a cell in the frame's last register.
+    s.place(keep)
+    s.stp(12, 14, X, 8 * X_SAVE.to_i32())
+    s.str(15, X, 8 * (X_SAVE + 2).to_i32())
+    s.lsr(11, 17, 32)
+    s.cmpi(11, 7)
+    s.bc(HI, fail)
+    s.small_cell(12, 11, fail)
+    s.rrrs(ADD, 14, H, 12, 3)
+    s.imm(15, K_VALUES << 32)
+    s.rrr(ORR, 15, 15, 11)
+    s.str(15, 14, 0)
+    let (copy, copied): (u32, u32) = (s.label(), s.label())
+    s.place(copy)
+    s.cbz(11, copied)
+    s.ldrx(15, 13, 11)
+    s.strx(15, 14, 11)
+    s.subi(11, 11, 1)
+    s.b(copy)
+    s.place(copied)
+    s.ldr(11, X, 8 * X_SAVE.to_i32())
+    s.subi(11, 11, 1)
+    s.imm(15, CELL0)
+    s.rrr(ORR, 15, 15, 12)
+    s.strx(15, S, 11)
+    s.ldp(12, 14, X, 8 * X_SAVE.to_i32())
+    s.ldr(15, X, 8 * (X_SAVE + 2).to_i32())
+    s.b(kept)
+
+    // Returns 11 from the running frame; 17 is the place of the instruction.
+    places[STUB_RET] = s.at().to_u32()
+    let (plain, special): (u32, u32) = (s.label(), s.label())
+    s.ldp(12, 13, F, -32)
+    s.lsr(14, 13, 48)
+    s.cbnz(14, special)
+    s.place(plain)
+    s.movw(14, 13)
+    s.str(14, X, 8 * X_TOP.to_i32())
+    s.lsr(15, 12, 32)
+    s.rrrs(ADD, F, S, 15, 3)
+    s.bits(16, 13, 32, 16)
+    s.strx(11, F, 16)
+    s.movw(17, 12)
+    s.ldrwx(14, EN, 17)
+    s.cbz(14, leave)
+    s.rrr(ADD, 14, MC, 14)
+    s.ret(14)
+    s.place(special)
+    // A constructor's: an object, or else `this`.
+    s.cmpi(14, (FR_CTOR >> 48).to_u32())
+    s.bc(NE, leave)
+    s.rrr(EOR, 14, 11, TO)
+    s.lsr(14, 14, 32)
+    s.cbz(14, plain)
+    s.ldr(11, F, 0)
+    s.b(plain)
+    s.place(native)
+    s.cmpi(15, K_NATIVE.to_u32())
+    s.bc(NE, fail)
+    s.ldr(14, 12, 16)
+    s.ldr(15, X, 8 * X_NQUICK.to_i32())
+    s.cmp(14, 15)
+    s.bc(HS, fail)
+    s.ldr(15, X, 8 * X_QUICK.to_i32())
+    s.ldrwx(15, 15, 14)
+    s.cbz(15, fail)
+    s.rrr(ADD, 15, MC, 15)
+    s.br(15)
+    s.add_piece(mut places, fail)
+    s.same_piece(mut places)
+    s.char_piece(mut places)
+    places[STUB_TYPEOF] = s.at().to_u32()
+    s.typeof_piece(rt, leave)
+    places[STUB_REST] = s.at().to_u32()
+    s.rest_piece(leave)
+    places[STUB_TYPED] = s.at().to_u32()
+    s.typed_piece()
+    places[STUB_TYPED_SET] = s.at().to_u32()
+    s.typed_set_piece()
+    places[STUB_INSTANCE] = s.at().to_u32()
+    s.instance_piece(rt, leave, places[STUB_LOOKUP])
+    s.natives(mut places, fail)
+    s.labels[leave] = places[STUB_LEAVE_DYN]
+    let ok: bool = s.finish()
+    assert ok
+    std.mem.take(mut s.w)
+}
+
+/// A cell for a first word and `n` more, up to seven, as index `d`. Cells of two to eight words are the first classes.
+/// Changes 14 and 15.
+fn Asm.small_cell(mut s: Asm, d: u32, n: u32, fail: u32) {
+    s.cmpi(n, 0)
+    s.subi(14, n, 1)
+    s.csel(14, XZR, 14, EQ)
+    s.ldrx(15, BU, 14)
+    s.movw(d, 15)
+    s.lsr(15, 15, 32)
+    s.addi(14, 14, 2)
+    s.rrr(ADD, 14, d, 14)
+    s.cmp(14, 15)
+    s.bc(HI, fail)
+    s.rrrs(ORR, 14, 14, 15, 32)
+    s.cmpi(n, 0)
+    s.subi(15, n, 1)
+    s.csel(15, XZR, 15, EQ)
+    s.strx(14, BU, 15)
+}
+
+/// An array, into 11, of the arguments that the running frame kept, from number 16 on. 17 is the place of the
+/// instruction.
+fn Asm.rest_piece(mut s: Asm, leave: u32) {
+    let (some, empty, copy, done): (u32, u32, u32, u32) = (s.label(), s.label(), s.label(), s.label())
+    s.ldr(11, X, 8 * X_ARRAY.to_i32())
+    s.cbz(11, leave)
+    s.ldr(12, X, 8 * X_TOP.to_i32())
+    s.subi(12, 12, 1)
+    s.ldrx(12, S, 12)
+    s.movw(12, 12)
+    s.rrrs(ADD, 12, H, 12, 3)       // the kept arguments
+    s.ldrw(13, 12, 0)
+    s.cmp(13, 16)
+    s.rrr(SUB, 13, 13, 16)
+    s.csel(13, XZR, 13, LS)         // how many
+    s.rrrs(ADD, 12, 12, 16, 3)
+    s.cmpi(13, 7)
+    s.bc(HI, leave)
+    s.fmov_dx(0, 12)
+    // The array's own cell.
+    s.ldr(14, BU, 8)
+    s.movw(12, 14)
+    s.lsr(15, 14, 32)
+    s.addi(16, 12, 3)
+    s.cmp(16, 15)
+    s.bc(HI, leave)
+    s.addi(14, 14, 3)
+    s.str(14, BU, 8)
+    s.cbz(13, empty)
+    s.small_cell(16, 13, leave)
+    s.place(some)
+    s.rrrs(ADD, 15, H, 12, 3)
+    s.lsl(14, 16, 32)
+    s.stp(11, 14, 15, 0)
+    s.str(13, 15, 16)
+    s.rrr(ORR, 11, TO, 12)
+    s.cbz(13, done)
+    s.fmov_xd(12, 0)
+    s.rrrs(ADD, 15, H, 16, 3)
+    s.imm(14, K_ELEMS << 32)
+    s.rrr(ORR, 14, 14, 13)
+    s.str(14, 15, 0)
+    s.place(copy)
+    s.ldrx(14, 12, 13)
+    s.strx(14, 15, 13)
+    s.subsi(13, 13, 1)
+    s.bc(NE, copy)
+    s.place(done)
+    s.ret(30)
+    s.place(empty)
+    s.imm(16, 0)
+    s.b(some)
+}
+
+/// Element 16 (an int value) of the object at address 13 when that is a typed array over a buffer of its own: its
+/// address, into 15, and its type, into 14. Off to `no` otherwise.
+fn Asm.typed_at(mut s: Asm, no: u32) {
+    s.ldr(14, 13, 0)
+    s.bits(14, 14, 32, 8)
+    s.cmpi(14, K_TYPED.to_u32())
+    s.bc(NE, no)
+    s.rrr(EOR, 16, 16, TI)
+    s.lsr(14, 16, 32)
+    s.cbnz(14, no)
+    s.ldr(14, 13, 32)
+    s.cmp(16, 14)
+    s.bc(HS, no)
+    s.fmov_dx(2, 14)
+    // The buffer may have been detached or cut since: its length is next to its address.
+    s.ldr(12, 13, 16)
+    s.movw(12, 12)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.ldr(12, 12, 16)
+    s.ldr(15, X, 8 * X_NBUFFERS.to_i32())
+    s.cmp(12, 15)
+    s.bc(HS, no)
+    s.ldr(15, X, 8 * X_BUFFERS.to_i32())
+    s.rrrs(ADD, 15, 15, 12, 4)
+    s.ldp(12, 15, 15, 0)            // address, length
+    s.ldr(17, 13, 24)
+    // An unknown buffer has length 0, a cut one may end before the view starts.
+    s.cmp(15, 17)
+    s.bc(LS, no)
+    s.rrr(ADD, 12, 12, 17)
+    s.rrr(SUB, 15, 15, 17)
+    s.ldr(17, 13, 40)               // the type
+    // Bytes of an element: a shift from a table of four-bit digits.
+    s.cmpi(17, T_F64.to_u32())
+    s.bc(HI, no)
+    s.imm(13, 0x3_2221_1000)
+    s.lsl(14, 17, 2)
+    s.rrr(0x9AC0_2400, 13, 13, 14)  // lsr by 14
+    s.bits(13, 13, 0, 4)
+    // The whole array must still be in the buffer, or it has no elements at all; unless it follows the buffer's length.
+    let inside: u32 = s.label()
+    s.rrr(0x9AC0_2400, 15, 15, 13)
+    s.fmov_xd(14, 2)
+    s.cmp(14, 15)
+    s.bc(LS, inside)
+    s.lsr(14, 14, 32)
+    s.cbz(14, no)
+    s.place(inside)
+    s.cmp(16, 15)
+    s.bc(HS, no)
+    s.rrr(0x9AC0_2000, 16, 16, 13)  // lsl
+    s.rrr(ADD, 15, 12, 16)
+    s.mov(14, 17)
+}
+
+/// Reads element 16 of the typed array at address 13 into 11. 13 is 0 when that is done.
+fn Asm.typed_piece(mut s: Asm) {
+    let (no, number, whole): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    s.typed_at(no)
+    for (t, load) in [(T_F64, 0xFD40_0000u32), (T_U8, 0x3940_0000u32), (T_I32, 0xB940_0000u32), (T_F32, 0xBD40_0000u32), (T_U8C, 0x3940_0000u32), (T_U16, 0x7940_0000u32), (T_U32, 0xB940_0000u32), (T_I16, 0x79C0_0000u32), (T_I8, 0x39C0_0000u32)] {
+        let next: u32 = s.label()
+        s.cmpi(14, t.to_u32())
+        s.bc(NE, next)
+        let double: bool = t == T_F64 || t == T_F32
+        s.put(load | (15 << 5) | (if double { 0 } else { 13 }))
+        if t == T_F32 { s.put(0x1E22_C000) }        // to a double
+        if double { s.b(number) }
+        else if t == T_U32 { s.tst(13, 31, 1); s.bc(EQ, whole); s.ucvtf(0, 13); s.b(number) }
+        else { s.b(whole) }
+        s.place(next)
+    }
+    s.place(no)
+    s.imm(13, 1)
+    s.ret(30)
+    s.place(whole)
+    s.rrr(ORR, 11, TI, 13)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(number)
+    let (keep, done, odd): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    s.fcmp(0, 0)
+    s.bc(NE, odd)
+    s.fcvtzs(13, 0)
+    s.scvtf(1, 13)
+    s.fmov_xd(11, 0)
+    s.fcmp(0, 1)
+    s.bc(NE, done)
+    s.cbnzw(13, keep)
+    s.cbnz(11, done)
+    s.place(keep)
+    s.rrr(ORR, 11, TI, 13)
+    s.place(done)
+    s.imm(13, 0)
+    s.ret(30)
+    // NaN has one form.
+    s.place(odd)
+    s.imm(11, NAN)
+    s.b(done)
+}
+
+/// Writes the number 11 to element 16 of the typed array at address 13. 13 is 0 when that is done.
+fn Asm.typed_set_piece(mut s: Asm) {
+    let (no, bytes, halves, words, floats): (u32, u32, u32, u32, u32) = (s.label(), s.label(), s.label(), s.label(), s.label())
+    s.cmp(11, TO)
+    s.bc(HS, no)
+    s.typed_at(no)
+    // Both forms of the number: double 0, and ToInt32 in 11.
+    let (double, both): (u32, u32) = (s.label(), s.label())
+    s.cmp(11, TI)
+    s.bc(LO, double)
+    s.scvtf(0, 11)
+    s.b(both)
+    s.place(double)
+    s.fmov_dx(0, 11)
+    s.fjcvtzs(11, 0)
+    s.place(both)
+    for (t, to) in [(T_U8, bytes), (T_I8, bytes), (T_I32, words), (T_U32, words), (T_F32, floats), (T_U16, halves), (T_I16, halves), (T_U8C, no)] { s.cmpi(14, t.to_u32()); s.bc(EQ, to) }
+    s.put(0xFD00_0000 | (15 << 5))          // a double
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(bytes)
+    s.put(0x3900_0000 | (15 << 5) | 11)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(halves)
+    s.put(0x7900_0000 | (15 << 5) | 11)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(words)
+    s.put(0xB900_0000 | (15 << 5) | 11)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(floats)
+    s.put(0x1E62_4000)                      // to a float
+    s.put(0xBD00_0000 | (15 << 5))
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(no)
+    s.imm(13, 1)
+    s.ret(30)
+}
+
+/// Adds property 16 with value 11 to the object at address 12, of shape 13. 13 is 0 when that is done.
+fn Asm.add_piece(mut s: Asm, mut places: Vec<u32>, fail: u32) {
+    let _: u32 = fail
+    places[STUB_ADD] = s.at().to_u32()
+    let (near, set, miss): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    s.imm(17, KEY_ADD.to_u64())
+    s.rrr(ORRW, 16, 16, 17)
+    s.imm(14, 0x85EB_CA6B)
+    s.mulw(17, 16, 14)
+    s.imm(14, 0x9E37_79B1)
+    s.mulw(14, 13, 14)
+    s.rrr(EORW, 14, 14, 17)
+    s.bits(14, 14, 20, 10)
+    s.rrrs(ADD, 14, 14, 14, 1)
+    s.ldr(15, X, 8 * X_STUBS.to_i32())
+    s.rrrs(ADD, 14, 15, 14, 3)
+    s.ldp(15, 17, 14, 0)
+    s.rrrs(ORR, 13, 13, 16, 32)
+    s.cmp(13, 15)
+    s.bc(NE, miss)
+    s.ldr(16, 14, 16)
+    s.ldr(13, X, 8 * X_EPOCH.to_i32())
+    s.cmp(16, 13)
+    s.bc(NE, miss)
+    s.tst(17, 30, 1)
+    s.bc(EQ, near)
+    // The slots cell must exist and have room.
+    s.ldrw(16, 12, 8)
+    s.cbz(16, miss)
+    s.rrrs(ADD, 16, H, 16, 3)
+    s.ldrw(15, 16, 0)
+    s.bits(13, 17, 0, 30)
+    s.cmp(13, 15)
+    s.bc(HI, miss)
+    s.strx(11, 16, 13)
+    s.b(set)
+    s.place(near)
+    s.movw(13, 17)
+    s.strx(11, 12, 13)
+    s.place(set)
+    s.lsr(17, 17, 32)
+    s.strw(17, 12, 0)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(miss)
+    s.imm(13, 1)
+    s.ret(30)
+}
+
+/// Where the text of the string whose cell is at address `c` starts, into `d`. `w` holds its first word. Uses 15.
+fn Asm.text_at(mut s: Asm, d: u32, c: u32, w: u32) {
+    let (flat, one, done): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    s.ldr(d, c, 8)
+    s.tst(w, 42, 1)             // S_SLICE
+    s.bc(EQ, flat)
+    s.lsr(15, d, 32)
+    s.tst(w, 40, 1)             // S_WIDE
+    s.bc(EQ, one)
+    s.lsl(15, 15, 1)
+    s.place(one)
+    s.movw(d, d)
+    s.rrrs(ADD, d, H, d, 3)
+    s.ldr(d, d, 8)
+    s.rrr(ADD, d, d, 15)
+    s.place(flat)
+    s.ldr(15, X, 8 * X_BYTES.to_i32())
+    s.rrr(ADD, d, d, 15)
+    s.place(done)
+}
+
+/// Do the strings 11 and 12 (values that differ) have the same text? 13: 0 no, 1 yes, 2 when the interpreter must
+/// look. Changes 11 to 17.
+fn Asm.same_piece(mut s: Asm, mut places: Vec<u32>) {
+    places[STUB_SAME] = s.at().to_u32()
+    let (no, yes, ask, atoms, hashes, text): (u32, u32, u32, u32, u32, u32) = (s.label(), s.label(), s.label(), s.label(), s.label(), s.label())
+    s.movw(11, 11)
+    s.rrrs(ADD, 11, H, 11, 3)
+    s.movw(12, 12)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.ldr(13, 11, 0)
+    s.ldr(14, 12, 0)
+    s.cmpw(13, 14)
+    s.bc(NE, no)
+    s.ldr(15, 11, 16)
+    s.ldr(16, 12, 16)
+    s.cbzw(15, hashes)
+    s.cbzw(16, hashes)
+    s.cmpw(15, 16)
+    s.bc(EQ, yes)
+    s.b(no)
+    s.place(hashes)
+    s.lsr(15, 15, 32)
+    s.lsr(16, 16, 32)
+    s.cbz(15, text)
+    s.cbz(16, text)
+    s.cmp(15, 16)
+    s.bc(NE, no)
+    s.place(text)
+    s.rrr(ORR, 15, 13, 14)
+    s.tst(15, 41, 1)            // S_ROPE
+    s.bc(NE, ask)
+    s.rrr(EOR, 15, 13, 14)
+    s.tst(15, 40, 1)
+    s.bc(NE, ask)
+    s.text_at(16, 11, 13)
+    s.text_at(17, 12, 14)
+    // Bytes to compare, eight at a time.
+    let (narrow, more, tail): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    s.movw(11, 13)
+    s.tst(13, 40, 1)
+    s.bc(EQ, narrow)
+    s.lsl(11, 11, 1)
+    s.place(narrow)
+    s.place(more)
+    s.cmpi(11, 8)
+    s.bc(LO, tail)
+    s.ldr_next(13, 16)
+    s.ldr_next(14, 17)
+    s.subi(11, 11, 8)
+    s.cmp(13, 14)
+    s.bc(EQ, more)
+    s.b(no)
+    s.place(tail)
+    s.cbz(11, yes)
+    s.ldrb_next(13, 16)
+    s.ldrb_next(14, 17)
+    s.subi(11, 11, 1)
+    s.cmp(13, 14)
+    s.bc(EQ, tail)
+    s.place(no)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(yes)
+    s.imm(13, 1)
+    s.ret(30)
+    s.place(ask)
+    s.imm(13, 2)
+    s.ret(30)
+    s.place(atoms)
+}
+
+/// Unit 16 (a number below its length) of the flat string whose cell is at 12 and first word in 14, into 13.
+fn Asm.unit_at(mut s: Asm) {
+    let (wide, done): (u32, u32) = (s.label(), s.label())
+    s.text_at(13, 12, 14)
+    s.tst(14, 40, 1)
+    s.bc(NE, wide)
+    s.ldrbx(13, 13, 16)
+    s.b(done)
+    s.place(wide)
+    s.ldrhx(13, 13, 16)
+    s.place(done)
+}
+
+/// The string of unit 16 (a value) of string 11, into 11; 13 is 0 when that is done.
+fn Asm.char_piece(mut s: Asm, mut places: Vec<u32>) {
+    places[STUB_CHAR] = s.at().to_u32()
+    let miss: u32 = s.label()
+    s.rrr(SUB, 12, 11, TI)
+    s.lsr(12, 12, 48)
+    s.cmpi(12, 2)
+    s.bc(NE, miss)
+    s.rrr(EOR, 16, 16, TI)
+    s.lsr(12, 16, 32)
+    s.cbnz(12, miss)
+    s.movw(12, 11)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.ldr(14, 12, 0)
+    s.cmpw(16, 14)
+    s.bc(HS, miss)
+    s.tst(14, 41, 1)
+    s.bc(NE, miss)
+    s.unit_at()
+    s.cmpi(13, 256)
+    s.bc(HS, miss)
+    s.ldr(14, X, 8 * X_CHARS.to_i32())
+    s.ldrwx(11, 14, 13)
+    s.imm(12, STR0)
+    s.rrr(ORR, 11, 11, 12)
+    s.imm(13, 0)
+    s.ret(30)
+    s.place(miss)
+    s.imm(13, 1)
+    s.ret(30)
+}
+
+/// The string of a name that is never freed.
+fn Rt.atom_text(rt: Rt, k: u32) -> u64 { STR0 | rt.atoms[k].s.to_u64() }
+
+/// `typeof` 11, into 11. 17 is the place of the instruction.
+fn Asm.typeof_piece(mut s: Asm, rt: Rt, leave: u32) {
+    let (object, special, done): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    let (number, string, symbol, bigint): (u64, u64, u64, u64) = (rt.atom_text(A_number), rt.atom_text(A_string), rt.atom_text(A_symbol), rt.atom_text(A_bigint))
+    s.rrr(SUB, 13, 11, TI)
+    s.lsr(13, 13, 48)
+    s.cmpi(13, 1)
+    s.bc(EQ, object)
+    s.cmpi(13, 5)
+    s.bc(EQ, special)
+    for (kind, text) in [(2u32, string), (3u32, symbol), (4u32, bigint)] { let next: u32 = s.label(); s.cmpi(13, kind); s.bc(NE, next); s.imm(11, text); s.ret(30); s.place(next) }
+    s.imm(11, number)
+    s.ret(30)
+    s.place(object)
+    s.movw(12, 11)
+    s.ldrx(12, H, 12)
+    s.tst(12, 50, 1)            // F_ISHTMLDDA
+    s.bc(NE, leave)
+    s.tst(12, 42, 1)            // F_CALLABLE
+    s.imm(11, rt.atom_text(A_function))
+    s.imm(13, rt.atom_text(A_object))
+    s.csel(11, 11, 13, NE)
+    s.ret(30)
+    s.place(special)
+    s.subi(13, AB, 7)
+    s.rrr(SUB, 13, 11, 13)
+    s.imm(11, rt.atom_text(A_undefined))
+    s.cbz(13, done)
+    s.cmpi(13, 1)
+    s.imm(12, rt.atom_text(A_object))
+    s.imm(11, rt.atom_text(A_boolean))
+    s.csel(11, 12, 11, EQ)
+    s.place(done)
+    s.ret(30)
+}
+
+/// 11 `instanceof` 16, into 11, when 16 is a function with the usual `Symbol.hasInstance`. 12 is the place of the
+/// instruction.
+fn Asm.instance_piece(mut s: Asm, rt: Rt, leave: u32, lookup_at: u32) {
+    let (no, out, next): (u32, u32, u32) = (s.label(), s.label(), s.label())
+    let lookup: u32 = s.label()
+    s.labels[lookup] = lookup_at
+    let has: u64 = rt.intrinsics[I_HAS_INSTANCE]
+    s.stp(12, 30, X, 8 * X_SAVE.to_i32())
+    s.str(11, X, 8 * (X_SAVE + 2).to_i32())
+    s.rrr(EOR, 13, 16, TO)
+    s.lsr(14, 13, 32)
+    s.cbnz(14, out)
+    s.rrrs(ADD, 11, H, 13, 3)
+    for k in [SYM_hasInstance, A_prototype] {
+        s.mov(12, 11)
+        s.ldr(13, 12, 0)
+        s.bits(14, 13, 32, 8)
+        s.cmpi(14, K_FUNC.to_u32())
+        s.bc(NE, out)
+        s.tst(13, 44, 1)        // F_LAZYFN
+        s.bc(NE, out)
+        s.movw(13, 13)
+        s.imm(16, k.to_u64())
+        s.imm(17, k.wrapping_mul(0x85EB_CA6B).to_u64())
+        s.bl(lookup)
+        if k == SYM_hasInstance { s.imm(14, has); s.cmp(13, 14); s.bc(NE, out) }
+    }
+    s.rrr(EOR, 13, 13, TO)
+    s.lsr(14, 13, 32)
+    s.cbnz(14, out)
+    s.ldr(11, X, 8 * (X_SAVE + 2).to_i32())
+    s.rrr(EOR, 12, 11, TO)
+    s.lsr(14, 12, 32)
+    s.cbnz(14, no)
+    s.ldr(15, X, 8 * X_SHAPES.to_i32())
+    s.place(next)
+    s.ldrx(14, H, 12)
+    s.bits(16, 14, 32, 8)
+    s.cmpi(16, K_PROXY.to_u32())
+    s.bc(EQ, out)
+    s.movw(14, 14)
+    s.rrrs(ADD, 14, 14, 14, 1)
+    s.rrrs(ADD, 14, 15, 14, 3)
+    s.ldrw(12, 14, 8)
+    s.cbz(12, no)
+    s.cmp(12, 13)
+    s.bc(NE, next)
+    s.subi(11, AB, 4)
+    s.ldr(30, X, 8 * (X_SAVE + 1).to_i32())
+    s.ret(30)
+    s.place(no)
+    s.subi(11, AB, 5)
+    s.ldr(30, X, 8 * (X_SAVE + 1).to_i32())
+    s.ret(30)
+    s.place(out)
+    s.ldr(17, X, 8 * X_SAVE.to_i32())
+    s.b(leave)
+}
+
+/// The natives done here. They start as STUB_CALL does and end at `done` with the result in 11, or at `fail`.
+fn Asm.natives(mut s: Asm, mut places: Vec<u32>, fail: u32) {
+    let (done, number): (u32, u32) = (s.label(), s.label())
+    // A number from double 0.
+    s.place(number)
+    {
+        let keep: u32 = s.label()
+        s.fcvtzs(13, 0)
+        s.scvtf(1, 13)
+        s.fmov_xd(11, 0)
+        s.fcmp(0, 1)
+        s.bc(NE, done)
+        s.cbnzw(13, keep)
+        s.cbnz(11, done)
+        s.place(keep)
+        s.rrr(ORR, 11, TI, 13)
+    }
+    s.place(done)
+    s.bits(16, 16, 32, 16)
+    s.strx(11, F, 16)
+    s.ret(30)
+
+    for (q, op) in [(QUICK_ABS, FABS), (QUICK_CEIL, FRINTP), (QUICK_FLOOR, FRINTM), (QUICK_TRUNC, FRINTZ), (QUICK_ROUND, FRINTM), (QUICK_SQRT, FSQRT)] {
+        places[q] = s.at().to_u32()
+        s.lsr(14, 17, 32)
+        s.cbz(14, fail)
+        s.ldr(11, 13, 8)
+        s.cmp(11, TO)
+        s.bc(HS, fail)
+        let double: u32 = s.label()
+        s.rrr(EOR, 13, 11, TI)
+        s.lsr(14, 13, 32)
+        s.cbnz(14, double)
+        if q == QUICK_ABS {
+            s.tst(13, 31, 1)
+            s.bc(EQ, done)
+            s.rrr(SUBSW, 13, XZR, 13)
+            s.bc(VS, fail)
+            s.rrr(ORR, 11, TI, 13)
+            s.b(done)
+        } else if q == QUICK_SQRT { s.scvtf(0, 13); s.ff(FSQRT, 0, 0); s.b(number) }
+        else { s.b(done) }
+        s.place(double)
+        s.fmov_dx(0, 11)
+        if q == QUICK_ROUND {
+            // Only above zero: below, the answer may be -0.
+            let up: u32 = s.label()
+            s.tst(11, 63, 1)
+            s.bc(NE, fail)
+            s.ff(FRINTM, 1, 0)
+            s.rrr(FSUB, 2, 0, 1)
+            s.imm(14, (0.5f64).to_bits())
+            s.fmov_dx(3, 14)
+            s.fcmp(2, 3)
+            s.fmov_dx(0, XZR)
+            s.rrr(FADD, 0, 0, 1)
+            s.bc(GE, up)
+            s.b(number)
+            s.place(up)
+            s.imm(14, (1.0f64).to_bits())
+            s.fmov_dx(3, 14)
+            s.rrr(FADD, 0, 1, 3)
+            s.b(number)
+        } else { s.ff(op, 0, 0); s.b(number) }
+    }
+
+    places[QUICK_IMUL] = s.at().to_u32()
+    s.two_args(fail)
+    s.both_ints(fail)
+    s.mulw(13, 13, 14)
+    s.rrr(ORR, 11, TI, 13)
+    s.b(done)
+
+    for (q, op, cond) in [(QUICK_MAX, FMAX, GT), (QUICK_MIN, FMIN, LT)] {
+        places[q] = s.at().to_u32()
+        let doubles: u32 = s.label()
+        s.two_args(fail)
+        s.both_ints(doubles)
+        s.cmpw(13, 14)
+        s.csel(11, 11, 12, cond)
+        s.b(done)
+        s.place(doubles)
+        for (v, d) in [(11u32, 0u32), (12u32, 2u32)] {
+            s.cmp(v, TO)
+            s.bc(HS, fail)
+            s.rrr(EOR, 13, v, TI)
+            s.lsr(14, 13, 32)
+            s.scvtf(d, 13)
+            s.fmov_dx(7, v)
+            s.cmpi(14, 0)
+            s.fcsel(d, d, 7, EQ)
+        }
+        s.rrr(op, 0, 0, 2)
+        s.b(number)
+    }
+
+    places[QUICK_IS_ARRAY] = s.at().to_u32()
+    {
+        let no: u32 = s.label()
+        s.lsr(14, 17, 32)
+        s.cbz(14, fail)
+        s.ldr(11, 13, 8)
+        s.rrr(EOR, 12, 11, TO)
+        s.lsr(14, 12, 32)
+        s.cbnz(14, no)
+        s.ldrx(12, H, 12)
+        s.bits(12, 12, 32, 8)
+        s.cmpi(12, K_PROXY.to_u32())
+        s.bc(EQ, fail)
+        s.cmpi(12, K_ARRAY.to_u32())
+        s.bc(NE, no)
+        s.subi(11, AB, 4)
+        s.b(done)
+        s.place(no)
+        s.subi(11, AB, 5)
+        s.b(done)
+    }
+
+    // One value onto an ordinary array with room.
+    places[QUICK_PUSH] = s.at().to_u32()
+    s.lsr(14, 17, 32)
+    s.cmpi(14, 1)
+    s.bc(NE, fail)
+    s.ldp(11, 12, 13, 0)
+    s.rrr(EOR, 11, 11, TO)
+    s.lsr(14, 11, 32)
+    s.cbnz(14, fail)
+    s.rrrs(ADD, 11, H, 11, 3)
+    s.ldr(14, 11, 0)
+    s.ldr(15, X, 8 * X_ARRAY.to_i32())
+    s.cmp(14, 15)
+    s.bc(NE, fail)
+    s.ldrw(15, 11, 12)
+    s.cbz(15, fail)
+    s.rrrs(ADD, 15, H, 15, 3)
+    s.ldrw(14, 15, 0)
+    s.ldr(13, 11, 16)
+    s.cmp(13, 14)
+    s.bc(HS, fail)
+    s.addi(13, 13, 1)
+    s.strx(12, 15, 13)
+    s.str(13, 11, 16)
+    s.rrr(ORR, 11, TI, 13)
+    s.b(done)
+
+    places[QUICK_CHAR_CODE] = s.at().to_u32()
+    s.lsr(14, 17, 32)
+    s.cbz(14, fail)
+    s.ldp(11, 12, 13, 0)
+    s.rrr(SUB, 14, 11, TI)
+    s.lsr(14, 14, 48)
+    s.cmpi(14, 2)
+    s.bc(NE, fail)
+    s.rrr(EOR, 13, 12, TI)
+    s.lsr(14, 13, 32)
+    s.cbnz(14, fail)
+    s.movw(12, 11)
+    s.rrrs(ADD, 12, H, 12, 3)
+    s.ldr(14, 12, 0)
+    s.cmpw(13, 14)
+    s.bc(HS, fail)
+    s.tst(14, 41, 1)
+    s.bc(NE, fail)
+    s.mov(11, 16)
+    s.mov(16, 13)
+    s.unit_at()
+    s.mov(16, 11)
+    s.rrr(ORR, 11, TI, 13)
+    s.b(done)
+
+    // `this.hasOwnProperty(name)` when the shared cache knows the name.
+    places[QUICK_HAS_OWN] = s.at().to_u32()
+    {
+        let (no, ask): (u32, u32) = (s.label(), s.label())
+        s.lsr(14, 17, 32)
+        s.cbz(14, fail)
+        s.ldp(12, 11, 13, 0)
+        s.rrr(EOR, 12, 12, TO)
+        s.lsr(14, 12, 32)
+        s.cbnz(14, fail)
+        s.rrr(SUB, 14, 11, TI)
+        s.lsr(14, 14, 48)
+        s.cmpi(14, 2)
+        s.bc(NE, fail)
+        s.movw(11, 11)
+        s.rrrs(ADD, 11, H, 11, 3)
+        s.ldrw(11, 11, 16)
+        s.cbz(11, fail)
+        s.stp(16, 17, X, 8 * X_SAVE.to_i32())
+        s.str(30, X, 8 * (X_SAVE + 2).to_i32())
+        s.mov(16, 11)
+        s.rrrs(ADD, 12, H, 12, 3)
+        s.ldrw(13, 12, 0)
+        s.imm(14, 0x85EB_CA6B)
+        s.mulw(17, 16, 14)
+        let lookup: u32 = s.label()
+        s.labels[lookup] = places[STUB_LOOKUP]
+        s.bl(lookup)
+        s.mov(12, 17)
+        s.ldp(16, 17, X, 8 * X_SAVE.to_i32())
+        s.ldr(30, X, 8 * (X_SAVE + 2).to_i32())
+        s.cmp(13, AB)
+        s.bc(EQ, ask)
+        s.cbz(12, no)
+        s.cbnz(15, no)
+        s.subi(11, AB, 4)
+        s.b(done)
+        s.place(no)
+        s.subi(11, AB, 5)
+        s.b(done)
+        s.place(ask)
+        s.b(fail)
+    }
+
+    // Map and Set look-ups of an int, an object or another key that equals only itself, or a string hashed before.
+    for (q, kind) in [(QUICK_MAP_GET, K_MAP), (QUICK_MAP_HAS, K_MAP), (QUICK_SET_HAS, K_SET)] {
+        places[q] = s.at().to_u32()
+        let (string, hashed, next, other, found, none, ask): (u32, u32, u32, u32, u32, u32, u32) = (s.label(), s.label(), s.label(), s.label(), s.label(), s.label(), s.label())
+        s.lsr(14, 17, 32)
+        s.cbz(14, fail)
+        s.ldp(12, 11, 13, 0)
+        s.rrr(EOR, 12, 12, TO)
+        s.lsr(14, 12, 32)
+        s.cbnz(14, fail)
+        s.rrrs(ADD, 12, H, 12, 3)
+        s.ldr(14, 12, 0)
+        s.bits(14, 14, 32, 8)
+        s.cmpi(14, kind.to_u32())
+        s.bc(NE, fail)
+        s.rrr(SUB, 14, 11, TI)
+        s.lsr(14, 14, 48)
+        s.cmpi(14, 2)
+        s.bc(EQ, string)
+        s.cmpi(14, 4)           // a BigInt
+        s.bc(EQ, fail)
+        s.cmpi(14, 5)           // a double
+        s.bc(HI, fail)
+        s.imm(13, 0x9E37_79B9_7F4A_7C15)
+        s.mul(13, 11, 13)
+        s.lsr(14, 13, 32)
+        s.rrr(EOR, 13, 13, 14)
+        s.b(hashed)
+        s.place(string)
+        s.movw(13, 11)
+        s.rrrs(ADD, 13, H, 13, 3)
+        s.ldr(13, 13, 16)
+        s.lsr(13, 13, 32)
+        s.cbz(13, fail)
+        s.place(hashed)
+        // 12: the table's address, 14: its bucket count.
+        s.ldrw(12, 12, 16)
+        s.rrrs(ADD, 12, H, 12, 3)
+        s.ldrw(14, 12, 0)
+        s.subi(14, 14, 2)
+        s.lsr(14, 14, 2)
+        s.subi(15, 14, 1)
+        s.rrr(AND, 13, 13, 15)
+        s.addi(13, 13, 3)
+        s.ldrx(13, 12, 13)
+        s.rrrs(ADD, 12, 12, 14, 3)
+        // Entry 13 (0: no more) is three words from 12 on.
+        s.place(next)
+        s.cbz(13, none)
+        s.rrrs(ADD, 13, 13, 13, 1)
+        s.rrrs(ADD, 13, 12, 13, 3)
+        s.ldr(14, 13, 0)
+        s.cmp(14, 11)
+        s.bc(EQ, found)
+        // Another string may have the same text: only if no atom tells.
+        s.rrr(SUB, 15, 14, TI)
+        s.lsr(15, 15, 48)
+        s.cmpi(15, 2)
+        s.bc(NE, other)
+        s.rrr(SUB, 15, 11, TI)
+        s.lsr(15, 15, 48)
+        s.cmpi(15, 2)
+        s.bc(NE, other)
+        s.b(ask)
+        s.place(other)
+        s.ldr(13, 13, 16)
+        s.b(next)
+        s.place(ask)
+        // Compare the texts, keeping what the loop needs.
+        s.stp(16, 17, X, 8 * X_SAVE.to_i32())
+        s.stp(30, 12, X, 8 * (X_SAVE + 2).to_i32())
+        s.stp(13, 11, X, 8 * (X_SAVE + 4).to_i32())
+        s.mov(12, 14)
+        let same: u32 = s.label()
+        s.labels[same] = places[STUB_SAME]
+        s.bl(same)
+        s.mov(14, 13)
+        s.ldp(16, 17, X, 8 * X_SAVE.to_i32())
+        s.ldp(30, 12, X, 8 * (X_SAVE + 2).to_i32())
+        s.ldp(13, 11, X, 8 * (X_SAVE + 4).to_i32())
+        s.cbz(14, other)
+        s.cmpi(14, 1)
+        s.bc(NE, fail)
+        s.place(found)
+        if q == QUICK_MAP_GET { s.ldr(11, 13, 8) } else { s.subi(11, AB, 4) }
+        s.b(done)
+        s.place(none)
+        s.subi(11, AB, if q == QUICK_MAP_GET { 7 } else { 5 })
+        s.b(done)
+    }
+}
+
+/// The first two arguments into 11 and 12.
+fn Asm.two_args(mut s: Asm, fail: u32) {
+    s.lsr(14, 17, 32)
+    s.cmpi(14, 2)
+    s.bc(NE, fail)
+    s.ldp(11, 12, 13, 8)
+}
+/// The ints 11 and 12 as 32 bits in 13 and 14.
+fn Asm.both_ints(mut s: Asm, no: u32) {
+    s.rrr(EOR, 13, 11, TI)
+    s.rrr(EOR, 14, 12, TI)
+    s.rrr(ORR, 15, 13, 14)
+    s.lsr(15, 15, 32)
+    s.cbnz(15, no)
+}

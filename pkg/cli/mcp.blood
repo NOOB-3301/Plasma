@@ -12,7 +12,7 @@ fn tool_list() -> str {
     "{\"tools\":[${std.text.join(out, ",")}]}"
 }
 
-fn mcp() -> Answer needs { std.sys.Host } {
+fn mcp() -> Answer needs { std.sys.Host, js.Cpu } {
     let s = Session.open() catch { std.sys.IoError { .. } => return Answer { text: "can't start\n", code: 1 } }
     let buf = std.bytes.Bytes.new()
     let at: u64 = 0
@@ -37,7 +37,7 @@ fn mcp() -> Answer needs { std.sys.Host } {
     Answer { text: "" }
 }
 
-fn Session.answer_mcp(mut s: Session, line: str) -> str needs { Io } {
+fn Session.answer_mcp(mut s: Session, line: str) -> str needs { Io, js.Cpu } {
     let v = std.json.Value.parse(line) catch { _ => return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not JSON\"}}" }
     let .Some(idv) = v.get_view("id") else { return "" }
     let id = idv.encode()
