@@ -6,22 +6,37 @@ namespace plasma
 
 const IDLE_MS: u64 = 1_800_000
 
+fn is_windows() -> bool needs { std.sys.Env } {
+    !(std.sys.Env.var("WINDIR") ?? (std.sys.Env.var("SystemRoot") ?? "")).is_empty()
+}
+
+fn temp_base() -> str needs { std.sys.Env, std.sys.Fs } {
+    if is_windows() {
+        let t = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "")
+        if !t.is_empty() && (std.sys.Fs.exists(t) ?? false) { return t }
+    }
+    let t = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "")
+    if !t.is_empty() && (std.sys.Fs.exists(t) ?? false) { return t }
+    if is_windows() { "." } else { "/tmp" }
+}
+
 /// Private folder for sockets: under XDG_RUNTIME_DIR or TMPDIR (which is per user on a Mac), else /tmp.
 fn socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
-    let who = std.sys.Env.var("USER") ?? "me"
+    let base = temp_base()
+    let who = std.sys.Env.var("USER") ?? (std.sys.Env.var("USERNAME") ?? "me")
     let safe = ""
-    for c in who.split("/") { safe.push(c) }
-    let d = std.path.join(if base.is_empty() || !(std.sys.Fs.exists(base) ?? false) { "/tmp" } else { base }, "plasma-$safe")
+    for c in who.split("/") { for c2 in c.split("\\") { safe.push(c2) } }
+    let d = std.path.join(base, "plasma-$safe")
     try { std.sys.Fs.create_dir_mode(d, 0o700)? } catch { _ => {} }
     d
 }
 fn socket_path(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let safe = std.bytes.Bytes.new()
     for i in 0..name.len() { let c = name.byte(i); if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.' { safe.push_byte(c) } else { safe.push_byte('_') } }
-    let p = std.path.join(socket_dir(), "${safe.to_str() ?? "default"}.sock")
+    let ext = if is_windows() { "port" } else { "sock" }
+    let p = std.path.join(socket_dir(), "${safe.to_str() ?? "default"}.$ext")
     // A Mac takes at most 103 bytes here, Linux 107, and a Mac's own TMPDIR is half of that already.
-    if p.len() <= 103 { return p }
+    if is_windows() || p.len() <= 103 { return p }
     let h: u64 = 0xcbf2_9ce4_8422_2325
     for c in std.bytes.of_str(p) { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
     std.path.join(short_dir(), "$h.sock")
@@ -29,16 +44,52 @@ fn socket_path(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proces
 
 /// The folder for sockets whose usual path would be too long.
 fn short_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let who = std.sys.Env.var("USER") ?? "me"
-    let d = "/tmp/plasma-${std.text.join(who.split("/"), "")}"
+    let who = std.sys.Env.var("USER") ?? (std.sys.Env.var("USERNAME") ?? "me")
+    let safe = std.text.join(who.split("/"), "")
+    safe = std.text.join(safe.split("\\"), "")
+    let d = std.path.join(temp_base(), "plasma-$safe")
     try { std.sys.Fs.create_dir_mode(d, 0o700)? } catch { _ => {} }
     d
 }
 
 /// Only a folder of our own, closed to others, may hold the socket.
-fn is_private(d: str) -> bool needs { std.sys.Fs } {
+fn is_private(d: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if is_windows() { return true }
     let st = std.sys.Fs.stat(d) catch { _ => return false }
     st.mode & 0o077 == 0
+}
+
+fn write_port(path: str, port: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${port}"))?
+}
+
+fn read_port(path: str) -> u16 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return 0 }
+    std.num.parse_u16(text.trim()) ?? 0
+}
+
+fn tcp_connect_port(port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    match move (try std.sys.Net.connect_start(addr)) {
+        .Err(_) => .None
+        .Ok(.Connected { fd }) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            .Some(fd)
+        }
+        .Ok(.InProgress { fd }) => {
+            for _ in 0..3000u64 {
+                match try std.sys.Net.connect_finish(fd) {
+                    .Ok(_) => {
+                        let _ = try std.sys.Net.set_nonblocking(fd, false)
+                        return .Some(fd)
+                    }
+                    .Err(_) => { std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 }) }
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+    }
 }
 
 fn send(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -70,11 +121,24 @@ fn ask(name: str, words: Vec<str>) -> Answer needs { std.sys.Host } {
     for round in 0..3u64 {
         let got = std.bytes.Bytes.new()
         let up = true
-        try {
-            let fd = std.sys.Unix.connect(path)?
-            try { send(fd, std.bytes.of_str(msg))?; got = receive(fd)? } catch { std.sys.IoError { .. } => {} }
-            std.sys.Net.close_quiet(move fd)
-        } catch { std.sys.IoError { .. } => { up = false } }
+        if is_windows() {
+            let port = read_port(path)
+            if port == 0 { up = false } else {
+                match tcp_connect_port(port) {
+                    .None => { up = false }
+                    .Some(fd) => {
+                        try { send(fd, std.bytes.of_str(msg))?; got = receive(fd)? } catch { std.sys.IoError { .. } => {} }
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+            }
+        } else {
+            try {
+                let fd = std.sys.Unix.connect(path)?
+                try { send(fd, std.bytes.of_str(msg))?; got = receive(fd)? } catch { std.sys.IoError { .. } => {} }
+                std.sys.Net.close_quiet(move fd)
+            } catch { std.sys.IoError { .. } => { up = false } }
+        }
         if got.len() > 0 {
             let code = got.view_of()[0]
             // 255: another version answered and has gone; start our own.
@@ -89,7 +153,17 @@ fn ask(name: str, words: Vec<str>) -> Answer needs { std.sys.Host } {
         if start_background(name) is .Err(e) { return Answer { text: "can't start the background session: $e\n", code: 1 } }
         for _ in 0..2000u64 {
             let ok = true
-            try { let fd = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move fd) } catch { std.sys.IoError { .. } => { ok = false } }
+            if is_windows() {
+                let port = read_port(path)
+                if port == 0 { ok = false } else {
+                    match tcp_connect_port(port) {
+                        .None => { ok = false }
+                        .Some(fd) => { std.sys.Net.close_quiet(move fd) }
+                    }
+                }
+            } else {
+                try { let fd = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move fd) } catch { std.sys.IoError { .. } => { ok = false } }
+            }
             if ok { break }
             std.sys.Clock.sleep(std.time.Duration { ns: 300_000 })
         }
@@ -117,7 +191,17 @@ fn start_background(name: str) -> Result<(), str> needs { std.sys.Host } {
 /// The background process: one session, one request at a time, until told to close or left alone too long.
 fn serve(name: str) needs { std.sys.Host, js.Cpu } {
     let path = socket_path(name)
-    let l = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { std.sys.IoError { .. } => return }
+    let use_tcp = is_windows()
+    let l = if use_tcp {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { _ => return }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let port = (try std.sys.Net.local_port(fd)).ok() ?? 0
+        try { write_port(path, port)? } catch { _ => { std.sys.Net.close_quiet(move fd); return } }
+        fd
+    } else {
+        std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { std.sys.IoError { .. } => return }
+    }
     let s = Session.open() catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move l); return } }
     s.b.net.watch(l.borrow(), 1) catch { std.sys.IoError { .. } => {} }
     let last = std.perf.now_ns() / 1_000_000
@@ -126,25 +210,50 @@ fn serve(name: str) needs { std.sys.Host, js.Cpu } {
         // Timers and sockets of the page go on between commands.
         if !s.b.idle(if s.b.has_timers() { 50 } else { 1000 }) { continue }
         last = std.perf.now_ns() / 1_000_000
-        try {
-            let c = std.sys.Unix.accept(l)?
-            try {
-                let m = receive(c)?
-                if m.len() > 0 {
-                    let words = parse_words(m)
-                    let out = std.bytes.Bytes.new()
-                    if words.len() < 3 || words[0] != VERSION { out.push_byte(255); wrong = words.len() > 0 }
-                    else {
-                        s.folder = words[1].clone()
-                        let a = s.exec(words.slice(2, words.len()))
-                        out.push_byte(a.code)
-                        out.push_str(a.text)
-                    }
-                    send(c, out)?
+        if use_tcp {
+            match (try std.sys.Net.accept_nonblocking(l)).ok() {
+                .Some(c) => {
+                    let _ = try std.sys.Net.set_nonblocking(c, false)
+                    try {
+                        let m = receive(c)?
+                        if m.len() > 0 {
+                            let words = parse_words(m)
+                            let out = std.bytes.Bytes.new()
+                            if words.len() < 3 || words[0] != VERSION { out.push_byte(255); wrong = words.len() > 0 }
+                            else {
+                                s.folder = words[1].clone()
+                                let a = s.exec(words.slice(2, words.len()))
+                                out.push_byte(a.code)
+                                out.push_str(a.text)
+                            }
+                            send(c, out)?
+                        }
+                    } catch { std.sys.IoError { .. } => {} }
+                    std.sys.Net.close_quiet(move c)
                 }
+                .None => {}
+            }
+        } else {
+            try {
+                let c = std.sys.Unix.accept(l)?
+                try {
+                    let m = receive(c)?
+                    if m.len() > 0 {
+                        let words = parse_words(m)
+                        let out = std.bytes.Bytes.new()
+                        if words.len() < 3 || words[0] != VERSION { out.push_byte(255); wrong = words.len() > 0 }
+                        else {
+                            s.folder = words[1].clone()
+                            let a = s.exec(words.slice(2, words.len()))
+                            out.push_byte(a.code)
+                            out.push_str(a.text)
+                        }
+                        send(c, out)?
+                    }
+                } catch { std.sys.IoError { .. } => {} }
+                std.sys.Net.close_quiet(move c)
             } catch { std.sys.IoError { .. } => {} }
-            std.sys.Net.close_quiet(move c)
-        } catch { std.sys.IoError { .. } => {} }
+        }
     }
     Session.close(move s)
     std.sys.Net.close_quiet(move l)
