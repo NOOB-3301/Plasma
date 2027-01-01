@@ -189,13 +189,47 @@ priv fn read_tables(path: str, face: u64, names: [str]) -> Tables needs { std.sy
             if r.tag != tag || r.len > MAX_TABLE { continue }
             // For measuring, only the presence of a picture table matters.
             let want = if names.len() == MEASURE_TABLES.len() && (tag == 0x434F4C52 || tag == 0x43424C43 || tag == 0x73626978) { 4 } else { r.len }
-            t.push(tag, read_part(fd, r.at, want)?)
+            t.push(tag, if tag == 0x73626978 && want > BIG_PICTURES { read_pictures(fd, r.at, want)? } else { read_part(fd, r.at, want)? })
         }
     }
     t
 }
 
 const MAX_TABLE: u64 = 256 * 1024 * 1024
+const BIG_PICTURES: u64 = 64 * 1024 * 1024
+
+/// An `sbix` table with two of its sizes, for text and for large emoji. Apple's whole one holds nine and takes 180 MB
+/// in every process that shows an emoji.
+fn read_pictures(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = read_part(fd, at, std.num.min(len, 8 + 64 * 4))?
+    let n = std.num.min(u32_at(head, 4), 64)
+    let starts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for i in 0u64..n {
+        starts.push(u32_at(head, 8 + i * 4))
+        sizes.push(u16_at(read_part(fd, at + starts[i], 4)?, 0))
+    }
+    let picks: Vec<u64> = []
+    for least in [32u64, 96] {
+        let best = n
+        for i in 0u64..n { if sizes[i] >= least && (best == n || sizes[i] < sizes[best]) { best = i } }
+        if best == n { return read_part(fd, at, len)? }
+        if !picks.contains(best) { picks.push(best) }
+    }
+    let out: Vec<u8> = head.view_of()[0..4].to_vec()
+    out.push_u32_be(picks.len().to_u32())
+    let parts: Vec<Vec<u8>> = []
+    let next = 8 + picks.len() * 4
+    for k in picks {
+        let end = len
+        for s in starts { if s > starts[k] && s < end { end = s } }
+        out.push_u32_be(next.to_u32())
+        parts.push(read_part(fd, at + starts[k], end - starts[k])?)
+        next += end - starts[k]
+    }
+    for p in parts { out.append_copy(p) }
+    out
+}
 
 priv fn Fonts.load_entry(mut f: Fonts, e: u32) needs { std.sys.Fs } {
     let i = e.to_u64()

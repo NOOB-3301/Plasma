@@ -190,3 +190,17 @@ test "raster.Fonts.open: folders and cache of the caller's choice" {
         try { std.sys.Fs.remove("$base/fonts")? } catch { _ => {} }
     }
 }
+
+test "a large picture table keeps a size for text and one for large emoji" {
+    provide { std.sys.Host } {
+        // Four sizes of four bytes of picture each, behind two bytes that belong to another table.
+        let all = words([9, 1, 1, 0, 4, 0, 24, 0, 32, 0, 40, 0, 48, 20, 72, 1, 1, 40, 72, 2, 2, 96, 72, 3, 3, 160, 72, 4, 4])
+        let path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-sbix-${std.sys.Clock.wall().ns}")
+        std.sys.Fs.write(path, all)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let got = read_pictures(fd, 2, all.len() - 2)?
+        try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        assert got == words([1, 1, 0, 2, 0, 16, 0, 24, 40, 72, 2, 2, 96, 72, 3, 3])
+    }
+}
