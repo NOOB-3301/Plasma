@@ -21,5 +21,7 @@ For e2e tests, `npm i -D ~/.plasma/npm/plasma-e2e` in your project; its README a
 - @TESTED@
 - Early version. Not there yet: canvas, WebGL, video, audio, embedded frames, PDF, WebAssembly, service workers. A page
   that needs one ends with `unsupported: <name>` and exit code 3: use another browser for that test.
-- Scripts run in an interpreter, slower than Chrome's compiled code. Large re-renders show it.
+- Heavy JavaScript is slower than in Chrome: about three times on a Mac, where hot functions become machine code, more on
+  Linux, where all of it is interpreted.
+- Some real websites crash it or make it use a lot of memory. It is made for testing your own apps.
 - To remove it: `plasma close`, then delete `~/.plasma`, `~/.claude/skills/plasma` and `~/.local/bin/plasma`.

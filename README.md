@@ -3,9 +3,9 @@
 **A small headless browser for coding agents and e2e tests, written from scratch in [Blood](https://github.com/anomalyco/blood).**
 Its own HTML, CSS, layout and JavaScript engine in one 8.4 MB program. No Chrome inside.
 
-[![Plasma trailer](docs/media/trailer.webp)](https://github.com/NOOB-3301/Plasma/releases/download/trailer/Plasma-trailer.mp4)
+[![Plasma trailer](docs/media/trailer.webp)](docs/media/trailer.mp4)
 
-<sub>[Get the trailer with sound](https://github.com/NOOB-3301/Plasma/releases/tag/trailer) (20 s, 1080p)</sub>
+<sub>[Watch it with sound](docs/media/trailer.mp4) (20 s)</sub>
 
 > **Early version.** Plasma is made for testing your own web apps, and does that well. On the open web, some sites fail to
 > load or crash it. See [what it can't do yet](#what-it-cant-do-yet).
@@ -42,17 +42,12 @@ Paste this into Claude Code, Codex, Cursor or any agent that can run commands:
 ```text
 Use the Plasma browser to open, test and debug my web app.
 Repo: https://github.com/NOOB-3301/Plasma
-If `plasma` isn't installed, build it as the README's "Build it" section says and put it on my PATH.
+If `plasma` isn't installed, install it as the README's "Install" section says.
 Then read its skill and follow it: https://raw.githubusercontent.com/NOOB-3301/Plasma/main/skill/plasma/SKILL.md
 ```
 
-The skill is [`skill/plasma/SKILL.md`](skill/plasma/SKILL.md). To keep it in Claude Code for good, run this in the checkout:
-
-```sh
-mkdir -p ~/.claude/skills && cp -R skill/plasma ~/.claude/skills/
-```
-
-Then just say "use the plasma browser to test my app on localhost:3000". Agents that speak MCP can run `plasma mcp` instead.
+The skill is [`skill/plasma/SKILL.md`](skill/plasma/SKILL.md). The installer also puts it where Claude Code finds it, so there you can
+just say "use the plasma browser to test my app on localhost:3000". Agents that speak MCP can run `plasma mcp` instead.
 
 ## Numbers
 
@@ -70,9 +65,21 @@ Apple M5, 16 GB. Medians; the method and the ranges are in [`bench/results`](ben
 Chromium is about three times faster at heavy JavaScript. Plasma compiles hot functions to machine code on Apple silicon;
 on Linux it interprets them.
 
-## Build it
+## Install
 
-Runs on Apple silicon Macs and x86-64 Linux. There is no download yet. You need Blood 0.0.28:
+On an Apple silicon Mac with macOS 15 or later:
+
+```sh
+curl -fLO https://github.com/NOOB-3301/Plasma/releases/latest/download/plasma-macos-arm64.zip
+unzip plasma-macos-arm64.zip && sh plasma/install.sh
+```
+
+It needs no sudo. It puts the program in `~/.plasma/bin`, links it into `~/.local/bin` if that is on your PATH (otherwise it
+prints the line to add), copies the skill to `~/.claude/skills/plasma`, and ends with a self-test.
+
+### Build it yourself
+
+This is the way on x86-64 Linux, which has no download yet. You need Blood 0.0.28:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o blood.sh
