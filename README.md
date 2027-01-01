@@ -35,6 +35,25 @@ pass: count row 20
 
 <sub>The first answer is shortened here.</sub>
 
+## Tell your agent
+
+Paste this into Claude Code, Codex, Cursor or any agent that can run commands:
+
+```text
+Use the Plasma browser to open, test and debug my web app.
+Repo: https://github.com/NOOB-3301/Plasma
+If `plasma` isn't installed, build it as the README's "Build it" section says and put it on my PATH.
+Then read its skill and follow it: https://raw.githubusercontent.com/NOOB-3301/Plasma/main/skill/plasma/SKILL.md
+```
+
+The skill is [`skill/plasma/SKILL.md`](skill/plasma/SKILL.md). To keep it in Claude Code for good, run this in the checkout:
+
+```sh
+mkdir -p ~/.claude/skills && cp -R skill/plasma ~/.claude/skills/
+```
+
+Then just say "use the plasma browser to test my app on localhost:3000". Agents that speak MCP can run `plasma mcp` instead.
+
 ## Numbers
 
 Apple M5, 16 GB. Medians; the method and the ranges are in [`bench/results`](bench/results/mac-m5-jit.md).
@@ -79,7 +98,7 @@ Put the program on your PATH as `plasma`.
 | `plasma mock <method> <url> <status>` | answer requests yourself |
 | `plasma help` | the rest |
 
-- **Coding agents:** copy [`skill/plasma`](skill/plasma/SKILL.md) to `~/.claude/skills/`, or run `plasma mcp` as an MCP server.
+- **Coding agents:** see [Tell your agent](#tell-your-agent).
 - **e2e tests:** [`plasma-e2e`](npm/plasma-e2e/README.md) runs [e2e](https://github.com/e2e-inc/e2e) suites in Plasma unchanged.
 
 ## What it can't do yet
