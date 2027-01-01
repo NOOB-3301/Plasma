@@ -60,7 +60,11 @@ pub fn split_line(l: str) -> Vec<str> {
             if c == q { q = 0 } else if c == '\\' && q == '"' && i < l.len() && l.byte(i) is '"' | '\\' { cur.push_byte(l.byte(i)); i += 1 } else { cur.push_byte(c) }
         }
         else if c is '"' | '\'' { q = c; any = true }
-        else if c == '\\' && i < l.len() { cur.push_byte(l.byte(i)); i += 1; any = true }
+        else if c == '\\' && i < l.len() {
+            let n = l.byte(i)
+            if n is ' ' | '\t' | '"' | '\'' | '\\' { cur.push_byte(n); i += 1; any = true }
+            else { cur.push_byte(c); any = true }
+        }
         else if c is ' ' | '\t' | '\r' { if any { out.push(cur.to_str() ?? ""); cur.clear(); any = false } }
         else { cur.push_byte(c); any = true }
     }
