@@ -204,3 +204,36 @@ test "a large picture table keeps a size for text and one for large emoji" {
         assert got == words([1, 1, 0, 2, 0, 16, 0, 24, 40, 72, 2, 2, 96, 72, 3, 3])
     }
 }
+
+/// A font file with a name and, if `head`, a `head` table.
+fn named_font(head: bool) -> Vec<u8> {
+    let name = b"\x00\x00\x00\x01\x00\x12\x00\x03\x00\x01\x04\x09\x00\x01\x00\x04\x00\x00\x00B\x00i"
+    let n: u32 = if head { 2 } else { 1 }
+    let b: Vec<u8> = []
+    b.push_u32_be(0x74727565)
+    b.push_u32_be(n << 16)
+    b.push_u32_be(0)
+    if head { b.push_u32_be(0x68656164); b.push_u32_be(0); b.push_u32_be(12 + n * 16 + 22); b.push_u32_be(54) }
+    b.push_u32_be(0x6E616D65)
+    b.push_u32_be(0)
+    b.push_u32_be(12 + n * 16)
+    b.push_u32_be(22)
+    for x in name { b.push(x) }
+    if head { for _ in 0u64..54 { b.push(0) } }
+    b
+}
+
+test "raster.Fonts.open: a font of bitmaps alone is passed over" {
+    provide { std.sys.Host } {
+        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-bitmaps-${std.sys.Clock.wall().ns}")
+        for head in [true, false] {
+            let dir = "$base/$head"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/a.ttf", named_font(head))?
+            let f = Fonts.new(Settings { font_dirs: [dir.clone()], cache_dir: dir.clone() })
+            f.open()
+            assert f.entries.len() == if head { 1 } else { 0 }
+        }
+        std.sys.Fs.remove_tree(base)?
+    }
+}

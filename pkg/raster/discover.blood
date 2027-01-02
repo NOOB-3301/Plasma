@@ -2,7 +2,7 @@
 /// user's cache directory and rebuilt when a font directory changes.
 namespace raster
 
-const CACHE_HEAD: str = "plasma fonts 2"
+const CACHE_HEAD: str = "plasma fonts 3"
 
 fn roots(s: Settings) -> Vec<str> needs { std.sys.Env } {
     if s.font_dirs.len() > 0 { return s.font_dirs.clone() }
@@ -90,6 +90,10 @@ fn index_file(path: str, file: u32, mut out: Vec<Entry>) needs { std.sys.Fs } fa
         let far: Vec<u8> = []
         if at + 12 + 64 * 16 > head.len() { far = read_part(fd, at, 12 + 64 * 16)? }
         let dir = if far.len() > 0 { table_dir(far) } else { table_dir(head.view_of()[at..]) }
+        // A Mac's fonts of bitmaps alone have `bhed` in its place. No browser uses them.
+        let usable = false
+        for r in dir { if r.tag == 0x68656164 { usable = true } }
+        if !usable { continue }
         let names: Vec<u8> = []
         let os2: Vec<u8> = []
         let fvar: Vec<u8> = []
