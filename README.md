@@ -62,6 +62,8 @@ Apple M5, 16 GB. Medians; the method and the ranges are in [`bench/results`](ben
 | First look at a page, in tokens | **247** | - | 2,643 |
 | React, re-render of 1,000 rows | 14.5 ms | 5.0 ms | **4.7 ms** |
 
+**[Browser test benchmarks](bench/conformance/README.md)**: Web Platform Tests, Interop 2026 and test262, beside Chrome, Firefox and Safari.
+
 Chromium is about three times faster at heavy JavaScript. Plasma compiles hot functions to machine code on Apple silicon;
 on Linux it interprets them.
 
