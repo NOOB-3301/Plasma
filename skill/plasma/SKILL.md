@@ -53,6 +53,7 @@ plasma scrape                                # the open page as Markdown; also: 
 
 `plasma map <url>` lists a site's addresses. `plasma crawl <url> -o <folder> --limit 50` saves its pages as Markdown files to
 search in `<folder>/pages`, and ends with what failed. The same command again goes on where it stopped.
+`--include '/docs/**'` keeps to a part of the site. If `scrape` is an unknown command, Plasma is 0.2.0 or older: use `open` and `look`.
 
 ## When something fails
 

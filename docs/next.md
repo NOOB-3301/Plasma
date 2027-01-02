@@ -37,6 +37,15 @@ stay under the Mac's 104-byte limit, the font list goes to `~/Library/Caches/pla
 4. Service workers, WebAssembly, `crypto.subtle` beyond what is there, `window.open` handles.
 5. More of the platform tests: pick the parts a failed app points at, not the whole list.
 
+## Reading sites
+
+`scrape`, `map` and `crawl` work: `tools/check-crawl.mjs` for a made-up site of 1,000 pages; the Rust book (113 pages) and 40 pages
+each of the React and Next.js docs without a failure. Open:
+
+- No real site of more than 113 pages has been tried.
+- Pages with heavy scripts took up to 700 MB for the browser process, which is then started afresh.
+- Next: an HTTP API, then PDF files and picking out fields.
+
 ## 3. Missed targets
 
 | Target | Now | Where it goes, what to try |

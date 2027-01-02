@@ -28,8 +28,8 @@ done, say so through `Page.unsupported(name)` rather than returning a plausible 
 | `page` | `Page`: one tab's plain data (document, styles, layout, queues, logs, storage). No JavaScript |
 | `js` | the JavaScript engine. `Rt.page` is a `page.Page`, touched only by the garbage collector hook |
 | `web` | JavaScript bindings: DOM, events, timers, fetch, storage, observers, forms, history |
-| `agent` | accessibility tree, short view, changes, checks, actions (real clicks and typing) |
-| `cli` | the `plasma` program: commands, background session, MCP server, help |
+| `agent` | accessibility tree, short view, changes, checks, actions (real clicks and typing), pages as Markdown |
+| `cli` | the `plasma` program: commands, background session, MCP server, help, `scrape`, `map` and `crawl` |
 
 `npm/` holds the e2e package, `testapp/` the test apps, `bench/` the benchmark scripts.
 
@@ -94,4 +94,6 @@ request beyond a few; long polls and WebSockets don't count. `do` returns after 
   its site. Frames and pages reach each other only through commands the driver carries out (`driver/frames.blood`), which
   keeps their order. Reaching into a frame of the same site needs objects that stand for those of another engine: not there
   yet, and reported as unsupported.
+- `crawl` is two processes: one watches, the other has the browser and is replaced when it dies, hangs or grows too large.
+  All they share is the journal, `crawl.jsonl`, which only ever grows; a crawl goes on from it after any stop (`cli/journal.blood`).
 - `agent` turns a tab into text; `cli` is only commands, the background process, MCP and output.

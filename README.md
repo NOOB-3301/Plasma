@@ -115,15 +115,20 @@ Put the program on your PATH as `plasma`.
 
 ### Read a site
 
+`scrape`, `map` and `crawl` are newer than release 0.2.0: until the next one, [build Plasma yourself](#build-it-yourself).
+
 ```sh
 plasma scrape https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html
 plasma crawl https://doc.rust-lang.org/book/ --include '/book/**' -o rust-book
 ```
 
-`scrape` runs the page's scripts and leaves out navigation, footers and the like; `--format json` adds links, HTML and metadata.
+`scrape` runs the page's scripts and leaves out navigation, footers and the like; `--format json` adds links, HTML and metadata,
+and `--shot page.png` takes a picture of the whole page too.
 `crawl` writes one Markdown file a page and follows links and sitemaps within one host, as robots.txt allows. Stop it whenever you
-like: the same command goes on where it was. It ends with a list of what failed, and `crawl.jsonl` in the folder has a line for
-every page. Sites that refuse automated browsers refuse Plasma too; `--user-agent` lets you say who you are.
+like: the same command goes on where it was. It stops at 1,000 pages unless `--limit` says otherwise, and ends with a list of what
+failed; `crawl.jsonl` in the folder has a line for every page. Pages with heavy scripts took up to 700 MB in tests; the crawl
+starts its browser afresh to give memory back. Sites that refuse automated browsers refuse Plasma too; `--user-agent` lets you
+say who you are.
 `node tools/check-crawl.mjs` tries it on a made-up site of 1,000 pages, with failures and a browser that gets killed.
 
 ### 500 real sites at once
