@@ -42,7 +42,8 @@ pub fn Fonts.open(mut f: Fonts) needs { std.sys.Fs, std.sys.Env } {
         try { index_file(p, good.len().to_u32(), mut entries)? } catch { std.sys.IoError { .. } => {} }
         if entries.len() > before { good.push(p.clone()) }
     }
-    if !path.is_empty() {
+    // An empty list would not be believed, see `read_cache`.
+    if !path.is_empty() && entries.len() > 0 {
         try {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
             std.sys.Fs.write_atomic(path, write_cache(tops, dirs, good, entries))?

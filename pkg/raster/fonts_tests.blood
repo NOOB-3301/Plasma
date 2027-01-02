@@ -180,7 +180,10 @@ test "raster.Fonts.open: folders and cache of the caller's choice" {
         let none = Fonts.new(Settings { font_dirs: ["$base/empty"], cache_dir: base.clone() })
         none.open()
         assert none.entries.len() == 0
-        let usual = Fonts.new(Settings { cache_dir: base.clone() })
+        assert !std.sys.Fs.exists("$base/fonts")?
+        let own = Settings.host()
+        own.cache_dir = base.clone()
+        let usual = Fonts.new(move own)
         usual.open()
         assert std.sys.Fs.exists("$base/fonts")? == (usual.entries.len() > 0)
         // The list kept for the usual folders doesn't answer for others.
