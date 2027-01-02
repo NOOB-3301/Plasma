@@ -51,16 +51,17 @@ just say "use the plasma browser to test my app on localhost:3000". Agents that 
 
 ## Numbers
 
-Apple M5, 16 GB. Medians; the method and the ranges are in [`bench/results`](bench/results/mac-m5-jit.md).
+Apple M5, 16 GB, 2 January 2027, the newest release of each. Medians; the method and the ranges are in
+[`bench/results`](bench/results/mac-m5-five-browsers.md).
 
-| | Plasma | Chromium headless shell | agent-browser |
-|---|---|---|---|
-| On disk | **8.6 MB** | 220.5 MB | 417.6 MB |
-| Start to first page | **6.3 ms** | 81.4 ms | 519 ms |
-| Memory, 10 React pages | **59.8 MB** | 458 MB | 768 MB |
-| Memory, [500 React pages](bench/results/mac-m5-500-tabs.md) | **3.3 GB** | 21.9 GB | 17.2 GB |
-| First look at a page, in tokens | **247** | - | 2,643 |
-| React, re-render of 1,000 rows | 14.5 ms | 5.0 ms | **4.7 ms** |
+| | Plasma 0.3.0 | Chromium headless shell 161 | agent-browser 0.45.1 | Lightpanda 1.0.12 | Blood Browser 0.1.14 |
+|---|---|---|---|---|---|
+| On disk | **8.6 MB** | 220.5 MB | 417.6 MB | 94.0 MB | 26.3 MB |
+| Start to first page | **4.5 ms** | 73.2 ms | 461 ms | 15.7 ms | 9.6 ms |
+| Memory, 10 React pages | 88.1 MB | 464 MB | 782 MB | **53.5 MB** | 185 MB |
+| Memory, [500 React pages](bench/results/mac-m5-500-tabs.md) (1 January, an earlier Plasma) | **3.3 GB** | 21.9 GB | 17.2 GB | not measured | 8.7 GB |
+| First look at a page, in tokens | **247** | - | 2,643 | - | - |
+| React, re-render of 1,000 rows | 12.7 ms | 4.2 ms | **3.5 ms** | 4.9 ms | 56.3 ms |
 
 **[Browser test benchmarks](bench/conformance/README.md)**: Web Platform Tests, Interop 2026 and test262, beside Chrome, Firefox and Safari.
 
