@@ -70,7 +70,7 @@ use another browser for that case.
 | `eval <javascript>` | run JavaScript in the page and print the result |
 | `tabs [n\|new <url>\|close n]` | list tabs, or go to one |
 | `mock <method\|*> <url> <status> [body]` | answer matching requests yourself |
-| `set <name> <value>` | viewport 390x844, dark on, offline on, motion reduced, header <name> <value>, timeout <ms>, downloads <folder> |
+| `set <name> <value>` | viewport 390x844, dark on, offline on, motion reduced, header <name> <value>, timeout <ms>, memory <MB> (most a page may take, 1024), downloads <folder> |
 | `cookies [clear]` | cookies of this session |
 | `reset` | start over: no tabs, cookies, storage or mocks |
 | `close` | end the session |

@@ -189,6 +189,8 @@ rt.run_jobs()
   `rt.detach_buffer(b)`, `rt.new_error(..)`.
 - `rt.max_steps` limits how long scripts may run, in units of 65,536 calls and loop turns. Past it everything unwinds and
   `rt.stopped` is true.
+- `rt.max_bytes` limits what the tab may keep, as `rt.memory()` counts it. Past it the same happens and `rt.over` is true:
+  drop the engine. A native that makes much outside the heap calls `rt.mind_memory()`.
 - `rt.syntax_at` is `url:line:column` after a script failed to parse.
 
 ## Speed

@@ -89,6 +89,7 @@ pub struct Heap {
     pub next_gc: u64 = GC_MIN
     pub live: u64 = 0             // words that survived the last collection
     pub collections: u64 = 0
+    pub other: u64 = 0            // bytes of property lists, document text and console lines at the last collection
     pub class_of: Vec<u8> = []    // size in words (up to 256) -> class
 }
 
@@ -107,6 +108,30 @@ pub fn Heap.new() -> Heap {
     }
     h.page_class.push(PG_RESERVED)
     h
+}
+
+/// About how many bytes the tab takes: what scripts made, their code, the document and its boxes. Garbage counts until
+/// the next collection. Fonts, styles and pictures don't count.
+pub fn Rt.memory(rt: Rt) -> u64 {
+    let cells: u64 = (rt.gc.page_class.len() - rt.gc.free_pages.len()) * PAGE * 8
+    let tables: u64 = rt.code.len() * 8 + rt.atoms.len() * std.mem.size_of<Atom>() + rt.shapes.len() * std.mem.size_of<Shape>() + rt.jobs.len() * std.mem.size_of<Job>()
+    cells + rt.bytes.len() + rt.buffer_bytes + tables + rt.page.tree_bytes() + rt.gc.other
+}
+
+/// After a native made much outside the heap, such as nodes: has the next safepoint look when the tab is over its limit.
+@inline
+pub fn Rt.mind_memory(mut rt: Rt) { if rt.memory() > rt.max_bytes { rt.poll = 1 } }
+
+/// Whether the tab is within `max_bytes`, collecting first when it seems not to be. If it isn't, scripts are stopped for
+/// good. Only where `collect` may run.
+pub fn Rt.fits(mut rt: Rt) -> bool {
+    if rt.memory() <= rt.max_bytes { return true }
+    rt.collect()
+    if rt.memory() <= rt.max_bytes { return true }
+    rt.stopped = true
+    rt.over = true
+    rt.exc = UNDEF
+    false
 }
 
 /// Words in a cell of the class that fits `n` words.

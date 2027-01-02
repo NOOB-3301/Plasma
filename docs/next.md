@@ -69,5 +69,5 @@ Both are designed for (statement positions, a heap that can be copied) and not s
   the end. They need a deadline checked between subtrees and a way to go on later; a phone wants about 8 ms.
 - **Touch: nothing yet.** Needed: `Touch`, `TouchEvent`, pointer events of type `touch`, `touch-action`, scrolling by drag
   with speed, and pinch zoom (a visual viewport apart from the layout viewport).
-- **Memory per tab: no figure yet.** Needed: a count of script heap, document, styles, layout, glyphs and pictures for each
-  tab, and `drop_caches` (glyphs, decoded pictures, compiled code of idle functions) for when the system is short of memory.
+- **Memory per tab: `rt.memory()`** counts scripts, the document and its boxes. Needed: styles, glyphs and pictures
+  too, and `drop_caches` (glyphs, decoded pictures, compiled code of idle functions) for when the system is short of memory.

@@ -21,7 +21,7 @@ pub fn commands() -> Vec<Command> {
         .{ name: "eval", args: "<javascript>", what: "run JavaScript in the page and print the result" }
         .{ name: "tabs", args: "[n|new <url>|close n]", what: "list tabs, or go to one" }
         .{ name: "mock", args: "<method|*> <url> <status> [body]", what: "answer matching requests yourself", more: "The url may hold * and **; a path matches any host. mock clear removes all. Status abort makes the request fail." }
-        .{ name: "set", args: "<name> <value>", what: "viewport 390x844, dark on, offline on, motion reduced, header <name> <value>, timeout <ms>, downloads <folder>" }
+        .{ name: "set", args: "<name> <value>", what: "viewport 390x844, dark on, offline on, motion reduced, header <name> <value>, timeout <ms>, memory <MB> (most a page may take, 1024), downloads <folder>" }
         .{ name: "cookies", args: "[clear]", what: "cookies of this session" }
         .{ name: "reset", args: "", what: "start over: no tabs, cookies, storage or mocks" }
         .{ name: "close", args: "", what: "end the session" }

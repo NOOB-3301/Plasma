@@ -4,6 +4,7 @@ namespace agent.driver
 /// Runs a script and answers its result in words, promises awaited.
 pub fn Browser.eval(mut b: Browser, i: u64, code: str) -> Result<str, str> needs { Io, js.Cpu } {
     let rt_v = b.tabs[i].rt.run_script_top(code, "eval")
+    if b.tabs[i].rt.over { b.turn(0); return .Err(b.tabs[i].failed.clone()) }
     if rt_v == js.EXC { let e = b.tabs[i].rt.take_exc(); return .Err(b.tabs[i].rt.error_text(e)) }
     let h = b.tabs[i].rt.persist(rt_v)
     b.after_script(i)
@@ -36,6 +37,7 @@ fn show_value(mut rt: js.Rt, v: u64) -> str {
 
 pub fn Browser.apply_settings(mut b: Browser) needs { Io, js.Cpu } {
     for i in 0..b.tabs.len() {
+        b.tabs[i].rt.max_bytes = b.memory_limit()
         b.tabs[i].rt.page.env.width = b.settings.width
         b.tabs[i].rt.page.env.height = b.settings.height
         b.tabs[i].rt.page.env.dark = b.settings.dark

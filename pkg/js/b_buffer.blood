@@ -4,9 +4,12 @@ namespace js
 /// The most bytes one buffer may have.
 const MAX_BUFFER: u64 = 4_294_967_296
 
+/// The most bytes a buffer of this tab may have.
+fn Rt.max_buffer(rt: Rt) -> u64 { std.num.min(MAX_BUFFER, rt.max_bytes) }
+
 /// CreateByteDataBlock as a buffer number, or NONE after a RangeError.
 fn Rt.fresh_bytes(mut rt: Rt, n: u64) -> u32 {
-    if n > MAX_BUFFER { rt.throw_range("Array buffer allocation failed"); return NONE }
+    if n > rt.max_buffer() { rt.throw_range("Array buffer allocation failed"); return NONE }
     let data: Vec<u8> = Vec.zeroed_u8(n)
     rt.add_buffer(move data)
 }
@@ -73,6 +76,9 @@ fn buffer_resize(mut rt: Rt, a: Args) -> u64 {
     let .Some(n) = rt.to_index(rt.arg(a, 0), "ArrayBuffer.prototype.resize: Invalid length parameter") else { return EXC }
     if rt.is_detached(a.this) { return rt.throw_detached("ArrayBuffer.prototype.resize") }
     if n.to_f64() > f64_of(m) { return rt.throw_range("ArrayBuffer.prototype.resize: Invalid length parameter") }
+    if n > rt.max_buffer() { return rt.throw_range("ArrayBuffer.prototype.resize: Invalid length parameter") }
+    let have: u64 = rt.buffer_len(a.this)
+    if n > have { rt.buffer_bytes += n - have; rt.note_alloc((n - have) / 8) } else { rt.buffer_bytes = rt.buffer_bytes.saturating_sub(have - n) }
     rt.buffers[rt.heap[ref_of(a.this) + 2]].resize_u8(n, 0)
     UNDEF
 }
@@ -110,7 +116,7 @@ fn Rt.buffer_transfer(mut rt: Rt, a: Args, name: str, keep: bool) -> u64 {
     if rt.arg(a, 0) != UNDEF { let .Some(x) = rt.to_index(rt.arg(a, 0), "Array buffer allocation failed") else { return EXC }; n = x }
     if rt.is_detached(a.this) { return rt.throw_detached("ArrayBuffer.prototype.$name") }
     let most: u64 = rt.heap[ref_of(a.this) + 3]
-    if n > MAX_BUFFER || keep && most != UNDEF && n.to_f64() > f64_of(most) { return rt.throw_range("Array buffer allocation failed") }
+    if n > rt.max_buffer() || keep && most != UNDEF && n.to_f64() > f64_of(most) { return rt.throw_range("Array buffer allocation failed") }
     let data: Vec<u8> = rt.detach_buffer(a.this)
     data.resize_u8(n, 0)
     let r: u64 = rt.new_buffer(move data)

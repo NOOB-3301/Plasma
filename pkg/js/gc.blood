@@ -21,6 +21,16 @@ pub fn Rt.collect(mut rt: Rt) {
     rt.finish_marks()
     rt.start_sweep()
     rt.compact_bytes()
+    rt.gc.other = 0
+    for l in rt.lists { rt.gc.other += l.keys.len() * 8 }
+    for t in rt.page.doc.texts { rt.gc.other += t.len() }
+    for l in rt.page.console { rt.gc.other += l.text.len() }
+    // Near the limit the next collection comes sooner, or garbage alone would pass it. Not much sooner: each one
+    // looks at everything.
+    let least: u64 = std.num.max(GC_MIN * 8, rt.max_bytes / 16)
+    let room: u64 = std.num.max(rt.max_bytes.saturating_sub(rt.memory()), least)
+    rt.gc.next_gc = std.num.min(rt.gc.next_gc, room / 8)
+    rt.bytes_gc_at = std.num.min(rt.bytes_gc_at, rt.bytes.len().saturating_add(room))
 }
 
 @inline

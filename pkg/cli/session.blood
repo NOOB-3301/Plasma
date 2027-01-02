@@ -359,6 +359,11 @@ fn Session.set(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
         "dark" => { s.b.settings.dark = on }
         "motion" => { s.b.settings.reduced_motion = v == "reduced" }
         "timeout" => { s.b.settings.settle_ms = std.num.parse_u64(v) ?? 10_000 }
+        "memory" => {
+            let mb = std.num.parse_u64(v) ?? 0
+            if mb == 0 { return usage("set") }
+            s.b.settings.memory_mb = mb
+        }
         "downloads" => { s.b.settings.downloads = v }
         "offline" => { for c in mut s.b.net.contexts { c.offline = on } }
         "header" => { if l.words.len() < 3 { return usage("set") }; for c in mut s.b.net.contexts { c.extra_headers.set(v, l.words[2]) } }

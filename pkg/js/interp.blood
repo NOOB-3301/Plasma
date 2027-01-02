@@ -944,14 +944,14 @@ fn dbl(x: f64) -> u64 { if x != x { NAN } else { x.to_bits() } }
 @inline
 fn Rt.is_dda(rt: Rt, v: u64) -> bool { (v >> 48) == TAG_OBJ && (rt.heap[v & 0xFFFF_FFFF] & F_ISHTMLDDA) != 0 }
 
-/// Collects if wanted and counts steps. False when the budget is used up.
+/// Collects if wanted and counts steps. False when the budget of steps or memory is used up.
 @inline(never)
 fn Rt.safepoint(mut rt: Rt) -> bool {
     if rt.want_gc { rt.collect() }
     rt.jit.look = POLL
     rt.poll = if rt.gc_always { rt.want_gc = true; 1 } else { rt.steps += 1; POLL }
     if rt.steps > rt.max_steps { rt.stopped = true; rt.exc = UNDEF; return false }
-    true
+    rt.fits()
 }
 
 /// `rt.pc` of an error that the running function's own handlers must not see.

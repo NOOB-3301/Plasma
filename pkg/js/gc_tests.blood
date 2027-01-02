@@ -167,3 +167,39 @@ test "an engine in another one's blocks starts clean" {
     rt.collect()
     assert rt.to_utf8(rt.run_script("o[7].s", "c.js")) == "y7"
 }
+
+/// What a script gives in a tab that may keep 64 MB, and how much the tab takes afterwards at most.
+fn ev_small(src: str) -> str {
+    let rt: Rt = fresh()
+    rt.max_bytes = 67_108_864
+    let v: u64 = rt.run_script(src, "t.js")
+    if rt.over { assert v == EXC && rt.stopped; return "over" }
+    rt.run_jobs()
+    if rt.over { return "over" }
+    if v == EXC { let e: u64 = rt.take_exc(); return first_line(rt.error_text(e)) }
+    let s: u64 = rt.to_str(v)
+    rt.to_utf8(s)
+}
+
+test "a tab that keeps too much stops, and no handler sees it" {
+    assert ev_small("let a = []; try { for (;;) a.push({ x: a.length }) } catch { 'caught' } finally { a = 1 }") == "over"
+    assert ev_small("let a = []; for (let i = 0; ; i++) a.push('some text that is kept ' + i)") == "over"
+    assert ev_small("let o = {}; for (let i = 0; ; i++) o['key' + i] = i") == "over"
+    assert ev_small("let m = new Map; for (let i = 0; ; i++) m.set(i, [i])") == "over"
+    assert ev_small("let a = []; for (;;) a.push(new Uint8Array(1e6))") == "over"
+    assert ev_small("let a = []; for (let i = 0; ; i++) a.push((i % 10 + 'x').repeat(1e6))") == "over"
+    assert ev_small("let b = new ArrayBuffer(0, { maxByteLength: 6e7 }), c = []; for (;;) { b.resize(6e7); c.push(b); b = new ArrayBuffer(0, { maxByteLength: 6e7 }) }") == "over"
+    assert ev_small("const f = () => { Promise.resolve().then(f); Promise.resolve().then(f) }; f()") == "over"
+    assert ev_small("new Array(2e7).fill(1); for (;;) ;") == "over"
+}
+
+test "garbage doesn't count against a tab's memory" {
+    assert ev_small("let n = 0; for (let i = 0; i < 3e6; i++) n += [i, i, i, i].length; n") == "12000000"
+    assert ev_small("let n = 0; for (let i = 0; i < 400; i++) n += new Uint8Array(1e6).length; n") == "400000000"
+    assert ev_small("let n = 0; for (let i = 0; i < 400; i++) n += (i % 10 + 'x').repeat(5e5).length; n") == "400000000"
+}
+
+test "one buffer bigger than the tab may keep is a RangeError" {
+    assert ev_small("try { new ArrayBuffer(1e9) } catch (e) { e.name + ': ' + e.message }") == "RangeError: Array buffer allocation failed"
+    assert ev_small("try { new Float64Array(1e8) } catch (e) { e.name }") == "RangeError"
+}

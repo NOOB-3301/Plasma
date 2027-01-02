@@ -124,8 +124,9 @@ It needs the program in `dist/` (see above) or `PLASMA_PATH`. `tools/wall.mjs` s
 - **Not there:** canvas, WebGL, video, audio, embedded frames, PDF, WebAssembly, service workers, a visible window. A page that
   needs one ends with `unsupported: <name>` and exit code 3, never with a false pass.
 - **Real sites:** some crash it, and some don't finish loading.
-- **Memory:** a process doesn't give back all memory of the tabs it closed, and there is no limit yet: one real site made it
-  grow to 33 GB. Watch it when you open sites you don't know.
+- **Memory:** a process doesn't give back all memory of the tabs it closed. A page that takes more than 1 GB is stopped with an
+  error and the other tabs go on; `plasma set memory <MB>` or `PLASMA_MEMORY=<MB>` changes that. Fonts, styles and pictures
+  don't count yet, so a process can take more.
 
 ## How it is made
 

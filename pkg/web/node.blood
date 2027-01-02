@@ -190,6 +190,7 @@ fn node_replace_child(mut rt: js.Rt, a: js.Args) -> u64 {
 /// A copy that has not been put anywhere. Copies of defined custom elements are upgraded at once.
 fn copy_node(mut rt: js.Rt, n: u32, deep: bool) -> u32 {
     let c: u32 = rt.page.doc.clone_node(n, deep)
+    rt.mind_memory()
     if rt.page.web.custom.len() > 0 {
         let w: u64 = wrap(mut rt, c)
         rt.root(w)

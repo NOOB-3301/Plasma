@@ -20,6 +20,8 @@ pub struct Settings {
     settle_ms: u64 = 10_000
     /// Longest a script may run without a pause.
     script_ms: u64 = 20_000
+    /// Most megabytes a page may take before it is stopped, see `js.Rt.memory`. 0 = PLASMA_MEMORY, or 1024 without it.
+    memory_mb: u64 = 0
     downloads: str = ""
     insecure: bool = false
     /// See `raster.Settings`: folders with fonts, and where to keep the list of them. Empty means the system's.
@@ -236,6 +238,7 @@ fn Browser.new_rt(mut b: Browser, context: u32, url: str) -> js.Rt needs { Io, j
     }
     rt.set_clock(std.sys.Clock.wall().ns.to_f64() / 1e6)
     b.start_clock(context, mut rt)
+    rt.max_bytes = b.memory_limit()
     if b.zone is .None { b.zone = .Some(local_zone()) }
     if b.zone is .Some(z) { rt.zone = z.clone() }
     rt
@@ -258,6 +261,21 @@ fn Browser.prepare(mut b: Browser) -> bool {
     wanted
 }
 
+/// Bytes a page may take.
+fn Browser.memory_limit(b: Browser) -> u64 needs { std.sys.Env } {
+    let set = if b.settings.memory_mb > 0 { b.settings.memory_mb } else { std.num.parse_u64(std.sys.Env.var("PLASMA_MEMORY") ?? "") ?? 1024 }
+    std.num.max(set, 32).saturating_mul(1_048_576)
+}
+
+/// Puts a page that says so in the place of one that took too much memory. Other tabs go on.
+fn Browser.stop_page(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    let why = "page stopped: used more than ${b.tabs[i].rt.max_bytes / 1_048_576} MB of memory (plasma set memory <MB> allows more)"
+    let url = b.tabs[i].rt.page.url.clone()
+    b.commit(i, url, true, .None)
+    b.tabs[i].rt.page.errors.push(page.PageError { text: why.clone() })
+    b.fail_page(i, why)
+}
+
 fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 /// One round. Waits up to `wait_ms` for the network when there is nothing else to do.
@@ -270,10 +288,12 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io, js.Cpu } {
 
 /// Everything a tab can do right now without waiting.
 fn Browser.work(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    if b.tabs[i].rt.over || !b.tabs[i].rt.fits() { b.stop_page(i); return }
     if b.has_due(i) { b.lend_trees(i) }
     if !b.tabs[i].rt.stopped { b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4 }
     run_due(mut b.tabs[i].rt)
     b.after_script(i)
+    if b.tabs[i].rt.over { b.stop_page(i); return }
     b.load_fonts(i)
 }
 
@@ -285,6 +305,8 @@ fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io, js.Cpu } {
 /// After any script: errors, imports, new elements, and the requests they lead to.
 pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     for _ in 0..50u64 {
+        // The next turn replaces the page; who called may still hold on to this one.
+        if b.tabs[i].rt.over { return }
         if b.tabs[i].rt.stopped {
             b.tabs[i].rt.stopped = false
             b.tabs[i].rt.page.errors.push(page.PageError { text: "a script ran for more than about ${b.settings.script_ms / 1000} s and was stopped" })

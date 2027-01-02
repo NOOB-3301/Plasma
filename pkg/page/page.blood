@@ -192,6 +192,11 @@ pub fn Page.request(p: Page, move url: str, dest: net.Dest) -> net.Request {
     r
 }
 
+/// Bytes of the document's nodes and their boxes, without texts and attributes.
+pub fn Page.tree_bytes(p: Page) -> u64 {
+    p.doc.nodes.len() * std.mem.size_of<dom.Node>() + p.doc.elems.len() * std.mem.size_of<dom.Elem>() + p.tree.b.len() * std.mem.size_of<layout.Bx>()
+}
+
 // ---- Style and layout on demand
 
 /// Brings styles, boxes and positions up to date. Cheap when nothing changed.

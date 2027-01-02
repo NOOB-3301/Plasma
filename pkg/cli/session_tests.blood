@@ -94,3 +94,32 @@ test "plasma.Session: waiting for a timer is skipped, in order, and only a littl
         }
     }
 }
+
+test "plasma.Session: a page that takes too much memory is stopped, and only that one" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let greedy = "data:text/html,${net.percent_encode("<title>G</title><p>Greedy</p><script>setTimeout(() => { const a = []; for (;;) a.push({}) }, 20)</script>", .Component)}"
+            let s = Session.open()?
+            assert s.exec(["set", "memory", "0"]).code == 2
+            assert s.exec(["set", "memory", "64"]).code == 0
+            let _ = s.exec(["open", "data:text/html,<title>First</title><p>Still here</p><script>window.n=7</script>"])
+            let other = s.b.new_tab(0, 0)
+            s.b.goto(other, greedy)
+            let _ = s.b.settle()
+            assert s.b.tabs[other].failed.starts_with("page stopped: used more than 64 MB")
+            assert s.b.tabs[other].rt.memory() < 32_000_000
+            assert s.exec(["eval", "n"]).text == "7\n"
+            // In the tab the agent looks at, the command itself fails.
+            let a = s.exec(["open", greedy])
+            assert a.code == 1 && a.text.contains("page stopped: used more than 64 MB")
+            let e = s.exec(["eval", "const a = []; for (;;) a.push({})"])
+            assert e.code == 1 && e.text.contains("page stopped")
+            // Nothing of it is left: the next page works.
+            assert s.exec(["open", "data:text/html,<p id=p>-</p><script>p.textContent='Next'</script>"]).text.contains("Next")
+            // Nodes count too, also those no script holds.
+            let d = s.exec(["open", "data:text/html,${net.percent_encode("<body><script>for (;;) document.body.insertAdjacentHTML('beforeend', '<i>x</i>'.repeat(20000))</script>", .Component)}"])
+            assert d.text.contains("page stopped")
+            Session.close(move s)
+        }
+    }
+}

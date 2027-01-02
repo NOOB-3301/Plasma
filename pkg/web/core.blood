@@ -172,6 +172,7 @@ fn arg_node_or_null(mut rt: js.Rt, a: js.Args, i: u32, what: str) -> u32 {
 @inline
 pub fn touched(mut rt: js.Rt) {
     rt.page.web.edits += 1
+    rt.mind_memory()
     if rt.page.doc.events.len() + rt.page.doc.records.len() != 0 { settle_edits(mut rt) }
 }
 
