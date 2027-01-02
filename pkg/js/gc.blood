@@ -434,8 +434,8 @@ fn Rt.compact_bytes(mut rt: Rt) {
         }
         rt.bytes.truncate(at)
         // After a burst of text the system gets the large block back.
-        if rt.bytes.cap() > 67_108_864 && at * 4 < rt.bytes.cap() {
-            let out: Vec<u8> = Vec.with_capacity(std.num.max(at * 2, 16_777_216))
+        if have > 33_554_432 && at * 4 < have {
+            let out: Vec<u8> = Vec.with_capacity(TEXT_ROOM)
             append_bytes(mut out, rt.bytes.view_of()[0..at])
             rt.bytes = out
         }

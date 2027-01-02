@@ -209,5 +209,5 @@ test "text stays right when the buffer is compacted again and again" {
     // Kept strings, wide ones and slices among them, lie between ever more garbage.
     assert ev_in(mut rt, "let kept = [], bad = 0; for (let i = 0; i < 3000; i++) { const s = (i % 3 ? 'k' : '\u{4e2d}') + i + '-'.repeat(300); if (i % 10 == 0) kept.push([i, s, s.slice(1, 290)]); ('g' + i).repeat(8000).charCodeAt(5) } for (const [i, s, t] of kept) { const w = (i % 3 ? 'k' : '\u{4e2d}') + i + '-'.repeat(300); if (s !== w || t !== w.slice(1, 290)) bad++ } kept.length + ' ' + bad") == "300 0"
     assert rt.gc.collections > 3
-    assert rt.bytes.cap() <= 67_108_864
+    assert rt.bytes.len() < 40_000_000
 }

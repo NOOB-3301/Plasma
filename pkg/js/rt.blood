@@ -286,6 +286,9 @@ pub struct Blocks {
     bytes: Vec<u8> = []
 }
 
+/// Addresses for text, as for the heap in `new_in`.
+const TEXT_ROOM: u64 = 536_870_912
+
 /// Takes the blocks out of an engine that never runs again. Those of a big page go back to the system instead.
 pub fn Rt.take_blocks(mut rt: Rt) -> Blocks {
     if rt.heap.len() > 262_144 || rt.bytes.len() > 1_048_576 || rt.stack.len() > 65_536 || rt.code.len() > 262_144 { return Blocks {} }
@@ -308,7 +311,7 @@ pub fn Rt.new_in(move page: page.Page, move blocks: Blocks) -> Rt {
     rt.code = std.mem.take(mut blocks.code)
     if rt.code.cap() < 2_097_152 { rt.code = Vec.with_capacity(2_097_152) }
     rt.bytes = std.mem.take(mut blocks.bytes)
-    if rt.bytes.cap() < 16_777_216 { rt.bytes = Vec.with_capacity(16_777_216) }
+    if rt.bytes.cap() < TEXT_ROOM { rt.bytes = Vec.with_capacity(TEXT_ROOM) }
     for i in 0..PAGE { rt.heap.push(0) }
     for i in 0..PAGE / 64 { rt.gc.marks.push(0) }
     for i in 0..1024u64 { rt.stack.push(UNDEF) }
