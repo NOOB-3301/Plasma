@@ -5,19 +5,23 @@ fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     let i = s.i()
     let _ = s.b.settle()
     s.b.load_pictures(i)
+    for j in s.b.frames_in(i) { if s.b.is_shown(j) { s.b.load_pictures(j) } }
     s.b.tabs[i].lay()
     let (vw, vh) = (s.b.tabs[i].rt.page.env.width, s.b.tabs[i].rt.page.env.height)
     let area = layout.Rect { x: 0.0, y: 0.0, w: vw, h: vh }
     if l.words.len() > 0 {
+        let words = s.enter(l.words, .Any)
+        i = s.i()
         let t = s.tree()
-        match s.resolve(t, l.words, .Any) {
+        area = layout.Rect { x: 0.0, y: 0.0, w: s.b.tabs[i].rt.page.env.width, h: s.b.tabs[i].rt.page.env.height }
+        if words.len() > 0 { match s.resolve(t, words, .Any) {
             .Err(e) => return Answer { text: "$e\n", code: 1 }
             .Ok(x) => {
                 agent.driver.reveal(mut s.b.tabs[i].rt, x.node)
                 area = s.b.tabs[i].rt.page.rect_of(x.node)
                 if area.w <= 0.0 || area.h <= 0.0 { return Answer { text: "it is not visible\n", code: 1 } }
             }
-        }
+        } }
     } else if l.opts.contains("full") {
         let html = s.b.tabs[i].rt.page.doc.html()
         let (w, h) = s.b.tabs[i].rt.page.scroll_size(html)
@@ -25,7 +29,7 @@ fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
         area = layout.Rect { x: r.x, y: r.y, w: layout.fmax(w, vw), h: layout.fmin(layout.fmax(h, vh), 16000.0) }
     }
     let k = l.num("scale", 1).to_f32()
-    let px = s.b.tabs[i].picture(area, k)
+    let px = s.b.picture(i, area, k)
     let bytes = px.png()
     let path = l.opts.get_cloned("o") ?? ""
     if path.is_empty() { s.shots += 1; path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-shot-${s.b.tabs[i].id}-${s.shots}.png") }

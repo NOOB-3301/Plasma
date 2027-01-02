@@ -3,6 +3,8 @@
 namespace agent
 
 pub struct Refs {
+    /// Stands before every name: empty for a page, `f3` for the frame in tab 3.
+    pub tag: str = ""
     priv num: Map<u64, u32> = Map.new()
     priv nodes: Vec<u64> = [0]       // e1, e2, ..
     priv row_num: Map<u64, u32> = Map.new()
@@ -40,7 +42,9 @@ pub fn Refs.new_document(mut r: Refs) {
 pub enum Found { Node(u32), Gone, Unknown }
 
 /// The element behind `e4` or `r3`.
-pub fn Refs.find(r: Refs, d: dom.Doc, word: str) -> Found {
+pub fn Refs.find(r: Refs, d: dom.Doc, full: str) -> Found {
+    if !full.starts_with(r.tag) { return .Unknown }
+    let word = full[r.tag.len()..].clone()
     if word.len() < 2 || !(word.byte(0) is 'e' | 'r') { return .Unknown }
     let n = std.num.parse_u64(word[1..]) catch { _ => return .Unknown }
     let row = word.byte(0) == 'r'

@@ -95,6 +95,8 @@ fn point_of(mut b: Browser, i: u64, n: u32, enabled: bool) -> Result<(f32, f32, 
         for l in d.labels_of(n) { let p2 = hit; while p2 != 0 { if p2 == l { ok = true; break }; p2 = d.flat_parent(p2) } }
     }
     if !ok { let what = say(mut b, i, hit); return .Err("covered by $what") }
+    let why = b.uncover(i, x, y)
+    if why.len() > 0 { return .Err(why) }
     .Ok((x, y, hit))
 }
 

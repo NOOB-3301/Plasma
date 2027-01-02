@@ -29,7 +29,8 @@ stay under the Mac's 104-byte limit, the font list goes to `~/Library/Caches/pla
 
 ## 2. Missing parts that real apps use
 
-1. Embedded frames (payment and sign-in widgets).
+1. What embedded frames still lack: direct access between frames of one site, ports in `postMessage`, `sessionStorage` shared
+   between them (each has its own, and nothing says so).
 2. Canvas 2D (charts). Until then a chart page ends with `unsupported: canvas`.
 3. `performance.getEntriesByType` answers an empty list instead of saying it isn't supported. That breaks the first rule
    of the design: fill it in from the request log or report it.

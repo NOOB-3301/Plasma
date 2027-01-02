@@ -11,6 +11,8 @@ pub struct ViewOptions {
     from: u64 = 1
     /// How deep to go, 0 = no limit.
     depth: u64 = 0
+    /// What the frames on the page show, by their element: a first line with the name, then the content.
+    frames: Map<u32, str> = Map.new()
 }
 
 const LIST_WHOLE: u64 = 5            // lists and tables up to this long are shown whole
@@ -68,10 +70,10 @@ fn View.count(mut v: View, t: agent.ax.Tree) {
 /// The shortest words that name entry `i` in a command.
 fn View.address(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     let r = agent.role.name(t.n[i].role)
-    if t.n[i].role == agent.role.ROW { return "r${v.refs.row(d, t.n[i].node)}" }
+    if t.n[i].role == agent.role.ROW { return "${v.refs.tag}r${v.refs.row(d, t.n[i].node)}" }
     if t.n[i].role != agent.role.TEXT && (v.seen.lookup("$r ") ?? 0) == 1 { return r }
     if t.n[i].name.len() > 0 && t.n[i].name.len() < 40 && t.n[i].role != agent.role.TEXT && (v.seen.lookup(seen_key(t, i)) ?? 0) == 1 { return "$r ${quoted(t.n[i].name)}" }
-    "e${v.refs.of(d, t.n[i].node)}"
+    "${v.refs.tag}e${v.refs.of(d, t.n[i].node)}"
 }
 
 pub fn states_text(f: u32, role: u8) -> str {
@@ -99,7 +101,7 @@ fn View.item(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     if x.role == agent.role.TEXT {
         if v.opts.all || i == v.target || t.n[i].parent == v.target { return x.name.clone() }
         let (s, left) = cut(x.name, TEXT_CUT)
-        if left > 0 { s.push("... (+$left characters: look e${v.refs.of(d, d.flat_parent(x.node))})") }
+        if left > 0 { s.push("... (+$left characters: look ${v.refs.tag}e${v.refs.of(d, d.flat_parent(x.node))})") }
         return s
     }
     let out = agent.role.name(x.role)
@@ -112,13 +114,13 @@ fn View.item(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
         out.push(quoted(s))
     }
     let many = (v.seen.lookup(seen_key(t, i)) ?? 0) != 1
-    if (agent.role.is_control(x.role) && (many || !named || cutname || agent.role.is_field(x.role))) && x.role != agent.role.OPTION { out.push(" [e${v.refs.of(d, x.node)}]") }
+    if (agent.role.is_control(x.role) && (many || !named || cutname || agent.role.is_field(x.role))) && x.role != agent.role.OPTION { out.push(" [${v.refs.tag}e${v.refs.of(d, x.node)}]") }
     if x.value.len() > 0 {
         if x.flags & agent.ax.PASSWORD != 0 { out.push(" = (${dom.len16(x.value)} characters)") }
         else {
             let (s, left) = if v.opts.all || i == v.target { (x.value.clone(), 0u64) } else { cut(x.value, 120) }
             out.push(" = ${quoted(agent.names.squash(s))}")
-            if left > 0 { out.push(" (+$left characters: look e${v.refs.of(d, x.node)})") }
+            if left > 0 { out.push(" (+$left characters: look ${v.refs.tag}e${v.refs.of(d, x.node)})") }
         }
     }
     let st = states_text(x.flags, x.role)
@@ -145,13 +147,13 @@ fn View.options(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     let left = if whole { 0u64 } else { names.len() - 4 }
     if left > 0 { names.truncate(4) }
     let out = " {${std.text.join(names, " | ")}"
-    if left > 0 { out.push(" | $left more: look e${v.refs.of(d, t.n[i].node)}") }
+    if left > 0 { out.push(" | $left more: look ${v.refs.tag}e${v.refs.of(d, t.n[i].node)}") }
     out.push("}")
     out
 }
 
 fn is_simple(r: u8) -> bool {
-    r is agent.role.TEXT | agent.role.IMG | agent.role.METER | agent.role.PROGRESSBAR | agent.role.IFRAME | agent.role.MATH || agent.role.is_control(r)
+    r is agent.role.TEXT | agent.role.IMG | agent.role.METER | agent.role.PROGRESSBAR | agent.role.MATH || agent.role.is_control(r)
 }
 /// Roles that add nothing to their content but a place in the tree.
 fn is_transparent(r: u8) -> bool {
@@ -221,6 +223,15 @@ fn View.show(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
     let r = x.role
     let space = x.flags & agent.ax.SPACE != 0
     if x.flags & agent.ax.BEHIND != 0 && !v.behind { v.inert = true; v.kids(t, d, i, depth); return }
+    if r == agent.role.IFRAME {
+        let s = v.item(t, d, i)
+        let lines = (v.opts.frames.get_cloned(x.node) ?? "").split("\n")
+        v.line("$s${if lines[0].is_empty() { "" } else { " ${lines[0]}:" }}")
+        v.indent += 1
+        for k in 1..lines.len() { if lines[k].len() > 0 { v.line(lines[k]) } }
+        v.indent -= 1
+        return
+    }
     if is_simple(r) {
         let prev_control = v.cur.ends_with("]") || v.cur.ends_with("\"") || v.cur.ends_with(")") || v.cur.ends_with("}")
         let s = v.item(t, d, i)
@@ -291,7 +302,7 @@ fn View.list(mut v: View, t: agent.ax.Tree, d: dom.Doc, i: u32, depth: u64) {
         v.flush()
         if v.one_line(t, d, items[j], " | ") is .Some(s) && !is_simple(t.n[items[j]].role) {
             let (short, left) = if whole { (s.clone(), 0u64) } else { cut(s, 200) }
-            if left > 0 { short.push("... (+$left characters: look e${v.refs.of(d, t.n[items[j]].node)})") }
+            if left > 0 { short.push("... (+$left characters: look ${v.refs.tag}e${v.refs.of(d, t.n[items[j]].node)})") }
             v.line("- $short")
         } else {
             let at = v.lines.len()
@@ -440,10 +451,10 @@ fn View.row(mut v: View, t: agent.ax.Tree, d: dom.Doc, row: u32, kinds: Vec<Col>
         if left > 0 { short.push("..."); cutted = true }
         parts.push(short)
     }
-    let out = "r${v.refs.row(d, t.n[row].node)} ${std.text.join(parts, " | ")}"
+    let out = "${v.refs.tag}r${v.refs.row(d, t.n[row].node)} ${std.text.join(parts, " | ")}"
     let st = states_text(t.n[row].flags, agent.role.ROW)
     if st.len() > 0 { out.push(" ($st)") }
-    if cutted { out.push(" (cut: look r${v.refs.row(d, t.n[row].node)})") }
+    if cutted { out.push(" (cut: look ${v.refs.tag}r${v.refs.row(d, t.n[row].node)})") }
     out
 }
 
@@ -457,7 +468,7 @@ fn View.cell(mut v: View, t: agent.ax.Tree, d: dom.Doc, c: u32) -> str {
 }
 
 fn new_view(move refs: Refs, t: agent.ax.Tree, o: ViewOptions, target: u32) -> View {
-    let v = View { refs: move refs, opts: ViewOptions { all: o.all, from: o.from, depth: o.depth }, target: target }
+    let v = View { refs: move refs, opts: ViewOptions { all: o.all, from: o.from, depth: o.depth, frames: o.frames.clone() }, target: target }
     v.count(t)
     v
 }
@@ -485,16 +496,16 @@ pub fn view(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, at: u32, o: ViewOption
     let from = if at == 0 && o.from > 1 { std.num.min(o.from - 1, lines) } else { 0u64 }
     let to = if o.all || at != 0 { lines } else { std.num.min(lines, from + LINES) }
     for i in from..to { out.push(v.lines[i]); out.push("\n") }
-    if to < lines { out.push("(${lines - to} more lines: look --from ${to + 1})\n") }
+    if to < lines { out.push("(${lines - to} more lines: look ${if refs.tag.is_empty() { "" } else { "${refs.tag} " }}--from ${to + 1})\n") }
     out
 }
 
 /// One entry in words, for messages and lists of candidates.
 pub fn describe(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     let r = t.n[i].role
-    let e = "e${refs.of(d, t.n[i].node)}"
+    let e = "${refs.tag}e${refs.of(d, t.n[i].node)}"
     if r == agent.role.TEXT { return "text ${quoted(cut(t.n[i].name, 60).0)} [$e]" }
-    if r == agent.role.ROW { return "r${refs.row(d, t.n[i].node)} ${cut(t.text_of(i), 60).0}" }
+    if r == agent.role.ROW { return "${refs.tag}r${refs.row(d, t.n[i].node)} ${cut(t.text_of(i), 60).0}" }
     let nm = cut(t.text_of(i), 60).0
     "${agent.role.name(r)}${if nm.is_empty() { "" } else { " ${quoted(nm)}" }} [$e]"
 }

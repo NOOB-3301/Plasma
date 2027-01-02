@@ -121,8 +121,9 @@ It needs the program in `dist/` (see above) or `PLASMA_PATH`. `tools/wall.mjs` s
 
 ## What it can't do yet
 
-- **Not there:** canvas, WebGL, video, audio, embedded frames, PDF, WebAssembly, service workers, a visible window. A page that
+- **Not there:** canvas, WebGL, video, audio, PDF, WebAssembly, service workers, a visible window. A page that
   needs one ends with `unsupported: <name>` and exit code 3, never with a false pass.
+- **Embedded frames** work, but a script can't reach into a frame of its own site (`contentDocument`) yet, only send it messages.
 - **Real sites:** some crash it, and some don't finish loading.
 - **Memory:** a process doesn't give back all memory of the tabs it closed. A page that takes more than 1 GB is stopped with an
   error and the other tabs go on; `plasma set memory <MB>` or `PLASMA_MEMORY=<MB>` changes that. Fonts, styles and pictures

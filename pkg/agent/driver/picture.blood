@@ -337,6 +337,14 @@ fn Draw.content(mut w: Draw, t: Tab, e: layout.Env, tr: layout.Tree, q: layout.P
         if i != NO_IMAGE { let radii = w.l.round(r.w, r.h, layout.radii(e, x)); w.l.image(i, r, radii, tile) }
         return
     }
+    if d.is_html(x.node, dom.names.IFRAME) {
+        if t.shown.get_view(x.node) is .Some(px) {
+            w.images.push(raster.Pixels { w: px.w, h: px.h, px: px.px.clone(), opaque: true })
+            let radii = w.l.round(r.w, r.h, layout.radii(e, x))
+            w.l.image((w.images.len() - 1).to_u32(), r, radii, r)
+        }
+        return
+    }
     if d.is_html(x.node, dom.names.INPUT) { w.control(d, x.node, r, s) }
     else if d.is_html(x.node, dom.names.PROGRESS) || d.is_html(x.node, dom.names.METER) {
         let v = dom.parse_float(d.attr_or_empty(x.node, dom.names.VALUE)) ?? 0.0
@@ -345,7 +353,7 @@ fn Draw.content(mut w: Draw, t: Tab, e: layout.Env, tr: layout.Tree, q: layout.P
         w.l.fill(r, radii, 0xEFEFEFFF)
         w.l.fill(raster.Rect { x: r.x, y: r.y, w: r.w * std.f64.clamp(v / m, 0.0, 1.0).to_f32(), h: r.h }, radii, if d.is_html(x.node, dom.names.METER) { 0x107C10FF } else { 0x0075FFFF })
     }
-    else if d.is_html(x.node, dom.names.CANVAS) || d.is_html(x.node, dom.names.VIDEO) || d.is_html(x.node, dom.names.IFRAME) { w.missing.push("${d.tag(x.node)} in pictures") }
+    else if d.is_html(x.node, dom.names.CANVAS) || d.is_html(x.node, dom.names.VIDEO) { w.missing.push("${d.tag(x.node)} in pictures") }
 }
 
 /// Check boxes, radio buttons, sliders and color fields the way Chromium draws them.
@@ -431,6 +439,23 @@ pub fn Browser.load_pictures(mut b: Browser, i: u64) needs { Io, js.Cpu } {
         any = true
     }
     if any { let _ = b.settle() }
+}
+
+/// Paints `area` of tab `i` with the frames in it, see `Tab.picture`.
+pub fn Browser.picture(mut b: Browser, i: u64, area: layout.Rect, scale: f32) -> raster.Surface needs { std.sys.Fs } {
+    let id = b.tabs[i].id
+    b.tabs[i].lay()
+    for j in 0..b.tabs.len() {
+        if b.tabs[j].parent != id || b.tabs[j].closed { continue }
+        let n = b.tabs[j].owner
+        let r = content_rect(mut b.tabs[i].rt.page, n)
+        if r.w < 1.0 || r.h < 1.0 || r.x >= area.x + area.w || r.y >= area.y + area.h || r.x + r.w <= area.x || r.y + r.h <= area.y { continue }
+        let s = b.picture(j, layout.Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }, scale)
+        b.tabs[i].shown.insert(n, raster.Pixels { w: s.w.to_u32(), h: s.h.to_u32(), px: std.mem.take(mut s.px) })
+    }
+    let out = b.tabs[i].picture(area, scale)
+    b.tabs[i].shown.clear()
+    out
 }
 
 /// Paints `area` of the page, in page coordinates counted from the top left of what shows now.

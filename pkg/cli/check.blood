@@ -22,6 +22,7 @@ fn Session.check(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     if !s.allow_unsupported && lacks.len() > 0 { return Answer { text: "fail: $line: the page needs what Plasma lacks: ${std.text.join(lacks, ", ")} (--allow-unsupported to judge anyway)\n", code: 3 } }
     if v.ok { return Answer { text: "pass: $line\n" } }
     let out = "fail: $line: ${v.say}\n"
+    s.frame = 0
     out.push(s.report(false))
     Answer { text: out, code: 1 }
 }
@@ -63,6 +64,7 @@ fn statement(args: Vec<str>) -> Vec<str> {
 }
 
 fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
+    s.frame = 0
     let words = statement(words0)
     if words.len() == 0 { return Verdict { ok: false, say: "usage: ${help("check")}" } }
     let no = words[0] is "no" | "not"
@@ -105,15 +107,23 @@ fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
         }
         _ => {}
     }
-    let t = s.tree()
     match words[0] {
         "text" => {
             if words.len() < 2 { return Verdict { ok: false, say: "usage: check text <text> [in <target>]" } }
             let at: u32 = 0
-            if words.len() > 3 && words[2] == "in" {
-                match s.resolve(t, words.slice(3, words.len()), .Any) { .Err(e) => return Verdict { ok: false, say: e }, .Ok(x) => { at = x.entry } }
-            }
             let want = agent.names.squash(words[1])
+            let t = s.tree()
+            if words.len() > 3 && words[2] == "in" {
+                let target = s.enter(words.slice(3, words.len()), .Any)
+                t = s.tree()
+                if target.len() > 0 { match s.resolve(t, target, .Any) { .Err(e) => return Verdict { ok: false, say: e }, .Ok(x) => { at = x.entry } } }
+            } else if !t.text_of(0).contains(want) && !any_name(t, 0, want) {
+                for j in s.b.frames_in(s.b.at) {
+                    if !s.b.is_shown(j) { continue }
+                    let x = s.b.tabs[j].tree()
+                    if x.text_of(0).contains(want) || any_name(x, 0, want) { s.frame = s.b.tabs[j].id; t = x; break }
+                }
+            }
             let all = t.text_of(at)
             let ok = all.contains(want) || any_name(t, at, want)
             let near = if ok { "" } else { closest(t, at, want) }
@@ -123,8 +133,13 @@ fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
             if words.len() < 3 { return Verdict { ok: false, say: "usage: check count <role or css=..> <n>" } }
             let .Some(want) = (try std.num.parse_u64(last)).ok() else { return Verdict { ok: false, say: "usage: check count <role or css=..> <n>" } }
             let n: u64 = 0
+            let all = s.b.frames_in(i)
+            all.insert(0, i) catch { _ => {} }
+            for j in all {
+            if !s.b.is_shown(j) { continue }
+            let t = s.b.tabs[j].tree()
             if words[1].starts_with("css=") {
-                if s.b.tabs[i].query(words[1][4..].clone()) is .Some(list) { n = list.len() }
+                if s.b.tabs[j].query(words[1][4..].clone()) is .Some(list) { n += list.len() }
                 else { return Verdict { ok: false, say: "usage: bad selector ${words[1]}" } }
             } else {
                 let .Some((r, lv)) = agent.role_word(words[1]) else { return Verdict { ok: false, say: "usage: ${words[1]} is not a role; use css= for a selector" } }
@@ -135,11 +150,15 @@ fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
                     k = t.next_in(k, 0)
                 }
             }
+            }
             return flip(Verdict { ok: n == want, say: "there are $n" }, no)
         }
         "value" => {
             if words.len() < 3 { return Verdict { ok: false, say: "usage: check value <field> <value>" } }
-            match s.resolve(t, words.slice(1, words.len() - 1), .Field) {
+            let target = s.enter(words.slice(1, words.len() - 1), .Field)
+            i = s.i()
+            let t = s.tree()
+            match s.resolve(t, target, .Field) {
                 .Err(e) => return Verdict { ok: false, say: e }
                 .Ok(x) => {
                     let v = if x.entry != 0 { t.n[x.entry].value.clone() } else { s.b.tabs[i].rt.page.doc.value(x.node) }
@@ -157,6 +176,9 @@ fn Session.judge(mut s: Session, words0: Vec<str>) -> Verdict {
     if no && target.len() > 1 && !target[0].contains("\"") && !target[0].starts_with("css=") && !target[0].starts_with("text=") && !agent.is_ref(target[0]) && agent.role_word(target[0]).is_none() {
         return Verdict { ok: false, say: "usage: \"${target[0]}\" is not a role; put a name in one pair of quotes, or write no text \"..\"" }
     }
+    target = s.enter(target, .Any)
+    i = s.i()
+    let t = s.tree()
     let r = s.resolve(t, target, .Any)
     if !known || state is "visible" | "hidden" {
         let there = match r {

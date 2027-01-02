@@ -139,7 +139,7 @@ fn Worker.tab_of(mut w: Worker, k: u64, wanted: u32) -> Option<u64> {
     let id = if wanted != 0 { wanted } else { w.contexts[k].active }
     let first: Option<u64> = .None
     for i in 0..w.b.tabs.len() {
-        if w.b.tabs[i].context != c || w.b.tabs[i].closed { continue }
+        if w.b.tabs[i].context != c || w.b.tabs[i].closed || w.b.tabs[i].parent != 0 { continue }
         if w.b.tabs[i].id == id { return .Some(i) }
         if first is .None { first = .Some(i) }
     }
@@ -189,7 +189,7 @@ fn Worker.step(mut w: Worker, mut j: Job) -> Option<Reply> needs { Io, js.Cpu } 
             let tree = agent.query.page_json(mut w.b.tabs[i].rt, t, page_id)
             ok("{\"location\":${json_str(w.b.tabs[i].rt.page.url)},\"width\":${w.b.tabs[i].rt.page.env.width},\"height\":${w.b.tabs[i].rt.page.env.height},\"root\":$tree}")
         }
-        "look" => { let t = w.b.tabs[i].tree(); ok(json_str(w.b.tabs[i].view(t, 0, agent.ViewOptions { all: is_on(j.msg, "all") }))) }
+        "look" => { let t = w.b.tabs[i].tree(); ok(json_str(w.b.view(i, t, 0, is_on(j.msg, "all"), 0, 1))) }
         "shot" => w.picture(j, i)
         "tab.focus" => { w.contexts[k].active = w.b.tabs[i].id; ok("null") }
         "tab.close" => { w.b.close_tab(i); ok("null") }
@@ -233,7 +233,7 @@ fn Worker.settle_context(mut w: Worker, k: u64, j: Job) -> Option<Reply> needs {
             let out = "{\"first\":${w.contexts[k].first},\"active\":${w.contexts[k].active},\"tabs\":["
             let any = false
             for i in 0..w.b.tabs.len() {
-                if w.b.tabs[i].context != c || w.b.tabs[i].closed { continue }
+                if w.b.tabs[i].context != c || w.b.tabs[i].closed || w.b.tabs[i].parent != 0 { continue }
                 if any { out.push(",") }
                 any = true
                 out.push("{\"id\":${w.b.tabs[i].id},\"title\":${json_str(web.title_of(w.b.tabs[i].rt))},\"location\":${json_str(w.b.tabs[i].rt.page.url)}}")
@@ -500,7 +500,8 @@ fn Worker.picture(mut w: Worker, j: Job, i: u64) -> Option<Reply> needs { Io, js
         area = layout.Rect { x: r.x, y: r.y, w: layout.fmax(sw, area.w), h: layout.fmin(layout.fmax(sh, area.h), 16000.0) }
     } else if j.msg.get_view("clip") is .Some(c) { area = layout.Rect { x: num_at(c, "x", 0.0).to_f32(), y: num_at(c, "y", 0.0).to_f32(), w: num_at(c, "width", 1.0).to_f32(), h: num_at(c, "height", 1.0).to_f32() } }
     if area.w <= 0.0 || area.h <= 0.0 { return refuse("INVALID_ARGUMENT", "there is nothing to picture") }
-    let px = w.b.tabs[i].picture(area, 1.0)
+    for q in w.b.frames_in(i) { if w.b.is_shown(q) { w.b.load_pictures(q) } }
+    let px = w.b.picture(i, area, 1.0)
     ok(json_str(base64(px.png())))
 }
 
@@ -525,8 +526,9 @@ fn Worker.tell(mut w: Worker) needs { Io, js.Cpu } {
     for l in move std.mem.take(mut w.b.left) {
         let at = Told { tab: l.tab }
         for t in w.told { if t.tab == l.tab && t.doc == l.doc { at = Told { tab: t.tab, console: t.console, errors: t.errors, dialogs: t.dialogs, missing: t.missing } } }
-        for q in at.console..l.console.len() { w.tell_console(l.context, l.tab, l.console[q]) }
-        w.tell_rest(l.context, l.tab, l.errors.view_of()[std.num.min(at.errors, l.errors.len())..], l.dialogs.view_of()[std.num.min(at.dialogs, l.dialogs.len())..], l.missing.view_of()[std.num.min(at.missing, l.missing.len())..])
+        for q in at.console..l.console.len() { w.tell_console(l.context, l.top, l.console[q]) }
+        if l.top != l.tab { at.missing = l.missing.len() }
+        w.tell_rest(l.context, l.top, l.errors.view_of()[std.num.min(at.errors, l.errors.len())..], l.dialogs.view_of()[std.num.min(at.dialogs, l.dialogs.len())..], l.missing.view_of()[std.num.min(at.missing, l.missing.len())..])
     }
     for i in 0..w.b.tabs.len() {
         let id = w.b.tabs[i].id
@@ -538,7 +540,11 @@ fn Worker.tell(mut w: Worker) needs { Io, js.Cpu } {
         let p: view page.Page = w.b.tabs[i].rt.page
         let (lines, errors, dialogs, missing) = (p.console.len(), p.errors.len(), p.dialogs.len(), p.missing.len())
         let last: u32 = if lines > 0 { p.console[lines - 1].repeats } else { 0 }
-        if w.b.tabs[i].rt.page.url != w.told[k].url {
+        // What a frame does counts as its page's. What it lacks doesn't: no test can look into it.
+        let framed = w.b.tabs[i].parent != 0
+        let shown = if framed { let top = w.b.top_of(i); w.b.tabs[top].id } else { id }
+        if framed { missing = w.told[k].missing }
+        if !framed && w.b.tabs[i].rt.page.url != w.told[k].url {
             w.told[k].url = w.b.tabs[i].rt.page.url.clone()
             w.event(c, "{\"type\":\"url\",\"url\":${json_str(w.told[k].url)},\"tab\":$id}")
         }
@@ -547,18 +553,18 @@ fn Worker.tell(mut w: Worker) needs { Io, js.Cpu } {
             let q = w.told[k].console - 1
             let line = page.ConsoleLine { level: w.b.tabs[i].rt.page.console[q].level, text: w.b.tabs[i].rt.page.console[q].text.clone(), url: w.b.tabs[i].rt.page.console[q].url.clone(), line: w.b.tabs[i].rt.page.console[q].line, col: w.b.tabs[i].rt.page.console[q].col }
             let more = w.b.tabs[i].rt.page.console[q].repeats
-            for _ in w.told[k].repeats..std.num.max(more, w.told[k].repeats) { w.tell_console(c, id, line) }
+            for _ in w.told[k].repeats..std.num.max(more, w.told[k].repeats) { w.tell_console(c, shown, line) }
         }
         for q in w.told[k].console..lines {
             let o: view page.ConsoleLine = w.b.tabs[i].rt.page.console[q]
             let line = page.ConsoleLine { level: o.level, text: o.text.clone(), url: o.url.clone(), line: o.line, col: o.col }
-            for _ in 0..o.repeats { w.tell_console(c, id, line) }
+            for _ in 0..o.repeats { w.tell_console(c, shown, line) }
         }
         if errors > w.told[k].errors || dialogs > w.told[k].dialogs || missing > w.told[k].missing {
             let e = [page.PageError { text: x.text.clone(), stack: x.stack.clone(), url: x.url.clone(), line: x.line } for x in w.b.tabs[i].rt.page.errors.view_of()[std.num.min(w.told[k].errors, errors)..]]
             let d = [page.Dialog { kind: x.kind, message: x.message.clone(), accepted: x.accepted } for x in w.b.tabs[i].rt.page.dialogs.view_of()[std.num.min(w.told[k].dialogs, dialogs)..]]
             let m = [x.clone() for x in w.b.tabs[i].rt.page.missing.view_of()[std.num.min(w.told[k].missing, missing)..]]
-            w.tell_rest(c, id, e, d, m)
+            w.tell_rest(c, shown, e, d, m)
         }
         w.told[k].console = lines
         w.told[k].repeats = last

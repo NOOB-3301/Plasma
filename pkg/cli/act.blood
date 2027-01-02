@@ -17,6 +17,8 @@ fn Session.actions(mut s: Session, args: Vec<str>) -> Answer needs { Io, js.Cpu 
         if l.opts.contains("accept") || l.opts.contains("answer") { let i = s.i(); s.b.tabs[i].rt.page.dialog_default = page.DialogAnswer { accept: true, text: l.opts.get_cloned("answer") } }
         let what = "${l.words[0]}${if l.words.len() > 1 { " ${shown_target(l)}" } else { "" }}"
         let r = s.act(l, mut acted)
+        if s.frame != 0 { acted = s.b.tabs[s.b.at].rt.page.doc.focus }
+        s.frame = 0
         let left = s.b.settle()
         s.follow_tabs()
         let i = s.i()
@@ -72,6 +74,7 @@ fn Session.changes(mut s: Session, acted: u32) -> str {
     if moved { out.push("url ${path_of(s.seen_url, url)} -> ${path_of(url, url)}\n") }
     else { let title = title_of(s.b.tabs[i].rt.page); if title != s.seen_title { out.push("title \"${s.seen_title}\" -> \"$title\"\n") } }
     out.push(d.text)
+    out.push(s.frame_changes())
     let f = s.b.tabs[i].rt.page.doc.focus
     if f != s.seen_focus && f != acted && f != 0 {
         let e = t.of.lookup(f) ?? 0
@@ -82,8 +85,28 @@ fn Session.changes(mut s: Session, acted: u32) -> str {
     out
 }
 
+/// What differs in the frames, under the name of each.
+fn Session.frame_changes(mut s: Session) -> str {
+    let out = ""
+    for j in s.b.frames_in(s.b.at) {
+        if !s.b.is_shown(j) { continue }
+        let t = s.b.tabs[j].tree()
+        let at = s.seen_frames.len()
+        for k in 0..s.seen_frames.len() { if s.seen_frames[k].id == s.b.tabs[j].id && s.seen_frames[k].doc == s.b.tabs[j].doc { at = k } }
+        let text = ""
+        let whole = at == s.seen_frames.len()
+        if !whole { let d = s.b.tabs[j].diff(s.seen_frames[at].tree, t); text = d.text; whole = d.all }
+        if whole { text = s.b.view(j, t, 0, false, 0, 1) }
+        if text.is_empty() { continue }
+        out.push("in frame ${s.b.tabs[j].refs.tag}${if whole { " (new)" } else { "" }}:\n")
+        for l in text.split("\n") { if l.len() > 0 { out.push("  $l\n") } }
+    }
+    out
+}
+
 /// Finds the target of an action. On the way through `a > b`, a control `a` is clicked first.
-fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32, str> needs { Io, js.Cpu } {
+fn Session.aim(mut s: Session, all: Vec<str>, want: agent.Want) -> Result<u32, str> needs { Io, js.Cpu } {
+    let words = s.enter(all, want)
     let steps = agent.parse_target(words)
     if steps.len() == 0 { return .Err("usage: name a target: e4, r3.Actions, button \"Save\", a label or visible text") }
     let scope: u32 = 0
@@ -98,6 +121,8 @@ fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32,
             let start = std.perf.now_ns()
             while r is .Err(e) && !e.contains(" match ") && std.perf.now_ns() - start < 1_500_000_000 && s.b.is_busy() {
                 s.b.turn(20)
+                let _ = s.enter(all, want)
+                i = s.i()
                 t = s.tree()
                 r = s.b.tabs[i].find(t, scope, steps[k], if last { want } else { agent.Want.Click })
             }
@@ -116,6 +141,7 @@ fn Session.aim(mut s: Session, words: Vec<str>, want: agent.Want) -> Result<u32,
             }
         }
     }
+    if s.frame != 0 { s.b.focus_frame(s.i()) }
     .Ok(node)
 }
 
@@ -125,6 +151,8 @@ fn no_note(r: Result<(), str>) -> Result<str, str> { match r { .Ok(_) => .Ok("")
 fn Session.act(mut s: Session, l: Line, mut acted: u32) -> Result<str, str> needs { Io, js.Cpu } {
     let w = l.words
     let rest = w.slice(1, w.len())
+    // Keys without a target go where the focus is, which may be in a frame.
+    if w[0] is "type" | "press" && rest.len() == 1 { let j = s.b.focused_in(s.b.at); if j != s.b.at { s.frame = s.b.tabs[j].id } }
     let i = s.i()
     let body = rest.slice(0, if rest.len() > 1 { rest.len() - 1 } else { rest.len() })
     let value = if rest.len() > 1 { rest[rest.len() - 1].clone() } else { "" }

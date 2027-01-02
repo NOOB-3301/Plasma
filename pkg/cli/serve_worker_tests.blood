@@ -115,6 +115,22 @@ test "plasma.Worker: a feature the page lacks is told, also when the page has go
     }
 }
 
+test "plasma.Worker: what a frame says is told as its page's, also when the frame has gone" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let w = bench()?
+            let a = show(mut w, "<iframe srcdoc=\"<script>console.log('in'); document.createElement('canvas').getContext('2d')</script>\"></iframe><iframe id=f srcdoc=\"<script>console.log('gone')</script>\" onload=\"this.remove()\"></iframe>")
+            let tab = w.b.tabs[w.b.top_of(w.b.tabs.len() - 1)].id
+            let said: Vec<str> = []
+            for l in a.lines() { if l.contains("\"type\":\"console\"") { said.push(l.clone()) } }
+            assert said.len() == 2
+            for l in said { assert l.contains("\"tab\":$tab") && (l.contains("\"in\"") || l.contains("\"gone\"")) }
+            assert !a.contains("about:srcdoc\",\"tab\"") && !a.contains("\"unsupported\"")
+            Session.close(Session { b: move w.b, seen: agent.ax.Tree {} })
+        }
+    }
+}
+
 test "plasma.Worker: the test's clock" {
     provide { std.Unsafe, js.Cpu } {
         provide { std.sys.Host } {

@@ -126,6 +126,7 @@ pub struct Tab {
     pub refs: agent.Refs
     pub images: Map<u32, Vec<u8>> = Map.new()  // bytes of loaded pictures by element, decoded when painted
     pub pictures: Map<str, Vec<u8>> = Map.new()  // background pictures by address as written
+    shown: Map<u32, raster.Pixels> = Map.new()   // pictures of its frames, only while it is painted
     painter: raster.Painter
     cookies_seen: u64 = 0
     pub followed: bool = false       // the agent was taken to this tab
@@ -159,8 +160,8 @@ pub struct TestClock {
 /// A request that a route holds until the test says what to do with it.
 pub struct Asked { pub id: u64, pub context: u32, pub url: str, pub method: str, pub headers: net.Headers, pub body: Vec<u8> }
 
-/// What a document left behind when the next one took its place.
-pub struct Left { pub tab: u32, pub doc: u32, pub context: u32, pub console: Vec<page.ConsoleLine>, pub errors: Vec<page.PageError>, pub dialogs: Vec<page.Dialog>, pub missing: Vec<str> }
+/// What a document left behind when the next one took its place. `top` is the tab it was in: for a frame not `tab`.
+pub struct Left { pub tab: u32, pub top: u32, pub doc: u32, pub context: u32, pub console: Vec<page.ConsoleLine>, pub errors: Vec<page.PageError>, pub dialogs: Vec<page.Dialog>, pub missing: Vec<str> }
 
 pub struct Browser {
     pub tabs: Vec<Tab> = []
@@ -447,7 +448,7 @@ pub fn Browser.drop_closed(mut b: Browser) needs { Io, js.Cpu } {
     b.at = b.top_of(b.at)
 }
 
-fn Browser.index_of(b: Browser, tab: u32) -> Option<u64> {
+pub fn Browser.index_of(b: Browser, tab: u32) -> Option<u64> {
     for i in 0..b.tabs.len() { if b.tabs[i].id == tab { return .Some(i) } }
     .None
 }
@@ -470,11 +471,15 @@ fn Browser.take_req(mut b: Browser, id: u64) -> Option<Req> {
 }
 
 /// Whether anything is under way in the current tab.
-pub fn Browser.is_busy(b: Browser) -> bool { !b.busy_with(b.at, 0).is_empty() }
+pub fn Browser.is_busy(b: Browser) -> bool {
+    for j in b.frames_in(b.at) { if !b.busy_with(j, 0).is_empty() { return true } }
+    !b.busy_with(b.at, 0).is_empty()
+}
 /// Whether a timer or animation could still change the page.
 pub fn Browser.has_timers(b: Browser) -> bool { 
     // A cache's clean-up in five minutes is nothing to wait for.
-    if web.next_due(b.tabs[b.at].rt) is .Some(t) { t - b.tabs[b.at].rt.page.now() < 5000.0 } else { false }
+    for j in b.frames_in(b.at) { if soonest(b.tabs[j].rt) < 5000.0 { return true } }
+    soonest(b.tabs[b.at].rt) < 5000.0
 }
 
 pub fn Browser.sleep(mut b: Browser, ms: u64) needs { Io, js.Cpu } {

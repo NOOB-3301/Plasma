@@ -38,7 +38,7 @@ fn place(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     for j in 0..cells.len() { if cells[j] == c { at = j } }
     let col = if headed && at < cols.len() && cols[at].len() > 0 { cols[at].clone() } else { "column ${at + 1}" }
     if t.n[c].role == agent.role.COLUMNHEADER { return "header $col" }
-    "r${refs.row(d, t.n[row].node)} $col"
+    "${refs.tag}r${refs.row(d, t.n[row].node)} $col"
 }
 
 fn face(t: agent.ax.Tree, i: u32) -> str {
@@ -51,10 +51,10 @@ fn face(t: agent.ax.Tree, i: u32) -> str {
 fn label(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, i: u32) -> str {
     let r = t.n[i].role
     if r == agent.role.TEXT { return "" }
-    if r == agent.role.ROW { return "r${refs.row(d, t.n[i].node)}" }
+    if r == agent.role.ROW { return "${refs.tag}r${refs.row(d, t.n[i].node)}" }
     let p = if is_cell(r) { place(mut refs, t, d, i) } else { "" }
     if p.len() > 0 { return p }
-    if t.n[i].name.is_empty() { return "${head_word(r)} e${refs.of(d, t.n[i].node)}" }
+    if t.n[i].name.is_empty() { return "${head_word(r)} ${refs.tag}e${refs.of(d, t.n[i].node)}" }
     "${head_word(r)} ${quoted(cut(t.n[i].name, 60).0)}"
 }
 

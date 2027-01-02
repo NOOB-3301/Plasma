@@ -37,7 +37,7 @@ fn Browser.show_tab(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let missing = b.tabs[i].rt.page.missing.len()
     b.tabs[i].lay()
     b.tabs[i].rt.page.fonts.borrow_outlines(mut b.outlines)
-    let px = b.tabs[i].picture(layout.Rect { x: 0.0, y: 0.0, w, h }, WALL_SCALE)
+    let px = b.picture(i, layout.Rect { x: 0.0, y: 0.0, w, h }, WALL_SCALE)
     b.tabs[i].rt.page.fonts.return_outlines(mut b.outlines)
     b.tabs[i].rt.page.missing.truncate(missing)
     b.tabs[i].tile = new

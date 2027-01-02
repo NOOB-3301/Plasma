@@ -20,14 +20,21 @@ pub struct Session {
     told_console: u64 = 0
     told_errors: u64 = 0
     told_dialogs: u64 = 0
+    told_frames: Map<u32, (u32, u64, u64, u64, u64)> = Map.new()   // by frame: document, console lines, errors, dialogs, missing
     net_from: u64 = 0
     noted: Vec<str> = []             // unsupported features told already
     allow_unsupported: bool = false
     pub done: bool = false
     shots: u64 = 0
+    /// The frame the command at hand works in, 0 = the page itself.
+    frame: u32 = 0
+    /// What the agent last saw of each frame.
+    seen_frames: Vec<SeenFrame> = []
     /// Where the last command was given: relative file names start there.
     pub folder: str = ""
 }
+
+struct SeenFrame { id: u32, doc: u32, tree: agent.ax.Tree }
 
 pub struct Answer { pub text: str, pub code: u8 = 0 }
 
@@ -60,6 +67,7 @@ fn usage(name: str) -> Answer { Answer { text: "usage: ${help(name)}", code: 2 }
 /// Runs one command. `args[0]` is its name.
 pub fn Session.exec(mut s: Session, args: Vec<str>) -> Answer needs { Io, js.Cpu } {
     if args.len() == 0 { return Answer { text: help(""), code: 2 } }
+    s.frame = 0
     let name = args[0].clone()
     let rest = args.slice(1, args.len())
     if name == "do" { return s.actions(rest) }
@@ -85,7 +93,43 @@ pub fn Session.exec(mut s: Session, args: Vec<str>) -> Answer needs { Io, js.Cpu
     a
 }
 
-fn Session.i(s: Session) -> u64 { s.b.at }
+fn Session.i(s: Session) -> u64 {
+    if s.frame != 0 { if s.b.index_of(s.frame) is .Some(j) { if !s.b.tabs[j].closed { return j } } }
+    s.b.at
+}
+
+/// Goes into the frame that a target means: the one it names (`f3`, `f3e4`), or the first that has it when the page
+/// has nothing like it. A field in a frame comes before plain text in the page, such as the frame's own title.
+/// Answers the words that are left to look for.
+fn Session.enter(mut s: Session, words: Vec<str>, want: agent.Want) -> Vec<str> {
+    s.frame = 0
+    if words.len() == 0 { return [] }
+    let id = agent.frame_of(words[0])
+    let all = s.b.frames_in(s.b.at)
+    if id != 0 {
+        for j in all { if s.b.tabs[j].id == id { s.frame = id } }
+        if s.frame == 0 || words[0] != "f$id" { return words.clone() }
+        return words.slice(if words.len() > 1 && words[1] == ">" { 2 } else { 1 }, words.len())
+    }
+    let steps = agent.parse_target(words)
+    if all.len() == 0 || steps.len() == 0 || steps[0].ref.len() > 0 { return words.clone() }
+    let first = if steps.len() == 1 { want } else { agent.Want.Any }
+    all.insert(0, s.b.at) catch { _ => {} }
+    if first != agent.Want.Any {
+        for j in all {
+            if !s.b.is_shown(j) { continue }
+            let t = s.b.tabs[j].tree()
+            if agent.can_take(t, s.b.tabs[j].rt.page.doc, steps[0], first) { if j != s.b.at { s.frame = s.b.tabs[j].id }; return words.clone() }
+        }
+    }
+    for j in all {
+        if !s.b.is_shown(j) { continue }
+        let t = s.b.tabs[j].tree()
+        let there = match s.b.tabs[j].find(t, 0, steps[0], first) { .Ok(_) => true, .Err(e) => e.contains(" match ") }
+        if there { if j != s.b.at { s.frame = s.b.tabs[j].id }; break }
+    }
+    words.clone()
+}
 
 /// The address with nothing an agent has no use for.
 fn short_url(u: str) -> str { u.clone() }
@@ -122,13 +166,15 @@ fn Session.remember(mut s: Session, move t: agent.ax.Tree) {
     s.seen_url = s.b.tabs[i].rt.page.url.clone()
     s.seen_title = title_of(s.b.tabs[i].rt.page)
     s.seen_focus = s.b.tabs[i].rt.page.doc.focus
+    s.seen_frames = []
+    for j in s.b.frames_in(i) { if s.b.is_shown(j) { let x = s.b.tabs[j].tree(); s.seen_frames.push(SeenFrame { id: s.b.tabs[j].id, doc: s.b.tabs[j].doc, tree: move x }) } }
 }
 
 fn Session.whole(mut s: Session, o: agent.ViewOptions) -> str {
     let i = s.i()
     let t = s.tree()
     let out = s.header()
-    out.push(s.b.tabs[i].view(t, 0, o))
+    out.push(s.b.view(i, t, 0, o.all, o.depth, o.from))
     s.remember(move t)
     out
 }
@@ -151,15 +197,17 @@ fn Session.open_url(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
 
 fn Session.look(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     let o = agent.ViewOptions { all: l.opts.contains("all"), depth: l.num("depth", 0), from: l.num("from", 1) }
-    let i = s.i()
     s.b.turn(0)
     if l.words.len() == 0 { let out = s.whole(o); out.push(s.report(false)); return Answer { text: out } }
+    let words = s.enter(l.words, .Any)
+    let i = s.i()
     let t = s.tree()
-    match s.resolve(t, l.words, .Any) {
+    if words.len() == 0 { return Answer { text: "${s.header()}${s.b.view(i, t, 0, o.all, o.depth, o.from)}" } }
+    match s.resolve(t, words, .Any) {
         .Err(e) => Answer { text: "$e\n", code: 1 }
         .Ok(x) => {
             if x.entry == 0 { return Answer { text: "${agent.names.squash(s.b.tabs[i].rt.page.doc.text_content(x.node))}\n(not in the accessibility tree: hidden or without meaning)\n" } }
-            let out = s.b.tabs[i].view(t, x.entry, o)
+            let out = s.b.view(i, t, x.entry, o.all, o.depth, o.from)
             Answer { text: if out.is_empty() { "${s.b.tabs[i].describe(t, x.entry)}\n" } else { out } }
         }
     }
@@ -198,6 +246,7 @@ fn path_of(url: str, page_url: str) -> str {
 /// What went on besides the page itself: requests (`calls`: also the ones that went well), errors, dialogs,
 /// downloads, new tabs, and features the page asked for that Plasma lacks.
 fn Session.report(mut s: Session, calls: bool) -> str needs { Io, js.Cpu } {
+    s.frame = 0
     let i = s.i()
     let out = ""
     let here = s.b.tabs[i].rt.page.url.clone()
@@ -238,8 +287,34 @@ fn Session.report(mut s: Session, calls: bool) -> str needs { Io, js.Cpu } {
     if shown > 6 { out.push("(${shown - 6} more console lines: log console)\n") }
     s.told_console = p.console.len()
     if !s.allow_unsupported { for m in p.missing { out.push("unsupported: $m\n") } }
+    s.report_frames(mut out)
     for n in std.mem.take(mut s.b.news) { out.push("$n\n") }
     out
+}
+
+/// The same for frames, each line with the frame's name. What a frame lacks is told, but fails only commands that
+/// work in that frame.
+fn Session.report_frames(mut s: Session, mut out: str) {
+    let told: Map<u32, (u32, u64, u64, u64, u64)> = Map.new()
+    for j in s.b.frames_in(s.b.at) {
+        let t: view agent.driver.Tab = s.b.tabs[j]
+        let p: view page.Page = t.rt.page
+        let was = s.told_frames.lookup(t.id) ?? (t.doc, 0u64, 0u64, 0u64, 0u64)
+        if was.0 != t.doc { was = (t.doc, 0, 0, 0, 0) }
+        let f = t.refs.tag.clone()
+        for k in was.3..p.dialogs.len() { out.push("$f dialog \"${one_line(p.dialogs[k].message, 200)}\"\n") }
+        for k in was.2..p.errors.len() { out.push("$f error ${one_line(p.errors[k].text, 300)}\n") }
+        let shown: u64 = 0
+        for k in was.1..p.console.len() {
+            if !(p.console[k].level is .Error) { continue }
+            shown += 1
+            if shown <= 3 { out.push("$f console error: ${one_line(p.console[k].text, 240)}\n") }
+        }
+        if shown > 3 { out.push("$f (${shown - 3} more console errors: log console)\n") }
+        if !s.allow_unsupported && p.missing.len() > was.4 { out.push("$f unsupported: ${std.text.join(p.missing, ", ")}\n") }
+        told.insert(t.id, (t.doc, p.console.len(), p.errors.len(), p.dialogs.len(), p.missing.len()))
+    }
+    s.told_frames = told
 }
 
 fn Session.log(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
@@ -264,6 +339,17 @@ fn Session.log(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
             let c: view page.ConsoleLine = p.console[k]
             if pick is .Some(n) { if n == k { out.push("${level_name(c.level)} at ${c.url}:${c.line}:${c.col}\n${c.text}\n") }; continue }
             out.push("console #$k ${level_name(c.level)}: ${one_line(c.text, 240)}${if c.repeats > 1 { " (x${c.repeats})" } else { "" }}\n")
+        }
+    }
+    if pick.is_none() && what is "" | "errors" | "console" {
+        for j in s.b.frames_in(i) {
+            let q: view page.Page = s.b.tabs[j].rt.page
+            let f = s.b.tabs[j].refs.tag.clone()
+            if what != "console" { for e in q.errors { out.push("$f error ${one_line(e.text, 300)}\n") } }
+            if what == "errors" { continue }
+            let from = if q.console.len() > last { q.console.len() - last } else { 0 }
+            if from > 0 { out.push("$f ($from earlier console lines: log console --last ${q.console.len()})\n") }
+            for k in from..q.console.len() { out.push("$f ${level_name(q.console[k].level)}: ${one_line(q.console[k].text, 240)}\n") }
         }
     }
     if what is "" | "net" {
@@ -316,12 +402,13 @@ fn Session.tabs(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
         let closing = l.words[0] == "close"
         let id = std.num.parse_u64(l.words[l.words.len() - 1]) ?? 0
         let hit = false
-        for i in 0..s.b.tabs.len() { if s.b.tabs[i].id == id { hit = true; if closing { s.b.tabs[i].closed = true } else { s.b.at = i } } }
+        for i in 0..s.b.tabs.len() { if s.b.tabs[i].id == id && s.b.tabs[i].parent == 0 { hit = true; if closing { s.b.tabs[i].closed = true } else { s.b.at = i } } }
         if !hit { return Answer { text: "there is no tab ${l.words[l.words.len() - 1]}\n", code: 1 } }
         if closing { s.b.drop_closed() } else { return Answer { text: s.whole(agent.ViewOptions {}) } }
     }
     let out = ""
     for i in 0..s.b.tabs.len() {
+        if s.b.tabs[i].parent != 0 { continue }
         let t = title_of(s.b.tabs[i].rt.page)
         out.push("${if i == s.b.at { "*" } else { " " }} tab ${s.b.tabs[i].id} ${if t.is_empty() { "(no title)" } else { t }} ${s.b.tabs[i].rt.page.url}\n")
     }

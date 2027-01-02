@@ -137,3 +137,79 @@ test "plasma.Session: a frame gets and sends messages, and its load event comes 
         }
     }
 }
+
+test "plasma.Session: what is in a frame can be seen, clicked, filled in and checked" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let inner = "<label>Card <input id=c></label><button onclick=\"o.textContent='Paid '+c.value\">Pay</button><p id=o>-</p>"
+            let got = run("<h1>Shop</h1><button>Back</button><div style='height:2000px'></div><iframe title=Card width=300 height=200 srcdoc=\"${in_attr(inner)}\"></iframe>",
+                ["look", "do fill Card 4242 --then click Pay", "check text \"Paid 4242\"", "check no text Nope", "check button Pay enabled", "check count button 2", "look f2", "eval 'document.activeElement.tagName + (scrollY > 0)'", "do click Back"])
+            // The first answer begins with the address, which is the page itself.
+            let lines = got.split("\n")
+            assert std.text.join(lines.slice(1, lines.len()), "\n") == """
+                h1 Shop
+                button "Back"
+                iframe "Card" f2:
+                  textbox "Card" [f2e1] button "Pay"
+                  -
+                0 fill "Card": ok
+                click "Pay": ok
+                in frame f2:
+                  ~ textbox "Card" = "4242"
+                  ~ "-" -> "Paid 4242"
+                0 pass: text Paid 4242
+                0 pass: no text Nope
+                0 pass: button Pay enabled
+                0 pass: count button 2
+                0 (no title) about:srcdoc
+                textbox "Card" [f2e1] = "4242" button "Pay"
+                Paid 4242
+                0 IFRAMEtrue
+                0 click "Back": ok
+                (nothing changed on the page)
+
+                """
+        }
+    }
+}
+
+test "plasma.Session: a frame of another site" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("<script>addEventListener('message', (e) => { document.title = e.origin + ' ' + e.data })</script><div id=d>-</div>", [
+                "mock * http://pay.test/form 200 \"<button onclick='parent.postMessage(document.referrer + 1, \\\"*\\\")'>Pay</button>\"",
+                "eval 'd.innerHTML = \"<iframe src=http://pay.test/form></iframe>\"; 1'", "do click Pay", "check title \"http://pay.test 1\"",
+                "eval 'try { frames[0].location.href } catch (e) { e.name }'", "eval 'frames[0].postMessage(1, \"http://other.test\"); 1'", "eval 'document.querySelector(\"iframe\").contentDocument'"])
+            assert got == """
+                0 ok
+                0 1
+                0 click "Pay": ok
+                title "T" -> "http://pay.test 1"
+                + iframe
+                - "-"
+                in frame f2 (new):
+                  button "Pay"
+                0 pass: title http://pay.test 1
+                0 SecurityError
+                0 1
+                console error: Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('http://other.test') does not match the recipient window's origin ('http://pay.test').
+                0 null
+
+                """
+        }
+    }
+}
+
+test "plasma.Session: a frame covered in the page around it is not clicked, and its picture is in the page's" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("<iframe style='position:absolute;left:0;top:0;border:0;width:100px;height:100px' srcdoc=\"<body style='margin:0;background:#00ff00'><button onclick='document.title=1'>Go</button>\"></iframe><div role=dialog aria-label=Top style='position:fixed;inset:0;opacity:0'>x</div>", ["do click Go"])
+            assert got.starts_with("1 click \"Go\": failed: covered by dialog \"Top\"\n")
+            let s = Session.open()?
+            let _ = s.exec(["open", "data:text/html,${net.percent_encode("<body style='margin:0;background:red'><iframe style='border:0;width:100px;height:100px' srcdoc=\"<body style='background:#00ff00'>\"></iframe>", .Component)}"])
+            let px = s.b.picture(0, layout.Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, 1.0)
+            assert px.px[50 * 200 + 50] != px.px[50 * 200 + 150]
+            Session.close(move s)
+        }
+    }
+}

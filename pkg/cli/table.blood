@@ -54,6 +54,8 @@ fn topic_text(topic: str) -> Option<str> {
               css=.total         a selector, for what has no name
               button "Save" #2   the second of several
               dialog "Edit" > button "Save"   inside another element
+              f3 or f3 > button "Pay"         an embedded frame by its number, or something in it
+            What the page itself doesn't have is looked for in its frames. References of a frame begin with its number: f3e4.
             In a shell, quote the whole target or let the shell drop the quotes: do click button "Save" works as it stands.
 
             """)
@@ -70,7 +72,7 @@ fn topic_text(topic: str) -> Option<str> {
 
             """)
         "unsupported" => .Some("""
-            Not in this version: canvas, WebGL, video and audio playback, embedded frames, PDF, WebAssembly, service workers.
+            Not in this version: canvas, WebGL, video and audio playback, PDF, WebAssembly, service workers.
             A page that needs one prints `unsupported: <name>` and the command ends with code 3. That is neither a pass nor a
             fault of the page: say so, and use another browser for that case. --allow-unsupported goes on without it, for when
             the missing thing plainly doesn't matter to the question.

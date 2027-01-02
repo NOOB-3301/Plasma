@@ -12,7 +12,7 @@ done, say so through `Page.unsupported(name)` rather than returning a plausible 
 - Blood 0.0.28, pinned. Blood's own `std` and `pkg/*` libraries are allowed. Nothing else is: no code
   copied or translated from other browsers, engines or libraries. Public specs and ideas are fine.
 - Targets: `aarch64-apple-darwin` and `x86_64-linux`. Program under 10 MB. Start to first page under 10 ms.
-- Not in the first version: video, audio, PDF, canvas, WebGL, WebAssembly, embedded frames, service
+- Not in the first version: video, audio, PDF, canvas, WebGL, WebAssembly, service
   workers, a visible window, extensions, a debugger.
 
 ## Packages (each depends only on those above it)
@@ -90,4 +90,8 @@ request beyond a few; long polls and WebSockets don't count. `do` returns after 
   observers; `web.on_*` functions take replies. Files are one topic each and register through one list in `web/install.blood`.
 - `agent/driver` holds `Tab { rt: js.Rt, ... }` and `Browser` (tabs, contexts, the one `net.Loop`): it does all I/O, feeds the
   parser, runs scripts in order, moves commands and replies, decides when the page has settled, and offers the user-level actions.
-  `agent` turns a tab into text; `cli` is only commands, the background process, MCP and output.
+- An embedded frame is a `Tab` with a `parent` and an `owner` element, so an engine and a document of its own, whatever
+  its site. Frames and pages reach each other only through commands the driver carries out (`driver/frames.blood`), which
+  keeps their order. Reaching into a frame of the same site needs objects that stand for those of another engine: not there
+  yet, and reported as unsupported.
+- `agent` turns a tab into text; `cli` is only commands, the background process, MCP and output.

@@ -63,7 +63,22 @@ fn lex(args: Vec<str>) -> Vec<Tok> {
     out
 }
 
-pub fn is_ref(w: str) -> bool {
+/// The number in `f3` or at the start of `f3e4`, 0 without one.
+pub fn frame_of(w: str) -> u32 {
+    if w.len() < 2 || w.byte(0) != 'f' { return 0 }
+    let i: u64 = 1
+    while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }
+    if i == 1 || i > 10 || (i < w.len() && !is_ref(w[i..].clone())) { return 0 }
+    (std.num.parse_u64(w[1..i]) ?? 0).to_u32()
+}
+fn bare_ref(w: str) -> str {
+    if frame_of(w) == 0 { return w.clone() }
+    let i: u64 = 1
+    while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }
+    w[i..].clone()
+}
+pub fn is_ref(w0: str) -> bool {
+    let w = if w0.len() > 0 && w0.byte(0) == 'f' { bare_ref(w0) } else { w0.clone() }
     if w.len() < 2 || !(w.byte(0) is 'e' | 'r') { return false }
     let i: u64 = 1
     while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }
@@ -183,6 +198,13 @@ fn matches_of(t: agent.ax.Tree, d: dom.Doc, scope: u32, s: Step, want: Want) -> 
     []
 }
 
+/// Whether something a step names can take what the command is about to do, not only carries the words.
+pub fn can_take(t: agent.ax.Tree, d: dom.Doc, s: Step, want: Want) -> bool {
+    if s.css.len() > 0 || s.ref.len() > 0 { return false }
+    for k in matches_of(t, d, 0, s, want) { if wanted(want, t.n[k].role) { return true } }
+    false
+}
+
 fn others(t: agent.ax.Tree, scope: u32, s: Step, want: Want) -> str {
     let l: Vec<str> = []
     let more: u64 = 0
@@ -217,7 +239,7 @@ pub fn find_step(mut refs: Refs, t: agent.ax.Tree, mut d: dom.Doc, scope: u32, s
     if s.ref.len() > 0 {
         let n = match refs.find(d, s.ref) { .Node(n) => n, .Gone => return .Err("${s.ref} is gone from the page: look again"), .Unknown => return .Err("there is no ${s.ref}: look shows the references") }
         let e = t.of.lookup(n) ?? 0
-        if s.ref.starts_with("r") && (s.column.len() > 0 || s.role.is_some() || s.name.is_some()) {
+        if bare_ref(s.ref).starts_with("r") && (s.column.len() > 0 || s.role.is_some() || s.name.is_some()) {
             if e == 0 { return .Err("${s.ref} is hidden") }
             if s.column.len() > 0 { return in_row(mut refs, t, d, e, s, want) }
             let m = matches_of(t, d, e, s, want)
@@ -238,7 +260,7 @@ fn pick(mut refs: Refs, t: agent.ax.Tree, d: dom.Doc, m: Vec<u32>, s: Step, want
             if l.len() == 6 { l.push("and ${m.len() - 6} more"); break }
             let row = k
             while row != 0 && t.n[row].role != agent.role.ROW { row = t.n[row].parent }
-            l.push("${describe(mut refs, t, d, k)}${if row != 0 && row != k { " in r${refs.row(d, t.n[row].node)}" } else { "" }}")
+            l.push("${describe(mut refs, t, d, k)}${if row != 0 && row != k { " in ${refs.tag}r${refs.row(d, t.n[row].node)}" } else { "" }}")
         }
         return .Err("${m.len()} match ${step_text(s)}: ${std.text.join(l, ", ")}")
     }

@@ -41,6 +41,13 @@ fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, 
 
 pub fn origin_of(url: str) -> str { if net.url_parse(url) is .Some(u) { u.origin() } else { "null" } }
 
+/// Keeps what the document of tab `i` said, before it goes.
+fn Browser.keep_words(mut b: Browser, i: u64) {
+    if !b.keep_left { return }
+    let top = b.top_of(i)
+    b.left.push(Left { tab: b.tabs[i].id, top: b.tabs[top].id, doc: b.tabs[i].doc, context: b.tabs[i].context, console: std.mem.take(mut b.tabs[i].rt.page.console), errors: std.mem.take(mut b.tabs[i].rt.page.errors), dialogs: std.mem.take(mut b.tabs[i].rt.page.dialogs), missing: std.mem.take(mut b.tabs[i].rt.page.missing) })
+}
+
 /// Leaves the old document and puts an empty one at `url` in its place.
 fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io, js.Cpu } {
     b.cancel_requests(i)
@@ -48,9 +55,7 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     b.close_frames(i)
     let old_origin = b.tabs[i].rt.page.origin()
     let context = b.tabs[i].context
-    if b.keep_left {
-        b.left.push(Left { tab: b.tabs[i].id, doc: b.tabs[i].doc, context: context, console: std.mem.take(mut b.tabs[i].rt.page.console), errors: std.mem.take(mut b.tabs[i].rt.page.errors), dialogs: std.mem.take(mut b.tabs[i].rt.page.dialogs), missing: std.mem.take(mut b.tabs[i].rt.page.missing) })
-    }
+    b.keep_words(i)
     if old_origin != "null" {
         b.local.insert((context, old_origin.clone()), std.mem.replace(mut b.tabs[i].rt.page.local, page.Storage {}))
         b.tabs[i].session.insert(old_origin, std.mem.replace(mut b.tabs[i].rt.page.session, page.Storage {}))

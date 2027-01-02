@@ -1,0 +1,14 @@
+namespace agent.driver
+
+test "agent.driver.source_allows: words of a frame-ancestors list" {
+    let own = "https://a.test"
+    let wrong: Vec<str> = []
+    for (word, o, want) in [
+        ("*", "https://b.test", true), ("*", "null", false), ("'self'", "https://a.test", true), ("'self'", "https://b.test", false), ("'none'", "https://a.test", false),
+        ("https:", "https://b.test", true), ("https:", "http://b.test", false), ("https://b.test", "https://b.test", true), ("http://b.test", "https://b.test", true),
+        ("b.test", "https://b.test", true), ("*.b.test", "https://x.b.test", true), ("*.b.test", "https://b.test", false), ("*.b.test", "https://xb.test", false),
+        ("https://b.test:8443", "https://b.test:8443", true), ("https://b.test", "https://b.test:8443", false), ("https://b.test:443", "https://b.test", true), ("https://b.test:*", "https://b.test:8443", true),
+        ("http:", "https://b.test", true)
+    ] { if source_allows(word, o, own) != want { wrong.push("$word $o") } }
+    assert wrong == []
+}

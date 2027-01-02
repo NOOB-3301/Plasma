@@ -19,7 +19,7 @@ For e2e tests, `npm i -D ~/.plasma/npm/plasma-e2e` in your project; its README a
 ## Know before you rely on it
 
 - @TESTED@
-- Early version. Not there yet: canvas, WebGL, video, audio, embedded frames, PDF, WebAssembly, service workers. A page
+- Early version. Not there yet: canvas, WebGL, video, audio, PDF, WebAssembly, service workers. A page
   that needs one ends with `unsupported: <name>` and exit code 3: use another browser for that test.
 - Heavy JavaScript is slower than in Chrome: about three times on a Mac, where hot functions become machine code, more on
   Linux, where all of it is interpreted.

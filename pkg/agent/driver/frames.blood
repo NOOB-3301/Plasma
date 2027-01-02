@@ -67,6 +67,7 @@ fn Browser.open_frame(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } {
         let _ = b.new_tab(context, 0)
         b.tabs[j].parent = id
         b.tabs[j].owner = n
+        b.tabs[j].refs.tag = "f${b.tabs[j].id}"
         b.tabs[j].rt.page.env.width = 300.0
         b.tabs[j].rt.page.env.height = 150.0
         let f = b.frame_facts(j, "about:blank")
@@ -111,6 +112,7 @@ fn Browser.close_frame(mut b: Browser, j: u64) needs { Io, js.Cpu } {
     if b.tabs[j].closed { return }
     if b.tabs[j].doc > 0 { web.on_unload(mut b.tabs[j].rt) }
     b.close_frames(j)
+    b.keep_words(j)
     b.keep_storage(j)
     if b.tabs[j].nav.take() is .Some(n) { b.net.cancel(n.req); let _ = b.take_req(n.req) }
     b.cancel_requests(j)
@@ -233,7 +235,7 @@ fn Browser.frame_refused(b: Browser, i: u64, head: net.Head) -> str {
 fn source_allows(word: str, o: str, own: str) -> bool {
     if word == "*" { return o.starts_with("http") }
     if word == "'self'" { return o == own && o != "null" }
-    if word.ends_with(":") { return o.starts_with("$word//") }
+    if word.ends_with(":") { return o.starts_with("$word//") || word == "http:" && o.starts_with("https://") }
     let .Some(u) = net.url_parse(o) else { return false }
     let w = word.clone()
     let scheme_end = w.find("://") ?? w.len()
@@ -251,4 +253,76 @@ fn source_allows(word: str, o: str, own: str) -> bool {
     if port != "*" && port != has && !(has.is_empty() && port == (if u.scheme == "https" { "443" } else { "80" })) { return false }
     let host = net.url_get(u, .Hostname)
     if w.starts_with("*.") { host.ends_with(w[1..]) } else { host == w }
+}
+
+/// Brings point (x, y) of frame `i` into view in the pages around it. Answers what keeps a user from it, or `""`.
+fn Browser.uncover(mut b: Browser, i: u64, x0: f32, y0: f32) -> str needs { Io, js.Cpu } {
+    let (at, x, y) = (i, x0, y0)
+    while b.tabs[at].parent != 0 {
+        let n = b.tabs[at].owner
+        let .Some(up) = b.index_of(b.tabs[at].parent) else { return "its frame is gone" }
+        b.tabs[up].lay()
+        let r = content_rect(mut b.tabs[up].rt.page, n)
+        if r.w <= 0.0 || r.h <= 0.0 { return "its frame is not visible" }
+        let (w, h) = (b.tabs[up].rt.page.env.width, b.tabs[up].rt.page.env.height)
+        if r.x + x < 0.0 || r.y + y < 0.0 || r.x + x >= w || r.y + y >= h {
+            reveal(mut b.tabs[up].rt, n)
+            r = content_rect(mut b.tabs[up].rt.page, n)
+            let dx = if r.x + x < 0.0 || r.x + x >= w { r.x + x - w / 2.0 } else { 0.0f32 }
+            let dy = if r.y + y < 0.0 || r.y + y >= h { r.y + y - h / 2.0 } else { 0.0f32 }
+            scroll_by(mut b.tabs[up].rt, 0, dx, dy)
+            b.tabs[up].lay()
+            r = content_rect(mut b.tabs[up].rt.page, n)
+        }
+        x = r.x + x
+        y = r.y + y
+        if x < 0.0 || y < 0.0 || x >= w || y >= h { return "its frame can't be scrolled into view" }
+        let raw = b.tabs[up].rt.page.hit(x, y)
+        let hit = element_of(b.tabs[up].rt.page.doc, raw)
+        if hit != n { return if hit == 0 { "nothing can be clicked there (pointer-events: none?)" } else { "covered by ${say(mut b, up, hit)}" } }
+        at = up
+    }
+    ""
+}
+
+/// Makes the elements around frame `i` the ones with the focus.
+pub fn Browser.focus_frame(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    let at = i
+    while b.tabs[at].parent != 0 {
+        let n = b.tabs[at].owner
+        let .Some(up) = b.index_of(b.tabs[at].parent) else { return }
+        if b.tabs[up].rt.page.doc.focus != n { let _ = web.focus_node_top(mut b.tabs[up].rt, n, false); b.after_script(up) }
+        at = up
+    }
+}
+/// The tab or frame that keys go to when tab `i` is in front.
+pub fn Browser.focused_in(b: Browser, i: u64) -> u64 {
+    let at = i
+    while b.tabs[at].rt.page.doc.focus != 0 { let .Some(j) = b.frame_at(b.tabs[at].id, b.tabs[at].rt.page.doc.focus) else { return at }; at = j }
+    at
+}
+
+/// Whether a user can see anything of frame `j`. Many pages keep frames of no or one pixel for their own ends.
+pub fn Browser.is_shown(b: Browser, j: u64) -> bool {
+    let at = j
+    while b.tabs[at].parent != 0 {
+        if b.tabs[at].closed || b.tabs[at].rt.page.env.width < 4.0 || b.tabs[at].rt.page.env.height < 4.0 { return false }
+        let .Some(up) = b.index_of(b.tabs[at].parent) else { return false }
+        if b.tabs[up].rt.page.styles.has(b.tabs[at].owner) && b.tabs[up].rt.page.styles.get(b.tabs[at].owner).inh.visibility != css.Visibility.Visible { return false }
+        at = up
+    }
+    true
+}
+
+/// `Tab.view` with what the frames show where they stand.
+pub fn Browser.view(mut b: Browser, i: u64, x: agent.ax.Tree, at: u32, all: bool, depth: u64, from: u64) -> str {
+    let o = agent.ViewOptions { all: all, depth: depth, from: from }
+    let id = b.tabs[i].id
+    for j in 0..b.tabs.len() {
+        if b.tabs[j].parent != id || !b.is_shown(j) { continue }
+        let t = b.tabs[j].tree()
+        let text = b.view(j, t, 0, all, 0, 1)
+        o.frames.insert(b.tabs[j].owner, "${b.tabs[j].refs.tag}\n$text")
+    }
+    b.tabs[i].view(x, at, o)
 }
