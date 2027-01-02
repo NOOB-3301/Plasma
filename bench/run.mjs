@@ -115,25 +115,24 @@ const BROWSERS = {
       } finally { await s.stop(); }
     },
   },
-  // Speaks the DevTools protocol. BLOOD_BROWSER names the program.
-  "blood-browser": {
-    title: "Blood Browser",
-    async find() { const bin = process.env.BLOOD_BROWSER; return bin ? { files: bin, bin, version: spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.trim() } : { missing: "BLOOD_BROWSER is not set" }; },
-    async start({ bin }) {
-      const { chromium } = await import("playwright"), port = 9400 + (++sessions % 200);
-      const child = spawn(bin, ["serve", "--cdp", "--port", String(port)], { stdio: "ignore", env: { ...process.env, BLOOD_BROWSER_TOKEN: "" } });
-      for (let i = 0; ; i++) { try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch (e) { if (i > 1000) throw e; await new Promise((r) => setTimeout(r, 2)); } }
-      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`), context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-      return { pid: child.pid, stop: async () => { const gone = new Promise((r) => child.once("exit", r)); await browser.close().catch(() => {}); child.kill(); await gone; },
-        open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
-        blank: () => timed(() => context.newPage()), shown: (url, text) => show_in(context, url, text),
-        script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); } };
-    },
-  },
-  // SLOT lightpanda: speaks the DevTools protocol, so start() can be `chromium.connectOverCDP`; e2e through @e2e-dev/lightpanda.
-  lightpanda: { title: "Lightpanda", find: async () => ({ missing: "slot, not measured" }) },
+  // BLOOD_BROWSER and LIGHTPANDA name the programs.
+  "blood-browser": { title: "Blood Browser", find: () => named("BLOOD_BROWSER", "--version"), start: ({ bin }) => startCdp(bin, ["serve", "--cdp"], { BLOOD_BROWSER_TOKEN: "" }) },
+  lightpanda: { title: "Lightpanda", find: () => named("LIGHTPANDA", "version"), start: ({ bin }) => startCdp(bin, ["serve", "--host", "127.0.0.1"], { LIGHTPANDA_DISABLE_TELEMETRY: "true" }) },
   // SLOT others: copy one of the above.
 };
+
+const named = async (name, ask) => { const bin = process.env[name]; return bin ? { files: bin, bin, version: spawnSync(bin, [ask], { encoding: "utf8" }).stdout?.trim() } : { missing: `${name} is not set` }; };
+/** A browser that speaks the DevTools protocol, driven by Playwright. */
+async function startCdp(bin, args, env = {}) {
+  const { chromium } = await import("playwright"), port = 9400 + (++sessions % 200);
+  const child = spawn(bin, [...args, "--port", String(port)], { stdio: "ignore", env: { ...process.env, ...env } });
+  for (let i = 0; ; i++) { try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch (e) { if (i > 1000) throw e; await new Promise((r) => setTimeout(r, 2)); } }
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`), context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  return { pid: child.pid, stop: async () => { const gone = new Promise((r) => child.once("exit", r)); await browser.close().catch(() => {}); child.kill(); await gone; },
+    open: async (url, same) => { const page = (same && context.pages()[0]) || await context.newPage(); await page.goto(url, { waitUntil: "load" }); },
+    blank: () => timed(() => context.newPage()), shown: (url, text) => show_in(context, url, text),
+    script: async (url) => { const page = await context.newPage(), out = []; page.on("console", (m) => out.push(m.text())); await page.goto(url, { waitUntil: "load" }); await page.waitForFunction(() => /orders/.test(document.title)); await page.close(); return out.join("\n"); } };
+}
 
 /** `plasma mcp`, which an agent's program keeps running: one JSON message a line each way. */
 async function connectMcp(bin) {
