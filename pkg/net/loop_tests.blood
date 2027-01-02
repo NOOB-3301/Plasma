@@ -113,6 +113,22 @@ test "loop: a refused address leads to the next one" {
     }
 }
 
+test "loop: an address given up early is asked again when no other answers" {
+    provide { std.sys.Host } {
+        let l = Loop.open(quiet())?
+        defer Loop.close(move l)
+        let s = TestServer.start()?
+        s.route("/", Reply.text("text/html", "late"))
+        l.dns.hosts.insert("slow.test", ["127.0.0.1", "::1"])
+        let id = l.submit(Request.new("http://slow.test:${s.port}/"))
+        // As if its time had run out before it answered.
+        l.pump()
+        l.conns[0].connect_by = 0
+        assert drive(mut l, mut s, id).text == "late"
+        s.stop()
+    }
+}
+
 test "loop: plain http through a proxy names the whole URL" {
     provide { std.sys.Host } {
         let l = Loop.open(quiet())?

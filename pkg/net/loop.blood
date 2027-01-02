@@ -79,6 +79,8 @@ struct Conn {
     out_at: u64 = 0
     addrs: Vec<std.sys.SocketAddr> = []
     addr_at: u64 = 0
+    /// The first address that was given up early, to be asked again when no other answers.
+    hurried: Option<u64> = .None
     /// When to give up on the current address.
     connect_by: u64 = 0
     idle_until: u64 = 0
@@ -310,7 +312,10 @@ fn Loop.pump(mut l: Loop) needs { Io } {
         let s = l.conns[i].state
         if s is .Idle && now >= l.conns[i].idle_until { l.drop_conn(i) }
         else if s is .Resolving { l.try_resolve(i) }
-        else if (s is .Connecting | .Tunnel | .Shaking) && now >= l.conns[i].connect_by { l.next_address(i, "net::ERR_CONNECTION_TIMED_OUT: ${l.conns[i].dial_host}:${l.conns[i].dial_port} did not answer") }
+        else if (s is .Connecting | .Tunnel | .Shaking) && now >= l.conns[i].connect_by {
+            if l.conns[i].hurried.is_none() && l.conns[i].addr_at + 1 < l.conns[i].addrs.len() { l.conns[i].hurried = .Some(l.conns[i].addr_at) }
+            l.next_address(i, "net::ERR_CONNECTION_TIMED_OUT: ${l.conns[i].dial_host}:${l.conns[i].dial_port} did not answer")
+        }
     }
     let i: u64 = 0
     while i < l.txs.len() {
@@ -399,6 +404,7 @@ fn Loop.try_resolve(mut l: Loop, c: u64) needs { Io } {
             for ip in list { if (try std.sys.SocketAddr.parse_ip(ip, l.conns[c].dial_port)).ok() is .Some(a) { addrs.push(a) } }
             l.conns[c].addrs = addrs
             l.conns[c].addr_at = 0
+            l.conns[c].hurried = .None
             l.dial(c)
         }
     }
@@ -417,6 +423,7 @@ fn io_error_name(k: std.sys.IoKind) -> str {
 
 fn Loop.dial(mut l: Loop, c: u64) needs { Io } {
     let at = l.conns[c].addr_at
+    if at == l.conns[c].addrs.len() && l.conns[c].hurried.is_some() { at = l.conns[c].hurried ?? 0 }
     if at >= l.conns[c].addrs.len() {
         let why = if l.conns[c].last_error.is_empty() { "net::ERR_ADDRESS_UNREACHABLE: ${l.conns[c].dial_host} has no usable address" } else { l.conns[c].last_error.clone() }
         l.conn_failed(c, .Connect, why)
@@ -424,7 +431,7 @@ fn Loop.dial(mut l: Loop, c: u64) needs { Io } {
     }
     let addr = l.conns[c].addrs[at]
     // With another address to try, a silent one gets little time.
-    l.conns[c].connect_by = now_ms() + (if at + 1 < l.conns[c].addrs.len() { 1500 } else { 30_000 })
+    l.conns[c].connect_by = now_ms() + (if l.conns[c].addr_at + 1 < l.conns[c].addrs.len() { 1500 } else { 30_000 })
     match move (try std.sys.Net.connect_start(addr)) {
         .Err(e) => l.next_address(c, "${io_error_name(e.kind)}: ${l.conns[c].dial_host}:${l.conns[c].dial_port}")
         .Ok(.Connected { fd }) => { l.hold(c, move fd); l.connected(c) }

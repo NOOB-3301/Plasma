@@ -27,6 +27,7 @@ test "url: request target, fragment and origin" {
     let .Some(r) = url_resolve(b, "../c") else { assert false; return }
     assert r.text == "http://localhost:3000/c" && same_origin(b, r)
     assert url_parse("no base") is .None
+    assert site_of("a.b.example.com.") == "example.com." && site_of("example.com.") == "example.com." && site_of(".") == "."
     assert site_of("a.b.example.co.uk") == "example.co.uk" && site_of("x.y.com") == "y.com" && site_of("127.0.0.1") == "127.0.0.1"
 }
 

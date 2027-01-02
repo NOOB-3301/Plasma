@@ -265,7 +265,10 @@ fn Browser.parse(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
             .Script(n) => {
                 some = true
                 dom_changed(mut b.tabs[i].rt)
+                let doc = b.tabs[i].doc
                 let _ = b.serve(i)
+                // What an earlier script asked for may have replaced this page, or closed its frame.
+                if b.tabs[i].doc != doc || b.tabs[i].closed { return some }
                 b.meet_script(i, n)
             }
         }

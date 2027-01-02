@@ -438,6 +438,7 @@ pub fn Painter.glyph_run(mut p: Painter, run: [Glyph], mut fonts: Fonts, x: f32,
         let sub = ((px - left) * 4.0).to_u64()
         let line = (oy - g.y * zoom + 0.5).floor()
         if px > clip.x1.to_f32() + 1000.0 || px < clip.x0.to_f32() - 2000.0 { continue }
+        if line > clip.y1.to_f32() + 2000.0 || line < clip.y0.to_f32() - 2000.0 { continue }
         let key = (g.face.to_u64() << 34) | (z.to_u64() << 26) | (g.id.to_u64() << 2) | sub
         let b = if p.glyphs.get_cloned(key) is .Some(b) { b } else { p.draw_glyph(g, mut fonts, zoom, sub, key) }
         if b.w == 0 { continue }

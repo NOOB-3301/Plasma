@@ -314,7 +314,7 @@ fn Browser.load_fonts(mut b: Browser, i: u64) needs { Io, js.Cpu } {
 pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     for _ in 0..50u64 {
         // The next turn replaces the page; who called may still hold on to this one.
-        if b.tabs[i].rt.over { return }
+        if b.tabs[i].rt.over || b.tabs[i].closed { return }
         if b.tabs[i].rt.stopped {
             b.tabs[i].rt.stopped = false
             b.tabs[i].rt.page.errors.push(page.PageError { text: "a script ran for more than about ${b.settings.script_ms / 1000} s and was stopped" })

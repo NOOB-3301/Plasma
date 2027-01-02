@@ -240,3 +240,28 @@ test "plasma.Session: a large localStorage value written again and again takes n
         }
     }
 }
+
+test "plasma.Session: a page replaced while its parser, or a frame's, is at work" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let rest = "var d = document.createElement(`p`)</script><p>rest</p><script>document.body.append(d)</script>"
+            let got = run("", [
+                "mock * http://a.test/ 200 \"<iframe srcdoc='<script>top.location.href = `about:blank`; $rest'></iframe>\"",
+                "mock * http://b.test/ 200 \"<script>location.href = `about:blank`; $rest\"",
+                "open http://a.test/", "eval location.href", "open http://b.test/", "eval location.href"])
+            assert got.split("\n").filter({ l => l == "0 about:blank" }).len() == 2
+        }
+    }
+}
+
+test "plasma.Session: text far below the picture is left out of it" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let s = Session.open()?
+            let _ = s.exec(["open", "data:text/html,<div style='height:30000000px'></div><div style='height:30000000px'></div><p style='position:absolute;top:33000000px;transform:translateY(5000000000px)'>far</p>near"])
+            let px = s.b.picture(0, layout.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, 1.0)
+            assert px.px.len() == 400
+            Session.close(move s)
+        }
+    }
+}

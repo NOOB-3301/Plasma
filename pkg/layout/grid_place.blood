@@ -167,6 +167,13 @@ priv fn resolve(p: TrackPlan, a: css.GridLine, z: css.GridLine, lines: i32) -> (
     (NO_LINE, span)
 }
 
+/// A subgrid has no implicit tracks: an item past its edge goes into the nearest of the `n` tracks there are.
+priv fn in_subgrid(p: (i32, i32), n: i32) -> (i32, i32) {
+    if p.0 == NO_LINE { return (NO_LINE, std.num.min(p.1, n)) }
+    let a = std.num.max(std.num.min(p.0, n - 1), 0)
+    (a, std.num.max(std.num.min(p.1, n), a + 1))
+}
+
 /// Cells taken so far. Rows here are lines across the flow direction and may grow.
 priv struct Taken { pub width: i32, pub cells: Vec<bool> = [] }
 
@@ -222,6 +229,8 @@ fn plan_grid(t: Tree, e: Env, b: u32, w: f32, h: f32, min_h: f32, gap_c: f32, ga
         let s = e.styles.pool.grid(sty(e, t.b[it.b]).grid)
         let c = resolve(plan.cols, s.column_start, s.column_end, cols + 1)
         let r = resolve(plan.rows, s.row_start, s.row_end, rows + 1)
+        if g.columns.subgrid && sub_c > 0 { c = in_subgrid(c, cols) }
+        if g.rows.subgrid && sub_r > 0 { r = in_subgrid(r, rows) }
         let (a, l) = if by_col { (r, c) } else { (c, r) }
         if a.0 != NO_LINE {
             lo_a = std.num.min(lo_a, a.0)
@@ -290,8 +299,11 @@ fn plan_grid(t: Tree, e: Env, b: u32, w: f32, h: f32, min_h: f32, gap_c: f32, ga
         }
     }
     let hi_l = (if by_col { cols } else { rows }) - lo_l
+    // Items placed in the flow may run past a subgrid's last line too.
+    let fixed = if by_col { g.columns.subgrid && sub_c > 0 } else { g.rows.subgrid && sub_r > 0 }
     for i in 0..kids.len() {
         let q = out[i]
+        if fixed { let w = in_subgrid((q.2, q.3), hi_l); q.2 = w.0; q.3 = w.1 }
         hi_l = std.num.max(hi_l, q.3)
         let it = kids[i]
         if by_col {

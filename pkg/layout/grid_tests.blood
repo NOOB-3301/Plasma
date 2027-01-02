@@ -84,3 +84,11 @@ test "subgrid rows line up across cards" {
     let p = page_at("<div style=\"display:grid;w:100;columns-tpl:50px 50px\">${card("a", "x", "y")}${card("b", "xxx xxx xx", "y")}</div>", 400.0, 300.0)
     assert p.all("a1 a2 b1 b2") == "0 0 50 30, 0 30 50 10, 50 0 50 30, 50 30 50 10"
 }
+
+test "a subgrid keeps items that are past its tracks in the last ones" {
+    let sub = "display:grid;columns-tpl:subgrid;col:span 2"
+    let p = page_at("<div style=\"display:grid;w:100;justify-content:start;columns-tpl:40px 60px\"><div style=\"$sub\"><div id=a style=\"col:5\">a</div><div id=b style=\"col:span 9\">b</div></div><div style=\"$sub;auto-flow:column\"><div>c</div><div>d</div><div id=e>e</div></div></div>", 400.0, 300.0)
+    assert p.at("a") == "40 0 60 10"
+    assert p.at("b") == "0 10 100 10"
+    assert p.at("e") == "40 20 60 10"
+}

@@ -370,6 +370,8 @@ priv const SECOND_LEVEL: str = " ac co com edu gov net org gob gouv ne or go nom
 /// countries with a generic second label (`co.uk`) are handled, and a few shared hosting suffixes.
 pub fn site_of(host: str) -> str {
     if host.starts_with("[") || host.is_empty() { return host.clone() }
+    // `example.com.` is a host of its own, with a site of its own.
+    if host.ends_with(".") { return "${site_of(host[0..host.len() - 1].clone())}." }
     let parts = host.split(".")
     let n = parts.len()
     if n <= 2 { return host.clone() }

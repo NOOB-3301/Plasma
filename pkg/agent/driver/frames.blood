@@ -117,7 +117,11 @@ fn Browser.close_frame(mut b: Browser, j: u64) needs { Io, js.Cpu } {
     if b.tabs[j].nav.take() is .Some(n) { b.net.cancel(n.req); let _ = b.take_req(n.req) }
     b.cancel_requests(j)
     if b.trees_in == b.tabs[j].id { b.take_trees() }
-    b.tabs[j].rt = js.Rt.new_in(page.Page.new("about:blank"), js.Blocks {})
+    // Its own parser or script may be what led here and goes on after this: it finds an empty page with nothing left to do.
+    b.tabs[j].rt = b.fresh_rt()
+    b.tabs[j].parsed = true
+    b.tabs[j].parsing = false
+    b.tabs[j].loaded = true
     b.tabs[j].images.clear()
     b.tabs[j].pictures.clear()
     b.tabs[j].told_owner = true

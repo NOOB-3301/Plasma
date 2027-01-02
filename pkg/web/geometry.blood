@@ -36,7 +36,7 @@ fn rect_from(mut rt: js.Rt, a: js.Args) -> u64 {
     for i in 0u64..4 { let x: u64 = rt.option(rt.arg(a, 0), names[i]); if x == EXC { return EXC }; if x != UNDEF { let .Some(y) = rt.to_f64(x) else { return EXC }; v[i] = y } }
     new_rect(mut rt, v[0], v[1], v[2], v[3])
 }
-fn rect_json(mut rt: js.Rt, a: js.Args) -> u64 { let o: u64 = rt.new_object(); rt.root(o); if rt.copy_props(o, a.this, []) == EXC { EXC } else { o } }
+fn rect_json(mut rt: js.Rt, a: js.Args) -> u64 { let o: u64 = rt.new_object(); rt.root(o); if rt.copy_props(js.ref_of(o), a.this, []) == EXC { EXC } else { o } }
 fn point_ctor(mut rt: js.Rt, a: js.Args) -> u64 {
     let p: u64 = rt.ctor_proto(a, W_DOM_POINT)
     if p == 0 { return EXC }
