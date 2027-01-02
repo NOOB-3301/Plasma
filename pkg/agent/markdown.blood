@@ -1,0 +1,653 @@
+/// A page as Markdown, for reading rather than acting: what `view` is to an agent at work, this is to one that
+/// wants the text.
+///
+/// Built from the document and its styles; no layout is needed. Hidden things stay out, except the inside of a closed
+/// `<details>`, which a reader would open.
+namespace agent.markdown
+
+@derive(Copy)
+pub struct Options {
+    /// Leave out what surrounds the content: navigation, page header and footer, side columns, cookie notices.
+    pub main: bool = true
+}
+
+pub struct Link { pub url: str, pub text: str }
+
+/// A finished piece of the page. Lists stand close to the line they follow inside a list item.
+struct Part { text: str, list: bool = false }
+
+struct Writer {
+    parts: Vec<Part> = []
+    line: str = ""
+    main: bool
+    /// Address of a link around whole blocks; its heading takes it.
+    card: str = ""
+    /// Inside a closed `<details>`, where nothing has a style.
+    open: bool = false
+    heading: bool = false
+    depth: u64 = 0
+}
+
+/// Deeper than any page people write; the rest is given as plain text rather than risk the stack.
+const DEEPEST: u64 = 400
+
+pub fn of(p: page.Page, o: Options) -> str {
+    let d: view dom.Doc = p.doc
+    let body = d.body()
+    if body == 0 { return "" }
+    let all = render(p, body, false)
+    if !o.main { return all }
+    let root = main_of(d, p.styles, body)
+    let got = render(p, root, true)
+    // A page that marks up its parts wrongly must not come out empty.
+    if got.len() < 200 && all.len() > got.len() * 4 {
+        let wide = if root == body { "" } else { render(p, body, true) }
+        return if wide.len() > got.len() * 4 { wide } else { all }
+    }
+    got
+}
+
+fn render(p: page.Page, n: u32, main: bool) -> str {
+    let w = Writer { main: main }
+    w.blocks(p, n)
+    w.flush()
+    let out = join(w.parts, false)
+    if out.len() > 0 { out.push("\n") }
+    out
+}
+
+/// Every address the page links to, in order and once each, without the ones inside the page itself.
+pub fn links(p: page.Page) -> Vec<Link> {
+    let d: view dom.Doc = p.doc
+    let out: Vec<Link> = []
+    let seen: Set<str> = Set.new()
+    let html = d.html()
+    let roots: Vec<u32> = [html]
+    while (try roots.pop()).ok() is .Some(root) {
+        let n = if d.is_element(root) { root } else { d.nodes[root].first }
+        while n != 0 {
+            if d.is_element(n) {
+                let sh = d.elem(n).shadow
+                if sh != 0 { roots.push(sh) }
+                if d.nodes[n].ns == dom.Ns.Html && d.nodes[n].name is dom.names.A | dom.names.AREA {
+                    let u = href(p, n)
+                    if u.len() > 0 && seen.insert(u.clone()) { out.push(Link { url: u, text: agent.names.squash(d.text_content(n)) }) }
+                }
+            }
+            n = d.next_in(n, root)
+        }
+    }
+    out
+}
+
+/// Where a link leads, `""` for a place on this page and for what isn't a page (`javascript:`, `data:`).
+fn href(p: page.Page, n: u32) -> str {
+    let .Some(raw) = p.doc.attr(n, dom.names.HREF) else { return "" }
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("#") { return "" }
+    let u = p.resolve(t) ?? ""
+    if !(u.starts_with("http:") || u.starts_with("https:") || u.starts_with("mailto:") || u.starts_with("tel:") || u.starts_with("file:")) { return "" }
+    let at = u.find("#") ?? u.len()
+    let here = p.url.find("#") ?? p.url.len()
+    if at < u.len() && u[..at] == p.url[..here] { "" } else { u }
+}
+
+// ---- What to keep
+
+/// Bytes of text under `n`, hidden or not. Scripts and styles don't count.
+fn weight(d: dom.Doc, n: u32) -> u64 {
+    let sum: u64 = 0
+    let k = d.nodes[n].first
+    while k != 0 {
+        if d.kind(k) == dom.Kind.Text { sum += d.data(k).trim().len() }
+        k = if d.is_element(k) && is_silent(d, k) { d.skip_in(k, n) } else { d.next_in(k, n) }
+    }
+    sum
+}
+
+/// The element that holds what the page is about: its `<main>`, else an article with most of the text, else the body.
+fn main_of(d: dom.Doc, s: css.Styles, body: u32) -> u32 {
+    let best: u32 = 0
+    let most: u64 = 0
+    let article: u32 = 0
+    let article_most: u64 = 0
+    let n = body
+    while n != 0 {
+        if d.is_element(n) && agent.names.shown(s, n) {
+            let role = d.attr_or_empty(n, dom.names.ROLE)
+            if d.is_html(n, dom.names.MAIN) || role == "main" { let w = weight(d, n); if w > most { best = n; most = w } }
+            else if d.is_html(n, dom.names.ARTICLE) || role == "article" { let w = weight(d, n); if w > article_most { article = n; article_most = w } }
+        }
+        n = d.next_in(n, body)
+    }
+    let all = weight(d, body)
+    if best != 0 && most * 10 >= all { return best }
+    if article != 0 && article_most * 2 >= all { return article }
+    body
+}
+
+/// Elements whose text is never for reading.
+fn is_silent(d: dom.Doc, n: u32) -> bool {
+    if d.nodes[n].ns != dom.Ns.Html { return d.nodes[n].ns == dom.Ns.Svg }
+    d.nodes[n].name is dom.names.SCRIPT | dom.names.STYLE | dom.names.NOSCRIPT | dom.names.TEMPLATE | dom.names.HEAD | dom.names.INPUT | dom.names.SELECT | dom.names.TEXTAREA | dom.names.DATALIST | dom.names.OBJECT | dom.names.EMBED | dom.names.CANVAS | dom.names.AUDIO | dom.names.PROGRESS | dom.names.METER
+}
+
+fn is_shown(w: Writer, p: page.Page, n: u32) -> bool {
+    if w.open { return !p.doc.has_attr(n, dom.names.HIDDEN) }
+    agent.names.shown(p.styles, n)
+}
+
+/// Names that sites give to what isn't content, as whole words of a class or an id.
+fn is_aside_word(x: str) -> bool {
+    x is "cookie" | "cookies" | "consent" | "gdpr" | "onetrust" | "breadcrumb" | "breadcrumbs" | "sidebar" | "sidenav" | "navbar" | "newsletter" | "advert" | "advertisement" | "noprint" | "pagination" | "skiplink"
+}
+
+fn named_aside(d: dom.Doc, n: u32) -> bool {
+    for a in [dom.names.CLASS, dom.names.ID] {
+        let v = std.text.ascii_lower_str(d.attr_or_empty(n, a).to_owned())
+        let from: u64 = 0
+        for i in 0..v.len() + 1 {
+            if i < v.len() && !(v.byte(i) is ' ' | '-' | '_' | '\n' | '\t') { continue }
+            if i > from && is_aside_word(v[from..i]) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+fn has_inside(d: dom.Doc, n: u32, tag: u32) -> bool {
+    let k = d.nodes[n].first
+    while k != 0 { if d.is_html(k, tag) { return true }; k = d.next_in(k, n) }
+    false
+}
+
+/// Whether an element only surrounds the content. Asked of every block when `main` is on.
+fn is_around(p: page.Page, n: u32) -> bool {
+    let d: view dom.Doc = p.doc
+    let r = agent.names.role_of(d, p.styles, n)
+    // The page's title often stands in its header.
+    if r == agent.role.BANNER { return !has_inside(d, n, dom.names.H1) }
+    if r is agent.role.NAVIGATION | agent.role.CONTENTINFO | agent.role.COMPLEMENTARY | agent.role.SEARCH | agent.role.DIALOG | agent.role.ALERTDIALOG | agent.role.MENU | agent.role.MENUBAR | agent.role.TOOLBAR | agent.role.TABLIST { return true }
+    // `<div class="has-sidebar">` may be the whole page, so a name alone isn't enough.
+    named_aside(d, n) && !has_inside(d, n, dom.names.H1) && weight(d, n) * 3 < weight(d, d.body())
+}
+
+// ---- Blocks
+
+fn join(parts: Vec<Part>, tight: bool) -> str {
+    let out = ""
+    for x in parts {
+        if out.len() > 0 { out.push(if tight && x.list { "\n" } else { "\n\n" }) }
+        out.push(x.text)
+    }
+    out
+}
+
+fn Writer.add(mut w: Writer, move text: str, list: bool) { if text.len() > 0 { w.parts.push(Part { text: text, list: list }) } }
+
+/// Ends the paragraph that inline content has filled so far.
+fn Writer.flush(mut w: Writer) {
+    let t = std.mem.replace(mut w.line, "")
+    let out = ""
+    for l in t.split("\n") {
+        let x = l.trim()
+        if x.is_empty() { continue }
+        if out.len() > 0 { out.push("  \n") }
+        out.push(guard_start(x))
+    }
+    w.add(out, false)
+}
+
+/// Text that would read as a heading, list or quote at the start of a line gets a backslash.
+fn guard_start(s: str) -> str {
+    let c = s.byte(0)
+    if c is '#' | '>' { return "\\$s" }
+    if c is '-' | '+' && s.len() > 1 && s.byte(1) == ' ' { return "\\$s" }
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i > 0 && i < 10 && i + 1 < s.len() && s.byte(i) == '.' && s.byte(i + 1) == ' ' { return "${s[..i]}\\${s[i..]}" }
+    s.clone()
+}
+
+/// What `n` holds, as Markdown of its own.
+fn Writer.nested(mut w: Writer, p: page.Page, n: u32, tight: bool) -> str {
+    w.flush()
+    let saved = std.mem.take(mut w.parts)
+    w.blocks(p, n)
+    w.flush()
+    let got = std.mem.replace(mut w.parts, saved)
+    join(got, tight)
+}
+
+fn indent(s: str, by: str) -> str {
+    let out = ""
+    for l in s.split("\n") { if out.len() > 0 { out.push("\n"); if l.len() > 0 { out.push(by) } }; out.push(l) }
+    out
+}
+
+fn is_inline_tag(t: u32) -> bool {
+    t is dom.names.A | dom.names.SPAN | dom.names.B | dom.names.I | dom.names.U | dom.names.S | dom.names.EM | dom.names.STRONG | dom.names.SMALL | dom.names.CODE | dom.names.KBD | dom.names.SAMP | dom.names.VAR | dom.names.TT | dom.names.FONT | dom.names.STRIKE | dom.names.MARK | dom.names.SUB | dom.names.SUP | dom.names.Q | dom.names.CITE | dom.names.DFN | dom.names.ABBR | dom.names.TIME | dom.names.DATA | dom.names.INS | dom.names.DEL | dom.names.LABEL | dom.names.IMG | dom.names.BUTTON | dom.names.PICTURE | dom.names.BR | dom.names.WBR
+}
+
+/// Tags that make a block of their own in Markdown, whatever the styles say.
+fn is_block_tag(t: u32) -> bool {
+    t is dom.names.P | dom.names.UL | dom.names.OL | dom.names.MENU | dom.names.DL | dom.names.PRE | dom.names.BLOCKQUOTE | dom.names.TABLE | dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 | dom.names.HR | dom.names.DETAILS | dom.names.FIGURE | dom.names.ARTICLE | dom.names.SECTION
+}
+
+/// Whether `n` starts a line of its own. In a row of flexible boxes, a `<span>` goes on beside the one before.
+fn is_block(w: Writer, p: page.Page, n: u32) -> bool {
+    let d: view dom.Doc = p.doc
+    if d.nodes[n].ns != dom.Ns.Html { return false }
+    let t = d.nodes[n].name
+    if is_block_tag(t) { return true }
+    if t is dom.names.BR | dom.names.IMG | dom.names.WBR { return false }
+    if w.open || !p.styles.has(n) { if !is_inline_tag(t) { return true } }
+    else if !(p.styles.get(n).display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents) {
+        let up = d.flat_parent(n)
+        let row = up != 0 && p.styles.has(up) && p.styles.get(up).display is .Flex | .InlineFlex | .Grid | .InlineGrid
+        if !(row && is_inline_tag(t)) { return true }
+    }
+    // An inline element around blocks is one itself.
+    let k = d.flat_first(n)
+    while k != 0 {
+        if d.is_element(k) && !is_silent(d, k) && is_shown(w, p, k) && is_block(w, p, k) { return true }
+        k = d.flat_next(k)
+    }
+    false
+}
+
+fn Writer.blocks(mut w: Writer, p: page.Page, n: u32) {
+    if w.depth >= DEEPEST { w.line.push(escape(agent.names.squash(p.doc.text_content(n)))); return }
+    w.depth += 1
+    let d: view dom.Doc = p.doc
+    let k = d.flat_first(n)
+    while k != 0 {
+        if d.kind(k) == dom.Kind.Text { if w.sees(p, n) { put(mut w.line, escape(d.data(k))) } }
+        else if d.is_element(k) && !is_silent(d, k) && is_shown(w, p, k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true") {
+            if is_block(w, p, k) { if !(w.main && is_around(p, k)) { w.flush(); w.block(p, k); w.flush() } }
+            else {
+                let t = w.inline(p, k)
+                // Boxes side by side have a gap between them that the text doesn't show.
+                if w.line.len() > 0 && p.styles.has(k) && !(p.styles.get(k).display is .Inline | .Contents) { put(mut w.line, " ") }
+                put(mut w.line, t)
+            }
+        }
+        k = d.flat_next(k)
+    }
+    w.depth -= 1
+}
+
+/// Whether text directly in `n` can be seen.
+fn Writer.sees(w: Writer, p: page.Page, n: u32) -> bool { w.open || !p.styles.has(n) || p.styles.get(n).inh.visibility == css.Visibility.Visible }
+
+fn Writer.block(mut w: Writer, p: page.Page, n: u32) {
+    let d: view dom.Doc = p.doc
+    let r = agent.names.role_of(d, p.styles, n)
+    if r == agent.role.HEADING {
+        let level = std.num.clamp(agent.ax.level_of(d, n, r).to_u64(), 1, 6)
+        let was = w.heading
+        w.heading = true
+        let t = w.inside(p, n).replace("\n", " ").trim().clone()
+        w.heading = was
+        if t.is_empty() { return }
+        if w.card.len() > 0 { let to = std.mem.replace(mut w.card, ""); if !t.contains("](") { t = "[$t]($to)" } }
+        let marks = ""
+        for _ in 0..level { marks.push("#") }
+        w.add("$marks $t", false)
+        return
+    }
+    match d.nodes[n].name {
+        dom.names.UL | dom.names.OL | dom.names.MENU => { w.list(p, n); return }
+        dom.names.PRE => { w.code(p, n); return }
+        dom.names.HR => { w.add("---", false); return }
+        dom.names.TABLE => { if is_data(d, n) { w.table(p, n); return } }
+        dom.names.BLOCKQUOTE => {
+            let t = w.nested(p, n, false)
+            if t.len() > 0 { w.add("> ${t.replace("\n", "\n> ").replace("\n> \n", "\n>\n")}", false) }
+            return
+        }
+        dom.names.DT => {
+            let t = w.inside(p, n).replace("\n", " ").trim().clone()
+            if t.len() > 0 { w.add(if t.contains("**") { t } else { "**$t**" }, false) }
+            return
+        }
+        dom.names.DETAILS => {
+            let was = w.open
+            if !d.has_attr(n, dom.names.OPEN) { w.open = true }
+            w.blocks(p, n)
+            w.flush()
+            w.open = was
+            return
+        }
+        dom.names.SUMMARY => {
+            let was = w.heading
+            w.heading = true
+            let t = w.nested(p, n, false)
+            w.heading = was
+            if t.len() > 0 { w.add(if t.contains("**") || t.contains("\n") || t.starts_with("#") { t } else { "**$t**" }, false) }
+            return
+        }
+        dom.names.A => {
+            let to = href(p, n)
+            if to.len() > 0 && has_heading(d, n) {
+                let was = std.mem.replace(mut w.card, to)
+                w.blocks(p, n)
+                w.flush()
+                w.card = was
+                return
+            }
+            put(mut w.line, w.inline(p, n))
+            return
+        }
+        _ => {}
+    }
+    w.blocks(p, n)
+}
+
+fn has_heading(d: dom.Doc, n: u32) -> bool {
+    let k = d.nodes[n].first
+    while k != 0 { if d.is_element(k) && d.nodes[k].name is dom.names.H1 | dom.names.H2 | dom.names.H3 | dom.names.H4 | dom.names.H5 | dom.names.H6 { return true }; k = d.next_in(k, n) }
+    false
+}
+
+fn Writer.list(mut w: Writer, p: page.Page, n: u32) {
+    let d: view dom.Doc = p.doc
+    let numbered = d.is_html(n, dom.names.OL)
+    let at = if numbered { std.num.parse_u64(d.attr_or_empty(n, dom.names.START).trim()) ?? 1 } else { 0 }
+    let out = ""
+    let k = d.flat_first(n)
+    while k != 0 {
+        if d.is_element(k) && !is_silent(d, k) && is_shown(w, p, k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true") && !(w.main && is_around(p, k)) {
+            // A list straight inside a list belongs to the item before it.
+            let deeper = d.nodes[k].name is dom.names.UL | dom.names.OL && out.len() > 0
+            let t = ""
+            if deeper {
+                let saved = std.mem.take(mut w.parts)
+                w.list(p, k)
+                t = join(std.mem.replace(mut w.parts, saved), true)
+                if t.len() > 0 { out.push("\n  ${indent(t, "  ")}") }
+            } else {
+                t = w.nested(p, k, true)
+                if t.len() > 0 {
+                    let mark = if numbered { "$at. " } else { "- " }
+                    let pad = ""
+                    for _ in 0..mark.len() { pad.push(" ") }
+                    if out.len() > 0 { out.push("\n") }
+                    out.push(mark)
+                    if checkbox(d, k) is .Some(on) { out.push(if on { "[x] " } else { "[ ] " }) }
+                    out.push(indent(t, pad))
+                }
+                if numbered { at += 1 }
+            }
+        }
+        k = d.flat_next(k)
+    }
+    w.add(out, true)
+}
+
+/// The state of a task list's checkbox, when the item starts with one.
+fn checkbox(d: dom.Doc, li: u32) -> Option<bool> {
+    let k = d.first_elem(li)
+    while k != 0 && d.nodes[k].name is dom.names.LABEL | dom.names.P | dom.names.SPAN { k = d.first_elem(k) }
+    if k != 0 && d.is_input(k, .Checkbox) { .Some(d.has_attr(k, dom.names.CHECKED)) } else { .None }
+}
+
+// ---- Code
+
+fn Writer.code(mut w: Writer, p: page.Page, n: u32) {
+    let text = ""
+    let fresh = false
+    w.raw(p, n, mut text, mut fresh)
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == '\n' { from += 1 }
+    let end = text.len()
+    while end > from && dom.is_space(text.byte(end - 1)) { end -= 1 }
+    if end == from { return }
+    let fence = "```"
+    while text.contains(fence) { fence.push("`") }
+    w.add("$fence${language(p.doc, n)}\n${text[from..end]}\n$fence", false)
+}
+
+/// Text as it stands, for code. `fresh`: a line that is an element of its own ended, and no line break came yet.
+fn Writer.raw(w: Writer, p: page.Page, n: u32, mut out: str, mut fresh: bool) {
+    let d: view dom.Doc = p.doc
+    let k = d.flat_first(n)
+    while k != 0 {
+        if d.kind(k) == dom.Kind.Text {
+            let t = d.data(k).to_owned()
+            if t.len() > 0 {
+                if fresh && out.len() > 0 && !out.ends_with("\n") && !t.starts_with("\n") { out.push("\n") }
+                fresh = false
+                out.push(t.replace("\u{a0}", " "))
+            }
+        } else if d.is_html(k, dom.names.BR) { out.push("\n"); fresh = false }
+        else if d.is_element(k) && !is_silent(d, k) && !d.is_html(k, dom.names.BUTTON) && is_shown(w, p, k) && !is_gutter(d, k) {
+            let line = !w.open && p.styles.has(k) && p.styles.get(k).display is .Block | .Flex | .Grid | .ListItem | .TableRow
+            if line { fresh = true }
+            w.raw(p, k, mut out, mut fresh)
+            if line { fresh = true }
+        }
+        k = d.flat_next(k)
+    }
+}
+
+/// Line numbers beside code.
+fn is_gutter(d: dom.Doc, n: u32) -> bool {
+    let c = std.text.ascii_lower_str(d.attr_or_empty(n, dom.names.CLASS).to_owned())
+    c.contains("line-number") || c.contains("linenumber") || c.contains("lineno") || c.contains("gutter")
+}
+
+/// The language that highlighters note in a class: `language-js`, `lang-js`, `highlight-source-js`.
+fn language(d: dom.Doc, pre: u32) -> str {
+    let inner = d.first_elem(pre)
+    let up = d.parent_elem(pre)
+    for n in [inner, pre, up, if up != 0 { d.parent_elem(up) } else { 0 }] {
+        if n == 0 { continue }
+        for c in d.attr_or_empty(n, dom.names.CLASS).to_owned().split(" ") {
+            for lead in ["language-", "lang-", "highlight-source-", "brush:"] {
+                if c.starts_with(lead) && c.len() > lead.len() { let l = c[lead.len()..].trim(); if !(l is "none" | "plaintext" | "text") && !l.contains("`") { return l.clone() } }
+            }
+        }
+        for a in ["data-language", "data-lang"] { if d.attr_named(n, a) is .Some(v) { if v.len() > 0 && !(v is "plaintext" | "text") && !v.contains(" ") && !v.contains("`") { return v.to_owned() } } }
+    }
+    ""
+}
+
+// ---- Tables
+
+/// A table of data, as opposed to one that only places things.
+fn is_data(d: dom.Doc, n: u32) -> bool {
+    if d.attr_or_empty(n, dom.names.ROLE) is "presentation" | "none" { return false }
+    if has_inside(d, n, dom.names.TABLE) { return false }
+    if has_inside(d, n, dom.names.TH) || has_inside(d, n, dom.names.THEAD) || has_inside(d, n, dom.names.CAPTION) { return true }
+    // Without headers: the same number of cells, at least two, in each of several rows.
+    let rows: u64 = 0
+    let width: u64 = 0
+    let k = d.nodes[n].first
+    while k != 0 {
+        if d.is_html(k, dom.names.TR) {
+            let c = d.elem_count(k).to_u64()
+            if rows > 0 && c != width { return false }
+            width = c
+            rows += 1
+        }
+        k = d.next_in(k, n)
+    }
+    rows >= 2 && width >= 2
+}
+
+fn Writer.table(mut w: Writer, p: page.Page, n: u32) {
+    let d: view dom.Doc = p.doc
+    let rows: Vec<Vec<str>> = []
+    let width: u64 = 0
+    let k = d.nodes[n].first
+    while k != 0 {
+        if d.is_html(k, dom.names.CAPTION) && is_shown(w, p, k) { let t = w.nested(p, k, false); w.add(t, false) }
+        if d.is_html(k, dom.names.TR) && is_shown(w, p, k) {
+            let row: Vec<str> = []
+            let some = false
+            let c = d.first_elem(k)
+            while c != 0 {
+                if is_shown(w, p, c) {
+                    let t = w.nested(p, c, true).replace("  \n", "<br>").replace("\n\n", "<br>").replace("\n", "<br>").replace("|", "\\|")
+                    if t.len() > 0 { some = true }
+                    row.push(t)
+                    let span = std.num.parse_u64(d.attr_or_empty(c, dom.names.COLSPAN).trim()) ?? 1
+                    for _ in 1..std.num.clamp(span, 1, 50) { row.push("") }
+                }
+                c = d.next_elem(c)
+            }
+            if some { width = std.num.max(width, row.len()); rows.push(row) }
+        }
+        k = d.next_in(k, n)
+    }
+    if rows.len() == 0 { return }
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        out.push("|")
+        for j in 0..width { out.push(" ${if j < rows[i].len() { rows[i][j].clone() } else { "" }} |") }
+        if i == 0 { out.push("\n|"); for _ in 0..width { out.push(" --- |") } }
+    }
+    w.add(out, false)
+}
+
+// ---- Inline
+
+/// Adds text to a line: runs of white space become one space, and a line break from `<br>` ("\n") swallows spaces.
+fn put(mut line: str, t: str) {
+    if t.is_empty() { return }
+    if line.is_empty() || line.ends_with(" ") || line.ends_with("\n") {
+        let from: u64 = 0
+        while from < t.len() && t.byte(from) == ' ' { from += 1 }
+        line.push(t[from..])
+    } else { line.push(t) }
+}
+
+/// Text of the page on one line, with what Markdown would take for markup escaped.
+fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let gap = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if dom.is_space(c) { gap = true; continue }
+        if gap { out.push_byte(' '); gap = false }
+        if c is '*' | '`' | '\\' { out.push_byte('\\') }
+        else if c == '<' && i + 1 < s.len() && (s.byte(i + 1) is '/' | '!' || s.byte(i + 1) >= 'A' && s.byte(i + 1) <= 'Z' || s.byte(i + 1) >= 'a' && s.byte(i + 1) <= 'z') { out.push_byte('\\') }
+        // Inside a word an underscore means nothing.
+        else if c == '_' && (i == 0 || i + 1 == s.len() || !is_word(s.byte(i - 1)) || !is_word(s.byte(i + 1))) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    if gap { out.push_byte(' ') }
+    (out.to_str() ?? "").replace("\u{200b}", "").replace("\u{ad}", "").replace("\u{a0}", " ")
+}
+fn is_word(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c >= 0x80 }
+
+/// The children of `n` as one run of text, blocks among them set apart by a space.
+fn Writer.inside(mut w: Writer, p: page.Page, n: u32) -> str {
+    let d: view dom.Doc = p.doc
+    if w.depth >= DEEPEST { return escape(agent.names.squash(d.text_content(n))) }
+    w.depth += 1
+    let out = ""
+    let k = d.flat_first(n)
+    while k != 0 {
+        if d.kind(k) == dom.Kind.Text { if w.sees(p, n) { let t = escape(d.data(k)); if out.is_empty() { out.push(t) } else { put(mut out, t) } } }
+        else if d.is_element(k) && !is_silent(d, k) && is_shown(w, p, k) && !d.attr_is(k, dom.names.ARIA_HIDDEN, "true") {
+            let apart = is_block(w, p, k) || (p.styles.has(k) && !(p.styles.get(k).display is .Inline | .Contents))
+            let t = w.inline(p, k)
+            if apart && out.len() > 0 && t.len() > 0 { put(mut out, " ") }
+            if out.is_empty() { out.push(t) } else { put(mut out, t) }
+            if apart && t.len() > 0 { put(mut out, " ") }
+        }
+        k = d.flat_next(k)
+    }
+    w.depth -= 1
+    out
+}
+
+/// `t` between marks, with the white space at its ends left outside, where Markdown wants it.
+fn wrap(t: str, a: str, b: str) -> str {
+    let x = t.trim()
+    if x.is_empty() { return t.clone() }
+    "${if dom.is_space(t.byte(0)) { " " } else { "" }}$a$x$b${if dom.is_space(t.byte(t.len() - 1)) { " " } else { "" }}"
+}
+
+fn Writer.inline(mut w: Writer, p: page.Page, n: u32) -> str {
+    let d: view dom.Doc = p.doc
+    if d.nodes[n].ns == dom.Ns.MathMl { return math(d, n) }
+    match d.nodes[n].name {
+        dom.names.BR => return "\n"
+        dom.names.WBR => return ""
+        dom.names.IMG => return image(p, n)
+        dom.names.IFRAME | dom.names.VIDEO => {
+            let u = if d.has_attr(n, dom.names.SRC) { p.resolve(d.attr_or_empty(n, dom.names.SRC)) ?? "" } else { "" }
+            if !u.starts_with("http") { return "" }
+            let t = agent.names.squash(d.attr_or_empty(n, dom.names.TITLE))
+            return "[${if t.is_empty() { d.tag(n).to_owned() } else { link_text(escape(t)) }}]($u)"
+        }
+        dom.names.BUTTON => {
+            // "Copy" and "Subscribe" are no content, but a question that opens its answer is.
+            if w.main && !w.heading && !d.has_attr(n, dom.names.ARIA_EXPANDED) { return "" }
+        }
+        dom.names.CODE | dom.names.KBD | dom.names.SAMP | dom.names.TT => {
+            let t = ""
+            let fresh = false
+            w.raw(p, n, mut t, mut fresh)
+            let x = agent.names.squash(t)
+            if x.is_empty() { return "" }
+            return if x.contains("`") { wrap(t, "`` ", " ``").replace("\n", " ") } else { "${if dom.is_space(t.byte(0)) { " " } else { "" }}`$x`${if dom.is_space(t.byte(t.len() - 1)) { " " } else { "" }}" }
+        }
+        dom.names.A => {
+            let t = w.inside(p, n).replace("\n", " ")
+            let to = href(p, n)
+            // The mark beside a heading that links to the heading.
+            if to.is_empty() { return if w.heading && is_anchor(t) { "" } else { t } }
+            if t.trim().is_empty() { t = link_text(escape(agent.names.squash(d.attr_or_empty(n, dom.names.ARIA_LABEL)))) }
+            if t.trim().is_empty() || to == w.card { return t }
+            return wrap(if t.contains("![") { t } else { link_text(t) }, "[", "](${to.replace(" ", "%20").replace("(", "%28").replace(")", "%29")})")
+        }
+        _ => {}
+    }
+    let t = w.inside(p, n)
+    match d.nodes[n].name {
+        dom.names.B | dom.names.STRONG => if w.heading || t.contains("**") || t.contains("\n") { t } else { wrap(t, "**", "**") }
+        dom.names.I | dom.names.EM => if t.contains("*") || t.contains("\n") { t } else { wrap(t, "*", "*") }
+        dom.names.DEL | dom.names.S | dom.names.STRIKE => if t.contains("~~") || t.contains("\n") { t } else { wrap(t, "~~", "~~") }
+        dom.names.Q => wrap(t, "\"", "\"")
+        _ => t
+    }
+}
+
+/// Square brackets would end the text of a link early.
+fn link_text(t: str) -> str { if t.contains("](") { t.clone() } else { t.replace("[", "\\[").replace("]", "\\]") } }
+
+fn is_anchor(t: str) -> bool {
+    let x = std.text.ascii_lower_str(t.trim())
+    for i in 0..x.len() { let c = x.byte(i); if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { return x is "link" | "anchor" | "permalink" | "copy link" || x.starts_with("link to ") || x.starts_with("direct link to ") || x.starts_with("permalink to ") } }
+    // No letter at all: "#", "¶" or a picture of a chain. A heading in another script is longer.
+    x.len() <= 4
+}
+
+fn image(p: page.Page, n: u32) -> str {
+    let d: view dom.Doc = p.doc
+    let alt = agent.names.squash(d.attr_or_empty(n, dom.names.ALT))
+    // An empty `alt` says that the picture is decoration.
+    if alt.is_empty() && d.has_attr(n, dom.names.ALT) { return "" }
+    let src = d.attr_or_empty(n, dom.names.SRC).to_owned()
+    if src.is_empty() || src.starts_with("data:") {
+        for a in ["data-src", "data-original", "data-lazy-src"] { if d.attr_named(n, a) is .Some(v) { src = v.to_owned(); break } }
+    }
+    let u = if src.is_empty() || src.starts_with("data:") { "" } else { p.resolve(src) ?? "" }
+    if u.is_empty() { return escape(alt) }
+    "![${escape(alt).replace("[", "\\[").replace("]", "\\]")}](${u.replace(" ", "%20").replace("(", "%28").replace(")", "%29")})"
+}
+
+/// A formula: its TeX source where the page carries it, else its text.
+fn math(d: dom.Doc, n: u32) -> str {
+    let k = d.nodes[n].first
+    while k != 0 {
+        if d.is_element(k) && d.nodes[k].name == dom.names.ANNOTATION && d.attr_named(k, "encoding") is .Some(e) && e == "application/x-tex" { return "$$${agent.names.squash(d.text_content(k))}$$" }
+        k = d.next_in(k, n)
+    }
+    escape(agent.names.squash(d.text_content(n)))
+}

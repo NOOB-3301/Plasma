@@ -1,0 +1,60 @@
+/// Pages as Markdown.
+namespace agent.markdown
+
+fn load(html: str) -> page.Page {
+    let p = page.Page.new("http://x.test/docs/a")
+    p.doc.parse_document(p.doc.root, "<!doctype html>$html", true)
+    p.refresh_styles()
+    p
+}
+fn whole(html: str) -> str { of(load(html), Options { main: false }) }
+fn main_part(html: str) -> str { of(load(html), Options {}) }
+
+test "agent.markdown: headings, emphasis, links" {
+    assert whole("<h1>A <b>b</b></h1><p>See  <a href=../x?a=1>the\n docs</a>, <strong>now </strong>or <em>later</em>.</p>") == "# A b\n\nSee [the docs](http://x.test/x?a=1), **now** or *later*.\n"
+    assert whole("<h2><a href=#i>Install</a><a href=#i>#</a></h2><p><a href='javascript:x()'>go</a> <a href=/w/A_(b)>w</a></p>") == "## Install\n\ngo [w](http://x.test/w/A_%28b%29)\n"
+    assert whole("<a href=/p><h3>Card</h3><p>Text</p></a>") == "### [Card](http://x.test/p)\n\nText\n"
+}
+test "agent.markdown: text that looks like markup is escaped" {
+    assert whole("<p># 1 * 2 &lt;b> snake_case _x_</p><p>1. one</p><p>- two</p><p>-3 a < b</p>") == "\\# 1 \\* 2 \\<b> snake_case \\_x\\_\n\n1\\. one\n\n\\- two\n\n-3 a < b\n"
+}
+test "agent.markdown: lists nest and count" {
+    assert whole("<ul><li>a<ul><li>b</li><li><p>c</p><p>d</p></li></ul></li><li></li><li>e</li></ul>") == "- a\n  - b\n  - c\n\n    d\n- e\n"
+    assert whole("<ol start=9><li>a</li><li>b<ul><li>c</ul></ol>") == "9. a\n10. b\n    - c\n"
+    assert whole("<ul><li><input type=checkbox checked> done</li><li><input type=checkbox> open</li></ul>") == "- [x] done\n- [ ] open\n"
+}
+test "agent.markdown: code keeps its lines and names its language" {
+    assert whole("<pre><code class='hljs language-js'>let a = `x`\n\n  b * 2\n</code></pre>") == "```js\nlet a = `x`\n\n  b * 2\n```\n"
+    assert whole("<pre><span class=line style=display:block><span class=line-number>1</span>a</span><span class=line style=display:block>b</span></pre>") == "```\na\nb\n```\n"
+    assert whole("<pre>```</pre><p>Run <code>a_b *c*</code> and <code>`</code></p>") == "````\n```\n````\n\nRun `a_b *c*` and `` ` ``\n"
+}
+test "agent.markdown: tables of data, and tables that only place things" {
+    assert whole("<table><tr><th>A<th>B</tr><tr><td>1|2<td>x<br>y</tr><tr><td colspan=2>z</tr></table>") == "| A | B |\n| --- | --- |\n| 1\\|2 | x<br>y |\n| z |  |\n"
+    assert whole("<table><tr><td><h2>Title</h2><p>Text</p></td></tr></table>") == "## Title\n\nText\n"
+}
+test "agent.markdown: quotes, rules, breaks, pictures, closed details" {
+    assert whole("<blockquote><p>a</p><p>b</p></blockquote><hr><p>x<br>y</p>") == "> a\n>\n> b\n\n---\n\nx  \ny\n"
+    assert whole("<p><img src=/a.png alt='A [b]'><img src=/d.png alt=''></p>") == "![A \\[b\\]](http://x.test/a.png)\n"
+    assert whole("<details><summary>Why?</summary><p>Because.</p></details>") == "**Why?**\n\nBecause.\n"
+}
+test "agent.markdown: what can't be seen stays out" {
+    assert whole("<p hidden>a</p><p style=display:none>b</p><p style=visibility:hidden>c</p><script>d</script><span aria-hidden=true>e</span><p>f</p>") == "f\n"
+}
+test "agent.markdown: only the main content" {
+    let long = "Words that matter to whoever reads this page, and enough of them to count as the content of it. "
+    let around = "<header><a href=/>Logo</a></header><nav><a href=/a>A</a></nav>"
+    let after_ = "<aside>Ads</aside><footer>Imprint</footer>"
+    assert main_part("$around<main><nav>On this page</nav><h1>T</h1><p>$long$long$long</p><button>Copy</button></main>$after_") == "# T\n\n${"$long$long$long".trim()}\n"
+    // No <main>: what surrounds it goes by its role, and a page whose name only mentions a sidebar stays.
+    assert main_part("$around<div class=has-sidebar><div class=sidebar>Menu</div><h1>T</h1><p>$long$long$long</p></div>$after_") == "# T\n\n${"$long$long$long".trim()}\n"
+}
+test "agent.markdown: a page that is all navigation isn't empty" {
+    let li = ""
+    for i in 0..30u64 { li.push("<li><a href=/$i>Number $i</a></li>") }
+    assert main_part("<nav><ul>$li</ul></nav><main></main>").contains("- [Number 29](http://x.test/29)")
+}
+test "agent.markdown: links, once each, without places on the page" {
+    let l = links(load("<a href=/a>A</a><a href='/a'>again</a><a href=#x>x</a><a href='/docs/a#y'>y</a><a href='b#z'>B  b</a><a href='javascript:1'>j</a>"))
+    assert [x.url.clone() for x in l] == ["http://x.test/a", "http://x.test/docs/b#z"]
+    assert l[1].text == "B b"
+}
