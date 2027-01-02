@@ -107,6 +107,7 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     // With more tabs open, a megabyte kept for the next page counts for more than its time.
     b.blocks = if b.tabs.len() == 1 { b.tabs[i].rt.take_blocks() } else { js.Blocks {} }
     b.tabs[i].rt = move rt
+    b.mind_storage(i)
     b.lend_trees(i)
     if b.tabs[i].parent != 0 { b.share_family(i) }
     b.refresh_cookies(i)

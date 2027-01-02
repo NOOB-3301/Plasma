@@ -14,6 +14,7 @@ fn Browser.submit(mut b: Browser, i: u64, move r: net.Request, what: For) -> u64
 /// Carries out what the page queued. True when there was anything.
 fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     if b.tabs[i].rt.page.out.len() == 0 { return false }
+    b.tabs[i].rt.page.storage_queued = 0
     for c in move std.mem.take(mut b.tabs[i].rt.page.out) {
         let tab = b.tabs[i].id
         match move c {

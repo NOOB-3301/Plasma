@@ -365,7 +365,16 @@ fn storage_init(mut rt: js.Rt, c: u64, p: u64) {
 }
 fn st_read(rt: js.Rt, which: u32, k: str) -> Option<str> { if which == 0 { rt.page.local.items.lookup(k) } else { rt.page.session.items.lookup(k) } }
 fn st_names(rt: js.Rt, which: u32) -> Vec<str> { if which == 0 { rt.page.local.items.keys_view().to_vec() } else { rt.page.session.items.keys_view().to_vec() } }
-fn st_note(mut rt: js.Rt, which: u32, move key: Option<str>, move old: Option<str>, move new: Option<str>) { if which == 0 { rt.page.local.version += 1; rt.page.out.push(.StorageChanged { key, old, new }) } else { rt.page.session.version += 1 } }
+fn st_note(mut rt: js.Rt, which: u32, move key: Option<str>, move old: Option<str>, move new: Option<str>) { 
+    if which != 0 { rt.page.session.version += 1; return }
+    rt.page.local.version += 1
+    if !rt.page.storage_heard { return }
+    if key is .Some(s) { rt.page.storage_queued += s.len() }
+    if old is .Some(s) { rt.page.storage_queued += s.len() }
+    if new is .Some(s) { rt.page.storage_queued += s.len() }
+    rt.page.out.push(.StorageChanged { key, old, new })
+    rt.mind_memory()
+}
 fn st_write(mut rt: js.Rt, which: u32, k: str, v: str) -> bool {
     let old: Option<str> = st_read(rt, which, k)
     if old is .Some(o) { if o == v { return true } }
@@ -413,6 +422,15 @@ fn st_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
 }
 fn st_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { if rt.is_symbol_key(k) { return ABSENT }; let name: str = rt.key_text(k); let w: u32 = rt.host_payload(js.OBJ0 | o); st_drop(mut rt, w, name); TRUE }
 fn st_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { for s in st_names(rt, rt.host_payload(js.OBJ0 | o)) { let k: u64 = rt.str(s); out.push(rt.to_key(k)) } }
+/// Whether the page listens for changes that others make to localStorage.
+pub fn hears_storage(mut rt: js.Rt) -> bool {
+    let l: u64 = hidden(rt, window_of(rt), H_LISTENERS)
+    if l == UNDEF { return false }
+    let ty: u64 = rt.str("storage")
+    let i: u64 = 0
+    while i < rt.array_len(js.ref_of(l)) { if rt.str_eq(rt.elem_raw(js.ref_of(l), i), ty) { return true }; i += 4 }
+    false
+}
 /// Another tab changed localStorage: the driver has put the values in `Page.local`; this tells the scripts.
 pub fn on_storage(mut rt: js.Rt, key: Option<str>, old: Option<str>, new: Option<str>, url: str) needs { js.Cpu } {
     let e: u64 = new_event(mut rt, W_STORAGE_EVENT, "storage", 0)

@@ -115,7 +115,7 @@ pub fn Heap.new() -> Heap {
 pub fn Rt.memory(rt: Rt) -> u64 {
     let cells: u64 = (rt.gc.page_class.len() - rt.gc.free_pages.len()) * PAGE * 8
     let tables: u64 = rt.code.len() * 8 + rt.atoms.len() * std.mem.size_of<Atom>() + rt.shapes.len() * std.mem.size_of<Shape>() + rt.jobs.len() * std.mem.size_of<Job>()
-    cells + rt.bytes.len() + rt.buffer_bytes + tables + rt.page.tree_bytes() + rt.gc.other
+    cells + rt.bytes.len() + rt.buffer_bytes + tables + rt.page.tree_bytes() + rt.page.storage_queued + rt.gc.other
 }
 
 /// After a native made much outside the heap, such as nodes: has the next safepoint look when the tab is over its limit.

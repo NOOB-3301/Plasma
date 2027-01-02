@@ -324,10 +324,24 @@ pub fn Browser.after_script(mut b: Browser, i: u64) needs { Io, js.Cpu } {
         b.tabs[i].rt.run_jobs_top()
         dom_changed(mut b.tabs[i].rt)
         let some = b.take_imports(i)
+        b.mind_storage(i)
         if b.serve(i) { some = true }
         if b.advance(i) { some = true }
         if !some { break }
     }
+}
+
+/// Tells the pages that share localStorage with tab `i` whether another one listens for changes.
+fn Browser.mind_storage(mut b: Browser, i: u64) {
+    let o = b.tabs[i].rt.page.origin()
+    let hears = web.hears_storage(mut b.tabs[i].rt)
+    let heard = false
+    for j in 0..b.tabs.len() {
+        if j == i || b.tabs[j].closed || o == "null" || b.tabs[j].context != b.tabs[i].context || b.tabs[j].rt.page.origin() != o { continue }
+        if hears { b.tabs[j].rt.page.storage_heard = true }
+        if web.hears_storage(mut b.tabs[j].rt) { heard = true }
+    }
+    b.tabs[i].rt.page.storage_heard = heard
 }
 
 /// Milliseconds until something of the page is due.

@@ -213,3 +213,30 @@ test "plasma.Session: a frame covered in the page around it is not clicked, and 
         }
     }
 }
+
+test "plasma.Session: a large localStorage value written again and again takes no memory unless another tab listens" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let s = Session.open()?
+            assert s.exec(["set", "memory", "64"]).code == 0
+            for p in ["a", "b"] { assert s.exec(["mock", "*", "http://shop.test/$p", "200", "<title>$p</title><p>$p</p>"]).code == 0 }
+            let _ = s.exec(["open", "http://shop.test/a"])
+            let other = s.b.new_tab(0, 0)
+            s.b.goto(other, "http://shop.test/b")
+            let _ = s.b.settle()
+            // 200 versions of a megabyte each.
+            let writes = "{ const v = 'x'.repeat(1e6); for (let i = 0; i < 200; i++) localStorage.setItem('log', v + i) } localStorage.log.length"
+            let quiet = s.exec(["eval", writes.clone()])
+            assert quiet.code == 0 && quiet.text == "1000003\n"
+            assert s.b.tabs[0].rt.page.storage_queued == 0
+            // A listener gets every change, in order, and what waits for it counts.
+            let _ = s.b.eval(other, "window.got = []; addEventListener('storage', (e) => got.push(e.newValue.length + e.newValue.slice(-1)))")
+            assert s.exec(["eval", "for (const c of 'pqr') localStorage.setItem('k', c); 1"]).code == 0
+            let _ = s.b.settle()
+            assert s.b.eval(other, "got.join()") is .Ok("1p,1q,1r")
+            let heard = s.exec(["eval", writes])
+            assert heard.code == 1 && heard.text.contains("page stopped: used more than 64 MB")
+            Session.close(move s)
+        }
+    }
+}

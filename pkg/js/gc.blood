@@ -391,8 +391,8 @@ fn Rt.start_sweep(mut rt: Rt) {
     rt.gc.next_gc = if rt.gc.live > GC_MIN { rt.gc.live } else { GC_MIN }
 }
 
-/// Copies live text to a new buffer when at least half of the old one is garbage. Strings that share
-/// text still do afterwards.
+/// Moves live text to the front of the buffer when at least half of it is garbage. Strings that share text still do
+/// afterwards. In place: a new buffer each time would leave the allocator holding the old ones, which count as in use.
 fn Rt.compact_bytes(mut rt: Rt) {
     let spans: Vec<u64> = []       // offset << 32 | cell, of live flat strings
     let p: u64 = 1
@@ -421,18 +421,24 @@ fn Rt.compact_bytes(mut rt: Rt) {
     }
     let have: u64 = rt.bytes.len()
     if live * 2 < have {
-        let out: Vec<u8> = Vec.with_capacity(std.num.max(live * 2, 1_048_576))
+        let at: u64 = 0       // where the next live text goes, never past where it is
         end = 0
         let shift: u64 = 0     // old offset - new offset for the run being copied
         for s in spans {
             let i: u64 = s & 0xFFFF_FFFF
             let from: u64 = s >> 32
             let to: u64 = from + rt.byte_len(i)
-            if from >= end { shift = from - out.len(); append_bytes(mut out, rt.bytes.view_of()[from..to]); end = to }
-            else if to > end { append_bytes(mut out, rt.bytes.view_of()[end..to]); end = to }
+            if from >= end { shift = from - at; rt.bytes.copy_within(at, from, to - from); at += to - from; end = to }
+            else if to > end { rt.bytes.copy_within(at, end, to - end); at += to - end; end = to }
             rt.heap[i + 1] = from - shift
         }
-        rt.bytes = out
+        rt.bytes.truncate(at)
+        // After a burst of text the system gets the large block back.
+        if rt.bytes.cap() > 67_108_864 && at * 4 < rt.bytes.cap() {
+            let out: Vec<u8> = Vec.with_capacity(std.num.max(at * 2, 16_777_216))
+            append_bytes(mut out, rt.bytes.view_of()[0..at])
+            rt.bytes = out
+        }
     }
     rt.bytes_gc_at = std.num.max(rt.bytes.len() * 2, 8_388_608)
 }

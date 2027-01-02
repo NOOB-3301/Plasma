@@ -47,6 +47,10 @@ pub struct Page {
     pub missing: Vec<str> = []             // unsupported features that scripts or the page asked for
     // Work for the outside
     pub out: Vec<Command> = []
+    /// Whether another page listens for changes of this one's localStorage. Without one they aren't queued: a script that
+    /// writes a large value again and again would pile up every version of it until the script ends.
+    pub storage_heard: bool = true
+    pub storage_queued: u64 = 0           // bytes of the storage changes in `out`
     last_id: u32 = 0
     // Work for later turns
     pub clock: Clock = Clock.new()
