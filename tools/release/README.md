@@ -24,4 +24,6 @@ For e2e tests, `npm i -D ~/.plasma/npm/plasma-e2e` in your project; its README a
 - Heavy JavaScript is slower than in Chrome: about three times on a Mac, where hot functions become machine code, more on
   Linux, where all of it is interpreted.
 - Some real websites crash it or make it use a lot of memory. It is made for testing your own apps.
+- Nobody has audited its security. It accepts revoked certificates, ignores most of Content-Security-Policy, and has no
+  system sandbox around it. Use it on your own or trusted sites, not for banking, real logins or hostile pages.
 - To remove it: `plasma close`, then delete `~/.plasma`, `~/.claude/skills/plasma` and `~/.local/bin/plasma`.
