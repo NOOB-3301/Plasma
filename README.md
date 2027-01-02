@@ -1,7 +1,7 @@
 # Plasma
 
 **A small headless browser for coding agents and e2e tests, written from scratch in [Blood](https://github.com/anomalyco/blood).**
-Its own HTML, CSS, layout and JavaScript engine in one 8.4 MB program. No Chrome inside.
+Its own HTML, CSS, layout and JavaScript engine in one 8.6 MB program. No Chrome inside.
 
 [![Plasma trailer](docs/media/trailer.webp)](docs/media/trailer.mp4)
 
@@ -55,7 +55,7 @@ Apple M5, 16 GB. Medians; the method and the ranges are in [`bench/results`](ben
 
 | | Plasma | Chromium headless shell | agent-browser |
 |---|---|---|---|
-| On disk | **8.4 MB** | 220.5 MB | 417.6 MB |
+| On disk | **8.6 MB** | 220.5 MB | 417.6 MB |
 | Start to first page | **6.3 ms** | 81.4 ms | 519 ms |
 | Memory, 10 React pages | **59.8 MB** | 458 MB | 768 MB |
 | Memory, [500 React pages](bench/results/mac-m5-500-tabs.md) | **3.3 GB** | 21.9 GB | 17.2 GB |
@@ -114,8 +114,6 @@ Put the program on your PATH as `plasma`.
 - **e2e tests:** [`plasma-e2e`](npm/plasma-e2e/README.md) runs [e2e](https://github.com/e2e-inc/e2e) suites in Plasma unchanged.
 
 ### Read a site
-
-`scrape`, `map` and `crawl` are newer than release 0.2.0: until the next one, [build Plasma yourself](#build-it-yourself).
 
 ```sh
 plasma scrape https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html

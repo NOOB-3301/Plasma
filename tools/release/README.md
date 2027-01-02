@@ -12,6 +12,7 @@ Then, in Claude Code: "use the plasma browser to test my app on localhost:3000".
     plasma open localhost:3000
     plasma do click 'button "Save"'
     plasma check text Saved
+    plasma scrape https://example.com
     plasma help
 
 For e2e tests, `npm i -D ~/.plasma/npm/plasma-e2e` in your project; its README and the skill show the config.

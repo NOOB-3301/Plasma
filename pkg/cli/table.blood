@@ -43,7 +43,7 @@ pub fn outer_commands() -> Vec<Command> {
     ]
 }
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// What the skill file leaves out.
 fn topic_text(topic: str) -> Option<str> {
