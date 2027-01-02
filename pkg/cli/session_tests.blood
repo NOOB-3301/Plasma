@@ -278,3 +278,27 @@ test "plasma.Session: import() after the page has loaded" {
         }
     }
 }
+
+test "plasma.scrape: Markdown, JSON and links of the page that is open" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let page_ = "<html lang=en><meta name=description content='About  it'><meta property=og:title content=O><nav><a href=https://a.test/>A</a></nav><main><h1>Hi</h1><p id=p></p></main><script>p.textContent='From a script'</script>"
+            assert run(page_, ["scrape", "scrape --format links", "scrape --format nonsense"]).starts_with("0 # Hi\n\nFrom a script\n0 https://a.test/\n2 usage:")
+            let got = run(page_, ["scrape --format json --all"])
+            let v = std.json.Value.parse(got[2..].clone())?
+            assert (v.get("markdown")?).as_str() is .Some(m) && m == "[A](https://a.test/)\n\n# Hi\n\nFrom a script\n"
+            let meta = v.get("metadata")?
+            assert (meta.get("description")?).as_str() is .Some(x) && x == "About it"
+            assert (meta.get("og:title")?).as_str() is .Some(x) && x == "O"
+            assert (meta.get("language")?).as_str() is .Some(x) && x == "en"
+        }
+    }
+}
+
+test "plasma.scrape: what Plasma lacks is said, and the text is there" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            assert run("<script>document.createElement('canvas').getContext('2d')</script><p>Hi</p>", ["scrape", "scrape --allow-unsupported"]) == "3 Hi\n<!-- unsupported: canvas getContext('2d') -->\n0 Hi\n"
+        }
+    }
+}

@@ -1,0 +1,115 @@
+/// `scrape`: a page as clean text, for reading rather than testing.
+namespace plasma
+
+/// Everything `scrape --format json` and `crawl` say about a page. The names of the fields are those scraping services
+/// use, so that a program written for one of them can read this.
+pub fn page_json(t: agent.driver.Tab, asked: str, ctype: str, main: bool, extra: str) -> str {
+    let p: view page.Page = t.rt.page
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"markdown\":${json_str(agent.markdown.of(p, agent.markdown.Options { main: main }))}")
+    b.push_str(",\"html\":${json_str(p.doc.outer_html(p.doc.html()))}")
+    b.push_str(",\"links\":[${std.text.join([json_str(l.url) for l in agent.markdown.links(p)], ",")}]")
+    b.push_str(extra)
+    b.push_str(",\"metadata\":{")
+    let n: u64 = 0
+    for (k, v) in metadata(p) { b.push_str("${if n > 0 { "," } else { "" }}${json_str(k)}:${json_str(v)}"); n += 1 }
+    b.push_str("${if n > 0 { "," } else { "" }}\"sourceURL\":${json_str(asked)},\"url\":${json_str(p.url)},\"statusCode\":${t.status},\"contentType\":${json_str(ctype)}}")
+    b.push_str(",\"unsupported\":[${std.text.join([json_str(m) for m in p.missing_content()], ",")}]}")
+    b.to_str() ?? "{}"
+}
+
+/// What the page says about itself: title, language, canonical address, and each `<meta>` by its name. The first of a name counts.
+fn metadata(p: page.Page) -> Vec<(str, str)> {
+    let d: view dom.Doc = p.doc
+    let html = d.html()
+    let out: Vec<(str, str)> = [("title", title_of(p))]
+    let lang = d.attr_or_empty(html, dom.names.LANG).trim()
+    if lang.len() > 0 { out.push(("language", lang.clone())) }
+    // The last fields of `metadata` are written by `page_json`.
+    let seen: Set<str> = Set.new()
+    for k in ["title", "language", "canonical", "sourceURL", "url", "statusCode", "contentType"] { let _ = seen.insert(k.clone()) }
+    let n = html
+    while n != 0 {
+        if d.is_html(n, dom.names.META) {
+            let k = agent.names.squash(if d.attr_named(n, "property") is .Some(v) { v } else { d.attr_or_empty(n, dom.names.NAME) })
+            let v = agent.names.squash(d.attr_or_empty(n, dom.names.CONTENT))
+            if k.len() > 0 && v.len() > 0 && seen.insert(k.clone()) { out.push((k, v)) }
+        } else if d.is_html(n, dom.names.LINK) && d.attr_is(n, dom.names.REL, "canonical") && seen.insert("canonical#") {
+            if p.resolve(d.attr_or_empty(n, dom.names.HREF)) is .Some(u) { out.push(("canonical", u)) }
+        }
+        n = d.next_elem_in(n, html)
+    }
+    out
+}
+
+/// The type the server gave for the document that is now in the tab.
+fn Session.type_of(s: Session, url: str) -> str {
+    let bare = url[..url.find("#") ?? url.len()].clone()
+    let k = s.b.net.log.next_seq()
+    while k > s.b.net.log.first {
+        k -= 1
+        if s.b.net.log.at(k) is .Some(e) { if e.dest is .Document && e.url[..e.url.find("#") ?? e.url.len()] == bare { return e.response_headers.get_or("content-type", "") } }
+    }
+    ""
+}
+
+/// A line that Markdown readers don't show. Page text can't end it early.
+fn aside(s: str) -> str { "<!-- ${one_line(s, 400).replace("--", "- -")} -->\n" }
+
+fn Session.scrape(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
+    let format = l.opts.get_cloned("format") ?? "markdown"
+    if l.words.len() > 1 || !(format is "markdown" | "json" | "html" | "links") { return usage("scrape") }
+    let i = s.i()
+    let asked = s.b.tabs[i].rt.page.url.clone()
+    let left = ""
+    if l.words.len() == 1 {
+        asked = s.address(l.words[0])
+        s.start_report()
+        let doc = s.b.tabs[i].doc
+        s.b.goto(i, asked)
+        left = s.b.settle_for(l.num("wait", s.b.settings.settle_ms))
+        i = s.i()
+        if s.b.tabs[i].failed.len() > 0 { return Answer { text: "failed: $asked: ${s.b.tabs[i].failed}\n", code: 1 } }
+        if s.b.tabs[i].doc == doc { return Answer { text: "failed: $asked: ${if left.len() > 0 { "no answer yet: still busy with $left" } else { "it is a file, not a page" }}\n", code: 1 } }
+    } else { left = s.b.settle() }
+    s.b.tabs[i].rt.page.refresh_styles()
+    let picture = ""
+    if l.opts.get_cloned("shot") is .Some(file) {
+        let opts: Map<str, str> = Map.new()
+        opts.insert("full", "")
+        opts.insert("o", file)
+        let a = s.shot(Line { words: [], opts: opts })
+        if a.code != 0 { return a }
+        // The answer begins with the path and the size.
+        let first: str = a.text.lines()[0].clone()
+        let words = first.split(" ")
+        picture = std.text.join(words.slice(0, words.len() - 3), " ")
+    }
+    let p: view page.Page = s.b.tabs[i].rt.page
+    let status = s.b.tabs[i].status
+    let lacks = if s.allow_unsupported { [] } else { p.missing_content() }
+    let main = !l.opts.contains("all")
+    let out = match format {
+        "json" => {
+            let extra = ""
+            if picture.len() > 0 { extra.push(",\"screenshot\":${json_str(picture)}") }
+            if left.len() > 0 { extra.push(",\"stillBusyWith\":${json_str(left)}") }
+            "${page_json(s.b.tabs[i], asked, s.type_of(p.url), main, extra)}\n"
+        }
+        "html" => "${p.doc.outer_html(p.doc.html())}\n"
+        "links" => { let t = ""; for x in agent.markdown.links(p) { t.push("${x.url}\n") }; t }
+        _ => agent.markdown.of(p, agent.markdown.Options { main: main })
+    }
+    if format == "markdown" {
+        if status >= 400 { out.push(aside("status $status")) }
+        if left.len() > 0 { out.push(aside("still busy with $left")) }
+        if lacks.len() > 0 { out.push(aside("unsupported: ${std.text.join(lacks, ", ")}")) }
+    }
+    let code: u8 = if status >= 400 { 1 } else if lacks.len() > 0 { 3 } else { 0 }
+    let file = l.opts.get_cloned("o") ?? ""
+    if file.is_empty() { return Answer { text: out, code: code } }
+    if !file.starts_with("/") && s.folder.len() > 0 { file = std.path.join(s.folder, file) }
+    let n = out.len()
+    std.sys.Fs.write(file, std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return Answer { text: "can't write $file\n", code: 1 } }
+    Answer { text: "$file ${(n + 1023) / 1024} KB\n", code: code }
+}

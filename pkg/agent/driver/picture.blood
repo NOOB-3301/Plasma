@@ -519,7 +519,7 @@ pub fn Tab.picture(mut t: Tab, area: layout.Rect, scale: f32) -> raster.Surface 
     t.painter.paint(list, mut fonts, w.images, scale, -area.x, -area.y, whole, mut px)
     t.rt.page.tree = tree
     t.rt.page.fonts = fonts
-    for m in w.missing { t.rt.page.unsupported(m) }
+    for m in w.missing { t.rt.page.looks_wrong(m) }
     px
 }
 

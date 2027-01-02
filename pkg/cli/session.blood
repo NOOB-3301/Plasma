@@ -45,7 +45,7 @@ pub fn Session.open() -> Session needs { Io, js.Cpu } fails { std.sys.IoError } 
 /// Options and words of a command line.
 struct Line { words: Vec<str>, opts: Map<str, str> }
 
-fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" | "scale" }
+fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" | "scale" | "format" | "shot" }
 
 fn read_line(args: Vec<str>) -> Line {
     let l = Line { words: [], opts: Map.new() }
@@ -79,6 +79,7 @@ pub fn Session.exec(mut s: Session, args: Vec<str>) -> Answer needs { Io, js.Cpu
         "check" => s.check(l)
         "log" => s.log(l)
         "shot" => s.shot(l)
+        "scrape" => s.scrape(l)
         "eval" => s.eval(l)
         "tabs" => s.tabs(l)
         "mock" => s.mock(l)
@@ -179,12 +180,18 @@ fn Session.whole(mut s: Session, o: agent.ViewOptions) -> str {
     out
 }
 
+/// The address that words for one mean: a path is on the site of the current page, and a bare host gets http://.
+fn Session.address(s: Session, text: str) -> str {
+    let p: view page.Page = s.b.tabs[s.i()].rt.page
+    if text.starts_with("/") && p.url.starts_with("http") { p.resolve(text) ?? text.clone() }
+    else if !text.contains("://") && !text.starts_with("about:") && !text.starts_with("data:") { "http://$text" }
+    else { text.clone() }
+}
+
 fn Session.open_url(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     if l.words.len() != 1 { return usage("open") }
     let i = s.i()
-    let url = l.words[0].clone()
-    if url.starts_with("/") && s.b.tabs[i].rt.page.url.starts_with("http") { url = s.b.tabs[i].rt.page.resolve(url) ?? url }
-    else if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("data:") { url = "http://$url" }
+    let url = s.address(l.words[0])
     s.start_report()
     s.b.goto(i, url)
     let left = s.b.settle_for(l.num("wait", s.b.settings.settle_ms))

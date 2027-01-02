@@ -45,6 +45,8 @@ pub struct Page {
     pub dialog_answers: Vec<DialogAnswer> = [] // for the next dialogs, first one first
     pub dialog_default: DialogAnswer = DialogAnswer {}
     pub missing: Vec<str> = []             // unsupported features that scripts or the page asked for
+    /// Those of `missing` that only change how the page looks.
+    pub looks: Vec<str> = []
     // Work for the outside
     pub out: Vec<Command> = []
     /// Whether another page listens for changes of this one's localStorage. Without one they aren't queued: a script that
@@ -187,6 +189,12 @@ pub fn Page.now(p: Page) -> f64 {
 /// Notes a feature Plasma lacks, once. The caller then behaves as a browser without the feature would.
 pub fn Page.unsupported(mut p: Page, name: str) { if !p.missing.contains(name) { p.missing.push(name.clone()) } }
 
+/// Something lacking that only changes how the page looks, not what it says or does.
+pub fn Page.looks_wrong(mut p: Page, name: str) { if !p.missing.contains(name) { p.looks.push(name.clone()); p.missing.push(name.clone()) } }
+
+/// What is lacking that may have changed what the page says.
+pub fn Page.missing_content(p: Page) -> Vec<str> { [m.clone() for m in p.missing if !p.looks.contains(m)] }
+
 /// The address relative ones start from.
 pub fn Page.base_url(p: Page) -> str { if p.base != "" { p.base.clone() } else { p.source() } }
 
@@ -229,9 +237,9 @@ pub fn Page.refresh(mut p: Page) {
     if !p.tree.is_stale(p.doc, p.env.width, p.env.height) { return }
     p.tree.update(mut p.doc, p.styles, mut p.fonts, p.env.width, p.env.height)
     if p.tree.unsupported.len() > 0 {
-        for s in std.mem.take(mut p.tree.unsupported) { p.unsupported(s) }
+        for s in std.mem.take(mut p.tree.unsupported) { p.looks_wrong(s) }
     }
-    if p.fonts.unsupported.len() > 0 { for s in std.mem.take(mut p.fonts.unsupported) { p.unsupported(s) } }
+    if p.fonts.unsupported.len() > 0 { for s in std.mem.take(mut p.fonts.unsupported) { p.looks_wrong(s) } }
     p.web.laid_out += 1
 }
 

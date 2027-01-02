@@ -31,6 +31,8 @@ test "agent.markdown: code keeps its lines and names its language" {
 test "agent.markdown: tables of data, and tables that only place things" {
     assert whole("<table><tr><th>A<th>B</tr><tr><td>1|2<td>x<br>y</tr><tr><td colspan=2>z</tr></table>") == "| A | B |\n| --- | --- |\n| 1\\|2 | x<br>y |\n| z |  |\n"
     assert whole("<table><tr><td><h2>Title</h2><p>Text</p></td></tr></table>") == "## Title\n\nText\n"
+    assert whole("<table><tr><td>1.</td><td><a href=/a>A</a></td></tr><tr><td colspan=2>by me</td></tr></table>") == "1\\. [A](http://x.test/a)\n\nby me\n"
+    assert whole("<table><tr><th rowspan=2>A<th>B</tr><tr><td>1</tr><tr><td>2<td>3</tr></table>") == "| A | B |\n| --- | --- |\n|  | 1 |\n| 2 | 3 |\n"
 }
 test "agent.markdown: quotes, rules, breaks, pictures, closed details" {
     assert whole("<blockquote><p>a</p><p>b</p></blockquote><hr><p>x<br>y</p>") == "> a\n>\n> b\n\n---\n\nx  \ny\n"

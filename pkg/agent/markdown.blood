@@ -241,7 +241,9 @@ fn is_block(w: Writer, p: page.Page, n: u32) -> bool {
     let t = d.nodes[n].name
     if is_block_tag(t) { return true }
     if t is dom.names.BR | dom.names.IMG | dom.names.WBR { return false }
-    if w.open || !p.styles.has(n) { if !is_inline_tag(t) { return true } }
+    // The cells of a table that only places things stand beside each other.
+    if t is dom.names.TD | dom.names.TH {}
+    else if w.open || !p.styles.has(n) { if !is_inline_tag(t) { return true } }
     else if !(p.styles.get(n).display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents) {
         let up = d.flat_parent(n)
         let row = up != 0 && p.styles.has(up) && p.styles.get(up).display is .Flex | .InlineFlex | .Grid | .InlineGrid
@@ -480,6 +482,7 @@ fn Writer.table(mut w: Writer, p: page.Page, n: u32) {
     let d: view dom.Doc = p.doc
     let rows: Vec<Vec<str>> = []
     let width: u64 = 0
+    let down: Vec<u64> = []          // by column: how many more rows a cell from above reaches into
     let k = d.nodes[n].first
     while k != 0 {
         if d.is_html(k, dom.names.CAPTION) && is_shown(w, p, k) { let t = w.nested(p, k, false); w.add(t, false) }
@@ -489,14 +492,20 @@ fn Writer.table(mut w: Writer, p: page.Page, n: u32) {
             let c = d.first_elem(k)
             while c != 0 {
                 if is_shown(w, p, c) {
+                    while row.len() < down.len() && down[row.len()] > 0 { down[row.len()] -= 1; row.push("") }
                     let t = w.nested(p, c, true).replace("  \n", "<br>").replace("\n\n", "<br>").replace("\n", "<br>").replace("|", "\\|")
                     if t.len() > 0 { some = true }
-                    row.push(t)
-                    let span = std.num.parse_u64(d.attr_or_empty(c, dom.names.COLSPAN).trim()) ?? 1
-                    for _ in 1..std.num.clamp(span, 1, 50) { row.push("") }
+                    let span = std.num.clamp(std.num.parse_u64(d.attr_or_empty(c, dom.names.COLSPAN).trim()) ?? 1, 1, 50)
+                    let tall = std.num.clamp(std.num.parse_u64(d.attr_or_empty(c, dom.names.ROWSPAN).trim()) ?? 1, 1, 1000)
+                    for x in 0..span {
+                        while down.len() <= row.len() { down.push(0) }
+                        down[row.len()] = tall - 1
+                        row.push(if x == 0 { t.clone() } else { "" })
+                    }
                 }
                 c = d.next_elem(c)
             }
+            while row.len() < down.len() && down[row.len()] > 0 { down[row.len()] -= 1; row.push("") }
             if some { width = std.num.max(width, row.len()); rows.push(row) }
         }
         k = d.next_in(k, n)
