@@ -459,7 +459,9 @@ fn performance_init(mut rt: js.Rt, c: u64, p: u64) {
 fn perf_now(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.now()) }
 fn perf_origin(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.clock.origin_ms) }
 fn perf_json(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); rt.put_named(o, "timeOrigin", js.num(rt.page.clock.origin_ms)); o }
-fn perf_timing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); let t: u64 = js.num(rt.page.clock.origin_ms.floor()); for n in ["navigationStart", "fetchStart", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"] { rt.put_named(o, n, t) }; o }
+/// What `performance.timing` has, all at the time origin; `measure` takes the names as marks.
+priv const TIMINGS: [str; 9] = ["navigationStart", "fetchStart", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"]
+fn perf_timing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let o: u64 = rt.new_object(); let t: u64 = js.num(rt.page.clock.origin_ms.floor()); for n in TIMINGS { rt.put_named(o, n, t) }; o }
 fn entry_object(mut rt: js.Rt, i: u64) -> u64 {
     let m: page.Mark = rt.page.web.marks[i].clone()
     let p: u64 = rt.proto(if m.measure { W_PERFORMANCE_MEASURE } else { W_PERFORMANCE_MARK })
@@ -498,6 +500,7 @@ fn mark_time(mut rt: js.Rt, v: u64, dflt: f64) -> Option<f64> {
     let .Some(s) = rt.to_text(v) else { return .None }
     let i: u64 = rt.page.web.marks.len()
     while i > 0 { i -= 1; if !rt.page.web.marks[i].measure && rt.page.web.marks[i].name == s { return .Some(rt.page.web.marks[i].start) } }
+    for n in TIMINGS { if n == s { return .Some(0.0) } }
     throw_dom(mut rt, "SyntaxError", "Failed to execute 'measure' on 'Performance': The mark '$s' does not exist.")
     .None
 }

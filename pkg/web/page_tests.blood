@@ -71,6 +71,7 @@ test "styles and geometry" {
             ("const cs = getComputedStyle(a); [cs.color, cs.marginLeft, cs.getPropertyValue('width'), cs.display, cs.getPropertyValue('--v'), cs.position].join('|')", "rgb(255, 0, 0)|2px|100px|block|7px|absolute"),
             ("a.style.color = 'blue'; a.style.setProperty('--z', '1'); a.style.fontSize = '20px'; a.style.color = 'nonsense'; [cs.color, a.style.fontSize, a.style.getPropertyValue('--z'), a.style.length, a.style.cssText.includes('font-size: 20px')].join('|')", "rgb(0, 0, 255)|20px|1|8|true"),
             ("a.style.color = ''; a.style.removeProperty('--z'); [cs.color, 'color' in a.style, a.style.color === ''].join('|')", "rgb(255, 0, 0)|true|true"),
+            ("performance.measure('m', 'navigationStart').startTime", "0"),
             ("JSON.stringify(new DOMRect(1, 2, 3, 4)).slice(0, 12)", "{\"x\":1,\"y\":2"),
             ("const r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height, r.right, r.bottom, a.offsetLeft, a.offsetTop, a.offsetWidth, a.clientHeight, a.getClientRects().length].join()", "12,6,100,40,112,46,12,6,100,40,1"),
             ("document.elementFromPoint(20, 10) === a", "true"),
