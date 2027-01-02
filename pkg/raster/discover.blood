@@ -8,6 +8,13 @@ fn roots(s: Settings) -> Vec<str> needs { std.sys.Env } {
     if s.font_dirs.len() > 0 { return s.font_dirs.clone() }
     let home = std.sys.Env.var("HOME") ?? ""
     if s.mac { return ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
+    let win = std.sys.Env.var("WINDIR") ?? (std.sys.Env.var("SystemRoot") ?? "")
+    if !win.is_empty() {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        let out: Vec<str> = [std.path.join(win, "Fonts")]
+        if !local.is_empty() { out.push(std.path.join(local, "Microsoft/Windows/Fonts")) }
+        return out
+    }
     ["/usr/share/fonts", "/usr/local/share/fonts", "$home/.fonts", "$home/.local/share/fonts"]
 }
 

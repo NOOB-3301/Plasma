@@ -5,7 +5,8 @@ const SELFTEST_PAGE: str = "<!doctype html><title>Self-test</title><style>button
 
 fn selftest() -> u8 needs { std.sys.Host, js.Cpu } {
     let url = "data:text/html,${net.percent_encode(SELFTEST_PAGE, .Component)}"
-    let png = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-selftest-${std.sys.Clock.wall().ns}.png")
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp"))
+    let png = std.path.join(tmp, "plasma-selftest-${std.sys.Clock.wall().ns}.png")
     let bad: u64 = 0
     let s = Session.open() catch { std.sys.IoError { .. } => { say("failed  start: no network loop\n"); return 1 } }
     let steps: Vec<(str, Vec<str>, str)> = [

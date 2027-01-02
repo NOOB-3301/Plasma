@@ -28,7 +28,11 @@ fn Session.shot(mut s: Session, l: Line) -> Answer needs { Io, js.Cpu } {
     let px = s.b.tabs[i].picture(area, k)
     let bytes = px.png()
     let path = l.opts.get_cloned("o") ?? ""
-    if path.is_empty() { s.shots += 1; path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasma-shot-${s.b.tabs[i].id}-${s.shots}.png") }
+    if path.is_empty() {
+        s.shots += 1
+        let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp"))
+        path = std.path.join(tmp, "plasma-shot-${s.b.tabs[i].id}-${s.shots}.png")
+    }
     else if !path.starts_with("/") && s.folder.len() > 0 { path = std.path.join(s.folder, path) }
     let n = bytes.len()
     std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return Answer { text: "can't write $path\n", code: 1 } }
