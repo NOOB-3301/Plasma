@@ -32,6 +32,8 @@ pub fn commands() -> Vec<Command> {
 /// Commands that never reach a session.
 pub fn outer_commands() -> Vec<Command> {
     [
+        .{ name: "map", args: "<url>", what: "the addresses of a site, one a line, from its sitemaps and the links of that page", more: "Options: --limit <n> (5000), --include <glob> and --exclude <glob> as for crawl, --no-sitemap, --user-agent <text>, --wait <ms>." }
+        .{ name: "crawl", args: "<url>", what: "save every page of a site as Markdown, one file each", more: "Goes through the links and sitemaps of one host, as robots.txt allows. The same command again goes on where the last one stopped and tries again what failed.\nOptions: -o <folder> (the host's name), --limit <pages> (1000), --depth <links from the start>, --include <glob>, --exclude <glob> such as '/docs/**' or '/{blog,news}/**', --parallel <n> (4), --delay <ms> between pages, --format markdown|json, --all keeps navigation and footers, --no-sitemap, --ignore-robots, --user-agent <text>, --wait <ms> longest wait for a page (10000).\nThe pages are in <folder>/pages; <folder>/crawl.jsonl has a line for each page saved, failed or skipped, with the reason." }
         .{ name: "run", args: "<file|->", what: "run commands from a file, one a line, in one process", more: "Stops at the first that fails, unless --keep-going. Lines starting with # are skipped." }
         .{ name: "mcp", args: "", what: "serve the same commands as MCP tools on standard input and output" }
         .{ name: "debug", args: "dump <url>", what: "a page's elements, styles and roles as JSON" }

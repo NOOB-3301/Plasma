@@ -150,6 +150,7 @@ fn Browser.on_document(mut b: Browser, i: u64, id: u64, head: net.Head) needs { 
     let disposition = head.headers.get_or("content-disposition", "")
     let shown = kind.is_empty() || kind.starts_with("text/") || kind.starts_with("image/") || kind.contains("json") || kind.contains("xml") || kind.contains("javascript")
     if std.text.lower(disposition).starts_with("attachment") || (!shown && head.status < 400) {
+        if !b.settings.keep_downloads { b.net.cancel(id); let _ = b.take_req(id); return }
         if b.take_req(id) is .Some(q) { b.reqs.push(Req { id: id, what: .Download, tab: b.tabs[i].id, doc: 0, url: q.url, name: file_name(disposition, head.url) }) }
         return
     }

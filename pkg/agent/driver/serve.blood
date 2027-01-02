@@ -66,6 +66,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
             .NavigateOther { to, node, req, replace } => b.navigate_other(i, to, node, move req, replace)
             .CloseTab => { if b.tabs[i].parent != 0 { continue }; b.tabs[i].closed = true; b.news.push("tab $tab closed itself") }
             .Download { req, name, bytes } => {
+                if !b.settings.keep_downloads { continue }
                 if bytes is .Some(data) { { let ctx = b.tabs[i].context; b.save_download(ctx, name, req.url, data) } }
                 else {
                     req.context = b.tabs[i].context

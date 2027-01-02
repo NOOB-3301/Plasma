@@ -45,7 +45,7 @@ pub fn Session.open() -> Session needs { Io, js.Cpu } fails { std.sys.IoError } 
 /// Options and words of a command line.
 struct Line { words: Vec<str>, opts: Map<str, str> }
 
-fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" | "scale" | "format" | "shot" }
+fn takes_value(o: str) -> bool { o is "wait" | "depth" | "from" | "timeout" | "last" | "o" | "answer" | "session" | "scale" | "format" | "shot" | "limit" | "include" | "exclude" | "delay" | "parallel" | "user-agent" }
 
 fn read_line(args: Vec<str>) -> Line {
     let l = Line { words: [], opts: Map.new() }

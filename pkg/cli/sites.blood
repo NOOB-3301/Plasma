@@ -1,0 +1,235 @@
+/// What a crawler has to know about a site: which addresses belong to it, what robots.txt allows, and its sitemaps.
+namespace plasma
+
+/// The host an address is on, with its port and without a leading `www.`, or `""` if it isn't on the web.
+fn site_of(url: str) -> str {
+    let .Some(u) = net.url_parse(url) else { return "" }
+    if !(u.scheme is "http" | "https") { return "" }
+    let h = net.url_get(u, .Host)
+    if h.starts_with("www.") { h[4..].clone() } else { h }
+}
+
+/// What makes two addresses the same page: scheme, `www.`, a slash at the end and the fragment don't count.
+fn page_key(url: str) -> str {
+    let .Some(u) = net.url_parse(url) else { return "" }
+    let path = u.path.clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    "${site_of(url)}$path${if u.query is .Some(q) && q.len() > 0 { "?$q" } else { "" }}"
+}
+
+/// Addresses that by their ending are no pages.
+fn is_file(url: str) -> bool {
+    let .Some(u) = net.url_parse(url) else { return true }
+    let path = std.text.ascii_lower_str(u.path.clone())
+    let last = path.split("/")
+    let parts = last[last.len() - 1].split(".")
+    if parts.len() < 2 { return false }
+    parts[parts.len() - 1] is "pdf" | "zip" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "tar" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "avif" | "ico" | "bmp" | "mp3" | "ogg" | "wav" | "m4a" | "mp4" | "webm" | "mov" | "avi" | "mkv"
+        | "css" | "js" | "mjs" | "map" | "woff" | "woff2" | "ttf" | "otf" | "eot" | "wasm" | "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "apk" | "iso" | "bin" | "jar" | "whl" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "epub" | "xml" | "rss" | "atom" | "asc" | "sig"
+}
+
+// ---- robots.txt (RFC 9309)
+
+struct Robots {
+    rules: Vec<(bool, str)> = []     // allow or not, and the path it is about
+    delay_ms: u64 = 0
+    sitemaps: Vec<str> = []
+}
+
+/// The rules for a crawler called `me`: those of the groups that name it, or else of the groups for everyone.
+fn read_robots(text: str, me: str) -> Robots {
+    let mine = Robots {}
+    let all = Robots {}
+    let named = false
+    let (for_me, for_all, heading) = (false, false, false)
+    for raw in text.lines() {
+        let line = raw[..raw.find("#") ?? raw.len()].trim()
+        let at = line.find(":") ?? line.len()
+        if at == line.len() { continue }
+        let key = std.text.ascii_lower_str(line[..at].trim())
+        let value: str = line[at + 1..].trim()
+        match key {
+            "user-agent" => {
+                if !heading { for_me = false; for_all = false }
+                heading = true
+                if value == "*" { for_all = true }
+                else if std.text.ascii_lower_str(value.split("/")[0].trim()) == me { for_me = true; named = true }
+            }
+            "sitemap" => { mine.sitemaps.push(value.clone()); all.sitemaps.push(value) }
+            "allow" | "disallow" => {
+                heading = false
+                if value.is_empty() { continue }
+                if for_me { mine.rules.push((key == "allow", value.clone())) }
+                if for_all { all.rules.push((key == "allow", value)) }
+            }
+            "crawl-delay" => {
+                heading = false
+                let ms = (std.num.clamp(std.num.parse_f64(value) ?? 0.0, 0.0, 60.0) * 1000.0).to_u64()
+                if for_me { mine.delay_ms = ms }
+                if for_all { all.delay_ms = ms }
+            }
+            _ => {}
+        }
+    }
+    if named { mine } else { all }
+}
+
+/// The longest rule that matches decides; between two as long, the one that allows.
+fn Robots.allows(r: Robots, url: str) -> bool {
+    let .Some(u) = net.url_parse(url) else { return false }
+    let target = net.request_target(u)
+    let best: u64 = 0
+    let ok = true
+    for (allow, path) in r.rules {
+        if path.len() < best || !robots_match(path, target) { continue }
+        if path.len() > best || allow { ok = allow }
+        best = path.len()
+    }
+    ok
+}
+
+/// `*` stands for anything and `$` at the end for the end; otherwise a rule matches whatever begins with it.
+fn robots_match(rule: [u8], text: [u8]) -> bool {
+    let ends = rule.len() > 0 && rule[rule.len() - 1] == '$'
+    let n = if ends { rule.len() - 1 } else { rule.len() }
+    let (i, k): (u64, u64) = (0, 0)
+    let back: Option<(u64, u64)> = .None
+    loop {
+        if i == n && (!ends || k == text.len()) { return true }
+        if i < n && rule[i] == '*' { i += 1; back = .Some((i, k)); continue }
+        if i < n && k < text.len() && rule[i] == text[k] { i += 1; k += 1; continue }
+        let .Some((ri, rk)) = back else { return false }
+        if rk >= text.len() { return false }
+        back = .Some((ri, rk + 1))
+        i = ri
+        k = rk + 1
+    }
+}
+
+// ---- Fetching without a page
+
+struct Got { status: u16 = 0, url: str = "", body: Vec<u8> = [], error: str = "" }
+
+const MOST_BYTES: u64 = 52_428_800
+
+/// Fetches one file. Only while no page is loading: what arrives for others meanwhile is dropped.
+fn get(mut b: agent.driver.Browser, url: str) -> Got needs { Io, js.Cpu } {
+    let r = net.Request.new(url.clone())
+    r.dest = .Other
+    r.timeout_ms = 30_000
+    let id = b.net.submit(move r)
+    let out = Got { url: url.clone() }
+    while true {
+        for e in move b.net.poll(1000) {
+            match move e {
+                .Head { head } => { if head.id == id { out.status = head.status; out.url = head.url.clone() } }
+                .Data { id: x, bytes } => { if x == id { out.body.push_bytes(bytes) } }
+                .Done { id: x } => { if x == id { return out } }
+                .Failed { id: x, kind, text } => { if x == id { out.error = if text.is_empty() { "$kind" } else { text.clone() }; return out } }
+                _ => {}
+            }
+        }
+        if out.body.len() > MOST_BYTES { b.net.cancel(id); out.error = "larger than 50 MB"; return out }
+    }
+    out
+}
+
+/// What robots.txt of a site says, or why that is unknown. A site without the file allows everything; one that fails to
+/// answer, by the standard, nothing.
+fn robots_for(mut b: agent.driver.Browser, url: str) -> Result<Robots, str> needs { Io, js.Cpu } {
+    let .Some(u) = net.url_parse(url) else { return .Err("$url is no address") }
+    let g = get(mut b, "${u.origin()}/robots.txt")
+    if g.error.len() > 0 { return .Err(g.error.clone()) }
+    if g.status >= 500 || g.status == 429 { return .Err("status ${g.status}") }
+    if g.status >= 400 { return .Ok(Robots {}) }
+    .Ok(read_robots(std.text.from_utf8_lossy(g.body), "plasma"))
+}
+
+// ---- Sitemaps
+
+/// The addresses in a sitemap, and whether they are those of more sitemaps. Plain text has one a line.
+fn read_sitemap(text: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    if !text.contains("<loc") {
+        for l in text.lines() { let t = l.trim(); if t.starts_with("http://") || t.starts_with("https://") { out.push(t.clone()) } }
+        return (out, false)
+    }
+    let at: u64 = 0
+    while (try text.find_from("<loc", at)).ok() is .Some(open) {
+        let from = (text.find_from(">", open) ?? text.len() - 1) + 1
+        let end = text.find_from("</loc", from) ?? text.len()
+        let t = text[from..end].trim().replace("<![CDATA[", "").replace("]]>", "").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#38;", "&").replace("&amp;", "&")
+        if t.len() > 0 { out.push(t.trim().clone()) }
+        at = end
+    }
+    (out, text.contains("<sitemapindex"))
+}
+
+/// Pages that the sitemaps of a site list, at most `most`: those robots.txt names, else `/sitemap.xml`.
+fn from_sitemaps(mut b: agent.driver.Browser, url: str, r: Robots, most: u64) -> Vec<str> needs { Io, js.Cpu } {
+    let out: Vec<str> = []
+    let .Some(u) = net.url_parse(url) else { return out }
+    let todo = r.sitemaps.clone()
+    if todo.len() == 0 { todo.push("${u.origin()}/sitemap.xml") }
+    let site = site_of(url)
+    let seen: Set<str> = Set.new()
+    let k: u64 = 0
+    while k < todo.len() && k < 200 && out.len() < most {
+        let next = todo[k].clone()
+        k += 1
+        if !seen.insert(next.clone()) { continue }
+        let g = get(mut b, next)
+        if g.error.len() > 0 || g.status != 200 { continue }
+        if g.body.len() > 2 && g.body[0] == 0x1F && g.body[1] == 0x8B { g.body = std.compress.gzip.decompress(g.body, MOST_BYTES) catch { _ => continue } }
+        let (list, index) = read_sitemap(std.text.from_utf8_lossy(g.body))
+        for x in list {
+            if index { todo.push(x.clone()) } else if site_of(x) == site && out.len() < most { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+// ---- map
+
+/// Whether the filters of a command line let an address through.
+fn wanted(url: str, include: str, exclude: str) -> bool {
+    (include.is_empty() || net.glob_match(include, url)) && (exclude.is_empty() || !net.glob_match(exclude, url))
+}
+
+fn crawler_settings(wait: u64) -> agent.driver.Settings { agent.driver.Settings { settle_ms: wait, keep_downloads: false } }
+
+/// `map <url>`: the addresses of a site, from its sitemaps and the links of one page.
+fn map_site(args: Vec<str>) -> Answer needs { std.sys.Host, js.Cpu } {
+    let l = read_line(args.slice(1, args.len()))
+    if l.words.len() != 1 { return usage("map") }
+    let start = if l.words[0].contains("://") { l.words[0].clone() } else { "http://${l.words[0]}" }
+    if site_of(start).is_empty() { return usage("map") }
+    let most = l.num("limit", 5000)
+    let include = l.opts.get_cloned("include") ?? ""
+    let exclude = l.opts.get_cloned("exclude") ?? ""
+    let b = agent.driver.Browser.open(crawler_settings(l.num("wait", 10_000))) catch { std.sys.IoError { .. } => return Answer { text: "can't start\n", code: 1 } }
+    if l.opts.get_cloned("user-agent") is .Some(a) { b.net.contexts[0].user_agent = a }
+    b.goto(0, start)
+    let _ = b.settle()
+    if b.tabs[0].failed.len() > 0 { let why = b.tabs[0].failed.clone(); agent.driver.Browser.close(move b); return Answer { text: "failed: $start: $why\n", code: 1 } }
+    let here = b.tabs[0].rt.page.url.clone()
+    if site_of(here).is_empty() { here = start.clone() }
+    let all: Vec<str> = [here.clone()]
+    for x in agent.markdown.links(b.tabs[0].rt.page) { if site_of(x.url) == site_of(here) && !is_file(x.url) { all.push(x.url.clone()) } }
+    b.goto(0, "about:blank")
+    let r = match robots_for(mut b, here) { .Ok(x) => x, .Err(_) => Robots {} }
+    if !l.opts.contains("no-sitemap") { for x in from_sitemaps(mut b, here, r, 200_000) { all.push(x.clone()) } }
+    agent.driver.Browser.close(move b)
+    let seen: Set<str> = Set.new()
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let more: u64 = 0
+    for x in all {
+        if !wanted(x, include, exclude) || !seen.insert(page_key(x)) { continue }
+        if n >= most { more += 1; continue }
+        n += 1
+        out.push_str("${x[..x.find("#") ?? x.len()]}\n")
+    }
+    if more > 0 { out.push_str("($more more: --limit ${n + more})\n") }
+    Answer { text: out.to_str() ?? "" }
+}

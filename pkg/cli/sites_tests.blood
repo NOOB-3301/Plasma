@@ -1,0 +1,27 @@
+/// Rules of sites, as a crawler reads them.
+namespace plasma
+
+test "plasma.Robots: the group that names us, else the one for everyone" {
+    let text = "User-agent: other\nDisallow: /\n\nUser-agent: a\nUser-agent: Plasma/1.0 # us\nDisallow: /private\nAllow: /private/ok\nCrawl-delay: 1.5\n\nUser-agent: *\nDisallow: /all\nSitemap: https://x.test/s.xml\n"
+    let r = read_robots(text, "plasma")
+    assert !r.allows("https://x.test/private/a") && r.allows("https://x.test/private/ok/1") && r.allows("https://x.test/all") && r.delay_ms == 1500
+    assert r.sitemaps == ["https://x.test/s.xml"]
+    let o = read_robots(text, "nobody")
+    assert !o.allows("https://x.test/all/1") && o.allows("https://x.test/private") && o.delay_ms == 0
+    assert read_robots("User-agent: *\nDisallow:\n", "plasma").allows("https://x.test/a")
+}
+test "plasma.robots_match: stars, ends and prefixes" {
+    assert robots_match("/a", "/abc") && !robots_match("/a$$", "/abc") && robots_match("/a$$", "/a")
+    assert robots_match("/*.pdf$$", "/x/y.pdf") && !robots_match("/*.pdf$$", "/x/y.pdf?a") && robots_match("/*.pdf$$", "/a.pdf/b.pdf")
+    assert robots_match("/a*c", "/a/b/cd") && !robots_match("/a*z", "/a/b/c") && robots_match("/*", "/")
+}
+test "plasma.read_sitemap: pages, indexes and plain text" {
+    assert read_sitemap("<urlset><url><loc> https://x.test/a?b=1&amp;c=2 </loc><image:loc>https://x.test/i.png</image:loc></url><url><loc><![CDATA[https://x.test/b]]></loc></url></urlset>") == (["https://x.test/a?b=1&c=2", "https://x.test/b"], false)
+    assert read_sitemap("<sitemapindex><sitemap><loc>https://x.test/1.xml</loc></sitemap></sitemapindex>") == (["https://x.test/1.xml"], true)
+    assert read_sitemap("https://x.test/a\nnothing\nhttps://x.test/b\n") == (["https://x.test/a", "https://x.test/b"], false)
+}
+test "plasma.page_key: one page, however it is written" {
+    assert page_key("http://www.x.test/a/#top") == page_key("https://x.test/a") && page_key("https://x.test/") == page_key("https://x.test")
+    assert page_key("https://x.test/a?p=1") != page_key("https://x.test/a?p=2") && page_key("https://x.test:81/a") != page_key("https://x.test/a")
+    assert is_file("https://x.test/a/B.PDF?x") && !is_file("https://x.test/v1.2/guide") && !is_file("https://x.test/a.html")
+}

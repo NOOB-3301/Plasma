@@ -23,6 +23,8 @@ pub struct Settings {
     /// Most megabytes a page may take before it is stopped, see `js.Rt.memory`. 0 = PLASMA_MEMORY, or 1024 without it.
     memory_mb: u64 = 0
     downloads: str = ""
+    /// Whether to take files a page sends. A crawler doesn't: a link to one then leaves the page as it was.
+    keep_downloads: bool = true
     insecure: bool = false
     /// See `raster.Settings`: folders with fonts, and where to keep the list of them. Empty means the system's.
     font_dirs: Vec<str> = []
@@ -347,8 +349,8 @@ fn Browser.mind_storage(mut b: Browser, i: u64) {
 /// Milliseconds until something of the page is due.
 fn soonest(rt: js.Rt) -> f64 { if web.next_due(rt) is .Some(t) { t - rt.page.now() } else { std.f64.INFINITY } }
 
-/// Why a tab isn't at rest, or `""`.
-fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
+/// Why a tab isn't at rest, or `""`. After 12 `frames` an animation no longer counts.
+pub fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
     let t = b.tabs[i]
     if t.nav is .Some(n) { return "a navigation to ${n.url}" }
     if !t.told_owner { return "a frame's load event" }

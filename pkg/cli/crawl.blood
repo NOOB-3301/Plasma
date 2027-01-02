@@ -1,0 +1,365 @@
+/// `crawl`: every page of a site, each in a file.
+///
+/// Two processes. The outer one watches; the inner one, started with `--inner`, has the browser. When the inner one
+/// dies, hangs or grows too large it is started again and reads in the journal where it was. A page that was open when
+/// it died is tried once more on its own, so that the others in flight don't take the blame.
+namespace plasma
+
+const DONE: u8 = 0
+/// The inner process asks for a fresh one, to give its memory back.
+const RENEW: u8 = 75
+const RENEW_BYTES: u64 = 629_145_600
+/// Past this the outer process ends the inner one. The limit a page has of its own doesn't count everything.
+const MOST_KB: u64 = 2_097_152
+const SILENT_MS: u64 = 180_000
+const MOST_TRIES: u64 = 3
+
+struct Plan {
+    start: str
+    folder: str
+    limit: u64
+    depth: u64
+    include: str
+    exclude: str
+    delay_ms: u64
+    at_once: u64
+    robots: bool
+    sitemap: bool
+    main: bool
+    json: bool
+    wait_ms: u64
+    agent: str
+}
+
+fn read_plan(args: Vec<str>) -> Option<Plan> {
+    let l = read_line(args.slice(1, args.len()))
+    if l.words.len() != 1 { return .None }
+    let start = if l.words[0].contains("://") { l.words[0].clone() } else { "http://${l.words[0]}" }
+    let site = site_of(start)
+    let format = l.opts.get_cloned("format") ?? "markdown"
+    if site.is_empty() || !(format is "markdown" | "json") { return .None }
+    for k in ["limit", "depth", "delay", "parallel", "wait"] { if l.opts.get_view(k) is .Some(v) { if (try std.num.parse_u64(v)).ok().is_none() { return .None } } }
+    .Some(Plan {
+        start: start, folder: l.opts.get_cloned("o") ?? site.replace(":", "-"), limit: l.num("limit", 1000), depth: l.num("depth", 1_000_000),
+        include: l.opts.get_cloned("include") ?? "", exclude: l.opts.get_cloned("exclude") ?? "", delay_ms: std.num.min(l.num("delay", 0), 60_000),
+        at_once: std.num.clamp(l.num("parallel", 4), 1, 16), robots: !l.opts.contains("ignore-robots"), sitemap: !l.opts.contains("no-sitemap"),
+        main: !l.opts.contains("all"), json: format == "json", wait_ms: l.num("wait", 10_000), agent: l.opts.get_cloned("user-agent") ?? "",
+    })
+}
+
+fn journal_path(folder: str) -> str { std.path.join(folder, "crawl.jsonl") }
+
+fn load_journal(folder: str) -> Journal needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(journal_path(folder)) catch { std.sys.IoError { .. } => return Journal {} }
+    read_journal(std.text.from_utf8_lossy(bytes))
+}
+
+/// Adds one line to the journal. The line break comes first too when the last write was cut short.
+fn note(folder: str, line: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    try {
+        let fd = std.sys.Fs.open(journal_path(folder), .Append)?
+        try { std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))? } catch { std.sys.IoError { .. } => { ok = false } }
+        std.sys.Fs.close_quiet(move fd)
+    } catch { std.sys.IoError { .. } => { ok = false } }
+    ok
+}
+
+fn now() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+// ---- The outer process
+
+fn crawl(args: Vec<str>) -> Answer needs { std.sys.Host, js.Cpu } {
+    let .Some(plan) = read_plan(args) else { return usage("crawl") }
+    if args.contains("--inner") { return Answer { text: "", code: inner(plan) } }
+    std.sys.Fs.make_dir_all(std.path.join(plan.folder, "pages")) catch { std.sys.IoError { .. } => return Answer { text: "can't make the folder ${plan.folder}\n", code: 1 } }
+    let lock = std.sys.Fs.try_lock_path(journal_path(plan.folder)) catch { std.sys.IoError { .. } => return Answer { text: "can't lock ${plan.folder}\n", code: 1 } }
+    match move lock {
+        .None => Answer { text: "another crawl is writing to ${plan.folder}\n", code: 1 }
+        .Some(k) => { let a = watch_over(plan, args); std.sys.Fs.Lock.release(move k); a }
+    }
+}
+
+fn watch_over(plan: Plan, args: Vec<str>) -> Answer needs { std.sys.Host } {
+    let j = load_journal(plan.folder)
+    if j.start.len() > 0 && page_key(j.start) != page_key(plan.start) { return Answer { text: "${plan.folder} holds a crawl of ${j.start}; choose another folder with -o\n", code: 2 } }
+    // A line that was cut short must not swallow the next one.
+    let first = if j.start.is_empty() { "{\"crawl\":${json_str(plan.start)}}\n{\"found\":${json_str(plan.start)},\"depth\":0}" } else { "\n{\"again\":true}" }
+    if !note(plan.folder, first) { return Answer { text: "can't write to ${plan.folder}\n", code: 1 } }
+    let me = std.sys.Process.self_path() catch { _ => return Answer { text: "own path unknown\n", code: 1 } }
+    let trouble = ""
+    let idle_deaths: u64 = 0
+    while true {
+        let before = size_of(journal_path(plan.folder))
+        let why = run_inner(me, args, plan)
+        if why == "done" { break }
+        if why == "renew" { continue }
+        // Dying without having begun anything is no page's fault.
+        if size_of(journal_path(plan.folder)) == before { idle_deaths += 1; if idle_deaths >= 3 { trouble = "stopped early: the browser $why three times in a row\n"; break } } else { idle_deaths = 0 }
+        if !note(plan.folder, "\n{\"crashed\":true,\"why\":${json_str(why)}}") { trouble = "stopped early: can't write to ${plan.folder}\n"; break }
+    }
+    let end = load_journal(plan.folder)
+    Answer { text: "${end.report(plan.folder)}$trouble", code: if trouble.len() > 0 || end.saved == 0 { 1 } else { 0 } }
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } { let st = std.sys.Fs.stat(path) catch { _ => return 0 }; st.len }
+
+/// Runs the browser until it ends, one way or another: `done`, `renew`, or what went wrong.
+fn run_inner(me: str, args: Vec<str>, plan: Plan) -> str needs { std.sys.Host } {
+    let cmd = std.sys.command(me)
+    cmd.args = args.clone()
+    cmd.args.push("--inner")
+    try {
+        let o = std.sys.SpawnOptions.piped()
+        // Nothing is written there: it closes when this process ends, and the inner one ends with it.
+        o.stdin = .Pipe
+        o.stdout = .Null
+        o.stderr = .Inherit
+        let c = std.sys.spawn_io(cmd, o)?
+        let path = journal_path(plan.folder)
+        let (size, since) = (size_of(path), now())
+        let why = ""
+        while true {
+            let e = std.sys.IoChild.wait_within(mut c, 1_000_000_000) catch { std.sys.IoError { .. } => { why = "could not be watched"; break } }
+            if e is .Some(x) { why = match x { .Code { code } => if code == DONE { "done" } else if code == RENEW { "renew" } else { "ended with code $code" }, .Signal { number } => "died of signal $number", .Unknown => "died" }; break }
+            let n = size_of(path)
+            if n != size { size = n; since = now() }
+            if now() - since > SILENT_MS { why = "hung"; break }
+            if kb_of(std.sys.IoChild.pid(c)) > MOST_KB { why = "took more than ${MOST_KB / 1024} MB"; break }
+        }
+        std.sys.IoChild.abort(move c)
+        why
+    } catch { std.sys.IoError { .. } => "could not be started" }
+}
+
+/// Memory of a process, 0 when that can't be told.
+fn kb_of(pid: u32) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-o", "rss=", "-p", "$pid"]
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 0 }
+    std.num.parse_u64(o.stdout.trim()) ?? 0
+}
+
+// ---- The inner process
+
+/// A tab and the visit it is at.
+struct Slot { tab: u32, visit: Option<u64> = .None, doc: u32 = 0, began: u64 = 0 }
+
+struct Crawl {
+    plan: Plan
+    j: Journal
+    b: agent.driver.Browser
+    robots: Robots = Robots {}
+    slots: Vec<Slot> = []
+    /// Visits before this one are all under way or over.
+    low: u64 = 0
+    /// No visit begins before this time.
+    next_ms: u64 = 0
+    broken: bool = false             // the folder can't be written to
+}
+
+fn inner(move plan: Plan) -> u8 needs { std.sys.Host, js.Cpu } {
+    let b = agent.driver.Browser.open(crawler_settings(plan.wait_ms)) catch { std.sys.IoError { .. } => return 1 }
+    if plan.agent.len() > 0 { b.net.contexts[0].user_agent = plan.agent.clone() }
+    let parent = std.os.from_raw(0)
+    b.net.watch(parent.borrow(), 1) catch { std.sys.IoError { .. } => {} }
+    let j = load_journal(plan.folder)
+    let c = Crawl { plan: move plan, j: move j, b: move b }
+    let code = c.run()
+    let _ = std.os.into_raw(move parent)
+    let Crawl { b: open, .. } = move c
+    agent.driver.Browser.close(move open)
+    code
+}
+
+fn Crawl.note(mut c: Crawl, line: str) needs { std.sys.Fs } { if !note(c.plan.folder, line) { c.broken = true } }
+
+fn Crawl.skip(mut c: Crawl, url: str, why: str) needs { std.sys.Fs } {
+    c.j.end(url, .Skipped, why)
+    c.note("{\"skipped\":${json_str(url)},\"why\":${json_str(why)}}")
+}
+
+fn Crawl.fail(mut c: Crawl, k: u64, why: str) needs { std.sys.Fs } {
+    let url = c.j.visits[k].url.clone()
+    c.j.end(url, .Failed, why)
+    c.note("{\"failed\":${json_str(url)},\"error\":${json_str(why)}}")
+}
+
+/// Takes an address into the crawl, unless it is known or the plan leaves it out.
+fn Crawl.find(mut c: Crawl, url: str, depth: u64) needs { std.sys.Fs } {
+    if site_of(url) != c.j.site || depth > c.plan.depth || c.j.by_key.contains(page_key(url)) { return }
+    if !wanted(url, c.plan.include, c.plan.exclude) { return }
+    let bare = url[..url.find("#") ?? url.len()].clone()
+    if is_file(bare) { c.skip(bare, "a file, not a page"); return }
+    if !c.robots.allows(bare) { c.skip(bare, "robots.txt"); return }
+    if c.j.add(bare, depth).is_some() { c.note("{\"found\":${json_str(bare)},\"depth\":$depth}") }
+}
+
+/// Reads robots.txt of the site at `url`. False when it must be left alone.
+fn Crawl.ask_robots(mut c: Crawl, url: str) -> bool needs { Io, js.Cpu } {
+    if !c.plan.robots { return true }
+    for round in 0..3u64 {
+        match robots_for(mut c.b, url) {
+            .Ok(r) => { c.robots = r; return true }
+            .Err(why) => { if round == 2 { for k in 0..c.j.visits.len() { if c.j.visits[k].fate is .Waiting { c.fail(k, "robots.txt can't be read, so nothing may be fetched: $why (--ignore-robots goes on)"); break } }; return false } }
+        }
+        c.b.sleep(1000)
+    }
+    false
+}
+
+fn Crawl.run(mut c: Crawl) -> u8 needs { std.sys.Host, js.Cpu } {
+    for k in 0..c.j.visits.len() { if c.j.visits[k].fate is .Waiting && c.j.visits[k].strikes >= 2 { c.fail(k, "the browser died on this page, twice") } }
+    if !c.ask_robots(if c.j.site.is_empty() { c.plan.start.clone() } else { "${c.plan.start[..c.plan.start.find("://") ?? 0]}://${c.j.site}/" }) { return DONE }
+    c.slots.push(Slot { tab: c.b.tabs[0].id })
+    while c.slots.len() < c.plan.at_once { let i = c.b.new_tab(0, 0); c.slots.push(Slot { tab: c.b.tabs[i].id }) }
+    let renew = false
+    while !c.broken {
+        let busy: u64 = 0
+        for s in c.slots { if s.visit.is_some() { busy += 1 } }
+        if !renew && std.perf.rss_bytes() is .Some(n) && n > RENEW_BYTES { renew = true }
+        if renew && busy == 0 { return RENEW }
+        if !renew { busy += c.begin(busy) }
+        if busy == 0 && !c.more() { return DONE }
+        // The outer process is gone.
+        if c.b.idle(if busy > 0 { 10 } else { 50 }) { return 1 }
+        for s in 0..c.slots.len() { c.mind(s) }
+        c.close_others()
+    }
+    1
+}
+
+/// Whether anything is left to visit.
+fn Crawl.more(mut c: Crawl) -> bool {
+    if c.j.saved >= c.plan.limit { return false }
+    while c.low < c.j.visits.len() && !(c.j.visits[c.low].fate is .Waiting) { c.low += 1 }
+    c.low < c.j.visits.len()
+}
+
+/// Starts visits in the free tabs and answers how many.
+fn Crawl.begin(mut c: Crawl, busy: u64) -> u64 needs { Io, js.Cpu } {
+    let n: u64 = 0
+    for s in 0..c.slots.len() {
+        if c.slots[s].visit.is_some() { if c.slots[s].visit is .Some(k) { if c.j.visits[k].strikes > 0 { return n } }; continue }
+        let t = now()
+        // The first page alone tells which site this is.
+        if t < c.next_ms || c.j.saved + busy + n >= c.plan.limit || !c.more() || (c.j.site.is_empty() && busy + n > 0) { return n }
+        let pick: Option<u64> = .None
+        for k in c.low..c.j.visits.len() { if c.j.visits[k].fate is .Waiting && c.j.visits[k].after_ms <= t { pick = .Some(k); break } }
+        let .Some(k) = pick else { return n }
+        if c.j.visits[k].strikes > 0 && busy + n > 0 { return n }
+        let url = c.j.visits[k].url.clone()
+        if !c.robots.allows(url) { c.skip(url, "robots.txt"); continue }
+        let .Some(i) = c.b.index_of(c.slots[s].tab) else { continue }
+        c.j.visits[k].fate = .Busy
+        c.j.visits[k].tries += 1
+        c.note("{\"start\":${json_str(url)}}")
+        c.slots[s].visit = .Some(k)
+        c.slots[s].doc = c.b.tabs[i].doc
+        c.slots[s].began = t
+        c.next_ms = t + std.num.max(c.plan.delay_ms, c.robots.delay_ms)
+        c.b.goto(i, url)
+        n += 1
+    }
+    n
+}
+
+/// Looks whether the page in a slot has come to rest, and takes it then.
+fn Crawl.mind(mut c: Crawl, s: u64) needs { std.sys.Host, js.Cpu } {
+    let .Some(k) = c.slots[s].visit else { return }
+    let .Some(i) = c.b.index_of(c.slots[s].tab) else { c.slots[s].visit = .None; c.fail(k, "its tab closed"); return }
+    let took = now() - c.slots[s].began
+    let left = c.b.busy_with(i, if took > 1000 { 12 } else { 0 })
+    if left.len() > 0 && took < c.plan.wait_ms { return }
+    c.take(k, i, c.slots[s].doc, left)
+    c.slots[s].visit = .None
+    // An empty page costs nothing while the tab waits, and the next one isn't told where we came from.
+    if c.b.index_of(c.slots[s].tab) is .Some(at) { c.b.goto(at, "about:blank"); c.b.rest(at) }
+    c.b.trim_trees()
+}
+
+/// Puts a visit back in the queue, or gives it up after the third time.
+fn Crawl.retry(mut c: Crawl, k: u64, why: str, wait_ms: u64) needs { std.sys.Fs } {
+    if c.j.visits[k].tries >= MOST_TRIES { c.fail(k, why); return }
+    c.j.visits[k].fate = .Waiting
+    c.j.visits[k].after_ms = now() + wait_ms
+    c.low = std.num.min(c.low, k)
+}
+
+/// Saves the page in tab `i`, or finds out why there is none.
+fn Crawl.take(mut c: Crawl, k: u64, i: u64, doc: u32, left: str) needs { std.sys.Host, js.Cpu } {
+    let asked = c.j.visits[k].url.clone()
+    let depth = c.j.visits[k].depth
+    let pause = 1000u64 << (2 * (c.j.visits[k].tries - 1))
+    if c.b.tabs[i].doc == doc { if left.len() > 0 { c.retry(k, "no answer in ${c.plan.wait_ms} ms", pause) } else { c.skip(asked, "a file, not a page") }; return }
+    if c.b.tabs[i].failed.len() > 0 { let why = c.b.tabs[i].failed.clone(); if why.starts_with("page stopped") { c.fail(k, why) } else { c.retry(k, why, pause) }; return }
+    let final_ = c.b.tabs[i].rt.page.url.clone()
+    let (status, ctype, after_) = c.answer_of(final_, c.b.tabs[i].status)
+    if status is 429 | 500 | 502 | 503 | 504 {
+        let ms = std.num.max(pause, after_)
+        // Asked to slow down: that is meant for every visit.
+        if status is 429 | 503 { c.next_ms = std.num.max(c.next_ms, now() + ms) }
+        c.retry(k, "status $status", ms)
+        return
+    }
+    if status >= 400 { c.fail(k, "status $status"); return }
+    if c.j.site.is_empty() && !c.settle_site(final_) { return }
+    // A page that led elsewhere counts under the address it has.
+    let at = final_[..final_.find("#") ?? final_.len()].clone()
+    if page_key(at) != page_key(asked) {
+        if site_of(at) != c.j.site { c.skip(asked, "leads to $at"); return }
+        if !c.robots.allows(at) { c.skip(asked, "leads to $at, which robots.txt doesn't allow"); return }
+        if c.j.by_key.lookup(page_key(at)) is .Some(o) { if c.j.visits[o].fate is .Saved | .Busy { c.skip(asked, "leads to $at"); return } }
+    }
+    c.b.tabs[i].rt.page.refresh_styles()
+    let p: view page.Page = c.b.tabs[i].rt.page
+    let title = title_of(p)
+    let lacks = p.missing_content()
+    let found = agent.markdown.links(p)
+    let body = if c.plan.json { "${page_json(c.b.tabs[i], asked, ctype, c.plan.main, "")}\n" } else { "---\nurl: ${json_str(at)}\ntitle: ${json_str(title)}\n---\n\n${agent.markdown.of(p, agent.markdown.Options { main: c.plan.main })}" }
+    let file = c.j.file_for(at, if c.plan.json { "json" } else { "md" })
+    let path = std.path.join(c.plan.folder, file)
+    try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? c.plan.folder)?; std.sys.Fs.write_atomic(path, std.bytes.of_str(body))? } catch { std.sys.IoError { .. } => { c.broken = true; return } }
+    // Links first: a page that is written down as saved isn't opened again to look for them.
+    for x in found { c.find(x.url, depth + 1) }
+    c.j.end(at, .Saved, "")
+    c.note("{\"page\":${json_str(at)},\"file\":${json_str(file)},\"status\":$status,\"title\":${json_str(title)},\"depth\":$depth,\"bytes\":${body.len()}${if lacks.len() > 0 { ",\"unsupported\":[${std.text.join([json_str(m) for m in lacks], ",")}]" } else { "" }}${if left.len() > 0 { ",\"stillBusyWith\":${json_str(left)}" } else { "" }}}")
+    if page_key(at) != page_key(asked) { c.skip(asked, "leads to $at") }
+    if c.j.saved % 50 == 0 { std.sys.Stdio.eprintln("${c.j.saved} pages, ${c.j.visits.len()} addresses known") }
+}
+
+/// Status, type and how long the server wants to be left alone, of the document at `url`.
+fn Crawl.answer_of(c: Crawl, url: str, status: u16) -> (u16, str, u64) {
+    let e = document_entry(c.b.net.log, url)
+    if e is .Some(seq) { if c.b.net.log.at(seq) is .Some(x) {
+        let s = std.num.parse_u64(x.response_headers.get_or("retry-after", "").trim()) ?? 0
+        return (status, x.response_headers.get_or("content-type", ""), std.num.min(s, 60) * 1000)
+    } }
+    (status, "", 0)
+}
+
+/// After the first page: the site is where it led, which may have other rules, and its sitemaps list more pages.
+fn Crawl.settle_site(mut c: Crawl, url: str) -> bool needs { Io, js.Cpu } {
+    c.j.site = site_of(url)
+    if c.j.site.is_empty() { c.j.site = site_of(c.plan.start) }
+    if c.j.site != site_of(c.plan.start) && !c.ask_robots(url) { return false }
+    c.note("{\"site\":${json_str(c.j.site)}}")
+    if c.plan.sitemap {
+        // More than the limit, since some will fail or lead to others.
+        let most = c.plan.limit.saturating_mul(2).saturating_add(100)
+        for x in from_sitemaps(mut c.b, url, c.robots, most) { c.find(x, 1) }
+    }
+    true
+}
+
+/// Closes windows that pages opened.
+fn Crawl.close_others(mut c: Crawl) needs { Io, js.Cpu } {
+    let some = false
+    for t in mut c.b.tabs {
+        if t.parent != 0 || t.closed { continue }
+        let mine = false
+        for s in c.slots { if s.tab == t.id { mine = true } }
+        if !mine { t.closed = true; some = true }
+    }
+    if some { c.b.drop_closed() }
+}

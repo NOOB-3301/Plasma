@@ -1,0 +1,126 @@
+/// What a crawl has done so far, in `<folder>/crawl.jsonl`: one JSON object a line, only ever added to, so that a crawl
+/// that was stopped, or whose browser died, goes on where it was.
+///
+///   {"crawl":url}                       the first line: where it began
+///   {"found":url,"depth":n}             an address to visit
+///   {"site":host}                       where the first page led; its sitemaps were read
+///   {"start":url}                       a visit began
+///   {"page":url,"file":..,...}          it is saved
+///   {"failed":url,"error":..}           it can't be had
+///   {"skipped":url,"why":..}            it isn't wanted
+///   {"crashed":true}                    the browser died; the visits under way are to blame
+///   {"again":true}                      a new run: what failed gets another chance
+namespace plasma
+
+@derive(Copy, Eq, Show)
+enum Fate { Waiting, Busy, Saved, Failed, Skipped }
+
+struct Visit {
+    url: str
+    depth: u64
+    fate: Fate = .Waiting
+    tries: u64 = 0
+    /// How often the browser died while this page was open.
+    strikes: u64 = 0
+    /// Not before this time, in ms.
+    after_ms: u64 = 0
+    why: str = ""
+}
+
+struct Journal {
+    start: str = ""
+    site: str = ""
+    visits: Vec<Visit> = []
+    by_key: Map<str, u64> = Map.new()
+    /// Names of files, in lower case, since some disks don't tell them apart.
+    files: Set<str> = Set.new()
+    saved: u64 = 0
+}
+
+fn Journal.add(mut j: Journal, url: str, depth: u64) -> Option<u64> {
+    let key = page_key(url)
+    if key.is_empty() || j.by_key.contains(key) { return .None }
+    j.visits.push(Visit { url: url.clone(), depth: depth })
+    j.by_key.insert(key, j.visits.len() - 1)
+    .Some(j.visits.len() - 1)
+}
+
+fn Journal.end(mut j: Journal, url: str, fate: Fate, why: str) {
+    let _ = j.add(url, 0)
+    let .Some(k) = j.by_key.lookup(page_key(url)) else { return }
+    if fate is .Saved && !(j.visits[k].fate is .Saved) { j.saved += 1 }
+    j.visits[k].fate = fate
+    j.visits[k].why = why.clone()
+}
+
+/// Reads what is there. A last line that was cut short is left out.
+fn read_journal(text: str) -> Journal {
+    let j = Journal {}
+    let open: Set<u64> = Set.new()
+    for l in text.lines() {
+        let v = std.json.Value.parse(l) catch { _ => continue }
+        for k in ["crawl", "site", "found", "start", "page", "failed", "skipped", "crashed", "again"] {
+            if v.get_view(k).is_none() { continue }
+            let u = text_at(v, k)
+            let at = j.by_key.lookup(page_key(u))
+            match k {
+                "crawl" => { j.start = u.clone() }
+                "site" => { j.site = u.clone() }
+                "found" => { let _ = j.add(u, if v.get_view("depth") is .Some(d) { std.num.parse_u64(d.encode()) ?? 0 } else { 0 }) }
+                "start" => { if at is .Some(i) { let _ = open.insert(i) } }
+                "page" => { if at is .Some(i) { let _ = open.remove(i) }; j.end(u, .Saved, ""); let _ = j.files.insert(std.text.ascii_lower_str(text_at(v, "file"))) }
+                "failed" => { if at is .Some(i) { let _ = open.remove(i) }; j.end(u, .Failed, text_at(v, "error")) }
+                "skipped" => { if at is .Some(i) { let _ = open.remove(i) }; j.end(u, .Skipped, text_at(v, "why")) }
+                "crashed" => { for i in open.items() { j.visits[i].strikes += 1 }; open = Set.new() }
+                _ => { for x in mut j.visits { x.strikes = 0; if x.fate is .Failed { x.fate = .Waiting; x.why = "" } }; open = Set.new() }
+            }
+            break
+        }
+    }
+    j
+}
+
+/// Where a page is saved below the folder: its path, made safe for every disk. Two pages never share a file.
+fn Journal.file_for(mut j: Journal, url: str, ending: str) -> str {
+    let .Some(u) = net.url_parse(url) else { return "pages/page.$ending" }
+    let name = std.bytes.Bytes.new()
+    let whole = "${u.path}${if u.query is .Some(q) { "?$q" } else { "" }}"
+    let fresh = true                 // at the start of a folder or file name
+    for i in 0..whole.len() {
+        let c = whole.byte(i)
+        if c == '/' { if !fresh { name.push_byte('/'); fresh = true }; continue }
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' || (c == '.' && !fresh)
+        name.push_byte(if plain { c } else { '_' })
+        fresh = false
+    }
+    let n = name.to_str() ?? "page"
+    while n.ends_with("/") { n = n[..n.len() - 1].clone() }
+    if n.ends_with(".html") { n = n[..n.len() - 5].clone() }
+    if n.is_empty() { n = "index" }
+    let parts: Vec<str> = []
+    let cut = false
+    for p in n.split("/") { if p.len() > 100 { cut = true; parts.push(p[..100].clone()) } else { parts.push(p.clone()) } }
+    if parts.len() > 12 { parts.truncate(12); cut = true }
+    let base = "pages/${std.text.join(parts, "/")}"
+    let out = "$base.$ending"
+    let k: u64 = 2
+    if cut { out = "$base-$k.$ending"; k += 1 }
+    while !j.files.insert(std.text.ascii_lower_str(out)) { out = "$base-$k.$ending"; k += 1 }
+    out
+}
+
+/// What became of a crawl, for the one who asked for it.
+fn Journal.report(j: Journal, folder: str) -> str {
+    let (failed, robots, other, left): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for v in j.visits { match v.fate { .Failed => failed += 1, .Skipped => { if v.why == "robots.txt" { robots += 1 } else { other += 1 } }, .Waiting | .Busy => left += 1, .Saved => {} } }
+    let out = "${j.saved} pages in $folder/pages"
+    if failed > 0 { out.push(", $failed failed") }
+    if robots > 0 { out.push(", $robots not allowed by robots.txt") }
+    if other > 0 { out.push(", $other skipped") }
+    if left > 0 { out.push(", $left found but not visited") }
+    out.push("\n")
+    let n: u64 = 0
+    for v in j.visits { if v.fate is .Failed { n += 1; if n <= 20 { out.push("failed ${v.url}: ${v.why}\n") } } }
+    if n > 20 { out.push("(${n - 20} more: grep '\"failed\"' $folder/crawl.jsonl)\n") }
+    out
+}

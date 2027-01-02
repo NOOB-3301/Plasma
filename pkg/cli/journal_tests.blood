@@ -1,0 +1,28 @@
+/// The journal of a crawl.
+namespace plasma
+
+test "plasma.Journal: what was open when the browser died is to blame, what was open when it was stopped isn't" {
+    let base = "{\"crawl\":\"https://x.test/\"}\n{\"found\":\"https://x.test/\",\"depth\":0}\n{\"found\":\"https://x.test/a\",\"depth\":1}\n{\"start\":\"https://x.test/\"}\n{\"start\":\"https://x.test/a\"}\n{\"page\":\"https://x.test/\",\"file\":\"pages/index.md\"}\n"
+    let j = read_journal(base)
+    assert j.saved == 1 && j.visits[0].fate == Fate.Saved && j.visits[1].fate == Fate.Waiting && j.visits[1].strikes == 0 && j.visits[1].depth == 1
+    let died = read_journal("$base{\"crashed\":true}\n{\"start\":\"https://x.test/a\"}\n{\"crashed\":true}\n")
+    assert died.visits[1].strikes == 2 && died.visits[0].strikes == 0
+    assert read_journal("$base{\"crashed\":true}\n{\"again\":true}\n").visits[1].strikes == 0
+}
+test "plasma.Journal: a cut line is left out, and a new run tries again what failed" {
+    let j = read_journal("{\"crawl\":\"https://x.test/\"}\n{\"found\":\"https://x.test/a\",\"depth\":1}\n{\"failed\":\"https://x.test/a\",\"error\":\"status 404\"}\n{\"skipped\":\"https://x.test/b\",\"why\":\"robots.txt\"}\n{\"page\":\"https://x.te")
+    assert j.visits.len() == 2 && j.visits[0].fate == Fate.Failed && j.visits[1].fate == Fate.Skipped && j.saved == 0
+    assert j.report("f") == "0 pages in f/pages, 1 failed, 1 not allowed by robots.txt\nfailed https://x.test/a: status 404\n"
+    assert read_journal("{\"found\":\"https://x.test/a\",\"depth\":1}\n{\"failed\":\"https://x.test/a\",\"error\":\"e\"}\n{\"again\":true}\n").visits[0].fate == Fate.Waiting
+}
+test "plasma.Journal.file_for: safe names, and never the same twice" {
+    let j = Journal {}
+    assert j.file_for("https://x.test/", "md") == "pages/index.md"
+    assert j.file_for("https://x.test/Docs/a.html", "md") == "pages/Docs/a.md" && j.file_for("https://x.test/docs/A", "md") == "pages/docs/A-2.md"
+    assert j.file_for("https://x.test/%2e%2e/%2E%2E/etc/.ssh", "md") == "pages/etc/_ssh.md"
+    assert j.file_for("https://x.test/a?b=1&c=/../x", "md") == "pages/a_b_1_c_/_./x.md"
+    let long = ""
+    for _ in 0..300u64 { long.push("y") }
+    let a = j.file_for("https://x.test/$long", "md")
+    assert a.len() < 120 && a != j.file_for("https://x.test/${long}z", "md")
+}
