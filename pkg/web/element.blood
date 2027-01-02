@@ -67,7 +67,7 @@ fn html_class(d: dom.Doc, name: u32) -> u32 {
 fn svg_class(name: str) -> u32 {
     match name {
         "svg" => W_S_SVG_ELEMENT, "g" => W_S_G_ELEMENT, "path" => W_S_PATH_ELEMENT, "rect" => W_S_RECT_ELEMENT, "circle" => W_S_CIRCLE_ELEMENT, "ellipse" => W_S_ELLIPSE_ELEMENT
-        "line" => W_S_LINE_ELEMENT, "polyline" => W_S_POLYLINE_ELEMENT, "polygon" => W_S_POLYGON_ELEMENT, "text" => W_S_TEXT_ELEMENT, "use" => W_S_USE_ELEMENT, "defs" => W_S_DEFS_ELEMENT
+        "line" => W_S_LINE_ELEMENT, "polyline" => W_S_POLYLINE_ELEMENT, "polygon" => W_S_POLYGON_ELEMENT, "text" => W_S_TEXT_ELEMENT, "use" => W_S_USE_ELEMENT, "defs" => W_S_DEFS_ELEMENT, "a" => W_S_A_ELEMENT
         _ => W_S_ELEMENT
     }
 }

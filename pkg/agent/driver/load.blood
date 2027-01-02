@@ -320,8 +320,9 @@ fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } {
 
 /// Runs scripts whose turn has come and moves the document through its states. True when something happened.
 fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
-    if b.tabs[i].loaded { return false }
     let some = b.link_graphs(i)
+    // A loaded page still calls `import()`.
+    if b.tabs[i].loaded { return some }
     let k = b.tabs[i].blocked
     if k != NO_SCRIPT {
         if b.tabs[i].scripts[k].source.is_some() && b.tabs[i].styles_due == 0 {

@@ -265,3 +265,16 @@ test "plasma.Session: text far below the picture is left out of it" {
         }
     }
 }
+
+test "plasma.Session: import() after the page has loaded" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let got = run("", [
+                "mock * http://a.test/ 200 \"<title>A</title><script>addEventListener(`load`, () => setTimeout(() => import(`/all.js`).then((m) => { document.title = m.n }), 20))</script>\"",
+                "mock * http://a.test/all.js 200 \"export { n } from './one.js'\"",
+                "mock * http://a.test/one.js 200 \"export const n = 41\"",
+                "open http://a.test/", "check title 41", "eval 'import(\"/one.js\").then((m) => m.n + 1)'"])
+            assert got.contains("0 pass: title 41\n") && got.ends_with("0 42\n")
+        }
+    }
+}

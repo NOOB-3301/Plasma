@@ -245,7 +245,10 @@ fn svg_owner(mut rt: js.Rt, a: js.Args) -> u64 {
     wrap(mut rt, at)
 }
 /// SVGAnimatedString, as far as libraries read it: `baseVal` and `animVal`.
-fn svg_class_name(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.CLASS).to_owned(); let v: u64 = rt.str(s); let o: u64 = rt.new_object(); rt.put_named(o, "baseVal", v); rt.put_named(o, "animVal", v); o }
+fn svg_class_name(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.CLASS).to_owned(); animated(mut rt, s) }
+fn svg_href(mut rt: js.Rt, a: js.Args) -> u64 { let n: u32 = this_elem(mut rt, a); if n == 0 { return EXC }; let s: str = rt.page.doc.attr_or_empty(n, dom.names.HREF).to_owned(); animated(mut rt, s) }
+fn animated(mut rt: js.Rt, s: str) -> u64 { let v: u64 = rt.str(s); let o: u64 = rt.new_object(); rt.put_named(o, "baseVal", v); rt.put_named(o, "animVal", v); o }
+fn svglink_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "href", f: svg_href, kind: G }]); rt.tag(p, "SVGAElement") }
 fn svggraphics_init(mut rt: js.Rt, c: u64, p: u64) { let _: u64 = c; rt.members(p, [.{ name: "getBBox", f: svg_bbox, kind: M }, .{ name: "getCTM", f: svg_no_matrix, kind: M }, .{ name: "getScreenCTM", f: svg_no_matrix, kind: M }]); rt.tag(p, "SVGGraphicsElement") }
 /// The box in the outer `svg`'s pixels; with a `viewBox` that scales, user units differ, which is reported.
 fn svg_bbox(mut rt: js.Rt, a: js.Args) -> u64 {

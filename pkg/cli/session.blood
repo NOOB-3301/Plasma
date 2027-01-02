@@ -426,7 +426,7 @@ fn Session.mock(mut s: Session, l: Line) -> Answer {
     let body = if l.words.len() > 3 { l.words[3].clone() } else { "" }
     let h = net.Headers.new()
     let first = body.trim()
-    h.set("content-type", if first.starts_with("{") || first.starts_with("[") { "application/json" } else if first.starts_with("<") { "text/html" } else { "text/plain" })
+    h.set("content-type", if first.starts_with("{") || first.starts_with("[") { "application/json" } else if first.starts_with("<") { "text/html" } else if url.ends_with(".js") { "text/javascript" } else { "text/plain" })
     h.set("access-control-allow-origin", "*")
     let _ = s.b.net.contexts[c].rules.add(url, method, 0, .Fulfill { status: st.to_u16(), headers: h, body: std.bytes.of_str(body), delay_ms: 0 })
     Answer { text: "ok\n" }

@@ -152,7 +152,7 @@ fn Browser.take_imports(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     for e in move std.mem.take(mut b.tabs[i].rt.events) {
         if e is .Import { specifier, referrer, kind, ticket } {
             some = true
-            let base = if referrer.is_empty() { b.tabs[i].rt.page.base_url() } else { referrer.clone() }
+            let base = if net.url_parse(referrer).is_none() { b.tabs[i].rt.page.base_url() } else { referrer.clone() }
             let .Some(url) = resolve_module(b.tabs[i], base, specifier) else {
                 let x = b.tabs[i].rt.new_error(js.C_TYPE_ERROR, "Failed to resolve module specifier '$specifier'")
                 b.tabs[i].rt.fail_import(ticket, x)
