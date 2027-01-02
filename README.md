@@ -104,11 +104,27 @@ Put the program on your PATH as `plasma`.
 | `plasma check <statement>` | test something: exit code 0 or 1 |
 | `plasma log [console\|net\|errors]` | console, requests and errors |
 | `plasma shot [target]` | write a PNG |
+| `plasma scrape [url]` | the content of a page as Markdown, JSON, HTML or links |
+| `plasma map <url>` | the addresses of a site |
+| `plasma crawl <url>` | save every page of a site as Markdown |
 | `plasma mock <method> <url> <status>` | answer requests yourself |
 | `plasma help` | the rest |
 
 - **Coding agents:** see [Tell your agent](#tell-your-agent).
 - **e2e tests:** [`plasma-e2e`](npm/plasma-e2e/README.md) runs [e2e](https://github.com/e2e-inc/e2e) suites in Plasma unchanged.
+
+### Read a site
+
+```sh
+plasma scrape https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html
+plasma crawl https://doc.rust-lang.org/book/ --include '/book/**' -o rust-book
+```
+
+`scrape` runs the page's scripts and leaves out navigation, footers and the like; `--format json` adds links, HTML and metadata.
+`crawl` writes one Markdown file a page and follows links and sitemaps within one host, as robots.txt allows. Stop it whenever you
+like: the same command goes on where it was. It ends with a list of what failed, and `crawl.jsonl` in the folder has a line for
+every page. Sites that refuse automated browsers refuse Plasma too; `--user-agent` lets you say who you are.
+`node tools/check-crawl.mjs` tries it on a made-up site of 1,000 pages, with failures and a browser that gets killed.
 
 ### 500 real sites at once
 

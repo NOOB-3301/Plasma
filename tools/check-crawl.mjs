@@ -21,7 +21,7 @@ const server = http.createServer((q, r) => {
   const m = u.pathname.match(/^\/(p|old)\/(\d+)\/?$/);
   if (u.pathname === "/") return send(302, "", "text/html", { location: "/p/0" });
   if (m && Number(m[2]) < N) return m[1] === "p" ? send(200, page(Number(m[2]))) : Number(m[2]) < 20 ? send(301, "", "text/html", { location: `/p/${m[2]}` }) : send(200, page(Number(m[2])).replace("<main>", "<main>Old "));
-  if (u.pathname === "/robots.txt") return send(200, "User-agent: *\nDisallow: /private\nDisallow: /old/2\nSitemap: /nothing\nSitemap: http://" + q.headers.host + "/map.xml\n", "text/plain");
+  if (u.pathname === "/robots.txt") return send(200, "User-agent: *\nDisallow: /private\nDisallow: /old/2\nSitemap: http://" + q.headers.host + "/nothing\nSitemap: http://" + q.headers.host + "/map.xml\n", "text/plain");
   if (u.pathname === "/map.xml") return send(200, `<urlset><url><loc>http://${q.headers.host}/only-in-map</loc></url></urlset>`, "application/xml");
   if (u.pathname === "/only-in-map") return send(200, "<title>Map</title><main><h1>Only in the map</h1></main>");
   if (u.pathname === "/s.css") return send(200, "body{color:#222}", "text/css");
@@ -88,6 +88,7 @@ check("and no others", extra.length === 0, extra.slice(0, 10));
 check("each once", pages.length === got.size && new Set(pages.map((l) => l.file)).size === pages.length, `${pages.length} lines for ${got.size}`);
 check("every file has its page", pages.every((l) => { const t = fs.readFileSync(path.join(out, l.file), "utf8"); return t.includes(`url: ${JSON.stringify(l.page)}`) && (!l.page.includes("/p/") || (t.includes("From a script") && !t.includes("[Home]"))); }));
 check("failures are told", failed.get("/missing") === "status 404" && failed.get("/broken") === "status 500" && failed.has("/loop") && second.text.includes("/missing: status 404"), JSON.stringify([...failed]));
+check("a sitemap that isn't there is told", second.text.includes("/nothing: status 404"));
 check("nothing else failed", [...failed.keys()].every((x) => ["/missing", "/broken", "/loop"].includes(x) || /^\/p\/|^\/old\//.test(x) && Number(x.split("/")[2]) >= N), JSON.stringify([...failed].slice(0, 9)));
 check("robots.txt is kept", !hits.has("/private/x") && ![...hits.keys()].some((x) => /^\/old\/2/.test(x)) && skipped.get("/private/x") === "robots.txt");
 check("files are left alone", !hits.has("/doc.pdf") && skipped.has("/doc.pdf") && skipped.has("/download") && !fs.existsSync("plasma-downloads"));

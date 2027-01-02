@@ -1,6 +1,6 @@
 ---
 name: plasma
-description: Drive Plasma, a small headless browser with short text answers. Use when asked to "use this browser", to open, test, check or debug a local web app in a browser, to see its console, requests or a screenshot, or to write and run e2e tests.
+description: Drive Plasma, a small headless browser with short text answers. Use when asked to "use this browser", to open, test, check or debug a local web app in a browser, to see its console, requests or a screenshot, to read a web page or a whole site as Markdown, or to write and run e2e tests.
 ---
 
 # Plasma
@@ -45,6 +45,15 @@ plasma check button Next disabled
 plasma check no dialog
 ```
 
+## Reading pages
+
+```sh
+plasma scrape                                # the open page as Markdown; also: scrape <url>, --format json
+```
+
+`plasma map <url>` lists a site's addresses. `plasma crawl <url> -o <folder> --limit 50` saves its pages as Markdown files to
+search in `<folder>/pages`, and ends with what failed. The same command again goes on where it stopped.
+
 ## When something fails
 
 1. Read the line: it names what is there instead, or what covers the target.
@@ -67,6 +76,7 @@ use another browser for that case.
 | `check <statement>` | test something, exit code 0 or 1 |
 | `log [console\|net\|errors] [n]` | console, requests and errors, one line each |
 | `shot [target]` | write a PNG and print its path |
+| `scrape [url]` | a page's content as Markdown, without navigation and footers |
 | `eval <javascript>` | run JavaScript in the page and print the result |
 | `tabs [n\|new <url>\|close n]` | list tabs, or go to one |
 | `mock <method\|*> <url> <status> [body]` | answer matching requests yourself |
@@ -74,6 +84,8 @@ use another browser for that case.
 | `cookies [clear]` | cookies of this session |
 | `reset` | start over: no tabs, cookies, storage or mocks |
 | `close` | end the session |
+| `map <url>` | the addresses of a site, one a line, from its sitemaps and the links of that page |
+| `crawl <url>` | save every page of a site as Markdown, one file each |
 | `run <file\|->` | run commands from a file, one a line, in one process |
 | `mcp` | serve the same commands as MCP tools on standard input and output |
 | `help [command\|topic]` | more about a command, or about: targets, answers, unsupported, sessions |

@@ -4,11 +4,13 @@
 ///   {"crawl":url}                       the first line: where it began
 ///   {"found":url,"depth":n}             an address to visit
 ///   {"site":host}                       where the first page led; its sitemaps were read
+///   {"sitemap":url,"error":..}          a sitemap that can't be read
 ///   {"start":url}                       a visit began
 ///   {"page":url,"file":..,...}          it is saved
 ///   {"failed":url,"error":..}           it can't be had
 ///   {"skipped":url,"why":..}            it isn't wanted
 ///   {"crashed":true}                    the browser died; the visits under way are to blame
+///   {"renewed":true}                    the browser was started afresh to give its memory back
 ///   {"again":true}                      a new run: what failed gets another chance
 namespace plasma
 
@@ -35,6 +37,8 @@ struct Journal {
     /// Names of files, in lower case, since some disks don't tell them apart.
     files: Set<str> = Set.new()
     saved: u64 = 0
+    /// Sitemaps that couldn't be read, and why.
+    sitemaps: Vec<str> = []
 }
 
 fn Journal.add(mut j: Journal, url: str, depth: u64) -> Option<u64> {
@@ -59,7 +63,7 @@ fn read_journal(text: str) -> Journal {
     let open: Set<u64> = Set.new()
     for l in text.lines() {
         let v = std.json.Value.parse(l) catch { _ => continue }
-        for k in ["crawl", "site", "found", "start", "page", "failed", "skipped", "crashed", "again"] {
+        for k in ["crawl", "site", "found", "sitemap", "start", "page", "failed", "skipped", "crashed", "again"] {
             if v.get_view(k).is_none() { continue }
             let u = text_at(v, k)
             let at = j.by_key.lookup(page_key(u))
@@ -67,6 +71,7 @@ fn read_journal(text: str) -> Journal {
                 "crawl" => { j.start = u.clone() }
                 "site" => { j.site = u.clone() }
                 "found" => { let _ = j.add(u, if v.get_view("depth") is .Some(d) { std.num.parse_u64(d.encode()) ?? 0 } else { 0 }) }
+                "sitemap" => { j.sitemaps.push("$u: ${text_at(v, "error")}") }
                 "start" => { if at is .Some(i) { let _ = open.insert(i) } }
                 "page" => { if at is .Some(i) { let _ = open.remove(i) }; j.end(u, .Saved, ""); let _ = j.files.insert(std.text.ascii_lower_str(text_at(v, "file"))) }
                 "failed" => { if at is .Some(i) { let _ = open.remove(i) }; j.end(u, .Failed, text_at(v, "error")) }
@@ -119,6 +124,7 @@ fn Journal.report(j: Journal, folder: str) -> str {
     if other > 0 { out.push(", $other skipped") }
     if left > 0 { out.push(", $left found but not visited") }
     out.push("\n")
+    for x in j.sitemaps { out.push("the sitemap $x\n") }
     let n: u64 = 0
     for v in j.visits { if v.fate is .Failed { n += 1; if n <= 20 { out.push("failed ${v.url}: ${v.why}\n") } } }
     if n > 20 { out.push("(${n - 20} more: grep '\"failed\"' $folder/crawl.jsonl)\n") }

@@ -20,7 +20,7 @@ fn page_key(url: str) -> str {
 /// Addresses that by their ending are no pages.
 fn is_file(url: str) -> bool {
     let .Some(u) = net.url_parse(url) else { return true }
-    let path = std.text.ascii_lower_str(u.path.clone())
+    let path = std.text.ascii_lower_str(u.path)
     let last = path.split("/")
     let parts = last[last.len() - 1].split(".")
     if parts.len() < 2 { return false }
@@ -165,8 +165,9 @@ fn read_sitemap(text: str) -> (Vec<str>, bool) {
     (out, text.contains("<sitemapindex"))
 }
 
-/// Pages that the sitemaps of a site list, at most `most`: those robots.txt names, else `/sitemap.xml`.
-fn from_sitemaps(mut b: agent.driver.Browser, url: str, r: Robots, most: u64) -> Vec<str> needs { Io, js.Cpu } {
+/// Pages that the sitemaps of a site list, at most `most`: those robots.txt names, else `/sitemap.xml`. `troubles` gets
+/// a line for each sitemap that can't be read.
+fn from_sitemaps(mut b: agent.driver.Browser, url: str, r: Robots, most: u64, mut troubles: Vec<(str, str)>) -> Vec<str> needs { Io, js.Cpu } {
     let out: Vec<str> = []
     let .Some(u) = net.url_parse(url) else { return out }
     let todo = r.sitemaps.clone()
@@ -179,13 +180,19 @@ fn from_sitemaps(mut b: agent.driver.Browser, url: str, r: Robots, most: u64) ->
         k += 1
         if !seen.insert(next.clone()) { continue }
         let g = get(mut b, next)
-        if g.error.len() > 0 || g.status != 200 { continue }
-        if g.body.len() > 2 && g.body[0] == 0x1F && g.body[1] == 0x8B { g.body = std.compress.gzip.decompress(g.body, MOST_BYTES) catch { _ => continue } }
+        if g.error.len() > 0 { troubles.push((next, g.error.clone())); continue }
+        if g.status != 200 {
+            // Nobody said that there is one at the usual place.
+            if r.sitemaps.len() > 0 || k > 1 { troubles.push((next, "status ${g.status}")) }
+            continue
+        }
+        if g.body.len() > 2 && g.body[0] == 0x1F && g.body[1] == 0x8B { g.body = std.compress.gzip.decompress(g.body, MOST_BYTES) catch { _ => { troubles.push((next, "broken gzip data")); continue } } }
         let (list, index) = read_sitemap(std.text.from_utf8_lossy(g.body))
         for x in list {
             if index { todo.push(x.clone()) } else if site_of(x) == site && out.len() < most { out.push(x.clone()) }
         }
     }
+    if k < todo.len() && out.len() < most { troubles.push((todo[k].clone(), "only the first 200 sitemaps are read")) }
     out
 }
 
@@ -218,7 +225,8 @@ fn map_site(args: Vec<str>) -> Answer needs { std.sys.Host, js.Cpu } {
     for x in agent.markdown.links(b.tabs[0].rt.page) { if site_of(x.url) == site_of(here) && !is_file(x.url) { all.push(x.url.clone()) } }
     b.goto(0, "about:blank")
     let r = match robots_for(mut b, here) { .Ok(x) => x, .Err(_) => Robots {} }
-    if !l.opts.contains("no-sitemap") { for x in from_sitemaps(mut b, here, r, 200_000) { all.push(x.clone()) } }
+    let troubles: Vec<(str, str)> = []
+    if !l.opts.contains("no-sitemap") { for x in from_sitemaps(mut b, here, r, 200_000, mut troubles) { all.push(x.clone()) } }
     agent.driver.Browser.close(move b)
     let seen: Set<str> = Set.new()
     let out = std.bytes.Bytes.new()
@@ -230,6 +238,7 @@ fn map_site(args: Vec<str>) -> Answer needs { std.sys.Host, js.Cpu } {
         n += 1
         out.push_str("${x[..x.find("#") ?? x.len()]}\n")
     }
+    for (x, why) in troubles { out.push_str("(the sitemap $x can't be read: $why)\n") }
     if more > 0 { out.push_str("($more more: --limit ${n + more})\n") }
     Answer { text: out.to_str() ?? "" }
 }

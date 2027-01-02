@@ -143,6 +143,7 @@ fn kb_of(pid: u32) -> u64 needs { std.sys.Process } {
 // ---- The inner process
 
 /// A tab and the visit it is at.
+@derive(Copy)
 struct Slot { tab: u32, visit: Option<u64> = .None, doc: u32 = 0, began: u64 = 0 }
 
 struct Crawl {
@@ -218,7 +219,7 @@ fn Crawl.run(mut c: Crawl) -> u8 needs { std.sys.Host, js.Cpu } {
         let busy: u64 = 0
         for s in c.slots { if s.visit.is_some() { busy += 1 } }
         if !renew && std.perf.rss_bytes() is .Some(n) && n > RENEW_BYTES { renew = true }
-        if renew && busy == 0 { return RENEW }
+        if renew && busy == 0 { c.note("{\"renewed\":true}"); return RENEW }
         if !renew { busy += c.begin(busy) }
         if busy == 0 && !c.more() { return DONE }
         // The outer process is gone.
@@ -347,7 +348,9 @@ fn Crawl.settle_site(mut c: Crawl, url: str) -> bool needs { Io, js.Cpu } {
     if c.plan.sitemap {
         // More than the limit, since some will fail or lead to others.
         let most = c.plan.limit.saturating_mul(2).saturating_add(100)
-        for x in from_sitemaps(mut c.b, url, c.robots, most) { c.find(x, 1) }
+        let troubles: Vec<(str, str)> = []
+        for x in from_sitemaps(mut c.b, url, c.robots, most, mut troubles) { c.find(x, 1) }
+        for (x, why) in troubles { c.note("{\"sitemap\":${json_str(x)},\"error\":${json_str(why)}}") }
     }
     true
 }
