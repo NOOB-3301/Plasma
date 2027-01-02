@@ -13,6 +13,7 @@ fn install_cssom_hooks(mut rt: js.Rt) {
     rt.hook_host(TAG_RULES, js.HostHooks { own: rules_own, set: no_set, delete: no_delete, keys: none_keys })
     rt.hook_host(TAG_SHEETS, js.HostHooks { own: sheets_own, set: no_set, delete: no_delete, keys: none_keys })
     rt.hook_host(TAG_OTHER_WINDOW, js.HostHooks { own: other_own, set: other_set, delete: none_delete, keys: none_keys })
+    rt.hook_host(TAG_OTHER_LOCATION, js.HostHooks { own: far_location_own, set: far_location_set, delete: none_delete, keys: none_keys })
 }
 
 fn el_style(mut rt: js.Rt, a: js.Args) -> u64 {

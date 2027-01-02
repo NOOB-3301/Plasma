@@ -1,0 +1,254 @@
+/// Embedded frames. Each is a tab with an engine of its own that belongs to an element of another tab; it stays in
+/// `Browser.tabs` after that one, and moves on with all the others.
+namespace agent.driver
+
+/// What a frame's element and the document around it decide about the document inside.
+struct FrameFacts { framed: bool = false, creator: str = "", referrer: str = "", name: str = "", opaque: bool = false, scripts_off: bool = false, w: f32 = 300.0, h: f32 = 150.0 }
+
+const MOST_FRAMES_DEEP: u64 = 10
+
+fn Browser.frame_at(b: Browser, parent: u32, node: u32) -> Option<u64> {
+    for j in 0..b.tabs.len() { if b.tabs[j].parent == parent && b.tabs[j].owner == node && !b.tabs[j].closed { return .Some(j) } }
+    .None
+}
+/// The tab that tab `i` is a part of, itself when it is no frame.
+pub fn Browser.top_of(b: Browser, i: u64) -> u64 {
+    let at = i
+    while b.tabs[at].parent != 0 { let .Some(up) = b.index_of(b.tabs[at].parent) else { return at }; at = up }
+    at
+}
+/// The open frames in tab `i`, and those in them, each after the one around it.
+pub fn Browser.frames_in(b: Browser, i: u64) -> Vec<u64> {
+    let ids: Vec<u32> = [b.tabs[i].id]
+    let out: Vec<u64> = []
+    // A frame is always made after the tab around it, and the list keeps that order.
+    for j in 0..b.tabs.len() { if b.tabs[j].parent != 0 && !b.tabs[j].closed && ids.contains(b.tabs[j].parent) { ids.push(b.tabs[j].id); out.push(j) } }
+    out
+}
+
+/// The origin and a slash for another site, as browsers give it.
+fn short_referrer(from: str, to: str) -> str {
+    let o = origin_of(from)
+    if o == "null" { "" } else if o == origin_of(to) { from.split("#")[0].clone() } else { "$o/" }
+}
+
+fn Browser.frame_facts(b: Browser, i: u64, url: str) -> FrameFacts {
+    if b.tabs[i].parent == 0 { return FrameFacts {} }
+    let .Some(up) = b.index_of(b.tabs[i].parent) else { return FrameFacts { framed: true } }
+    let p: view page.Page = b.tabs[up].rt.page
+    let n = b.tabs[i].owner
+    let f = FrameFacts { framed: true, creator: if url.starts_with("about:") { p.source() } else { "" }, referrer: short_referrer(p.source(), url), name: p.doc.attr_or_empty(n, dom.names.NAME).to_owned(), opaque: p.opaque, w: b.tabs[i].rt.page.env.width, h: b.tabs[i].rt.page.env.height }
+    if p.doc.attr(n, dom.names.SANDBOX) is .Some(v) {
+        let words = std.text.lower(v).split(" ")
+        if !words.contains("allow-same-origin") { f.opaque = true }
+        if !words.contains("allow-scripts") { f.scripts_off = true }
+    }
+    f
+}
+fn FrameFacts.wear(f: FrameFacts, mut rt: js.Rt) {
+    if !f.framed { return }
+    rt.page.creator = f.creator.clone()
+    rt.page.opaque = f.opaque
+    rt.page.scripts_off = f.scripts_off
+    rt.page.env.width = f.w
+    rt.page.env.height = f.h
+    web.set_window_name(mut rt, f.name)
+}
+
+/// Makes the frame for element `n` of tab `i`, or sends the one it has to another address.
+fn Browser.open_frame(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } {
+    if !b.tabs[i].rt.page.doc.is_html(n, dom.names.IFRAME) || !b.tabs[i].rt.page.doc.is_connected(n) { return }
+    let id = b.tabs[i].id
+    let j = b.tabs.len()
+    let new = true
+    if b.frame_at(id, n) is .Some(k) { j = k; new = false }
+    if new {
+        let context = b.tabs[i].context
+        let _ = b.new_tab(context, 0)
+        b.tabs[j].parent = id
+        b.tabs[j].owner = n
+        b.tabs[j].rt.page.env.width = 300.0
+        b.tabs[j].rt.page.env.height = 150.0
+        let f = b.frame_facts(j, "about:blank")
+        f.wear(mut b.tabs[j].rt)
+        b.tabs[j].name = f.name.clone()
+        let k = b.tabs[j].id
+        web.frame_opened(mut b.tabs[i].rt, n, k)
+        b.share_family(i)
+    }
+    let d: view dom.Doc = b.tabs[i].rt.page.doc
+    b.tabs[j].lazy = std.text.lower(d.attr_or_empty(n, dom.names.LOADING)) == "lazy"
+    if d.attr(n, dom.names.SRCDOC) is .Some(v) {
+        let text = v.to_owned()
+        if b.tabs[j].nav is .Some(old) { b.net.cancel(old.req); let _ = b.take_req(old.req) }
+        b.commit(j, "about:srcdoc", true, .None)
+        b.tabs[j].status = 200
+        b.tabs[j].ctype = "text/html; charset=utf-8"
+        b.begin(j)
+        b.feed(j, std.bytes.of_str(text))
+        b.end_document(j)
+        return
+    }
+    let src = d.attr_or_empty(n, dom.names.SRC).trim()
+    let url = if src.is_empty() { "about:blank" } else { b.tabs[i].rt.page.resolve(src) ?? "about:blank" }
+    if url.starts_with("javascript:") { url = "about:blank" }
+    // A page inside itself would go on for ever.
+    let deep: u64 = 0
+    let at = i
+    while true {
+        deep += 1
+        if url.split("#")[0] == b.tabs[at].rt.page.url.split("#")[0] || deep > MOST_FRAMES_DEEP { url = "about:blank"; break }
+        let .Some(up) = b.index_of(b.tabs[at].parent) else { break }
+        at = up
+    }
+    if new && url == "about:blank" { b.tabs[j].told_owner = false; return }
+    let r = b.tabs[i].rt.page.request(url, .Frame)
+    b.navigate(j, move r, true, .None)
+}
+
+/// Closes a frame and those in it. Its place in the list stays until `drop_closed`, its memory goes now.
+fn Browser.close_frame(mut b: Browser, j: u64) needs { Io, js.Cpu } {
+    if b.tabs[j].closed { return }
+    if b.tabs[j].doc > 0 { web.on_unload(mut b.tabs[j].rt) }
+    b.close_frames(j)
+    b.keep_storage(j)
+    if b.tabs[j].nav.take() is .Some(n) { b.net.cancel(n.req); let _ = b.take_req(n.req) }
+    b.cancel_requests(j)
+    if b.trees_in == b.tabs[j].id { b.take_trees() }
+    b.tabs[j].rt = js.Rt.new_in(page.Page.new("about:blank"), js.Blocks {})
+    b.tabs[j].images.clear()
+    b.tabs[j].pictures.clear()
+    b.tabs[j].told_owner = true
+    b.tabs[j].closed = true
+}
+fn Browser.close_frames(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    let id = b.tabs[i].id
+    for j in 0..b.tabs.len() { if b.tabs[j].parent == id && !b.tabs[j].closed { b.close_frame(j) } }
+}
+
+/// Tells every window of the page tab `i` is in which others there are.
+fn Browser.share_family(mut b: Browser, i: u64) {
+    let top = b.top_of(i)
+    let all = b.frames_in(top)
+    all.insert(0, top) catch { _ => {} }
+    let list: Vec<(u32, u32, str, str)> = []
+    for k in all { list.push((b.tabs[k].id, b.tabs[k].parent, b.tabs[k].name.clone(), b.tabs[k].rt.page.origin())) }
+    for k in all {
+        let id = b.tabs[k].id
+        web.set_family(mut b.tabs[k].rt, id, [page.Relative { id: a, parent: p, name: n.clone(), origin: o.clone() } for (a, p, n, o) in list])
+    }
+}
+
+/// Load events for the elements around frames, and the size those give them.
+fn Browser.mind_frames(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    let id = b.tabs[i].id
+    let any = false
+    for j in 0..b.tabs.len() {
+        if b.tabs[j].parent != id || b.tabs[j].closed { continue }
+        any = true
+        if b.tabs[j].told_owner { continue }
+        b.tabs[j].told_owner = true
+        let n = b.tabs[j].owner
+        fire_node(mut b.tabs[i].rt, n, "load")
+        b.after_script(i)
+        if b.tabs[i].rt.over { return }
+    }
+    if !any || !b.tabs[i].parsed || b.tabs[i].styles_due > 0 { return }
+    b.tabs[i].rt.page.refresh()
+    for j in 0..b.tabs.len() {
+        if b.tabs[j].parent != id || b.tabs[j].closed { continue }
+        let r = content_rect(mut b.tabs[i].rt.page, b.tabs[j].owner)
+        if r.w == b.tabs[j].rt.page.env.width && r.h == b.tabs[j].rt.page.env.height { continue }
+        b.tabs[j].rt.page.env.width = r.w
+        b.tabs[j].rt.page.env.height = r.h
+        viewport_changed(mut b.tabs[j].rt)
+        b.after_script(j)
+    }
+}
+/// Where the inside of a replaced element is, counted from the top left of what shows.
+fn content_rect(mut p: page.Page, n: u32) -> layout.Rect {
+    let k = p.tree.box_of(n)
+    if k == 0 { return layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let r = p.rect_of(n)
+    let x = p.tree.b[k]
+    layout.Rect { x: r.x + x.b.l + x.p.l, y: r.y + x.b.t + x.p.t, w: layout.fmax(x.w - x.bph(), 0.0), h: layout.fmax(x.h - x.bpv(), 0.0) }
+}
+
+fn Browser.window_at(b: Browser, i: u64, to: u32, node: u32) -> Option<u64> {
+    let j = if to != 0 { b.index_of(to) } else { b.frame_at(b.tabs[i].id, node) }
+    if j is .Some(k) { if b.tabs[k].closed { return .None } }
+    j
+}
+fn Browser.complain(mut b: Browser, i: u64, text: str) { b.tabs[i].rt.page.console.push(page.ConsoleLine { level: .Error, text: text.clone(), url: b.tabs[i].rt.page.url.clone() }) }
+
+fn Browser.post(mut b: Browser, i: u64, to: u32, node: u32, bytes: Vec<u8>, want: str) needs { Io, js.Cpu } {
+    let .Some(j) = b.window_at(i, to, node) else { return }
+    let has = b.tabs[j].rt.page.origin()
+    if want != "*" && want != has { b.complain(i, "Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('$want') does not match the recipient window's origin ('$has')."); return }
+    let from = b.tabs[i].rt.page.origin()
+    let id = b.tabs[i].id
+    web.on_message(mut b.tabs[j].rt, bytes, from, id)
+}
+
+/// A frame may send the whole page elsewhere only when it is of the page's origin or a user acted in it.
+fn Browser.navigate_other(mut b: Browser, i: u64, to: u32, node: u32, move r: net.Request, replace: bool) needs { Io, js.Cpu } {
+    let .Some(j) = b.window_at(i, to, node) else { return }
+    let inside = false
+    let at = j
+    while b.tabs[at].parent != 0 { if b.tabs[at].parent == b.tabs[i].id { inside = true }; let .Some(up) = b.index_of(b.tabs[at].parent) else { break }; at = up }
+    let mine = b.tabs[i].rt.page.origin()
+    let near = mine != "null" && mine == b.tabs[j].rt.page.origin()
+    let freed = b.tabs[j].parent == 0 && b.tabs[i].rt.page.acted && !b.tabs[i].rt.page.opaque
+    if !inside && !near && !freed { b.complain(i, "Unsafe attempt to initiate navigation for frame with URL '${b.tabs[j].rt.page.url}' from frame with URL '${b.tabs[i].rt.page.url}'."); return }
+    b.navigate(j, move r, replace, .None)
+}
+
+/// Why the answer `head` may not be shown in frame `i`, or `""`.
+fn Browser.frame_refused(b: Browser, i: u64, head: net.Head) -> str {
+    if b.tabs[i].parent == 0 { return "" }
+    let around: Vec<str> = []
+    let at = i
+    while b.tabs[at].parent != 0 { let .Some(up) = b.index_of(b.tabs[at].parent) else { break }; at = up; around.push(b.tabs[at].rt.page.origin()) }
+    let own = origin_of(head.url)
+    let ruled = false
+    for policy in head.headers.all("content-security-policy") {
+        for list in policy.split(",") { for part in list.split(";") {
+            let words = [w.clone() for w in std.text.lower(part.trim()).split(" ") if w.len() > 0]
+            if words.len() == 0 || words[0] != "frame-ancestors" { continue }
+            ruled = true
+            for o in around {
+                let ok = false
+                for k in 1..words.len() { if source_allows(words[k], o, own) { ok = true } }
+                if !ok { return "${head.url} does not allow $o to embed it (frame-ancestors)" }
+            }
+        } }
+    }
+    if ruled { return "" }
+    let x = std.text.lower(head.headers.get_or("x-frame-options", "").trim())
+    if x == "deny" { return "${head.url} does not allow being embedded (X-Frame-Options)" }
+    if x == "sameorigin" { for o in around { if o != own { return "${head.url} does not allow $o to embed it (X-Frame-Options)" } } }
+    ""
+}
+/// Whether one word of a `frame-ancestors` list covers origin `o`.
+fn source_allows(word: str, o: str, own: str) -> bool {
+    if word == "*" { return o.starts_with("http") }
+    if word == "'self'" { return o == own && o != "null" }
+    if word.ends_with(":") { return o.starts_with("$word//") }
+    let .Some(u) = net.url_parse(o) else { return false }
+    let w = word.clone()
+    let scheme_end = w.find("://") ?? w.len()
+    if scheme_end < w.len() {
+        let k = scheme_end
+        // `http:` covers its secure form as well.
+        if !(u.scheme == w[..k] || w[..k] == "http" && u.scheme == "https") { return false }
+        w = w[k + 3..].clone()
+    } else if !(o.starts_with("https:") || own.starts_with("http:")) { return false }
+    w = w.split("/")[0].clone()
+    let port = ""
+    let k = w.find(":") ?? w.len()
+    if k < w.len() { port = w[k + 1..].clone(); w = w[..k].clone() }
+    let has = net.url_get(u, .Port)
+    if port != "*" && port != has && !(has.is_empty() && port == (if u.scheme == "https" { "443" } else { "80" })) { return false }
+    let host = net.url_get(u, .Hostname)
+    if w.starts_with("*.") { host.ends_with(w[1..]) } else { host == w }
+}

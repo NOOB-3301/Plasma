@@ -295,8 +295,10 @@ fn follow_link(mut rt: js.Rt, n: u32, e: u64) {
     if to.starts_with("mailto:") || to.starts_with("tel:") { return }
     let r: net.Request = rt.page.request(to.clone(), .Document)
     if rt.page.doc.attr_named(n, "download") is .Some(v) { let name: str = v.to_owned(); r.mode = .NoCors; rt.page.out.push(.Download { req: move r, name, bytes: .None }); return }
+    let other: u32 = window_named(rt, rt.page.doc.attr_or_empty(n, dom.names.TARGET).to_owned())
     let target: str = std.text.ascii_lower_str(rt.page.doc.attr_or_empty(n, dom.names.TARGET).to_owned())
     let keys: bool = get_field(rt, e, "ctrlKey") == TRUE || get_field(rt, e, "metaKey") == TRUE || get_field(rt, e, "button") == js.int(1)
+    if !keys && other != 0 { rt.page.out.push(.NavigateOther { to: other, node: 0, req: move r, replace: false }); return }
     if keys || target != "" && target != "_self" && target != "_top" && target != "_parent" {
         let rel: str = std.text.ascii_lower_str(rt.page.doc.attr_or_empty(n, dom.names.REL).to_owned())
         rt.page.out.push(.OpenTab { req: move r, name: if target == "_blank" { "" } else { target }, opener: rel.contains("opener") && !rel.contains("noopener") })
@@ -391,6 +393,7 @@ fn button_bit(button: u32) -> u32 { match button { 0 => 1, 1 => 4, 2 => 2, 3 => 
 
 /// Presses a button (0 left, 1 middle, 2 right) where the pointer is. `count` is 2 for the second press of a double click.
 pub fn mouse_down(mut rt: js.Rt, button: u32, mods: u32, count: u32) needs { js.Cpu } {
+    rt.page.acted = true
     let x: f64 = rt.page.web.mouse_x
     let y: f64 = rt.page.web.mouse_y
     let n: u32 = element_at(mut rt, x, y)
@@ -508,6 +511,7 @@ pub fn mouse_wheel(mut rt: js.Rt, dx: f64, dy: f64, mods: u32) needs { js.Cpu } 
 /// Presses a key: `keydown` at the focused element, then what the key does. `key` is `a`, `Enter`, `ArrowLeft` and so
 /// on. Returns false when a listener prevented it.
 pub fn key_down(mut rt: js.Rt, key: str, code: str, mods: u32, repeat: bool) -> bool needs { js.Cpu } {
+    rt.page.acted = true
     let n: u32 = key_target(rt)
     if !key_event(mut rt, n, "keydown", key, code, mods, repeat) { return false }
     let plain_mods: bool = mods & (MOD_CTRL | MOD_META | MOD_ALT) == 0

@@ -17,8 +17,7 @@ fn canvas_context(mut rt: js.Rt, a: js.Args) -> u64 { let .Some(s) = rt.to_text(
 fn canvas_data(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("canvas toDataURL"); rt.str("data:,") }
 fn canvas_blob(mut rt: js.Rt, a: js.Args) -> u64 { rt.page.unsupported("canvas toBlob"); let f: u64 = rt.arg(a, 0); if rt.is_callable(f) { rt.queue_call(f, NULL) }; UNDEF }
 
-fn iframe_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "contentWindow", f: frame_missing, kind: G }, .{ name: "contentDocument", f: frame_missing, kind: G }]) }
-fn frame_missing(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; rt.page.unsupported("iframe"); NULL }
+fn iframe_init(mut rt: js.Rt, c: u64, p: u64) { reflect_init(mut rt, c, p); rt.members(p, [.{ name: "contentWindow", f: content_window, kind: G }, .{ name: "contentDocument", f: content_document, kind: G }]) }
 
 /// Nothing plays: `play()` is refused, everything else answers like an element without a source.
 fn media_init(mut rt: js.Rt, c: u64, p: u64) {

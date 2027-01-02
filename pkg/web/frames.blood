@@ -1,0 +1,213 @@
+/// Other windows as this one sees them: embedded frames, the window around this one, and messages between them.
+///
+/// Every document has an engine of its own, so the object that stands for another window knows only which one it is
+/// (payload: place in `page.web.windows` + 1). Messages cross as bytes. What only windows of one origin may do with
+/// each other, reaching into the other's document and globals, isn't there and is reported.
+namespace web
+
+fn frame_changed(mut rt: js.Rt, n: u32, e: dom.Event) {
+    match e.kind {
+        .Connected => { let _: u64 = window_by(mut rt, 0, n); rt.page.out.push(.Frame { node: n }) }
+        .Disconnected => {
+            for i in 0..rt.page.web.windows.len() {
+                let w: view page.OtherWindow = rt.page.web.windows[i]
+                if w.node != n || w.closed { continue }
+                let h: u32 = w.object
+                rt.page.web.windows[i].closed = true
+                rt.release(h)
+            }
+            rt.page.out.push(.FrameGone { node: n })
+        }
+        .Attribute => { if (e.name == dom.names.SRC || e.name == dom.names.SRCDOC) && rt.page.doc.is_connected(n) { rt.page.out.push(.Frame { node: n }) } }
+        _ => {}
+    }
+}
+
+/// The frames of this document in tree order.
+fn frame_nodes(rt: js.Rt) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in rt.page.web.windows { if w.node != 0 && !w.closed { out.push(w.node) } }
+    if out.len() > 1 { out.sort_by { a, b => if a == b { Ordering.Equal } else if rt.page.doc.is_before(a, b) { Ordering.Less } else { Ordering.Greater } } }
+    out
+}
+
+/// The one object for window `id`, or for the one in element `node`.
+fn window_by(mut rt: js.Rt, id: u32, node: u32) -> u64 {
+    if id != 0 && id == rt.page.window { return window_of(rt) }
+    for w in rt.page.web.windows { if !w.closed && (node != 0 && w.node == node || id != 0 && w.id == id) { return rt.held_value(w.object) } }
+    let v: u64 = rt.new_host(W_WINDOW, TAG_OTHER_WINDOW, rt.page.web.windows.len().to_u32() + 1)
+    let object: u32 = rt.persist(v)
+    rt.page.web.windows.push(page.OtherWindow { id, node, gen: if node == 0 { 0 } else { rt.page.doc.nodes[node].gen }, object })
+    v
+}
+
+/// The window a `target` names, 0 for this one or none.
+fn window_named(rt: js.Rt, name: str) -> u32 {
+    if name == "" || rt.page.family.len() == 0 { return 0 }
+    let low: str = std.text.ascii_lower_str(name)
+    let to: u32 = if low == "_top" { rt.page.family[0].id } else if low == "_parent" { parent_of(rt, rt.page.window) } else { 0 }
+    if to == 0 && !name.starts_with("_") { for r in rt.page.family { if r.name == name { to = r.id; break } } }
+    if to == rt.page.window { 0 } else { to }
+}
+/// The window around `id`; the outermost one is its own parent.
+fn parent_of(rt: js.Rt, id: u32) -> u32 { for r in rt.page.family { if r.id == id { return if r.parent == 0 { id } else { r.parent } } }; rt.page.window }
+
+// ---- What the driver tells
+
+/// The frame in element `node` is window `id` from now on.
+pub fn frame_opened(mut rt: js.Rt, node: u32, id: u32) {
+    let _: u64 = window_by(mut rt, 0, node)
+    for w in mut rt.page.web.windows { if w.node == node && !w.closed { w.id = id } }
+}
+/// Which windows there are around this one, itself included.
+pub fn set_family(mut rt: js.Rt, window: u32, move family: Vec<page.Relative>) {
+    rt.page.window = window
+    rt.page.family = move family
+    let up: u32 = parent_of(rt, window)
+    if up == window { return }
+    let g: u64 = rt.global
+    let p: u64 = window_by(mut rt, up, 0)
+    let t: u64 = window_by(mut rt, rt.page.family[0].id, 0)
+    let pk: u32 = rt.atom("parent")
+    rt.def(g, pk, p, js.WEC)
+    let tk: u32 = rt.atom("top")
+    rt.def(g, tk, t, js.E)
+}
+pub fn set_window_name(mut rt: js.Rt, name: str) { let v: u64 = rt.str(name); rt.def(rt.global, js.A_name, v, js.WEC) }
+
+/// A message from window `source`, a page of `origin`.
+pub fn on_message(mut rt: js.Rt, bytes: Vec<u8>, origin: str, source: u32) {
+    let mark: u64 = rt.root_mark()
+    let v: u64 = if bytes.len() == 0 { UNDEF } else { unpack(mut rt, bytes) }
+    rt.root(v)
+    let ports: u64 = rt.new_array([])
+    let e: u64 = message_event(mut rt, v, ports, origin)
+    let w: u64 = window_by(mut rt, source, 0)
+    set_slot(mut rt, e, SLOT_FIELDS + 3, w)
+    dispatch_later(mut rt, window_of(rt), e)
+    rt.unroot_to(mark)
+}
+
+// ---- The object for another window
+
+fn content_window(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if rt.page.doc.is_connected(n) { window_by(mut rt, 0, n) } else { NULL }
+}
+fn content_document(mut rt: js.Rt, a: js.Args) -> u64 {
+    let n: u32 = this_elem(mut rt, a)
+    if n == 0 { return EXC }
+    if !rt.page.doc.is_connected(n) { return NULL }
+    let v: u64 = window_by(mut rt, 0, n)
+    if is_near(rt, rt.page.web.windows[rt.host_payload(v) - 1].id) { rt.page.unsupported("iframe.contentDocument") }
+    NULL
+}
+
+/// Whether window `id` is of this one's origin. One without a number still has its first, empty document.
+fn is_near(rt: js.Rt, id: u32) -> bool {
+    if id == 0 { return true }
+    for r in rt.page.family { if r.id == id { return r.origin != "null" && r.origin == rt.page.origin() } }
+    false
+}
+fn no_entry(mut rt: js.Rt, name: str) -> u64 {
+    let o: str = rt.page.origin()
+    throw_dom(mut rt, "SecurityError", "Failed to read a named property '$name' from 'Window': Blocked a frame with origin \"$o\" from accessing a cross-origin frame.")
+}
+
+fn framed_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if rt.is_symbol_key(k) { return js.Desc {} }
+    let me: u64 = js.OBJ0 | o
+    let at: u64 = rt.host_payload(me).to_u64() - 1
+    let id: u32 = rt.page.web.windows[at].id
+    let closed: bool = rt.page.web.windows[at].closed
+    let kids: Vec<u32> = []
+    if !closed && id != 0 { for r in rt.page.family { if r.parent == id { kids.push(r.id) } } }
+    if js.is_index(k) {
+        let i: u64 = js.index_of(k)
+        let v: u64 = if i < kids.len() { window_by(mut rt, kids[i], 0) } else { UNDEF }
+        return js.data_desc(v, js.E | js.C)
+    }
+    let n: str = rt.key_text(k)
+    let v: u64 = match n {
+        "window" | "self" | "frames" => me
+        "parent" => if closed { NULL } else if id == 0 { window_of(rt) } else { let up: u32 = parent_of(rt, id); window_by(mut rt, up, 0) }
+        "top" => if closed { NULL } else if rt.page.family.len() == 0 { window_of(rt) } else { let top: u32 = rt.page.family[0].id; window_by(mut rt, top, 0) }
+        "length" => js.uint(kids.len()), "closed" => js.bool(closed), "opener" => NULL, "then" => UNDEF
+        "postMessage" => rt.closure("postMessage", 1, far_post, me, UNDEF)
+        "focus" | "blur" | "close" => rt.closure(n, 0, give_undef, UNDEF, UNDEF)
+        "location" => rt.new_host(W_LOCATION, TAG_OTHER_LOCATION, at.to_u32() + 1)
+        _ => {
+            for r in rt.page.family { if r.parent == id && id != 0 && r.name == n { let w: u64 = window_by(mut rt, r.id, 0); return js.data_desc(w, js.E | js.C) } }
+            if closed { UNDEF } else if is_near(rt, id) { rt.page.unsupported("'$n' of a frame of the same origin"); UNDEF } else { no_entry(mut rt, n) }
+        }
+    }
+    if v == EXC { js.Desc { exc: true } } else { js.data_desc(v, js.E | js.C) }
+}
+fn framed_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
+    let n: str = rt.key_text(k)
+    let at: u64 = rt.host_payload(js.OBJ0 | o).to_u64() - 1
+    if n == "location" { return go_far(mut rt, at, v, false) }
+    if !is_near(rt, rt.page.web.windows[at].id) { return no_entry(mut rt, n) }
+    rt.page.unsupported("setting '$n' of a frame of the same origin")
+    TRUE
+}
+
+/// Sends window `at` to an address. TRUE, or EXC after throwing.
+fn go_far(mut rt: js.Rt, at: u64, v: u64, replace: bool) -> u64 {
+    let .Some(s) = rt.to_text(v) else { return EXC }
+    let .Some(to) = rt.page.resolve(s) else { return throw_dom(mut rt, "SyntaxError", "Failed to set the 'href' property on 'Location': '$s' is not a valid URL.") }
+    if rt.page.web.windows[at].closed { return TRUE }
+    if to.starts_with("javascript:") { rt.page.unsupported("a javascript: address in another window"); return TRUE }
+    let r: net.Request = rt.page.request(to, .Document)
+    rt.page.out.push(.NavigateOther { to: rt.page.web.windows[at].id, node: rt.page.web.windows[at].node, req: move r, replace })
+    TRUE
+}
+fn far_location_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
+    if rt.is_symbol_key(k) || js.is_index(k) { return js.Desc {} }
+    let me: u64 = js.OBJ0 | o
+    let n: str = rt.key_text(k)
+    match n {
+        "replace" | "assign" => { let f: u64 = rt.closure(n, 1, far_go, me, js.bool(n == "replace")); return js.data_desc(f, js.E | js.C) }
+        "then" => return js.data_desc(UNDEF, js.C)
+        _ => {}
+    }
+    if is_near(rt, rt.page.web.windows[rt.host_payload(me) - 1].id) { rt.page.unsupported("location.$n of a frame of the same origin"); return js.data_desc(UNDEF, js.C) }
+    let _: u64 = no_entry(mut rt, n)
+    js.Desc { exc: true }
+}
+fn far_location_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 {
+    let n: str = rt.key_text(k)
+    let at: u64 = rt.host_payload(js.OBJ0 | o).to_u64() - 1
+    if n == "href" { return go_far(mut rt, at, v, false) }
+    if !is_near(rt, rt.page.web.windows[at].id) { return no_entry(mut rt, n) }
+    rt.page.unsupported("setting location.$n of a frame of the same origin")
+    TRUE
+}
+fn far_go(mut rt: js.Rt, a: js.Args) -> u64 {
+    let at: u64 = rt.host_payload(rt.data(a, 0)).to_u64() - 1
+    let replace: bool = rt.data(a, 1) == TRUE
+    if go_far(mut rt, at, rt.arg(a, 0), replace) == EXC { EXC } else { UNDEF }
+}
+
+fn far_post(mut rt: js.Rt, a: js.Args) -> u64 {
+    if !rt.need_args(a, 1, "postMessage' on 'Window") { return EXC }
+    let at: u64 = rt.host_payload(rt.data(a, 0)).to_u64() - 1
+    let want: str = "/"
+    let o: u64 = rt.arg(a, 1)
+    let named: u64 = if js.is_obj(o) { rt.get_named(o, "targetOrigin") } else { o }
+    if named == EXC { return EXC }
+    if named != UNDEF { let .Some(s) = rt.to_text(named) else { return EXC }; want = s }
+    if want == "/" { want = rt.page.origin() } else if want != "*" {
+        let origin: str = url_part(want, .Origin)
+        if origin == "" { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'postMessage' on 'Window': Invalid target origin '$want' in a call to 'postMessage'.") }
+        want = origin
+    }
+    let ports: u64 = ports_of(mut rt, if a.n > 2 { rt.arg(a, 2) } else if js.is_obj(o) { o } else { UNDEF })
+    if ports == EXC { return EXC }
+    if rt.array_len(js.ref_of(ports)) > 0 { rt.page.unsupported("a MessagePort sent to another window") }
+    let .Some(bytes) = pack(mut rt, rt.arg(a, 0)) else { return EXC }
+    if rt.page.web.windows[at].closed { return UNDEF }
+    rt.page.out.push(.Post { to: rt.page.web.windows[at].id, node: rt.page.web.windows[at].node, bytes, want })
+    UNDEF
+}

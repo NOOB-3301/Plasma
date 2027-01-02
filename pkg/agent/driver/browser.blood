@@ -92,6 +92,11 @@ pub struct Tab {
     pub rt: js.Rt
     pub context: u32 = 0
     pub opener: u32 = 0
+    /// For an embedded frame: the tab it is in and the element there. 0 = a tab of its own.
+    pub parent: u32 = 0
+    pub owner: u32 = 0
+    told_owner: bool = true          // the element's `load` event for this document was fired
+    lazy: bool = false               // doesn't hold up the page around it
     /// Counts documents; answers for an earlier one are dropped.
     pub doc: u32 = 0
     /// Why the last navigation showed no page, `""` when it did.
@@ -288,6 +293,7 @@ pub fn Browser.turn(mut b: Browser, wait_ms: u64) needs { Io, js.Cpu } {
 
 /// Everything a tab can do right now without waiting.
 fn Browser.work(mut b: Browser, i: u64) needs { Io, js.Cpu } {
+    if b.tabs[i].closed { return }
     if b.tabs[i].rt.over || !b.tabs[i].rt.fits() { b.stop_page(i); return }
     if b.has_due(i) { b.lend_trees(i) }
     if !b.tabs[i].rt.stopped { b.tabs[i].rt.max_steps = b.tabs[i].rt.steps + b.settings.script_ms / 4 }
@@ -295,6 +301,7 @@ fn Browser.work(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     b.after_script(i)
     if b.tabs[i].rt.over { b.stop_page(i); return }
     b.load_fonts(i)
+    b.mind_frames(i)
 }
 
 /// Web fonts that text on the page turned out to need.
@@ -329,6 +336,7 @@ fn soonest(rt: js.Rt) -> f64 { if web.next_due(rt) is .Some(t) { t - rt.page.now
 fn Browser.busy_with(b: Browser, i: u64, frames: u64) -> str {
     let t = b.tabs[i]
     if t.nav is .Some(n) { return "a navigation to ${n.url}" }
+    if !t.told_owner { return "a frame's load event" }
     if !t.loaded { 
         for s in t.scripts { if !s.done && s.source.is_none() && s.url.len() > 0 { return "the script ${s.url}" } }
         return "the page to load"
@@ -386,6 +394,7 @@ fn Browser.skip_ahead(mut b: Browser, most: f64) -> f64 needs { Io, js.Cpu } {
     if b.reqs.len() > 0 { return 0.0 }
     let left = std.f64.INFINITY
     for t in b.tabs {
+        if t.closed { continue }
         if t.nav.is_some() || !t.loaded || t.rt.page.frames.len() > 0 || t.rt.page.clock.held_at.is_some() || t.rt.page.clock.ahead_ms > AHEAD_MS { return 0.0 }
         if b.views.get_view(t.context) is .Some(v) { if v.clock.is_some() { return 0.0 } }
         left = std.num.min(left, soonest(t.rt))
@@ -423,6 +432,7 @@ pub fn Browser.trim_trees(mut b: Browser) { b.take_trees(); b.trees.trim(2_000_0
 
 /// Drops closed tabs; the one before takes over.
 pub fn Browser.drop_closed(mut b: Browser) needs { Io, js.Cpu } {
+    for i in 0..b.tabs.len() { if b.tabs[i].closed { b.close_frames(i) } }
     let i: u64 = 0
     while i < b.tabs.len() {
         if !b.tabs[i].closed { i += 1; continue }
@@ -434,6 +444,7 @@ pub fn Browser.drop_closed(mut b: Browser) needs { Io, js.Cpu } {
         if b.at >= i && b.at > 0 { b.at -= 1 }
     }
     if b.tabs.len() == 0 { b.new_tab(0, 0); b.at = 0 }
+    b.at = b.top_of(b.at)
 }
 
 fn Browser.index_of(b: Browser, tab: u32) -> Option<u64> {

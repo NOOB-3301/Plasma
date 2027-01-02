@@ -413,10 +413,10 @@ pub fn add_browser_headers(mut h: Headers, r: Request, to: std.url.Url, site_cha
         h.set_default("sec-ch-ua-mobile", "?0")
         h.set_default("sec-ch-ua-platform", if std.os.target() is .MacOs { "\"macOS\"" } else { "\"Linux\"" })
     }
-    if r.dest is .Document { h.set_default("Upgrade-Insecure-Requests", "1") }
+    if r.dest is .Document | .Frame { h.set_default("Upgrade-Insecure-Requests", "1") }
     h.set_default("User-Agent", ua)
     h.set_default("Accept", match r.dest {
-        .Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        .Document | .Frame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
         .Style => "text/css,*/*;q=0.1"
         .Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         .EventSource => "text/event-stream"
@@ -429,7 +429,7 @@ pub fn add_browser_headers(mut h: Headers, r: Request, to: std.url.Url, site_cha
         })
         if r.dest is .Document { h.set("Sec-Fetch-User", "?1") }
         h.set("Sec-Fetch-Dest", match r.dest {
-            .Document => "document", .Script => "script", .Style => "style", .Image => "image", .Font => "font"
+            .Document => "document", .Frame => "iframe", .Script => "script", .Style => "style", .Image => "image", .Font => "font"
             .Manifest => "manifest", _ => "empty"
         })
     }

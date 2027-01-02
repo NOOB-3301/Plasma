@@ -50,6 +50,7 @@ pub struct Web {
     pub fonts_version: u64 = std.u64.MAX
     pub slots: Map<u32, Vec<u32>> = Map.new()   // what each slot showed at its last `slotchange`
     pub images: Map<u32, ImageInfo> = Map.new() // by element
+    pub windows: Vec<OtherWindow> = []          // see web/frames.blood
     // Forms and user input
     pub top_layer: Vec<u32> = []                // open modal dialogs and popovers, last one on top
     pub returns: Map<u32, str> = Map.new()      // dialog.returnValue
@@ -138,6 +139,10 @@ pub enum LoadKind { Script, Style, Image, Font, Preload }
 pub struct Load { pub id: u32, pub kind: LoadKind, pub node: u32, pub gen: u16, pub rule: u32 = 0, pub url: str = "", pub ordered: bool = false, pub text: Option<str> = .None, pub failed: bool = false, pub held: u32 = NO_HANDLE }
 /// Where the file of a web font may come from, by number in `Page.fonts`.
 pub struct FaceSources { pub src: Vec<str> = [], pub base: str = "", pub next: u64 = 0 }
+
+/// Another window this document has an object for. `node` is the element around an embedded one, `id` its number once
+/// the driver has made it.
+pub struct OtherWindow { pub id: u32 = 0, pub node: u32 = 0, pub gen: u16 = 0, pub object: u32 = NO_HANDLE, pub closed: bool = false }
 
 pub struct ImageInfo { pub url: str, pub width: u32 = 0, pub height: u32 = 0, pub done: bool = false, pub failed: bool = false }
 

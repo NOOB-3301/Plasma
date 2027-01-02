@@ -32,6 +32,14 @@ pub enum Command {
     /// `window.open` or a link with a target: another tab.
     OpenTab { req: net.Request, name: str, opener: bool }
     CloseTab
+    /// An `<iframe>` arrived, or what it shows was changed: the driver reads the element.
+    Frame { node: u32 }
+    FrameGone { node: u32 }
+    /// To window `to`, or to the one in `node` when it has no number yet. `want` is the origin it must have, or `*`.
+    /// Answer with `web.on_message` there.
+    Post { to: u32, node: u32, bytes: Vec<u8>, want: str }
+    /// Another window's address was set.
+    NavigateOther { to: u32, node: u32, req: net.Request, replace: bool }
     /// A link with `download`, or a blob a script saves. `bytes` is there when no request is needed.
     Download { req: net.Request, name: str, bytes: Option<Vec<u8>> }
     /// `document.cookie = text`, already applied to `Page.cookies`.

@@ -17,7 +17,7 @@ fn Browser.navigate(mut b: Browser, i: u64, move r: net.Request, replace: bool, 
         b.tabs[i].rt.page.dialog_answers = []
         if !go { return }
     }
-    r.dest = .Document
+    r.dest = if b.tabs[i].parent == 0 { .Document } else { .Frame }
     r.mode = .Navigate
     r.context = b.tabs[i].context
     if url == "about:blank" || url.starts_with("file:") {
@@ -45,7 +45,8 @@ pub fn origin_of(url: str) -> str { if net.url_parse(url) is .Some(u) { u.origin
 fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option<u32>) needs { Io, js.Cpu } {
     b.cancel_requests(i)
     if b.tabs[i].doc > 0 { web.on_unload(mut b.tabs[i].rt) }
-    let old_origin = origin_of(b.tabs[i].rt.page.url)
+    b.close_frames(i)
+    let old_origin = b.tabs[i].rt.page.origin()
     let context = b.tabs[i].context
     if b.keep_left {
         b.left.push(Left { tab: b.tabs[i].id, doc: b.tabs[i].doc, context: context, console: std.mem.take(mut b.tabs[i].rt.page.console), errors: std.mem.take(mut b.tabs[i].rt.page.errors), dialogs: std.mem.take(mut b.tabs[i].rt.page.dialogs), missing: std.mem.take(mut b.tabs[i].rt.page.missing) })
@@ -56,21 +57,25 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     }
     b.fonts = .Some(std.mem.replace(mut b.tabs[i].rt.page.fonts, raster.Fonts.new(raster.Settings.host())))
     let rt = b.new_rt(context, url)
-    let o = origin_of(url)
-    if b.local.remove((context, o.clone())) is .Some(s) { rt.page.local = s }
-    else {
+    let facts = b.frame_facts(i, url)
+    facts.wear(mut rt)
+    let o = rt.page.origin()
+    let shared = false
+    {
         // Another tab of the origin has it open: both see the same items.
         for j in 0..b.tabs.len() {
-            if j == i || b.tabs[j].context != context || o == "null" || origin_of(b.tabs[j].rt.page.url) != o { continue }
+            if j == i || b.tabs[j].closed || b.tabs[j].context != context || o == "null" || b.tabs[j].rt.page.origin() != o { continue }
             let s: view page.Storage = b.tabs[j].rt.page.local
             rt.page.local = page.Storage { items: s.items.clone(), version: s.version, used: s.used }
+            shared = true
             break
         }
     }
+    if b.local.remove((context, o.clone())) is .Some(s) { if !shared { rt.page.local = s } }
     if b.tabs[i].session.remove(o) is .Some(s) { rt.page.session = s }
     // History goes on across documents.
     let old = std.mem.replace(mut b.tabs[i].rt.page.history, page.History {})
-    let referrer = b.tabs[i].rt.page.url.clone()
+    let referrer = if b.tabs[i].parent != 0 && b.tabs[i].doc == 0 { facts.referrer } else { b.tabs[i].rt.page.url.clone() }
     b.tabs[i].doc += 1
     let h = old
     h.document = b.tabs[i].doc
@@ -98,6 +103,7 @@ fn Browser.commit(mut b: Browser, i: u64, url: str, replace: bool, entry: Option
     b.blocks = if b.tabs.len() == 1 { b.tabs[i].rt.take_blocks() } else { js.Blocks {} }
     b.tabs[i].rt = move rt
     b.lend_trees(i)
+    if b.tabs[i].parent != 0 { b.share_family(i) }
     b.refresh_cookies(i)
     b.tabs[i].failed = ""
     b.tabs[i].nav = .None
@@ -143,7 +149,14 @@ fn Browser.on_document(mut b: Browser, i: u64, id: u64, head: net.Head) needs { 
     }
     if head.status == 204 || head.status == 205 { b.net.cancel(id); let _ = b.take_req(id); return }
     let _ = b.take_req(id)
+    let no = b.frame_refused(i, head)
     b.commit(i, head.url, nav.replace, nav.entry)
+    if no.len() > 0 {
+        b.net.cancel(id)
+        b.tabs[i].status = head.status
+        b.fail_page(i, no)
+        return
+    }
     b.reqs.push(Req { id: id, what: .Document, tab: b.tabs[i].id, doc: b.tabs[i].doc, url: head.url.clone() })
     b.tabs[i].status = head.status
     b.tabs[i].ctype = head.headers.get_or("content-type", "")
@@ -268,7 +281,7 @@ fn Browser.meet_script(mut b: Browser, i: u64, n: u32) needs { Io, js.Cpu } {
     let is_async = d.has_attr(n, dom.names.ASYNC)
     let is_defer = d.has_attr(n, dom.names.DEFER)
     let nomodule = d.has_attr(n, dom.names.NOMODULE)
-    let skip = !(module || is_js_type(ty)) || (nomodule && !module) || (src.is_none() && text.trim().is_empty())
+    let skip = b.tabs[i].rt.page.scripts_off || !(module || is_js_type(ty)) || (nomodule && !module) || (src.is_none() && text.trim().is_empty())
     if ty == "importmap" { b.read_import_map(i, text) }
     if ty == "speculationrules" || skip { if b.tabs[i].parsing { b.tabs[i].parser.script_done() }; return }
     let mode = if is_async && (module || src.is_some()) { Mode.Async } else if module || (is_defer && src.is_some()) { Mode.Defer } else { Mode.Blocking }
@@ -338,9 +351,11 @@ fn Browser.advance(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
     let (id, doc) = (b.tabs[i].id, b.tabs[i].doc)
     for q in b.reqs { if q.tab == id && q.doc == doc && (q.what is .Style { .. } | .Image { .. } | .Script(_) | .Script2 { .. } | .Module | .Document) { waiting = true } }
     for s in b.tabs[i].scripts { if !s.done { waiting = true } }
+    for t in b.tabs { if t.parent == id && !t.closed && !t.lazy && (t.nav.is_some() || !t.loaded || !t.told_owner) { waiting = true } }
     if waiting { return some }
     b.tabs[i].rt.page.ready = .Complete
     b.tabs[i].loaded = true
+    b.tabs[i].told_owner = b.tabs[i].parent == 0
     fire_document(mut b.tabs[i].rt, "readystatechange")
     fire_window(mut b.tabs[i].rt, "load")
     fire_window(mut b.tabs[i].rt, "pageshow")

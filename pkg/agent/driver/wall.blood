@@ -26,7 +26,7 @@ fn Browser.show(mut b: Browser) needs { Io, js.Cpu } {
 fn Browser.show_tab(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     let now = std.perf.now_ns()
     let t: view Tab = b.tabs[i]
-    if t.closed || t.styles_due > 0 || t.rt.page.url == "about:blank" { return }
+    if t.closed || t.parent != 0 || t.styles_due > 0 || t.rt.page.url == "about:blank" { return }
     let new = Tile { at: now, epoch: t.rt.page.doc.epoch, doc: t.doc, x: t.mouse_x, y: t.mouse_y }
     let old = t.tile
     if old.at != 0 && (now - old.at < WALL_EVERY_NS || new.epoch == old.epoch && new.doc == old.doc && new.x == old.x && new.y == old.y) { return }

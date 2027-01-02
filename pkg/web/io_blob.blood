@@ -219,7 +219,7 @@ pub fn filelist_hooks(mut rt: js.Rt) { rt.hook_host(TAG_FILELIST, js.HostHooks {
 priv fn create_object_url(mut rt: js.Rt, a: js.Args) -> u64 {
     if !rt.need_args(a, 1, "createObjectURL' on 'URL") { return js.EXC }
     if !is_blob(rt, rt.arg(a, 0)) { return rt.throw_type("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.") }
-    let origin: str = match net.url_parse(rt.page.url) { .Some(u) => net.url_get(u, .Origin), .None => "null" }
+    let origin: str = rt.page.origin()
     let id: str = random_uuid(mut rt)
     let url: str = "blob:$origin/$id"
     let h: u32 = rt.persist(rt.arg(a, 0))

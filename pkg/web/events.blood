@@ -194,6 +194,7 @@ fn set_handler(mut rt: js.Rt, a: js.Args) -> u64 {
 
 /// The function an `onclick="..."` attribute stands for, compiled when first needed. UNDEF without one.
 fn inline_handler(mut rt: js.Rt, n: u32, ty: str) -> u64 {
+    if rt.page.scripts_off { return UNDEF }
     let src: str = ""
     if rt.page.doc.attr_named(n, "on$ty") is .Some(s) { src = s.to_owned() } else { return UNDEF }
     let w: u64 = wrap(mut rt, n)

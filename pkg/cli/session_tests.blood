@@ -123,3 +123,17 @@ test "plasma.Session: a page that takes too much memory is stopped, and only tha
         }
     }
 }
+
+/// Text as an attribute's value.
+fn in_attr(s: str) -> str { s.replace("&", "&amp;").replace("\"", "&quot;") }
+
+test "plasma.Session: a frame gets and sends messages, and its load event comes before the page's" {
+    provide { std.Unsafe, js.Cpu } {
+        provide { std.sys.Host } {
+            let inner = "<p id=p>-</p><script>addEventListener('message', (e) => { p.textContent = e.data.n; e.source.postMessage({ back: e.data.n + 1, same: e.source === parent, top: top === parent, far: self !== top }, '*') }); document.title = innerWidth</script>"
+            let outer = "<script>log = []; addEventListener('message', (e) => log.push(JSON.stringify(e.data), e.source === f.contentWindow, e.origin)); addEventListener('load', () => log.push('page'))</script><iframe id=f name=pay width=200 height=100 style='border:0' sandbox='allow-scripts' onload=\"log.push('frame'); this.contentWindow.postMessage({ n: 1 }, '*')\" srcdoc=\"${in_attr(inner)}\"></iframe>"
+            let got = run(outer, ["eval log.join()", "eval '[length, frames[0] === f.contentWindow, window.pay === frames[0], f.contentWindow.parent === window].join()'", "eval 'try { f.contentWindow.document } catch (e) { e.name }'", "eval 'var w = f.contentWindow; f.remove(); [length, w.closed].join()'"])
+            assert got == "0 frame,page,{\"back\":2,\"same\":true,\"top\":true,\"far\":true},true,null\n0 1,true,true,true\n0 SecurityError\n0 0,true\n"
+        }
+    }
+}

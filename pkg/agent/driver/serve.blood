@@ -50,7 +50,7 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
             .Traverse(d) => { let _ = b.traverse(i, d) }
             .OpenTab { req, name, opener } => {
                 let at = b.tabs.len()
-                if name.len() > 0 && name != "_blank" { for j in 0..b.tabs.len() { if b.tabs[j].name == name { at = j } } }
+                if name.len() > 0 && name != "_blank" { for j in 0..b.tabs.len() { if b.tabs[j].name == name && b.tabs[j].parent == 0 && !b.tabs[j].closed { at = j } } }
                 if at == b.tabs.len() {
                     let ctx = b.tabs[i].context
                     let _ = b.new_tab(ctx, if opener { tab } else { 0 })
@@ -59,7 +59,11 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
                 }
                 b.navigate(at, move req, false, .None)
             }
-            .CloseTab => { b.tabs[i].closed = true; b.news.push("tab $tab closed itself") }
+            .Frame { node } => b.open_frame(i, node)
+            .FrameGone { node } => { if b.frame_at(tab, node) is .Some(j) { b.close_frame(j); b.share_family(i) } }
+            .Post { to, node, bytes, want } => b.post(i, to, node, bytes, want)
+            .NavigateOther { to, node, req, replace } => b.navigate_other(i, to, node, move req, replace)
+            .CloseTab => { if b.tabs[i].parent != 0 { continue }; b.tabs[i].closed = true; b.news.push("tab $tab closed itself") }
             .Download { req, name, bytes } => {
                 if bytes is .Some(data) { { let ctx = b.tabs[i].context; b.save_download(ctx, name, req.url, data) } }
                 else {
@@ -74,10 +78,10 @@ fn Browser.serve(mut b: Browser, i: u64) -> bool needs { Io, js.Cpu } {
                 if net.url_parse(url) is .Some(u) { let _ = b.net.contexts[ctx].set_document_cookie(u, text, std.sys.Clock.wall().ns / 1_000_000) }
             }
             .StorageChanged { key, old, new } => {
-                let o = origin_of(b.tabs[i].rt.page.url)
+                let o = b.tabs[i].rt.page.origin()
                 let from = b.tabs[i].rt.page.url.clone()
                 for j in 0..b.tabs.len() {
-                    if j == i || b.tabs[j].context != b.tabs[i].context || origin_of(b.tabs[j].rt.page.url) != o { continue }
+                    if j == i || b.tabs[j].closed || o == "null" || b.tabs[j].context != b.tabs[i].context || b.tabs[j].rt.page.origin() != o { continue }
                     web.on_storage(mut b.tabs[j].rt, key.clone(), old.clone(), new.clone(), from)
                 }
             }

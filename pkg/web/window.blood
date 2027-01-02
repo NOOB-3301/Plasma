@@ -51,11 +51,10 @@ fn install_window(mut rt: js.Rt) {
 
 fn make_document_global(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let n: u32 = rt.page.doc.root; wrap(mut rt, n) }
 fn get_window_event(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; hidden(rt, window_of(rt), H_EVENT) }
-fn get_origin(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = url_part(rt.page.url, .Origin); rt.str(if s == "" { "null" } else { s }) }
+fn get_origin(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; let s: str = rt.page.origin(); rt.str(s) }
 fn is_secure(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.bool(if net.url_parse(rt.page.url) is .Some(u) { net.is_trustworthy(u) } else { false }) }
 fn get_dpr(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.num(rt.page.env.dpr.to_f64()) }
-/// Embedded frames hold no pages here, so there are none to count; one in the page is reported.
-fn frame_count(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.int(0) }
+fn frame_count(mut rt: js.Rt, a: js.Args) -> u64 { let _: js.Args = a; js.uint(frame_nodes(rt).len()) }
 fn win_size(mut rt: js.Rt, a: js.Args) -> u64 {
     match meta_of(rt, a) { 0 => js.num(rt.page.env.width.to_f64()), 1 => js.num(rt.page.env.height.to_f64()), 2 => { let (x, _) = page_scroll(rt); js.num(x) }, 3 => { let (_, y) = page_scroll(rt); js.num(y) }, _ => js.int(0) }
 }
@@ -298,6 +297,8 @@ fn win_open(mut rt: js.Rt, a: js.Args) -> u64 {
     let .Some(feat) = text_or(mut rt, a, 2, "") else { return EXC }
     let to: str = if s == "" { "about:blank" } else { rt.page.resolve(s) ?? "" }
     if to == "" { return throw_dom(mut rt, "SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '$s'.") }
+    let other: u32 = window_named(rt, name)
+    if other != 0 { let r: net.Request = rt.page.request(to, .Document); rt.page.out.push(.NavigateOther { to: other, node: 0, req: move r, replace: false }); return window_by(mut rt, other, 0) }
     if name == "_self" || name == "_top" || name == "_parent" { navigate(mut rt, to, false); return window_of(rt) }
     let alone: bool = feat.contains("noopener") || feat.contains("noreferrer")
     let r: net.Request = rt.page.request(to.clone(), .Document)
@@ -309,7 +310,7 @@ fn win_open(mut rt: js.Rt, a: js.Args) -> u64 {
 }
 const TAG_OTHER_WINDOW: u32 = 26
 fn other_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
-    let _: u64 = o
+    if rt.host_payload(js.OBJ0 | o) != 0 { return framed_own(mut rt, o, k) }
     if rt.is_symbol_key(k) || js.is_index(k) { return js.Desc {} }
     let n: str = rt.key_text(k)
     match n {
@@ -319,7 +320,7 @@ fn other_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
         _ => { rt.page.unsupported("window.open(): '$n' of the other window"); js.Desc {} }
     }
 }
-fn other_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = o + (v & 1); let n: str = rt.key_text(k); rt.page.unsupported("window.open(): setting '$n' of the other window"); TRUE }
+fn other_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { if rt.host_payload(js.OBJ0 | o) != 0 { return framed_set(mut rt, o, k, v) }; let n: str = rt.key_text(k); rt.page.unsupported("window.open(): setting '$n' of the other window"); TRUE }
 fn none_delete(mut rt: js.Rt, o: u64, k: u32) -> u64 { let _: u64 = rt.top + o + k.to_u64(); ABSENT }
 fn none_keys(mut rt: js.Rt, o: u64, mut out: Vec<u32>) { let _: u64 = rt.top + o + out.len() }
 fn win_report(mut rt: js.Rt, a: js.Args) -> u64 { let e: u64 = rt.arg(a, 0); report_error(mut rt, e); UNDEF }
@@ -366,6 +367,7 @@ fn location_set_part(mut rt: js.Rt, a: js.Args) -> u64 {
     UNDEF
 }
 fn run_address(mut rt: js.Rt, to: str) {
+    if rt.page.scripts_off { return }
     let src: str = std.text.from_utf8_lossy(net.percent_decode(std.bytes.of_str(to[11..])))
     if rt.run_script(src, "javascript:") == EXC { let e: u64 = rt.take_exc(); report_error(mut rt, e) }
 }
@@ -572,8 +574,10 @@ pub fn on_viewport_changed(mut rt: js.Rt, resized: bool) needs { js.Cpu } {
 fn none_set(mut rt: js.Rt, o: u64, k: u32, v: u64) -> u64 { let _: u64 = rt.top + o + v + k.to_u64(); ABSENT }
 fn named_own(mut rt: js.Rt, o: u64, k: u32) -> js.Desc {
     let _: u64 = o
-    if js.is_index(k) || rt.is_symbol_key(k) { return js.Desc {} }
+    if rt.is_symbol_key(k) { return js.Desc {} }
+    if js.is_index(k) { let l: Vec<u32> = frame_nodes(rt); let i: u64 = js.index_of(k); if i >= l.len() { return js.Desc {} }; let v: u64 = window_by(mut rt, 0, l[i]); return js.data_desc(v, js.E | js.C) }
     let name: str = rt.key_text(k)
+    if rt.page.web.windows.len() > 0 { for n in frame_nodes(rt) { if rt.page.doc.attr_is(n, dom.names.NAME, name) { let v: u64 = window_by(mut rt, 0, n); return js.data_desc(v, js.WC) } } }
     let .Some(id) = rt.page.doc.atoms.lookup(name) else { return js.Desc {} }
     let n: u32 = rt.page.doc.by_id(id)
     if n == 0 { return js.Desc {} }

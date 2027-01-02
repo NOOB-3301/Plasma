@@ -576,7 +576,9 @@ fn send_form(mut rt: js.Rt, form: u32, button: u32) {
             }
         }
     }
-    if how.target != "" && how.target != "_self" && how.target != "_top" && how.target != "_parent" { rt.page.out.push(.OpenTab { req: move r, name: how.target.clone(), opener: false }) }
+    let other: u32 = window_named(rt, how.target)
+    if other != 0 { rt.page.out.push(.NavigateOther { to: other, node: 0, req: move r, replace: false }) }
+    else if how.target != "" && how.target != "_self" && how.target != "_top" && how.target != "_parent" { rt.page.out.push(.OpenTab { req: move r, name: how.target.clone(), opener: false }) }
     else { rt.page.out.push(.Navigate { req: move r, replace: false }) }
 }
 

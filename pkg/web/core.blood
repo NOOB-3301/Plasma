@@ -38,6 +38,7 @@ const TAG_INTERNALS: u32 = 23      // node
 const TAG_VALIDITY: u32 = 24       // node
 const TAG_TRANSFER: u32 = 25
 const TAG_NAMED: u32 = 27          // stands behind the window for elements by id
+const TAG_OTHER_LOCATION: u32 = 28 // as of the window it belongs to
 /// Tags from here on belong to `web/io_*.blood`.
 pub const TAG_IO: u32 = 64
 

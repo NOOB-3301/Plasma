@@ -178,7 +178,7 @@ pub fn Log.at(l: Log, seq: u64) -> Option<view LogEntry> {
     l.entries.get_view(seq - l.first)
 }
 
-priv fn keeps_body(d: Dest) -> bool { d is .Fetch | .Xhr | .Document }
+priv fn keeps_body(d: Dest) -> bool { d is .Fetch | .Xhr | .Document | .Frame }
 
 priv fn log_open(mut l: Log, move e: LogEntry) -> u64 {
     if l.entries.len() >= l.max_entries && !l.entries.is_empty() {

@@ -267,7 +267,8 @@ pub fn Browser.close_tab(mut b: Browser, i: u64) needs { Io, js.Cpu } {
     b.drop_closed()
 }
 fn Browser.keep_storage(mut b: Browser, i: u64) {
-    let o = origin_of(b.tabs[i].rt.page.url)
+    if b.tabs[i].closed { return }
+    let o = b.tabs[i].rt.page.origin()
     if o == "null" { return }
     let s: view page.Storage = b.tabs[i].rt.page.local
     b.local.insert((b.tabs[i].context, o), page.Storage { items: s.items.clone(), version: s.version, used: s.used })
@@ -289,7 +290,7 @@ pub fn Browser.store(mut b: Browser, context: u32, origin: str, items: Vec<(str,
     let s = page.Storage { version: 1 }
     for (k, v) in items { s.used += k.len() + v.len(); s.items.insert(k.clone(), v.clone()) }
     // An open page keeps its own copy, which would win when it goes.
-    for i in 0..b.tabs.len() { if b.tabs[i].context == context && origin_of(b.tabs[i].rt.page.url) == origin { b.tabs[i].rt.page.local = page.Storage { items: s.items.clone(), version: b.tabs[i].rt.page.local.version + 1, used: s.used } } }
+    for i in 0..b.tabs.len() { if b.tabs[i].context == context && b.tabs[i].rt.page.origin() == origin { b.tabs[i].rt.page.local = page.Storage { items: s.items.clone(), version: b.tabs[i].rt.page.local.version + 1, used: s.used } } }
     b.local.insert((context, origin.clone()), s)
 }
 pub fn Browser.forget_storage(mut b: Browser, context: u32) {
@@ -304,8 +305,7 @@ pub fn Browser.media_changed(mut b: Browser, context: u32) needs { Io, js.Cpu } 
     let (w, h, dark, less) = (v.width, v.height, v.dark, v.reduced_motion)
     for i in 0..b.tabs.len() {
         if b.tabs[i].context != context { continue }
-        b.tabs[i].rt.page.env.width = w
-        b.tabs[i].rt.page.env.height = h
+        if b.tabs[i].parent == 0 { b.tabs[i].rt.page.env.width = w; b.tabs[i].rt.page.env.height = h }
         b.tabs[i].rt.page.env.dark = dark
         b.tabs[i].rt.page.env.reduced_motion = less
         viewport_changed(mut b.tabs[i].rt)

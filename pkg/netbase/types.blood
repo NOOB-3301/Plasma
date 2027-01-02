@@ -2,8 +2,9 @@
 namespace net
 
 /// Who a request is for: decides `Accept`, `Sec-Fetch-Dest` and the type shown in the log.
+/// `Frame` is a document inside another one.
 @derive(Copy, Eq, Show)
-pub enum Dest { Document, Script, Style, Image, Font, Fetch, Xhr, EventSource, WebSocket, Ping, Manifest, Other }
+pub enum Dest { Document, Frame, Script, Style, Image, Font, Fetch, Xhr, EventSource, WebSocket, Ping, Manifest, Other }
 
 @derive(Copy, Eq, Show)
 pub enum Mode { Navigate, NoCors, Cors, SameOrigin }

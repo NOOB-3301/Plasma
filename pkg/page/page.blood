@@ -19,6 +19,14 @@ pub struct Page {
     pub url: str = "about:blank"           // kept equal to `doc.url`; set both with `set_url`
     pub base: str = ""                     // of the first <base href>, "" = the document's own address
     pub referrer: str = ""
+    /// Address of the document that made this one, for `about:` addresses: they take their origin and base from it.
+    pub creator: str = ""
+    pub opaque: bool = false               // sandboxed away from its origin
+    pub scripts_off: bool = false          // sandboxed without scripts
+    pub acted: bool = false                // a user pressed a button or key in it
+    // The windows of the page this one belongs to, itself included, the outermost first. Empty without frames.
+    pub window: u32 = 0
+    pub family: Vec<Relative> = []
     pub ready: Ready = .Loading
     pub visible: bool = true
     pub focused: bool = true
@@ -94,6 +102,9 @@ pub struct DialogAnswer {
     pub accept: bool = false
     pub text: Option<str> = .None   // for `prompt`; none answers its default text
 }
+
+/// A window of the same page, as the driver last saw it. `id` is its tab's number, `parent` 0 for the outermost.
+pub struct Relative { pub id: u32, pub parent: u32, pub name: str, pub origin: str }
 
 /// One step of the tab's history. `document` tells entries of one loaded document from others.
 pub struct HistoryEntry {
@@ -173,7 +184,16 @@ pub fn Page.now(p: Page) -> f64 {
 pub fn Page.unsupported(mut p: Page, name: str) { if !p.missing.contains(name) { p.missing.push(name.clone()) } }
 
 /// The address relative ones start from.
-pub fn Page.base_url(p: Page) -> str { if p.base != "" { p.base.clone() } else { p.url.clone() } }
+pub fn Page.base_url(p: Page) -> str { if p.base != "" { p.base.clone() } else { p.source() } }
+
+/// The address that stands for the document in requests: its own, or its maker's when it has none to speak of.
+pub fn Page.source(p: Page) -> str { if p.creator != "" && p.url.starts_with("about:") { p.creator.clone() } else { p.url.clone() } }
+
+/// `https://a.test`, or `null`.
+pub fn Page.origin(p: Page) -> str {
+    if p.opaque { return "null" }
+    if net.url_parse(p.source()) is .Some(u) { net.url_get(u, .Origin) } else { "null" }
+}
 
 /// `text` as an absolute address; none when it isn't one.
 pub fn Page.resolve(p: Page, text: str) -> Option<str> {
@@ -188,7 +208,7 @@ pub fn Page.request(p: Page, move url: str, dest: net.Dest) -> net.Request {
     r.dest = dest
     r.mode = match dest { .Document => .Navigate, .Fetch | .Xhr | .Font | .EventSource => .Cors, _ => .NoCors }
     r.credentials = match dest { .Fetch | .Font => .SameOrigin, _ => .Include }
-    r.page = p.url.clone()
+    r.page = p.source()
     r
 }
 

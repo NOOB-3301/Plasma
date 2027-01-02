@@ -17,7 +17,7 @@ fn arrived(mut rt: js.Rt, e: dom.Event) {
         dom.names.LINK => link_changed(mut rt, n, e)
         dom.names.IMG => { if e.kind is .Connected || e.kind is .Attribute && (e.name == dom.names.SRC || rt.page.doc.atoms.text(e.name) == "srcset") { image_changed(mut rt, n, e.kind is .Attribute) } }
         dom.names.BASE => find_base(mut rt)
-        dom.names.IFRAME => { if e.kind is .Connected { rt.page.unsupported("iframe") } }
+        dom.names.IFRAME => frame_changed(mut rt, n, e)
         _ => {}
     }
 }
@@ -72,6 +72,7 @@ fn find_base(mut rt: js.Rt) {
 
 fn is_js_type(t: str) -> bool { match t { "" | "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "text/x-javascript" | "text/x-ecmascript" => true, _ => false } }
 fn prepare_script(mut rt: js.Rt, n: u32) {
+    if rt.page.scripts_off { return }
     let d: view dom.Doc = rt.page.doc
     if !d.is_connected(n) || d.nodes[n].flags & (dom.SCRIPT_STARTED | dom.PARSER_INSERTED) != 0 { return }
     let ty: str = std.text.ascii_lower_str(d.attr_or_empty(n, dom.names.TYPE).trim())

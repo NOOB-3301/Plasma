@@ -260,7 +260,7 @@ fn win_post(mut rt: js.Rt, a: js.Args) -> u64 {
     rt.root(ports)
     let v: u64 = clone_value(mut rt, rt.arg(a, 0))
     if v == EXC { return EXC }
-    let mine: str = url_part(rt.page.url, .Origin)
+    let mine: str = rt.page.origin()
     if to != "*" && to != "/" && url_part(to, .Origin) != mine { return UNDEF }
     let e: u64 = message_event(mut rt, v, ports, mine)
     let g: u64 = window_of(rt)

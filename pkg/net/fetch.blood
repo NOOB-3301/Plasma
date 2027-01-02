@@ -603,7 +603,7 @@ fn Loop.on_head(mut l: Loop, id: u64, move head: WireHead, from_cache: bool) nee
     let shown = if kind is .Cors && !mocked { cors_filter(head.headers, creds) } else {
         let h = head.headers.clone()
         // Cookies are the jar's business; a document load may still want to log them.
-        if !(l.txs[t].req.dest is .Document) { h.remove("set-cookie") }
+        if !(l.txs[t].req.dest is .Document | .Frame) { h.remove("set-cookie") }
         h
     }
     l.events.push(.Head { head: Head {
